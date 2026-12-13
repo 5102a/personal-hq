@@ -11,17 +11,17 @@
   <header class="topbar">
     <div class="brand">
       <span class="brand-mark" aria-hidden="true">SF</span>
-      <div>
+      <div class="brand-title">
         <h1>Software Factory 控制台</h1>
-        <p class="subtitle">Kernel SDK · CLI · MCP · HTTP/WebSocket · Multi-Factory</p>
+        <span class="subtitle">Multi-Factory · Projects · Pipelines · A2A</span>
       </div>
     </div>
     <div class="topbar-status">
-      <span id="ws-badge" class="pill pill-muted">WS 连接中...</span>
-      <span id="health-summary" class="meta-text">加载服务状态...</span>
-      <button id="btn-refresh-all" class="btn btn-secondary" type="button">刷新</button>
+      <span id="ws-badge" class="pill pill-muted">WS 连接中</span>
+      <span id="health-summary" class="meta-text num">加载中...</span>
+      <button id="btn-refresh-all" class="btn" type="button">刷新</button>
+      <button id="btn-open-register" class="btn" type="button">注册外部</button>
       <button id="btn-open-create-factory" class="btn btn-primary" type="button">+ 新建工厂</button>
-      <button id="btn-open-register" class="btn btn-secondary" type="button">+ 注册外部工厂</button>
     </div>
   </header>
 
@@ -36,20 +36,20 @@
 
     <main class="main-panel">
       <section id="factory-banner" class="factory-banner">
-        <div>
+        <div class="factory-banner-info">
           <div class="banner-title-row">
             <h2 id="current-factory-name">请选择一个工厂</h2>
             <span id="current-factory-status" class="pill pill-muted">--</span>
             <span id="current-factory-mode" class="pill pill-muted hidden">--</span>
-            <span id="current-factory-default-badge" class="pill pill-info hidden">默认工厂</span>
+            <span id="current-factory-default-badge" class="pill pill-info hidden">默认</span>
           </div>
-          <p id="current-factory-desc" class="meta-text"></p>
-          <p id="current-factory-path" class="mono-path"></p>
+          <p id="current-factory-desc" class="meta-text clamp-1"></p>
+          <p id="current-factory-path" class="mono-path clamp-1"></p>
         </div>
         <div class="banner-actions">
-          <button id="btn-set-default" class="btn btn-secondary hidden" type="button">设为默认</button>
-          <button id="btn-doctor" class="btn btn-secondary" type="button">环境体检</button>
-          <button id="btn-discover" class="btn btn-secondary" type="button">A2A 节点发现</button>
+          <button id="btn-set-default" class="btn hidden" type="button">设为默认</button>
+          <button id="btn-doctor" class="btn" type="button">环境体检</button>
+          <button id="btn-discover" class="btn" type="button">A2A 节点发现</button>
         </div>
       </section>
 
@@ -178,28 +178,27 @@
 
               <ol id="sd-stages" class="stage-bar" aria-label="流水线阶段进度"></ol>
 
+              <div id="sd-alert" class="detail-section hidden"></div>
+
               <div class="subtabs" role="tablist">
-                <button class="subtab active" data-subtab="overview" type="button">概览与门禁</button>
-                <button class="subtab" data-subtab="output" type="button">
-                  Agent 输出流 <span id="sd-output-badge" class="count-badge">0</span>
+                <button class="subtab active" data-subtab="summary" type="button">
+                  Agent 摘要 <span id="sd-summary-badge" class="count-badge">0</span>
                 </button>
-                <button class="subtab" data-subtab="events" type="button">实时事件流</button>
+                <button class="subtab" data-subtab="output" type="button">
+                  原始输出 <span id="sd-output-badge" class="count-badge">0</span>
+                </button>
+                <button class="subtab" data-subtab="events" type="button">事件时间线</button>
                 <button class="subtab" data-subtab="diff" type="button">Diff 与产物</button>
-                <button class="subtab" data-subtab="logs" type="button">阶段日志</button>
               </div>
 
-              <div id="subpanel-overview" class="subpanel active">
-                <div id="sd-alert" class="detail-section hidden"></div>
-                <div id="sd-live-output-card" class="detail-section hidden">
-                  <div class="item-box-row" style="margin-bottom: 6px;">
-                    <h4>实时 Agent 输出预览</h4>
-                    <button id="btn-jump-full-output" class="btn btn-sm" type="button">查看完整输出流 →</button>
+              <div id="subpanel-summary" class="subpanel active">
+                <div class="summary-toolbar">
+                  <span id="sd-summary-caption" class="meta-text">按执行阶段聚合为简洁摘要条目，点击条目按需展开详情。</span>
+                  <div class="action-group">
+                    <button id="btn-toggle-expand-summaries" class="btn btn-sm" type="button">全部展开</button>
                   </div>
-                  <pre id="sd-live-output-preview" class="code-block output-preview-box" role="log" aria-live="polite"></pre>
                 </div>
-                <div id="sd-plan" class="detail-section"></div>
-                <div id="sd-checks" class="detail-section"></div>
-                <div id="sd-review" class="detail-section"></div>
+                <div id="sd-summary-list" class="summary-list" role="log" aria-live="polite"></div>
               </div>
 
               <div id="subpanel-output" class="subpanel">
@@ -223,6 +222,12 @@
               </div>
 
               <div id="subpanel-events" class="subpanel">
+                <div class="output-toolbar">
+                  <label class="checkbox-option">
+                    <input id="events-include-output" type="checkbox">
+                    <span>包含原始 agent.output 分片事件</span>
+                  </label>
+                </div>
                 <div id="sd-events" class="events-timeline"></div>
               </div>
 
@@ -231,16 +236,19 @@
                   <h4>Worktree Diff 预览</h4>
                   <pre id="sd-diff" class="code-block"></pre>
                 </div>
-                <div class="detail-section">
-                  <h4>Receipt JSON</h4>
+                <details class="card raw-yaml-card detail-section">
+                  <summary class="card-header clickable">
+                    <h3>Receipt JSON（只读）</h3>
+                    <span class="meta-text">展开 / 收起</span>
+                  </summary>
                   <pre id="sd-receipt" class="code-block"></pre>
-                </div>
-              </div>
-
-              <div id="subpanel-logs" class="subpanel">
-                <div class="logs-layout">
-                  <div id="sd-log-files" class="log-file-list"></div>
-                  <pre id="sd-log-content" class="code-block log-viewer">请选择左侧日志文件</pre>
+                </details>
+                <div class="detail-section">
+                  <h4>阶段日志文件</h4>
+                  <div class="logs-layout">
+                    <div id="sd-log-files" class="log-file-list"></div>
+                    <pre id="sd-log-content" class="code-block log-viewer">请选择左侧日志文件</pre>
+                  </div>
                 </div>
               </div>
             </div>

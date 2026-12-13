@@ -19,6 +19,8 @@ const state = {
   statusFilter: "",
   outputStageFilter: "",
   outputAutoScroll: true,
+  eventsIncludeOutput: false,
+  summariesAllExpanded: false,
   fallbackOutputChunks: [],
   compileRoleName: null,
   a2aViewMode: "topology",
@@ -632,10 +634,310 @@ function getAgentOutputEntries() {
   return state.fallbackOutputChunks || [];
 }
 
-function groupAgentOutputEntries(entries) {
+function extractCleanSummaryFromRawText(rawText) {
+  const raw = String(rawText || "").trim();
+  if (!raw) return { summary: "", files: [], steps: [] };
+  const tryParseJson = (str) => {
+    try {
+      return JSON.parse(str);
+    } catch {
+      return null;
+    }
+  };
+  let parsed = tryParseJson(raw);
+  if (!parsed) {
+    const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced) parsed = tryParseJson(fenced[1].trim());
+  }
+  if (!parsed) {
+    const first = raw.indexOf("{");
+    const last = raw.lastIndexOf("}");
+    if (first >= 0 && last > first) parsed = tryParseJson(raw.slice(first, last + 1));
+  }
+  if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+    const files = Array.isArray(parsed.operations)
+      ? parsed.operations.map((o) => o && o.path).filter(Boolean)
+      : Array.isArray(parsed.plannedFiles)
+        ? parsed.plannedFiles.filter(Boolean)
+        : [];
+    const steps = Array.isArray(parsed.steps) ? parsed.steps.filter(Boolean) : [];
+    const summary =
+      typeof parsed.summary === "string" && parsed.summary.trim()
+        ? parsed.summary.trim()
+        : files.length > 0
+          ? `生成 ${files.length} 项文件变更操作`
+          : "";
+    if (summary) return { summary, files, steps };
+  }
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("```") && l !== "{" && l !== "}");
+  const firstLine = lines[0] || raw;
+  return {
+    summary: firstLine.length > 160 ? firstLine.slice(0, 159) + "…" : firstLine,
+    files: [],
+    steps: [],
+  };
+}
+
+function buildAgentSummaryItems(detail, outputEntries) {
+  const { summary, state: st, receipt } = detail;
+  const items = [];
+  const isRunning = summary.status === "running";
+  const outputGroups = groupAgentOutputEntries(outputEntries, true);
+
+  const findGroupForStage = (stages) =>
+    outputGroups.filter((g) => stages.includes(g.stage) && g.stream !== "status");
+  const findLatestStatusForStage = (stages) => {
+    const matches = outputEntries.filter((e) => stages.includes(e.stage));
+    return matches.length > 0 ? matches[matches.length - 1] : null;
+  };
+
+  // 1. PLAN entry
+  const planGroups = findGroupForStage(["plan"]);
+  const planLatest = findLatestStatusForStage(["plan"]);
+  if (st.plan || st.currentStage === "plan" || planLatest) {
+    const planRunning = isRunning && st.currentStage === "plan" && !st.plan;
+    const planFailed = !st.plan && summary.status.startsWith("failed") && st.currentStage === "plan";
+    const provider = st.plan?.providerId || planLatest?.providerId || "planner";
+    const parsedFallback = planGroups.length ? extractCleanSummaryFromRawText(planGroups[planGroups.length - 1].text) : null;
+    const summaryLine = st.plan?.summary
+      ? st.plan.summary
+      : planRunning
+        ? planLatest?.text?.trim().split(/\r?\n/).pop()?.slice(0, 140) || "正在分析需求并生成执行计划…"
+        : parsedFallback?.summary || (st.error ? st.error.slice(0, 140) : "规划阶段结束");
+    const metric = st.plan
+      ? `${(st.plan.steps || []).length} 步 · ${(st.plan.plannedFiles || []).length} 文件`
+      : planRunning
+        ? "规划中"
+        : "";
+    const bodyParts = [];
+    if (st.plan) {
+      if ((st.plan.plannedFiles || []).length > 0) {
+        bodyParts.push(`<div><strong>计划文件：</strong><span class="mono">${esc(st.plan.plannedFiles.join(", "))}</span></div>`);
+      }
+      if ((st.plan.steps || []).length > 0) {
+        bodyParts.push(`<div><strong>执行步骤：</strong><ol>${st.plan.steps.map((s) => `<li>${esc(s)}</li>`).join("")}</ol></div>`);
+      }
+      if ((st.plan.risks || []).length > 0) {
+        bodyParts.push(`<div><strong>风险提示：</strong><ul>${st.plan.risks.map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>`);
+      }
+    } else if (planLatest) {
+      bodyParts.push(`<div class="meta-text mono">${esc(planLatest.text.slice(0, 600))}</div>`);
+    }
+    items.push({
+      id: "plan",
+      stage: "PLAN",
+      agent: provider,
+      status: planRunning ? "running" : planFailed ? "err" : "ok",
+      metric,
+      text: summaryLine,
+      ts: st.plan?.createdAt || planLatest?.ts || st.startedAt,
+      bodyHtml: bodyParts.join("") || `<div class="meta-text">暂无更多规划细节。</div>`,
+    });
+  }
+
+  // 2. BUILD / REPAIR entries
+  const buildGroups = findGroupForStage(["build", "repair"]);
+  const buildLatest = findLatestStatusForStage(["build", "repair"]);
+  const changedFiles = receipt?.workspace?.changedFiles || [];
+  if (buildGroups.length > 0) {
+    buildGroups.forEach((g, idx) => {
+      const parsed = extractCleanSummaryFromRawText(g.text);
+      const files = parsed.files.length > 0 ? parsed.files : idx === buildGroups.length - 1 ? changedFiles : [];
+      const stageLabel = g.stage === "repair" ? `REPAIR #${idx}` : `BUILD #${idx + 1}`;
+      items.push({
+        id: `build-${idx}`,
+        stage: stageLabel,
+        agent: g.providerId,
+        status: isRunning && idx === buildGroups.length - 1 && (st.currentStage === "build" || st.currentStage === "repair") ? "running" : "ok",
+        metric: files.length > 0 ? `变更 ${files.length} 文件` : `${g.text.length} 字符`,
+        text: parsed.summary || `已完成 ${stageLabel} 实现`,
+        ts: g.ts,
+        bodyHtml:
+          (files.length > 0
+            ? `<div><strong>涉及文件：</strong><span class="mono">${esc(files.join(", "))}</span></div>`
+            : "") +
+          `<details class="output-details"><summary><span>查看本轮 Agent 原始输出（${g.text.length} 字符）</span><span class="meta-text">展开</span></summary><pre class="output-details-body">${esc(g.text)}</pre></details>`,
+      });
+    });
+  } else if ((isRunning && (st.currentStage === "build" || st.currentStage === "repair")) || changedFiles.length > 0) {
+    const activeBuild = isRunning && (st.currentStage === "build" || st.currentStage === "repair");
+    items.push({
+      id: "build-live",
+      stage: st.repairRound > 0 ? `REPAIR #${st.repairRound}` : "BUILD",
+      agent: buildLatest?.providerId || "builder",
+      status: activeBuild ? "running" : "ok",
+      metric: changedFiles.length > 0 ? `变更 ${changedFiles.length} 文件` : activeBuild ? "编码中" : "",
+      text: activeBuild
+        ? buildLatest?.text?.trim().split(/\r?\n/).pop()?.slice(0, 140) || "正在隔离 Worktree 中编写代码…"
+        : `已完成代码变更（${changedFiles.length} 个文件）`,
+      ts: buildLatest?.ts || st.updatedAt,
+      bodyHtml:
+        changedFiles.length > 0
+          ? `<div><strong>变更文件：</strong><span class="mono">${esc(changedFiles.join(", "))}</span></div>`
+          : `<div class="meta-text">执行中，完成后将展示变更文件列表。</div>`,
+    });
+  }
+
+  // 3. VERIFY (Deterministic / Scope / Holdout gates)
+  const checks = receipt?.checks ?? st.lastChecks ?? [];
+  if (checks.length > 0 || (isRunning && st.currentStage === "verify")) {
+    const passedCount = checks.filter((c) => c.passed).length;
+    const allPassed = checks.length > 0 && passedCount === checks.length;
+    const verifyRunning = isRunning && st.currentStage === "verify" && checks.length === 0;
+    const summaryLine = verifyRunning
+      ? "正在运行范围护栏、确定性测试与盲测门禁…"
+      : checks.map((c) => `${c.name} ${c.passed ? "✓" : "✗"}`).join(" · ");
+    items.push({
+      id: "verify",
+      stage: "VERIFY",
+      agent: "门禁引擎",
+      status: verifyRunning ? "running" : allPassed ? "ok" : "err",
+      metric: checks.length > 0 ? `${passedCount}/${checks.length} 通过` : "校验中",
+      text: summaryLine,
+      ts: receipt?.finishedAt || st.updatedAt,
+      bodyHtml:
+        checks.length === 0
+          ? `<div class="meta-text">暂无检查项输出。</div>`
+          : `<div class="stack">${checks
+              .map(
+                (c) => `
+              <div class="item-box">
+                <div class="item-box-row">
+                  <strong>[${esc(c.layer)}] ${esc(c.name)}</strong>
+                  <span class="pill ${c.passed ? "pill-ok" : "pill-err"}">${c.passed ? "PASS" : `FAIL (${c.exitCode})`} · ${c.durationMs}ms</span>
+                </div>
+                <div class="meta-text">${esc(c.sanitizedSymptom)}</div>
+              </div>`
+              )
+              .join("")}</div>`,
+    });
+  }
+
+  // 4. REVIEW (Independent code review)
+  const rev = receipt?.review ?? st.lastReview;
+  if (rev) {
+    const bodyParts = [`<div>${esc(rev.summary || "(无摘要)")}</div>`];
+    if (rev.blockers?.length) {
+      bodyParts.push(`<div class="error-text"><strong>Blockers：</strong><ul>${rev.blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul></div>`);
+    }
+    if (rev.suggestions?.length) {
+      bodyParts.push(`<div><strong>建议：</strong><ul>${rev.suggestions.map((s) => `<li>${esc(s)}</li>`).join("")}</ul></div>`);
+    }
+    items.push({
+      id: "review",
+      stage: "REVIEW",
+      agent: rev.providerId,
+      status: rev.approved ? "ok" : "err",
+      metric: `${rev.approved ? "APPROVED" : "REJECTED"} · ${rev.durationMs}ms`,
+      text: rev.summary || (rev.approved ? "独立代码评审通过" : "独立代码评审未通过"),
+      ts: receipt?.finishedAt || st.updatedAt,
+      bodyHtml: bodyParts.join(""),
+    });
+  }
+
+  // 5. GATE / Final outcome
+  if (summary.status !== "running") {
+    const isOk = summary.status === "passed";
+    const isWarn = summary.status === "paused_for_approval";
+    const gateText = isOk
+      ? `交付通过，已提交至分支 ${st.worktreeBranch}${st.commitSha ? ` (${st.commitSha.slice(0, 10)})` : ""}`
+      : isWarn
+        ? "黄灯门禁暂停：等待人工审阅计划后批准进入 BUILD 阶段"
+        : receipt?.nextAction || st.error || `会话结束（状态：${summary.status}）`;
+    const bodyParts = [`<div>${esc(receipt?.nextAction || gateText)}</div>`];
+    if (st.commitSha) {
+      bodyParts.push(`<div><strong>Commit：</strong><span class="mono">${esc(st.commitSha)}</span></div>`);
+    }
+    if (changedFiles.length > 0) {
+      bodyParts.push(`<div><strong>最终变更文件 (${changedFiles.length})：</strong><span class="mono">${esc(changedFiles.join(", "))}</span></div>`);
+    }
+    items.push({
+      id: "gate",
+      stage: "GATE",
+      agent: "交付门禁",
+      status: isOk ? "ok" : isWarn ? "warn" : "err",
+      metric: isOk && st.commitSha ? st.commitSha.slice(0, 10) : summary.status,
+      text: gateText,
+      ts: receipt?.finishedAt || st.updatedAt,
+      bodyHtml: bodyParts.join(""),
+    });
+  }
+
+  return items;
+}
+
+function renderAgentSummaryList() {
+  const listEl = document.getElementById("sd-summary-list");
+  const badgeEl = document.getElementById("sd-summary-badge");
+  const captionEl = document.getElementById("sd-summary-caption");
+  if (!listEl || !state.sessionDetail) return;
+
+  // Preserve which summary items the user currently has expanded across live updates
+  const openIds = new Set();
+  listEl.querySelectorAll("details.summary-item[open]").forEach((el) => {
+    const sid = el.getAttribute("data-summary-id");
+    if (sid) openIds.add(sid);
+  });
+
+  const entries = getAgentOutputEntries();
+  const items = buildAgentSummaryItems(state.sessionDetail, entries);
+  if (badgeEl) badgeEl.textContent = String(items.length);
+  if (captionEl) {
+    captionEl.textContent =
+      items.length > 0
+        ? `共 ${items.length} 条阶段摘要 · 点击任意条目展开细节`
+        : "等待 Agent 开始执行并汇报摘要…";
+  }
+
+  if (items.length === 0) {
+    listEl.innerHTML = `<div class="empty-state">会话已启动，等待 Agent 返回第一条执行摘要…</div>`;
+    return;
+  }
+
+  listEl.innerHTML = items
+    .map((item) => {
+      const dotCls =
+        item.status === "ok"
+          ? "dot-ok"
+          : item.status === "running"
+            ? "dot-info dot-pulse"
+            : item.status === "warn"
+              ? "dot-warn"
+              : "dot-err";
+      const isOpen = state.summariesAllExpanded || openIds.has(item.id);
+      return `
+        <details class="summary-item" data-summary-id="${esc(item.id)}"${isOpen ? " open" : ""}>
+          <summary>
+            <div class="summary-lead">
+              <i class="dot ${dotCls}" aria-hidden="true"></i>
+              <span class="summary-stage-chip">${esc(item.stage)}</span>
+            </div>
+            <div class="summary-main">
+              <div class="summary-title-line">
+                <span class="summary-agent mono">${esc(item.agent)}</span>
+                ${item.metric ? `<span class="summary-metric num">${esc(item.metric)}</span>` : ""}
+              </div>
+              <div class="summary-text clamp-2">${esc(item.text)}</div>
+            </div>
+            <div class="summary-right">
+              <span class="num">${esc(fmtTime(item.ts).split(" ").pop() || "")}</span>
+              <span class="summary-chevron" aria-hidden="true">▸</span>
+            </div>
+          </summary>
+          <div class="summary-body">${item.bodyHtml}</div>
+        </details>
+      `;
+    })
+    .join("");
+}
+
+function groupAgentOutputEntries(entries, ignoreFilter = false) {
   const groups = [];
   for (const entry of entries) {
-    if (state.outputStageFilter && entry.stage !== state.outputStageFilter) continue;
+    if (!ignoreFilter && state.outputStageFilter && entry.stage !== state.outputStageFilter) continue;
     const prev = groups[groups.length - 1];
     const sameBucket =
       prev &&
@@ -654,62 +956,79 @@ function groupAgentOutputEntries(entries) {
 }
 
 function renderAgentOutputStream() {
+  renderAgentSummaryList();
+
   const entries = getAgentOutputEntries();
+  const groups = groupAgentOutputEntries(entries);
   const badge = document.getElementById("sd-output-badge");
-  if (badge) badge.textContent = String(entries.length);
+  if (badge) badge.textContent = String(groups.length);
 
   const container = document.getElementById("sd-agent-output");
-  const previewCard = document.getElementById("sd-live-output-card");
-  const previewPre = document.getElementById("sd-live-output-preview");
   const status = state.sessionDetail?.summary?.status;
-
-  if (previewCard && previewPre) {
-    if (entries.length > 0 || status === "running") {
-      previewCard.classList.remove("hidden");
-      const tail = entries
-        .slice(-16)
-        .map((e) =>
-          e.stream === "status"
-            ? `[${e.stage} · ${e.providerId}] ${e.text}`
-            : e.text
-        )
-        .join("\n");
-      previewPre.textContent = tail.trim() || "等待 Agent 输出流...";
-      if (state.outputAutoScroll) {
-        previewPre.scrollTop = previewPre.scrollHeight;
-      }
-    } else {
-      previewCard.classList.add("hidden");
-    }
-  }
-
   if (!container) return;
-  const groups = groupAgentOutputEntries(entries);
+
   if (groups.length === 0) {
-    container.innerHTML = `<div class="meta-text">${
+    container.innerHTML = `<div class="empty-state">${
       status === "running"
-        ? "Agent 正在思考/执行中，收到文本输出后将实时流式显示在这里..."
-        : "当前会话暂无 Agent 文本输出。"
+        ? "Agent 正在执行中，收到输出后将按阶段折叠显示在这里。"
+        : "当前会话暂无原始输出记录。"
     }</div>`;
     return;
   }
 
+  const openIdxSet = new Set();
+  container.querySelectorAll("details.output-details[open]").forEach((el) => {
+    openIdxSet.add(el.getAttribute("data-out-idx"));
+  });
+
   container.innerHTML = groups
-    .map(
-      (g) => `
-      <div class="output-block stream-${esc(g.stream)}">
-        <div class="output-block-header">
-          <span class="output-block-chip">[${esc(g.stage)}${g.role ? ` / ${esc(g.role)}` : ""}] ${esc(g.providerId)}${g.stream !== "text" ? ` (${esc(g.stream)})` : ""}</span>
-          <span>${esc(fmtTime(g.ts))}</span>
-        </div>
-        <pre class="output-block-text">${esc(g.text)}</pre>
-      </div>`
-    )
+    .map((g, idx) => {
+      const preview = extractCleanSummaryFromRawText(g.text).summary;
+      const shouldOpen =
+        openIdxSet.has(String(idx)) || (status === "running" && idx === groups.length - 1);
+      return `
+      <details class="output-details" data-out-idx="${idx}"${shouldOpen ? " open" : ""}>
+        <summary>
+          <div class="action-group">
+            <span class="summary-stage-chip">${esc(g.stage)}</span>
+            <strong class="mono">${esc(g.providerId)}</strong>
+            <span class="meta-text clamp-1">${esc(preview.slice(0, 72))}</span>
+          </div>
+          <span class="meta-text num">${g.text.length} 字符 · ${esc(fmtTime(g.ts).split(" ").pop() || "")}</span>
+        </summary>
+        <pre class="output-details-body">${esc(g.text)}</pre>
+      </details>`;
+    })
     .join("");
 
   if (state.outputAutoScroll) {
-    container.scrollTop = container.scrollHeight;
+    const openPre = container.querySelector("details.output-details[open]:last-of-type .output-details-body");
+    if (openPre) openPre.scrollTop = openPre.scrollHeight;
   }
+}
+
+function renderEventsTimeline() {
+  const eventsEl = document.getElementById("sd-events");
+  if (!eventsEl || !state.sessionDetail) return;
+  const rawEvents = state.sessionDetail.events || [];
+  const filtered = state.eventsIncludeOutput
+    ? rawEvents
+    : rawEvents.filter((e) => e.type !== "agent.output");
+  eventsEl.innerHTML =
+    filtered.length === 0
+      ? `<div class="empty-state">暂无结构化事件。</div>`
+      : filtered
+          .map(
+            (e) => `
+        <div class="event-row">
+          <div class="item-box-row">
+            <strong class="mono">#${e.seq} ${esc(e.type)}</strong>
+            <span class="meta-text num">${esc(fmtTime(e.ts))}</span>
+          </div>
+          <div class="meta-text mono clamp-2">${esc(JSON.stringify(e.payload))}</div>
+        </div>`
+          )
+          .join("");
 }
 
 function switchSessionSubtab(target) {
@@ -786,77 +1105,9 @@ function renderSessionDetail(detail) {
     alertEl.classList.add("hidden");
   }
 
-  // Plan
-  const planEl = document.getElementById("sd-plan");
-  if (st.plan) {
-    planEl.innerHTML = `
-      <h4>执行计划 (${esc(st.plan.providerId)})</h4>
-      <div class="item-box">
-        <div><strong>${esc(st.plan.summary)}</strong></div>
-        <div class="meta-text">计划文件: ${esc((st.plan.plannedFiles || []).join(", ") || "无")}</div>
-        <ol>${(st.plan.steps || []).map((step) => `<li>${esc(step)}</li>`).join("")}</ol>
-      </div>
-    `;
-  } else {
-    planEl.innerHTML = `<h4>执行计划</h4><div class="meta-text">尚未生成计划。</div>`;
-  }
-
-  // Checks
-  const checks = receipt?.checks ?? st.lastChecks ?? [];
-  const checksEl = document.getElementById("sd-checks");
-  checksEl.innerHTML = `<h4>门禁验证 (${checks.length})</h4>` + (
-    checks.length === 0
-      ? `<div class="meta-text">暂无检查记录。</div>`
-      : `<div class="stack">${checks
-          .map(
-            (c) => `
-          <div class="item-box">
-            <div class="item-box-row">
-              <strong>[${esc(c.layer)}] ${esc(c.name)}</strong>
-              <span class="pill ${c.passed ? "pill-ok" : "pill-err"}">${c.passed ? "PASS" : `FAIL (exit ${c.exitCode})`} · ${c.durationMs}ms</span>
-            </div>
-            <div class="meta-text">${esc(c.sanitizedSymptom)}</div>
-          </div>`
-          )
-          .join("")}</div>`
-  );
-
-  // Review
-  const rev = receipt?.review ?? st.lastReview;
-  const revEl = document.getElementById("sd-review");
-  revEl.innerHTML = `<h4>独立 Review</h4>` + (
-    rev
-      ? `<div class="item-box">
-          <div class="item-box-row">
-            <strong>${esc(rev.providerId)}</strong>
-            <span class="pill ${rev.approved ? "pill-ok" : "pill-err"}">${rev.approved ? "APPROVED" : "REJECTED"} · ${rev.durationMs}ms</span>
-          </div>
-          <div>${esc(rev.summary)}</div>
-          ${rev.blockers?.length ? `<div class="error-text">Blockers: ${esc(rev.blockers.join(" ; "))}</div>` : ""}
-        </div>`
-      : `<div class="meta-text">暂无独立评审记录。</div>`
-  );
-
-  // Render live/historical Agent output stream
+  // Render concise Agent Summary list + collapsible raw output + filtered events
   renderAgentOutputStream();
-
-  // Events
-  const eventsEl = document.getElementById("sd-events");
-  eventsEl.innerHTML =
-    events.length === 0
-      ? `<div class="meta-text">暂无结构化事件（可能是早期 CLI 直接运行的会话）。</div>`
-      : events
-          .map(
-            (e) => `
-        <div class="event-row">
-          <div class="item-box-row">
-            <strong class="mono">#${e.seq} ${esc(e.type)}</strong>
-            <span class="meta-text">${esc(fmtTime(e.ts))}</span>
-          </div>
-          <div class="meta-text mono">${esc(JSON.stringify(e.payload))}</div>
-        </div>`
-          )
-          .join("");
+  renderEventsTimeline();
 
   // Diff & Receipt
   document.getElementById("sd-diff").textContent = diffSnippet || "(暂无未提交 Diff 或 Worktree 已清理)";
@@ -1509,8 +1760,17 @@ function initEventBindings() {
     });
   });
 
-  document.getElementById("btn-jump-full-output")?.addEventListener("click", () => {
-    switchSessionSubtab("output");
+  document.getElementById("btn-toggle-expand-summaries")?.addEventListener("click", (e) => {
+    state.summariesAllExpanded = !state.summariesAllExpanded;
+    e.currentTarget.textContent = state.summariesAllExpanded ? "全部收起" : "全部展开";
+    document.querySelectorAll("#sd-summary-list details.summary-item").forEach((el) => {
+      el.open = state.summariesAllExpanded;
+    });
+  });
+
+  document.getElementById("events-include-output")?.addEventListener("change", (e) => {
+    state.eventsIncludeOutput = Boolean(e.target.checked);
+    renderEventsTimeline();
   });
 
   document.getElementById("output-stage-filter")?.addEventListener("change", (e) => {

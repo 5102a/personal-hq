@@ -8,6 +8,13 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-13
+
+### Changed
+
+- **Unified Control Panel Design System**: Standardized spacing, surface elevation, soft-tinted semantic status pills, compact 52px topbar, and uniform card/list hierarchy across all four console views.
+- **Session Center Agent Summary List**: Replaced the verbose default output dump with a concise, scannable, collapsible **Agent 摘要** timeline (one compact summary row per stage/Agent with progressive `<details>` disclosure), keeping full raw outputs collapsed on demand under **原始输出**.
+
 ## [0.2.1] - 2026-12-13
 
 ### Added
