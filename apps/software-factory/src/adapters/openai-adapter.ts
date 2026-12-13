@@ -105,6 +105,14 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       "You are a precise software architect. Always respond with valid JSON only.",
       prompt
     );
+    req.runtime.onOutput?.({
+      stage: "plan",
+      role: req.role?.roleName ?? "planner",
+      providerId: this.providerId,
+      stream: "text",
+      text: raw,
+      final: true,
+    });
     fs.writeFileSync(path.join(req.runtime.logsDir, `plan-${this.providerId}.txt`), raw, "utf8");
     const parsed = extractJsonObject<{
       summary?: string;
@@ -130,6 +138,14 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       "You are a disciplined software engineer. Output ONLY valid JSON file operations.",
       prompt
     );
+    req.runtime.onOutput?.({
+      stage: "build",
+      role: req.role?.roleName ?? "builder",
+      providerId: this.providerId,
+      stream: "text",
+      text: raw,
+      final: true,
+    });
     const rawLogPath = path.join(req.runtime.logsDir, `build-r${req.round}-${this.providerId}.txt`);
     fs.writeFileSync(rawLogPath, raw, "utf8");
 
@@ -163,6 +179,14 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       "You are an independent code reviewer. Output ONLY valid JSON.",
       prompt
     );
+    req.runtime.onOutput?.({
+      stage: "verify",
+      role: req.role?.roleName ?? "reviewer",
+      providerId: this.providerId,
+      stream: "text",
+      text: raw,
+      final: true,
+    });
     fs.writeFileSync(path.join(req.runtime.logsDir, `review-${this.providerId}.txt`), raw, "utf8");
     const parsed = extractJsonObject<{
       approved?: boolean;

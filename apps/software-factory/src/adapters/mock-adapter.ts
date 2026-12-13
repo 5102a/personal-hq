@@ -72,9 +72,19 @@ export class MockAgentAdapter implements AgentAdapter {
   async plan(req: PlanRequest): Promise<ExecutionPlan> {
     const scenario = this.loadScenario();
     this.recordPrompt(req.runtime.logsDir, "plan", buildPlanPrompt(req));
+    const summary = scenario.plan?.summary ?? `Mock plan for ${req.specView.id}`;
+    const steps = scenario.plan?.steps ?? ["Implement requirements", "Verify deterministic checks"];
+    req.runtime.onOutput?.({
+      stage: "plan",
+      role: req.role?.roleName ?? "planner",
+      providerId: this.providerId,
+      stream: "text",
+      text: `${summary}\n${steps.map((s, i) => `${i + 1}. ${s}`).join("\n")}\n`,
+      final: true,
+    });
     return {
-      summary: scenario.plan?.summary ?? `Mock plan for ${req.specView.id}`,
-      steps: scenario.plan?.steps ?? ["Implement requirements", "Verify deterministic checks"],
+      summary,
+      steps,
       plannedFiles: scenario.plan?.plannedFiles ?? [],
       risks: scenario.plan?.risks ?? [],
       providerId: this.providerId,
@@ -101,9 +111,18 @@ export class MockAgentAdapter implements AgentAdapter {
       enforceScopePreWrite: !roundSpec?.bypassPreWriteScopeGuard,
     });
 
+    const summary = roundSpec?.summary ?? `Mock build round ${req.round} applied ${applied.length} ops`;
+    req.runtime.onOutput?.({
+      stage: "build",
+      role: req.role?.roleName ?? "builder",
+      providerId: this.providerId,
+      stream: "text",
+      text: `${summary}${applied.length ? `\nFiles: ${applied.join(", ")}` : ""}\n`,
+      final: true,
+    });
     return {
       providerId: this.providerId,
-      summary: roundSpec?.summary ?? `Mock build round ${req.round} applied ${applied.length} ops`,
+      summary,
       operationsApplied: applied,
       durationMs: Date.now() - started,
     };
@@ -116,12 +135,21 @@ export class MockAgentAdapter implements AgentAdapter {
 
     const allChecksPassed = req.checks.every((c) => c.passed);
     const approved = scenario.review?.approved ?? allChecksPassed;
+    const summary =
+      scenario.review?.summary ??
+      (approved ? "Mock independent review approved." : "Mock independent review rejected.");
+    req.runtime.onOutput?.({
+      stage: "verify",
+      role: req.role?.roleName ?? "reviewer",
+      providerId: this.providerId,
+      stream: "text",
+      text: `[${approved ? "APPROVED" : "REJECTED"}] ${summary}\n`,
+      final: true,
+    });
     return {
       providerId: this.providerId,
       approved,
-      summary:
-        scenario.review?.summary ??
-        (approved ? "Mock independent review approved." : "Mock independent review rejected."),
+      summary,
       blockers: scenario.review?.blockers ?? (approved ? [] : ["Verification checks did not pass"]),
       suggestions: scenario.review?.suggestions ?? [],
       durationMs: Date.now() - started,

@@ -5,6 +5,7 @@ import type {
   ResolvedRoleContext,
   ReviewOutcome,
   SilentExecMode,
+  StageName,
   WorkOrder,
 } from "../types.js";
 
@@ -21,6 +22,15 @@ export interface SanitizedWorkOrderView {
   deterministicCheckNames: string[];
 }
 
+export interface AgentOutputChunk {
+  stage: StageName;
+  role?: string;
+  providerId: string;
+  stream?: "text" | "stdout" | "stderr" | "status";
+  text: string;
+  final?: boolean;
+}
+
 export interface AdapterRuntimeContext {
   runId: string;
   runDir: string;
@@ -28,6 +38,7 @@ export interface AdapterRuntimeContext {
   worktreePath: string;
   silentExecMode: SilentExecMode;
   pythonwPath?: string;
+  onOutput?: (chunk: AgentOutputChunk) => void;
 }
 
 export interface PlanRequest {

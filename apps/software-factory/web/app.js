@@ -17,6 +17,9 @@ const state = {
   sessionDetail: null,
   projectFilter: "",
   statusFilter: "",
+  outputStageFilter: "",
+  outputAutoScroll: true,
+  fallbackOutputChunks: [],
   compileRoleName: null,
   a2aViewMode: "topology",
   lastDoctor: null,
@@ -555,14 +558,167 @@ function renderSessionsList() {
 
 async function selectSession(sessionId) {
   state.selectedSessionId = sessionId;
+  state.fallbackOutputChunks = [];
   renderSessionsList();
   try {
     const detail = await api("GET", `/api/v1/sessions/${encodeURIComponent(sessionId)}`);
     state.sessionDetail = detail;
     renderSessionDetail(detail);
+    // For historical sessions without agent.output events, synthesize readable text from saved logs
+    const hasStreamEvents = (detail.events || []).some((e) => e.type === "agent.output");
+    if (!hasStreamEvents && (detail.logs || []).length > 0) {
+      void loadFallbackAgentOutputFromLogs(sessionId, detail.logs);
+    }
   } catch (err) {
     showToast(`加载会话详情失败: ${err.message}`);
   }
+}
+
+async function loadFallbackAgentOutputFromLogs(sessionId, logs) {
+  const candidates = logs.filter((f) =>
+    /^(aether-|local-cli-|cli-|plan-|build-|review-)/i.test(f.name)
+  );
+  if (candidates.length === 0) return;
+  const chunks = [];
+  for (const log of candidates.slice(0, 8)) {
+    try {
+      const data = await api(
+        "GET",
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/logs/${encodeURIComponent(log.name)}`
+      );
+      let text = data.content || "";
+      if (log.name.endsWith(".json")) {
+        try {
+          const parsed = JSON.parse(text);
+          if (typeof parsed.extractedText === "string" && parsed.extractedText.trim()) {
+            text = parsed.extractedText;
+          }
+        } catch {
+          // keep raw text
+        }
+      }
+      if (!text.trim()) continue;
+      const stageMatch = log.name.match(/(plan|build|review)/i);
+      const stage = stageMatch ? (stageMatch[1].toLowerCase() === "review" ? "verify" : stageMatch[1].toLowerCase()) : "plan";
+      chunks.push({
+        ts: log.updatedAt,
+        stage,
+        providerId: log.name.replace(/\.(json|log|txt)$/i, ""),
+        stream: "text",
+        text,
+      });
+    } catch {
+      // ignore individual log read errors
+    }
+  }
+  if (state.selectedSessionId !== sessionId) return;
+  state.fallbackOutputChunks = chunks;
+  renderAgentOutputStream();
+}
+
+function getAgentOutputEntries() {
+  const events = state.sessionDetail?.events || [];
+  const fromEvents = events
+    .filter((e) => e.type === "agent.output")
+    .map((e) => ({
+      ts: e.ts,
+      stage: String(e.payload?.stage || "plan"),
+      role: e.payload?.role ? String(e.payload.role) : "",
+      providerId: String(e.payload?.providerId || "agent"),
+      stream: String(e.payload?.stream || "text"),
+      text: String(e.payload?.text || ""),
+    }));
+  if (fromEvents.length > 0) return fromEvents;
+  return state.fallbackOutputChunks || [];
+}
+
+function groupAgentOutputEntries(entries) {
+  const groups = [];
+  for (const entry of entries) {
+    if (state.outputStageFilter && entry.stage !== state.outputStageFilter) continue;
+    const prev = groups[groups.length - 1];
+    const sameBucket =
+      prev &&
+      prev.stage === entry.stage &&
+      prev.providerId === entry.providerId &&
+      prev.stream === entry.stream &&
+      entry.stream !== "status";
+    if (sameBucket) {
+      prev.text += entry.text;
+      prev.ts = entry.ts;
+    } else {
+      groups.push({ ...entry });
+    }
+  }
+  return groups;
+}
+
+function renderAgentOutputStream() {
+  const entries = getAgentOutputEntries();
+  const badge = document.getElementById("sd-output-badge");
+  if (badge) badge.textContent = String(entries.length);
+
+  const container = document.getElementById("sd-agent-output");
+  const previewCard = document.getElementById("sd-live-output-card");
+  const previewPre = document.getElementById("sd-live-output-preview");
+  const status = state.sessionDetail?.summary?.status;
+
+  if (previewCard && previewPre) {
+    if (entries.length > 0 || status === "running") {
+      previewCard.classList.remove("hidden");
+      const tail = entries
+        .slice(-16)
+        .map((e) =>
+          e.stream === "status"
+            ? `[${e.stage} · ${e.providerId}] ${e.text}`
+            : e.text
+        )
+        .join("\n");
+      previewPre.textContent = tail.trim() || "等待 Agent 输出流...";
+      if (state.outputAutoScroll) {
+        previewPre.scrollTop = previewPre.scrollHeight;
+      }
+    } else {
+      previewCard.classList.add("hidden");
+    }
+  }
+
+  if (!container) return;
+  const groups = groupAgentOutputEntries(entries);
+  if (groups.length === 0) {
+    container.innerHTML = `<div class="meta-text">${
+      status === "running"
+        ? "Agent 正在思考/执行中，收到文本输出后将实时流式显示在这里..."
+        : "当前会话暂无 Agent 文本输出。"
+    }</div>`;
+    return;
+  }
+
+  container.innerHTML = groups
+    .map(
+      (g) => `
+      <div class="output-block stream-${esc(g.stream)}">
+        <div class="output-block-header">
+          <span class="output-block-chip">[${esc(g.stage)}${g.role ? ` / ${esc(g.role)}` : ""}] ${esc(g.providerId)}${g.stream !== "text" ? ` (${esc(g.stream)})` : ""}</span>
+          <span>${esc(fmtTime(g.ts))}</span>
+        </div>
+        <pre class="output-block-text">${esc(g.text)}</pre>
+      </div>`
+    )
+    .join("");
+
+  if (state.outputAutoScroll) {
+    container.scrollTop = container.scrollHeight;
+  }
+}
+
+function switchSessionSubtab(target) {
+  document.querySelectorAll(".subtab").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-subtab") === target);
+  });
+  document.querySelectorAll(".subpanel").forEach((p) => {
+    p.classList.toggle("active", p.id === `subpanel-${target}`);
+  });
 }
 
 function renderSessionDetail(detail) {
@@ -680,6 +836,9 @@ function renderSessionDetail(detail) {
         </div>`
       : `<div class="meta-text">暂无独立评审记录。</div>`
   );
+
+  // Render live/historical Agent output stream
+  renderAgentOutputStream();
 
   // Events
   const eventsEl = document.getElementById("sd-events");
@@ -1289,6 +1448,14 @@ function connectWebSocket() {
           return;
         }
         if (evt.factoryId === state.selectedFactoryId) {
+          if (evt.type === "agent.output") {
+            if (evt.sessionId && evt.sessionId === state.selectedSessionId && state.sessionDetail) {
+              state.sessionDetail.events = state.sessionDetail.events || [];
+              state.sessionDetail.events.push(evt);
+              renderAgentOutputStream();
+            }
+            return;
+          }
           void loadSessions();
           if (evt.sessionId && evt.sessionId === state.selectedSessionId) {
             void selectSession(evt.sessionId);
@@ -1338,12 +1505,38 @@ function initEventBindings() {
 
   document.querySelectorAll(".subtab").forEach((st) => {
     st.addEventListener("click", () => {
-      const target = st.getAttribute("data-subtab");
-      document.querySelectorAll(".subtab").forEach((b) => b.classList.toggle("active", b === st));
-      document.querySelectorAll(".subpanel").forEach((p) => {
-        p.classList.toggle("active", p.id === `subpanel-${target}`);
-      });
+      switchSessionSubtab(st.getAttribute("data-subtab"));
     });
+  });
+
+  document.getElementById("btn-jump-full-output")?.addEventListener("click", () => {
+    switchSessionSubtab("output");
+  });
+
+  document.getElementById("output-stage-filter")?.addEventListener("change", (e) => {
+    state.outputStageFilter = e.target.value;
+    renderAgentOutputStream();
+  });
+
+  document.getElementById("output-autoscroll")?.addEventListener("change", (e) => {
+    state.outputAutoScroll = Boolean(e.target.checked);
+  });
+
+  document.getElementById("btn-copy-output")?.addEventListener("click", async () => {
+    const groups = groupAgentOutputEntries(getAgentOutputEntries());
+    const text = groups
+      .map((g) => `[${g.stage} · ${g.providerId}]\n${g.text}`)
+      .join("\n\n");
+    if (!text.trim()) {
+      showToast("暂无可复制的输出");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("已复制 Agent 输出文本");
+    } catch {
+      showToast("复制失败，请手动选中复制");
+    }
   });
 
   document.getElementById("session-project-filter")?.addEventListener("change", (e) => {

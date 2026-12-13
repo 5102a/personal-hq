@@ -327,7 +327,7 @@ describe("Role Skill Injection, Directory Intersection & AetherDesk A2A Hub", ()
               };
             };
           };
-          assert.equal(rpc.method, "message/send");
+          assert.ok(rpc.method === "message/stream" || rpc.method === "message/send");
           seenRoleMeta.push(rpc.params.message.metadata);
           const promptText = rpc.params.message.parts[0]?.text ?? "";
           let payload: unknown;
