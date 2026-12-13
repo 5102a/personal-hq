@@ -1,0 +1,169 @@
+apiVersion: software-factory/v1
+kind: FactoryConfig
+metadata:
+  name: personal-hq-software-factory
+  description: Declarative Agentic Software Factory — Unified AetherDesk A2A Hub (Local + Cross-Device)
+
+runtime:
+  runsDir: ./runs
+  ledgerPath: ../../ledger/software-factory-runs.jsonl
+  # Single transport track: "aether-hub" (all local & remote via AetherDesk A2A Hub) | "local-only" (direct local CLIs only)
+  transportMode: aether-hub
+  # Windows zero-popup execution mode: auto | pythonw | node-hidden
+  silentExecMode: auto
+  pythonwPath: ""
+
+aetherHub:
+  # Automatically discovers %APPDATA%/AetherDesk/agent-hub.json (or AETHER_CONFIG_DIR)
+  # Zero tokens stored in YAML; serves as the single unified A2A gateway for local + cross-device agents.
+  autoDiscover: true
+  callerAgent: software-factory
+
+providers:
+  # ── Local Host Agents via Unified AetherDesk A2A Hub (peer: local) ──
+  local-agy:
+    kind: aether-a2a
+    peer: local
+    agentId: agy
+    remoteMode: patch
+    timeoutSec: 300
+
+  local-codex:
+    kind: aether-a2a
+    peer: local
+    agentId: codex
+    remoteMode: patch
+    timeoutSec: 300
+
+  local-claude:
+    kind: aether-a2a
+    peer: local
+    agentId: claude
+    remoteMode: patch
+    timeoutSec: 300
+
+  # ── Remote Cross-Device Agents via AetherDesk A2A Hub ──
+  mac-claude:
+    kind: aether-a2a
+    peer: remote-mac
+    agentId: claude
+    remoteMode: patch
+    timeoutSec: 600
+
+  mac-codex:
+    kind: aether-a2a
+    peer: remote-mac
+    agentId: codex
+    remoteMode: native
+    timeoutSec: 600
+
+  # ── Zero-Token Local Mock Provider for Pipeline Verification ──
+  mock-local:
+    kind: mock
+
+roles:
+  planner:
+    primary: local-agy
+    fallback:
+      - local-claude
+      - local-codex
+    persona:
+      title: Principal Software Architect
+      background: >
+        Designs minimal, modular, contract-first execution plans with clear
+        file boundaries, testability, and zero unnecessary dependencies.
+      instructions:
+        - Inspect existing interfaces and callers before proposing edits.
+        - Keep plannedFiles strictly inside WorkOrder allowedPaths.
+    capabilities:
+      tools:
+        allow: [read_file, search, glob]
+        deny: [write_file, edit_file, shell_write]
+      mcpServers:
+        allow: [agy-fast_fast]
+        deny: [truenas, acp]
+      skills: []
+      directories:
+        read: ["**"]
+        write: []
+        deny: [".env*", "holdout/**"]
+
+  builder:
+    primary: local-codex
+    escalateAfterFailures: 2
+    fallback:
+      - local-claude
+      - local-agy
+    persona:
+      title: Senior Implementation Engineer
+      background: >
+        Implements production-grade, minimal, readable changes strictly inside
+        the isolated git worktree and assigned directory boundaries.
+      instructions:
+        - Follow existing repository conventions and add focused unit tests.
+        - Never touch forbiddenPaths or files outside allowedPaths.
+    capabilities:
+      tools:
+        allow: [read_file, write_file, edit_file, search, glob, shell_test]
+        deny: [web_fetch]
+      mcpServers:
+        allow: [agy-fast_fast]
+        deny: [truenas, acp]
+      skills: []
+      directories:
+        read: ["**"]
+        write: ["src/**", "tests/**"]
+        deny: [".env*", "holdout/**"]
+
+  reviewer:
+    primary: local-claude
+    fallback:
+      - local-agy
+    persona:
+      title: Independent Staff Code Reviewer
+      background: >
+        Conducts adversarial, evidence-based review of diffs, contracts, edge
+        cases, and verification outputs without mutating repository files.
+      instructions:
+        - Verify every WorkOrder requirement against actual diff and check logs.
+        - Reject shortcuts, hidden regressions, or out-of-scope modifications.
+    capabilities:
+      tools:
+        allow: [read_file, search, glob]
+        deny: [write_file, edit_file, shell_write]
+      mcpServers:
+        allow: []
+        deny: [truenas, acp]
+      skills: []
+      directories:
+        read: ["**"]
+        write: []
+        deny: [".env*"]
+
+  # Example custom cross-device role routed over AetherDesk A2A
+  mac-ios-builder:
+    primary: mac-claude
+    fallback:
+      - mac-codex
+    persona:
+      title: Apple Platform Build Specialist
+      background: >
+        Builds and verifies macOS / iOS / Swift targets natively on remote-mac
+        via AetherDesk cross-device A2A relay.
+    capabilities:
+      tools:
+        allow: [read_file, write_file, edit_file, shell_test]
+      mcpServers:
+        allow: []
+      skills: []
+      directories:
+        read: ["apps/ios/**", "crates/**"]
+        write: ["apps/ios/**"]
+        deny: [".env*", "*.p12", "*.mobileprovision"]
+
+defaults:
+  maxRepairRounds: 2
+  escalateAfterSameCause: 2
+  stepTimeoutSec: 300
+  maxTotalMinutes: 20
+  cleanupWorktreeOnPass: false

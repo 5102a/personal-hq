@@ -1,0 +1,48 @@
+apiVersion: software-factory/v1
+kind: WorkOrder
+metadata:
+  id: example-task
+  title: Short imperative summary of the requested change
+  riskLevel: yellow
+  tags:
+    - template
+target:
+  repo: ../../..
+  baseBranch: main
+  branchPrefix: factory/
+intent:
+  goal: Describe the single observable behavior to implement and verify.
+  requirements:
+    - State concrete, testable acceptance criteria.
+  nonGoals:
+    - Explicitly list out-of-scope changes and forbidden dependency additions.
+scope:
+  allowedPaths:
+    - "src/**"
+    - "tests/**"
+  forbiddenPaths:
+    - ".env*"
+    - "holdout/**"
+pipeline:
+  roles:
+    planner: planner
+    builder: builder
+    reviewer: reviewer
+gates:
+  deterministic:
+    - name: unit-tests
+      command: "npm test"
+      timeoutSec: 120
+  holdout: []
+  review:
+    enabled: true
+    requireApprove: true
+limits:
+  maxRepairRounds: 2
+  escalateAfterSameCause: 2
+  stepTimeoutSec: 180
+  maxTotalMinutes: 15
+governance:
+  onYellow: pause_for_approval
+  onRed: block
+  autoMergeOnGreen: false

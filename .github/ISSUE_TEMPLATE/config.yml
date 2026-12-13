@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全漏洞私密报告（Security Advisory）
+    url: https://github.com/5102a/personal-hq/security/advisories/new
+    about: 请勿在公开 Issue 披露安全漏洞或凭据泄露，点击此处通过 GitHub 私密通道提交。
+  - name: 使用支持与排查指引（SUPPORT.md）
+    url: https://github.com/5102a/personal-hq/blob/main/SUPPORT.md
+    about: 提交 Issue 前请先查看排错与维护范围说明。

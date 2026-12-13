@@ -1,0 +1,557 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { WebSocketServer, type WebSocket } from "ws";
+import { createFactoryKernel, type SoftwareFactoryKernel } from "../kernel/kernel.js";
+import { findPackageRoot } from "../kernel/registry.js";
+import { handleMcpJsonRpc, type JsonRpcRequest } from "../mcp/handler.js";
+import type { CompiledStage } from "../profiles/compiler.js";
+import type { DaemonDescriptor, FactoryEvent, RunStatus } from "../types.js";
+
+export interface FactoryServerOptions {
+  kernel?: SoftwareFactoryKernel;
+  homeDir?: string;
+  host?: string;
+  port?: number;
+  token?: string;
+  webDir?: string;
+  writeDescriptor?: boolean;
+}
+
+export interface RunningFactoryServer {
+  host: string;
+  port: number;
+  url: string;
+  wsUrl: string;
+  token: string;
+  descriptorPath: string | null;
+  kernel: SoftwareFactoryKernel;
+  close(): Promise<void>;
+}
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(payload);
+}
+
+async function readJsonBody(req: http.IncomingMessage, maxBytes = 1_048_576): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error("Request body too large");
+    }
+    chunks.push(buf);
+  }
+  if (chunks.length === 0) return {};
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  const parsed = JSON.parse(raw);
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("JSON body must be an object");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function isAllowedLoopbackOrigin(origin: string | undefined, port: number): boolean {
+  if (!origin) return true;
+  try {
+    const u = new URL(origin);
+    const isLoopback = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "::1";
+    const reqPort = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+    return isLoopback && reqPort === port;
+  } catch {
+    return false;
+  }
+}
+
+function extractBearerToken(req: http.IncomingMessage): string | undefined {
+  const auth = req.headers.authorization;
+  if (typeof auth === "string" && auth.toLowerCase().startsWith("bearer ")) {
+    return auth.slice(7).trim();
+  }
+  const headerToken = req.headers["x-sf-token"];
+  if (typeof headerToken === "string" && headerToken.trim()) {
+    return headerToken.trim();
+  }
+  return undefined;
+}
+
+function timingSafeEquals(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+export async function startFactoryServer(opts?: FactoryServerOptions): Promise<RunningFactoryServer> {
+  const kernel = opts?.kernel ?? createFactoryKernel({ homeDir: opts?.homeDir });
+  const host = opts?.host ?? "127.0.0.1";
+  const requestedPort = opts?.port ?? 18920;
+  const token = opts?.token ?? crypto.randomBytes(24).toString("hex");
+  const webDir = path.resolve(opts?.webDir ?? path.join(findPackageRoot(), "web"));
+  const writeDescriptor = opts?.writeDescriptor !== false;
+
+  let actualPort = requestedPort;
+  const startedAt = new Date().toISOString();
+
+  const checkWriteAuth = (req: http.IncomingMessage, res: http.ServerResponse): boolean => {
+    const origin = req.headers.origin;
+    if (origin && !isAllowedLoopbackOrigin(origin, actualPort)) {
+      sendJson(res, 403, { error: "Cross-origin write request rejected" });
+      return false;
+    }
+    const provided = extractBearerToken(req);
+    if (!provided || !timingSafeEquals(provided, token)) {
+      sendJson(res, 401, { error: "Missing or invalid daemon token. Read ~/.software-factory/daemon.json." });
+      return false;
+    }
+    return true;
+  };
+
+  const server = http.createServer((req, res) => {
+    void handleHttpRequest(req, res);
+  });
+
+  const wss = new WebSocketServer({ noServer: true });
+  const wsClients = new Map<
+    WebSocket,
+    { factoryId?: string; sessionId?: string; unsubscribe: () => void }
+  >();
+
+  server.on("upgrade", (req, socket, head) => {
+    const url = new URL(req.url ?? "/", `http://${host}:${actualPort}`);
+    if (url.pathname !== "/api/v1/ws") {
+      socket.destroy();
+      return;
+    }
+    const origin = req.headers.origin;
+    if (origin && !isAllowedLoopbackOrigin(origin, actualPort)) {
+      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      const bindSubscription = (filter: { factoryId?: string; sessionId?: string }) => {
+        const existing = wsClients.get(ws);
+        existing?.unsubscribe();
+        const unsubscribe = kernel.events.subscribe(filter, (event: FactoryEvent) => {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(JSON.stringify({ type: "event", event }));
+          }
+        });
+        wsClients.set(ws, { ...filter, unsubscribe });
+      };
+
+      // Default: subscribe to all events
+      bindSubscription({});
+      ws.send(JSON.stringify({ type: "connected", ts: new Date().toISOString() }));
+
+      ws.on("message", (raw) => {
+        try {
+          const msg = JSON.parse(raw.toString("utf8")) as {
+            type?: string;
+            factoryId?: string;
+            sessionId?: string;
+          };
+          if (msg.type === "subscribe") {
+            bindSubscription({
+              factoryId: msg.factoryId || undefined,
+              sessionId: msg.sessionId || undefined,
+            });
+            ws.send(
+              JSON.stringify({
+                type: "subscribed",
+                factoryId: msg.factoryId ?? null,
+                sessionId: msg.sessionId ?? null,
+              })
+            );
+          } else if (msg.type === "ping") {
+            ws.send(JSON.stringify({ type: "pong", ts: new Date().toISOString() }));
+          }
+        } catch {
+          // Ignore invalid client frames
+        }
+      });
+
+      ws.on("close", () => {
+        const st = wsClients.get(ws);
+        st?.unsubscribe();
+        wsClients.delete(ws);
+      });
+    });
+  });
+
+  async function handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse
+  ): Promise<void> {
+    const method = (req.method ?? "GET").toUpperCase();
+    const url = new URL(req.url ?? "/", `http://${host}:${actualPort}`);
+    const pathname = url.pathname;
+
+    // Reject cross-origin requests to API endpoints
+    if (pathname.startsWith("/api/") || pathname === "/mcp") {
+      const origin = req.headers.origin;
+      if (origin && !isAllowedLoopbackOrigin(origin, actualPort)) {
+        sendJson(res, 403, { error: "Cross-origin access denied" });
+        return;
+      }
+    }
+
+    try {
+      // Streamable HTTP MCP endpoint (write-protected)
+      if (pathname === "/mcp" && method === "POST") {
+        if (!checkWriteAuth(req, res)) return;
+        const body = (await readJsonBody(req)) as unknown as JsonRpcRequest;
+        const rpcResp = await handleMcpJsonRpc(kernel, body);
+        if (!rpcResp) {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        sendJson(res, 200, rpcResp);
+        return;
+      }
+
+      // API routes
+      if (pathname.startsWith("/api/v1/")) {
+        // Health
+        if (pathname === "/api/v1/health" && method === "GET") {
+          const factories = kernel.factories.list();
+          const sessions = kernel.sessions.list();
+          sendJson(res, 200, {
+            ok: true,
+            service: "software-factory",
+            version: "0.2.0",
+            pid: process.pid,
+            host,
+            port: actualPort,
+            startedAt,
+            homeDir: kernel.homeDir,
+            factoryCount: factories.length,
+            sessionCount: sessions.length,
+            activeSessions: sessions.filter((s) => s.live || s.status === "running").length,
+          });
+          return;
+        }
+
+        // Factories collection
+        if (pathname === "/api/v1/factories" && method === "GET") {
+          sendJson(res, 200, {
+            defaultFactoryId: kernel.factories.getDefaultId() ?? null,
+            factories: kernel.factories.list(),
+          });
+          return;
+        }
+        if (pathname === "/api/v1/factories" && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const body = await readJsonBody(req);
+          const created = kernel.factories.register({
+            id: typeof body.id === "string" ? body.id : undefined,
+            configPath: String(body.configPath ?? ""),
+            name: typeof body.name === "string" ? body.name : undefined,
+            description: typeof body.description === "string" ? body.description : undefined,
+            specsDir: typeof body.specsDir === "string" ? body.specsDir : undefined,
+            tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+            setDefault: Boolean(body.setDefault),
+          });
+          sendJson(res, 201, created);
+          return;
+        }
+
+        // Factory-scoped routes: /api/v1/factories/:id...
+        const factoryMatch = pathname.match(/^\/api\/v1\/factories\/([^/]+)(?:\/(.*))?$/);
+        if (factoryMatch) {
+          const factoryId = decodeURIComponent(factoryMatch[1]!);
+          const sub = factoryMatch[2] ?? "";
+
+          if (sub === "" && method === "GET") {
+            sendJson(res, 200, kernel.factories.get(factoryId));
+            return;
+          }
+          if (sub === "" && method === "DELETE") {
+            if (!checkWriteAuth(req, res)) return;
+            const removed = kernel.factories.unregister(factoryId);
+            sendJson(res, removed ? 200 : 404, { removed, factoryId });
+            return;
+          }
+          if (sub === "config" && method === "GET") {
+            sendJson(res, 200, kernel.factories.getConfig(factoryId));
+            return;
+          }
+          if (sub === "specs" && method === "GET") {
+            sendJson(res, 200, { factoryId, specs: kernel.factories.listSpecs(factoryId) });
+            return;
+          }
+          if (sub === "agents" && method === "GET") {
+            const probe = url.searchParams.get("probe") === "1";
+            sendJson(res, 200, await kernel.factories.discoverAgents(factoryId, { probeRemote: probe }));
+            return;
+          }
+          if (sub === "doctor" && method === "GET") {
+            const live = url.searchParams.get("live") === "1";
+            sendJson(res, 200, await kernel.factories.doctor(factoryId, { live }));
+            return;
+          }
+          const roleCompileMatch = sub.match(/^roles\/([^/]+)\/compile$/);
+          if (roleCompileMatch && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const roleName = decodeURIComponent(roleCompileMatch[1]!);
+            const body = await readJsonBody(req);
+            const compiled = kernel.factories.compileRole(factoryId, roleName, {
+              target: typeof body.target === "string" ? body.target : undefined,
+              stage: typeof body.stage === "string" ? (body.stage as CompiledStage) : undefined,
+            });
+            sendJson(res, 200, compiled);
+            return;
+          }
+          if (sub === "sessions" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const body = await readJsonBody(req);
+            const result = await kernel.sessions.start({
+              factoryId,
+              specPath: String(body.specPath ?? ""),
+              mode: body.mode === "plan" ? "plan" : "run",
+              approve: Boolean(body.approve),
+              wait: Boolean(body.wait ?? false),
+            });
+            sendJson(res, result.status === "running" ? 202 : 200, result);
+            return;
+          }
+        }
+
+        // Sessions collection
+        if (pathname === "/api/v1/sessions" && method === "GET") {
+          const factoryId = url.searchParams.get("factoryId") || undefined;
+          const status = (url.searchParams.get("status") || undefined) as RunStatus | undefined;
+          const limitRaw = url.searchParams.get("limit");
+          const limit = limitRaw ? Number(limitRaw) : undefined;
+          sendJson(res, 200, {
+            sessions: kernel.sessions.list({ factoryId, status, limit }),
+          });
+          return;
+        }
+
+        // Session-scoped routes: /api/v1/sessions/:sid...
+        const sessionMatch = pathname.match(/^\/api\/v1\/sessions\/([^/]+)(?:\/(.*))?$/);
+        if (sessionMatch) {
+          const sessionId = decodeURIComponent(sessionMatch[1]!);
+          const sub = sessionMatch[2] ?? "";
+
+          if (sub === "" && method === "GET") {
+            sendJson(res, 200, await kernel.sessions.get(sessionId));
+            return;
+          }
+          if (sub === "events" && method === "GET") {
+            const afterSeq = Number(url.searchParams.get("afterSeq") ?? "0") || 0;
+            sendJson(res, 200, {
+              sessionId,
+              events: kernel.sessions.getEvents(sessionId, { afterSeq }),
+            });
+            return;
+          }
+          if (sub === "stream" && method === "GET") {
+            // SSE fallback stream for a single session
+            const afterSeq = Number(url.searchParams.get("afterSeq") ?? "0") || 0;
+            res.writeHead(200, {
+              "Content-Type": "text/event-stream; charset=utf-8",
+              "Cache-Control": "no-cache",
+              Connection: "keep-alive",
+            });
+            const existing = kernel.sessions.getEvents(sessionId, { afterSeq });
+            for (const evt of existing) {
+              res.write(`id: ${evt.seq}\nevent: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
+            }
+            const unsub = kernel.events.subscribe({ sessionId }, (evt) => {
+              res.write(`id: ${evt.seq}\nevent: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
+            });
+            req.on("close", () => {
+              unsub();
+            });
+            return;
+          }
+          const logMatch = sub.match(/^logs\/(.+)$/);
+          if (logMatch && method === "GET") {
+            const logName = decodeURIComponent(logMatch[1]!);
+            const content = kernel.sessions.readLog(sessionId, logName);
+            sendJson(res, 200, { sessionId, name: logName, content });
+            return;
+          }
+          if (sub === "resume" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const body = await readJsonBody(req);
+            const result = await kernel.sessions.resume(sessionId, {
+              approve: Boolean(body.approve),
+              wait: Boolean(body.wait ?? false),
+            });
+            sendJson(res, result.status === "running" ? 202 : 200, result);
+            return;
+          }
+          if (sub === "approve" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const body = await readJsonBody(req);
+            const decision = body.decision === "reject" ? "reject" : "approve";
+            const result = await kernel.sessions.approve(sessionId, {
+              decision,
+              comment: typeof body.comment === "string" ? body.comment : undefined,
+              wait: Boolean(body.wait ?? false),
+            });
+            sendJson(res, result.status === "running" ? 202 : 200, result);
+            return;
+          }
+          if (sub === "cancel" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            sendJson(res, 200, await kernel.sessions.cancel(sessionId));
+            return;
+          }
+          if (sub === "clean" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const body = await readJsonBody(req);
+            sendJson(
+              res,
+              200,
+              await kernel.sessions.clean(sessionId, { deleteBranch: Boolean(body.deleteBranch) })
+            );
+            return;
+          }
+        }
+
+        sendJson(res, 404, { error: `API route not found: ${method} ${pathname}` });
+        return;
+      }
+
+      // Static Web Control Panel hosting
+      if (method === "GET") {
+        serveWebStatic(pathname, res);
+        return;
+      }
+
+      sendJson(res, 405, { error: `Method not allowed: ${method}` });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const status = /not found/i.test(msg) ? 404 : /invalid|missing/i.test(msg) ? 400 : 500;
+      sendJson(res, status, { error: msg });
+    }
+  }
+
+  function serveWebStatic(pathname: string, res: http.ServerResponse): void {
+    const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+    const resolved = path.resolve(webDir, rel);
+    if (!resolved.startsWith(webDir + path.sep) && resolved !== path.join(webDir, "index.html")) {
+      res.writeHead(403);
+      res.end("Forbidden");
+      return;
+    }
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      res.writeHead(404);
+      res.end("Not Found");
+      return;
+    }
+
+    const ext = path.extname(resolved).toLowerCase();
+    const mime = MIME_TYPES[ext] ?? "application/octet-stream";
+
+    if (rel === "index.html") {
+      // Inject same-origin daemon token into index.html meta tag for seamless local control panel actions
+      let html = fs.readFileSync(resolved, "utf8");
+      const metaTag = `<meta name="sf-daemon-token" content="${token}">`;
+      html = html.includes("</head>") ? html.replace("</head>", `  ${metaTag}\n</head>`) : `${metaTag}\n${html}`;
+      res.writeHead(200, { "Content-Type": mime, "Cache-Control": "no-store" });
+      res.end(html);
+      return;
+    }
+
+    res.writeHead(200, { "Content-Type": mime, "Cache-Control": "no-store" });
+    fs.createReadStream(resolved).pipe(res);
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(requestedPort, host, () => {
+      server.removeListener("error", reject);
+      const addr = server.address();
+      if (addr && typeof addr === "object") {
+        actualPort = addr.port;
+      }
+      resolve();
+    });
+  });
+
+  const urlStr = `http://${host}:${actualPort}`;
+  const wsUrlStr = `ws://${host}:${actualPort}/api/v1/ws`;
+  let descriptorPath: string | null = null;
+
+  if (writeDescriptor) {
+    fs.mkdirSync(kernel.homeDir, { recursive: true });
+    descriptorPath = path.join(kernel.homeDir, "daemon.json");
+    const desc: DaemonDescriptor = {
+      pid: process.pid,
+      host,
+      port: actualPort,
+      url: urlStr,
+      wsUrl: wsUrlStr,
+      token,
+      startedAt,
+      homeDir: kernel.homeDir,
+    };
+    fs.writeFileSync(descriptorPath, JSON.stringify(desc, null, 2) + "\n", "utf8");
+  }
+
+  const close = async (): Promise<void> => {
+    for (const [ws, st] of wsClients.entries()) {
+      st.unsubscribe();
+      try {
+        ws.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    wsClients.clear();
+    await new Promise<void>((resolve) => {
+      wss.close(() => {
+        server.close(() => resolve());
+      });
+    });
+    if (descriptorPath && fs.existsSync(descriptorPath)) {
+      try {
+        const cur = JSON.parse(fs.readFileSync(descriptorPath, "utf8")) as Partial<DaemonDescriptor>;
+        if (cur.pid === process.pid) {
+          fs.unlinkSync(descriptorPath);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  return {
+    host,
+    port: actualPort,
+    url: urlStr,
+    wsUrl: wsUrlStr,
+    token,
+    descriptorPath,
+    kernel,
+    close,
+  };
+}

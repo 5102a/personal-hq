@@ -1,0 +1,6 @@
+# Default repository owner and protected governance paths
+* @5102a
+/.github/ @5102a
+/.harness/ @5102a
+/scripts/ @5102a
+/apps/software-factory/ @5102a

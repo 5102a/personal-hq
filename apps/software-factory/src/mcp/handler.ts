@@ -1,0 +1,397 @@
+import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
+import type { CompiledStage } from "../profiles/compiler.js";
+import type { RunStatus } from "../types.js";
+
+export interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+export interface JsonRpcResponse {
+  jsonrpc: "2.0";
+  id: string | number | null;
+  result?: unknown;
+  error?: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+export const MCP_PROTOCOL_VERSION = "2024-11-05";
+
+export const MCP_TOOLS = [
+  {
+    name: "sf_list_factories",
+    description: "List all registered Software Factories with status, provider/role counts, and session stats.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "sf_register_factory",
+    description: "Register a declarative factory.yaml into the Software Factory registry.",
+    inputSchema: {
+      type: "object",
+      required: ["configPath"],
+      properties: {
+        id: { type: "string", description: "Optional factory slug id." },
+        configPath: { type: "string", description: "Path to factory.yaml." },
+        name: { type: "string" },
+        specsDir: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+    },
+  },
+  {
+    name: "sf_get_factory_config",
+    description: "Get sanitized structured configuration, resolved roles, and raw YAML for a factory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        factoryId: { type: "string", description: "Factory ID (defaults to default factory)." },
+      },
+    },
+  },
+  {
+    name: "sf_list_specs",
+    description: "List WorkOrder spec manifests under a factory's specs directory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        factoryId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_validate_spec",
+    description: "Validate a WorkOrder YAML/JSON spec against a factory's providers and roles.",
+    inputSchema: {
+      type: "object",
+      required: ["specPath"],
+      properties: {
+        factoryId: { type: "string" },
+        specPath: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_discover_agents",
+    description: "Inspect local CLI providers, configured roles, and live AetherDesk cross-device A2A agents.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        factoryId: { type: "string" },
+        probeRemote: { type: "boolean", description: "Actively trigger peer discovery on AetherDesk Hub." },
+      },
+    },
+  },
+  {
+    name: "sf_compile_role",
+    description: "Compile a canonical factory role into native CLI arguments or A2A metadata for agy/codex/claude/aether-a2a.",
+    inputSchema: {
+      type: "object",
+      required: ["roleName"],
+      properties: {
+        factoryId: { type: "string" },
+        roleName: { type: "string" },
+        target: { type: "string", enum: ["agy", "codex", "claude", "aether-a2a"] },
+        stage: { type: "string", enum: ["plan", "build", "review"] },
+      },
+    },
+  },
+  {
+    name: "sf_start_session",
+    description: "Start a Software Factory pipeline session for a WorkOrder (non-blocking by default, returns sessionId immediately).",
+    inputSchema: {
+      type: "object",
+      required: ["specPath"],
+      properties: {
+        factoryId: { type: "string" },
+        specPath: { type: "string" },
+        mode: { type: "string", enum: ["run", "plan"] },
+        approve: { type: "boolean" },
+        wait: { type: "boolean", description: "Default false (async). Set true only for fast mock/plan runs." },
+      },
+    },
+  },
+  {
+    name: "sf_list_sessions",
+    description: "List historical and active sessions across all factories or a specific factory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        factoryId: { type: "string" },
+        status: { type: "string" },
+        limit: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "sf_get_session",
+    description: "Get full session details including stage state, plan, checks, independent review, events, logs, and receipt.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId"],
+      properties: {
+        sessionId: { type: "string" },
+        factoryId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_get_session_events",
+    description: "Get incremental session events after a given sequence number.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId"],
+      properties: {
+        sessionId: { type: "string" },
+        factoryId: { type: "string" },
+        afterSeq: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "sf_resume_session",
+    description: "Resume a paused or failed session asynchronously.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId"],
+      properties: {
+        sessionId: { type: "string" },
+        factoryId: { type: "string" },
+        approve: { type: "boolean" },
+        wait: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_cancel_session",
+    description: "Cancel a running or paused session.",
+    inputSchema: {
+      type: "object",
+      required: ["sessionId"],
+      properties: {
+        sessionId: { type: "string" },
+        factoryId: { type: "string" },
+      },
+    },
+  },
+] as const;
+
+function textResult(data: unknown) {
+  return {
+    content: [
+      {
+        type: "text",
+        text: JSON.stringify(data, null, 2),
+      },
+    ],
+    structuredContent: data,
+  };
+}
+
+export async function handleMcpJsonRpc(
+  kernel: SoftwareFactoryKernel,
+  req: JsonRpcRequest
+): Promise<JsonRpcResponse | null> {
+  const id = req.id ?? null;
+
+  // Notifications have no id and expect no response
+  if (req.method === "notifications/initialized" || (req.id === undefined && req.method.startsWith("notifications/"))) {
+    return null;
+  }
+
+  try {
+    switch (req.method) {
+      case "initialize":
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: MCP_PROTOCOL_VERSION,
+            capabilities: {
+              tools: { listChanged: false },
+              resources: { subscribe: false, listChanged: false },
+            },
+            serverInfo: {
+              name: "software-factory",
+              version: "0.2.0",
+            },
+          },
+        };
+
+      case "ping":
+        return { jsonrpc: "2.0", id, result: {} };
+
+      case "tools/list":
+        return { jsonrpc: "2.0", id, result: { tools: MCP_TOOLS } };
+
+      case "tools/call": {
+        const params = req.params ?? {};
+        const name = String(params.name ?? "");
+        const args = (params.arguments ?? {}) as Record<string, unknown>;
+        const out = await callMcpTool(kernel, name, args);
+        return { jsonrpc: "2.0", id, result: out };
+      }
+
+      case "resources/list": {
+        const factories = kernel.factories.list();
+        const sessions = kernel.sessions.list({ limit: 20 });
+        const resources = [
+          {
+            uri: "sf://factories",
+            name: "All Registered Software Factories",
+            mimeType: "application/json",
+          },
+          ...factories.map((f) => ({
+            uri: `sf://factories/${encodeURIComponent(f.id)}/config`,
+            name: `Factory Config: ${f.name}`,
+            mimeType: "application/json",
+          })),
+          ...sessions.map((s) => ({
+            uri: `sf://sessions/${encodeURIComponent(s.sessionId)}`,
+            name: `Session ${s.sessionId} (${s.status})`,
+            mimeType: "application/json",
+          })),
+        ];
+        return { jsonrpc: "2.0", id, result: { resources } };
+      }
+
+      case "resources/read": {
+        const uri = String(req.params?.uri ?? "");
+        const data = await readMcpResource(kernel, uri);
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            contents: [
+              {
+                uri,
+                mimeType: "application/json",
+                text: JSON.stringify(data, null, 2),
+              },
+            ],
+          },
+        };
+      }
+
+      default:
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: -32601, message: `Method not found: ${req.method}` },
+        };
+    }
+  } catch (err) {
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: {
+        code: -32000,
+        message: err instanceof Error ? err.message : String(err),
+      },
+    };
+  }
+}
+
+async function callMcpTool(
+  kernel: SoftwareFactoryKernel,
+  name: string,
+  args: Record<string, unknown>
+) {
+  const str = (k: string) => (typeof args[k] === "string" && args[k].trim() ? String(args[k]) : undefined);
+  const bool = (k: string) => (typeof args[k] === "boolean" ? (args[k] as boolean) : undefined);
+  const num = (k: string) => (typeof args[k] === "number" ? (args[k] as number) : undefined);
+
+  switch (name) {
+    case "sf_list_factories":
+      return textResult({ factories: kernel.factories.list() });
+    case "sf_register_factory":
+      return textResult(
+        kernel.factories.register({
+          id: str("id"),
+          configPath: String(args.configPath ?? ""),
+          name: str("name"),
+          specsDir: str("specsDir"),
+          tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+        })
+      );
+    case "sf_get_factory_config":
+      return textResult(kernel.factories.getConfig(str("factoryId")));
+    case "sf_list_specs":
+      return textResult({ specs: kernel.factories.listSpecs(str("factoryId")) });
+    case "sf_validate_spec":
+      return textResult(kernel.factories.validateSpec(str("factoryId"), String(args.specPath ?? "")));
+    case "sf_discover_agents":
+      return textResult(
+        await kernel.factories.discoverAgents(str("factoryId"), {
+          probeRemote: bool("probeRemote") ?? false,
+        })
+      );
+    case "sf_compile_role":
+      return textResult(
+        kernel.factories.compileRole(str("factoryId"), String(args.roleName ?? ""), {
+          target: str("target"),
+          stage: str("stage") as CompiledStage | undefined,
+        })
+      );
+    case "sf_start_session":
+      return textResult(
+        await kernel.sessions.start({
+          factoryId: str("factoryId"),
+          specPath: String(args.specPath ?? ""),
+          mode: str("mode") as "run" | "plan" | undefined,
+          approve: bool("approve"),
+          wait: bool("wait") ?? false,
+        })
+      );
+    case "sf_list_sessions":
+      return textResult({
+        sessions: kernel.sessions.list({
+          factoryId: str("factoryId"),
+          status: str("status") as RunStatus | undefined,
+          limit: num("limit"),
+        }),
+      });
+    case "sf_get_session":
+      return textResult(await kernel.sessions.get(String(args.sessionId ?? ""), str("factoryId")));
+    case "sf_get_session_events":
+      return textResult({
+        events: kernel.sessions.getEvents(String(args.sessionId ?? ""), {
+          factoryId: str("factoryId"),
+          afterSeq: num("afterSeq") ?? 0,
+        }),
+      });
+    case "sf_resume_session":
+      return textResult(
+        await kernel.sessions.resume(String(args.sessionId ?? ""), {
+          factoryId: str("factoryId"),
+          approve: bool("approve"),
+          wait: bool("wait") ?? false,
+        })
+      );
+    case "sf_cancel_session":
+      return textResult(
+        await kernel.sessions.cancel(String(args.sessionId ?? ""), str("factoryId"))
+      );
+    default:
+      throw new Error(`Unknown MCP tool: ${name}`);
+  }
+}
+
+async function readMcpResource(kernel: SoftwareFactoryKernel, uri: string): Promise<unknown> {
+  if (uri === "sf://factories") {
+    return { factories: kernel.factories.list() };
+  }
+  const factoryCfgMatch = uri.match(/^sf:\/\/factories\/([^/]+)\/config$/);
+  if (factoryCfgMatch) {
+    return kernel.factories.getConfig(decodeURIComponent(factoryCfgMatch[1]!));
+  }
+  const sessionMatch = uri.match(/^sf:\/\/sessions\/([^/]+)$/);
+  if (sessionMatch) {
+    return kernel.sessions.get(decodeURIComponent(sessionMatch[1]!));
+  }
+  throw new Error(`Unsupported resource URI: ${uri}`);
+}

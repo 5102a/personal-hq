@@ -1,0 +1,174 @@
+import fs from "node:fs";
+import path from "node:path";
+import { execSilent } from "../exec/silent-exec.js";
+import type { SilentExecMode } from "../types.js";
+import { normalizePosixPath } from "./scope.js";
+
+export interface GitExecContext {
+  silentExecMode?: SilentExecMode;
+  pythonwPath?: string;
+}
+
+async function runGit(args: string[], cwd: string, ctx?: GitExecContext) {
+  return execSilent({
+    command: "git",
+    args,
+    cwd,
+    timeoutSec: 60,
+    mode: ctx?.silentExecMode ?? "node-hidden",
+    pythonwPath: ctx?.pythonwPath,
+  });
+}
+
+export interface RepoInspection {
+  isGitRepo: boolean;
+  currentBranch: string;
+  headSha: string;
+  isDirty: boolean;
+}
+
+export async function inspectRepo(repoPath: string, ctx?: GitExecContext): Promise<RepoInspection> {
+  const inside = await runGit(["rev-parse", "--is-inside-work-tree"], repoPath, ctx);
+  if (inside.exitCode !== 0 || inside.stdout.trim() !== "true") {
+    return { isGitRepo: false, currentBranch: "", headSha: "", isDirty: false };
+  }
+  const [branchRes, headRes, statusRes] = await Promise.all([
+    runGit(["rev-parse", "--abbrev-ref", "HEAD"], repoPath, ctx),
+    runGit(["rev-parse", "HEAD"], repoPath, ctx),
+    runGit(["status", "--porcelain"], repoPath, ctx),
+  ]);
+  return {
+    isGitRepo: true,
+    currentBranch: branchRes.stdout.trim() || "HEAD",
+    headSha: headRes.stdout.trim(),
+    isDirty: statusRes.stdout.trim().length > 0,
+  };
+}
+
+export async function createWorktree(
+  repoPath: string,
+  baseBranch: string,
+  branchName: string,
+  worktreePath: string,
+  ctx?: GitExecContext
+): Promise<void> {
+  fs.mkdirSync(path.dirname(worktreePath), { recursive: true });
+  const res = await runGit(
+    ["worktree", "add", "-b", branchName, worktreePath, baseBranch],
+    repoPath,
+    ctx
+  );
+  if (res.exitCode !== 0) {
+    throw new Error(`Failed to create git worktree (${branchName} from ${baseBranch}): ${res.stderr || res.stdout}`);
+  }
+}
+
+export async function removeWorktree(
+  repoPath: string,
+  worktreePath: string,
+  branchName?: string,
+  deleteBranch = false,
+  ctx?: GitExecContext
+): Promise<void> {
+  if (fs.existsSync(worktreePath)) {
+    const res = await runGit(["worktree", "remove", "--force", worktreePath], repoPath, ctx);
+    if (res.exitCode !== 0) {
+      fs.rmSync(worktreePath, { recursive: true, force: true });
+      await runGit(["worktree", "prune"], repoPath, ctx);
+    }
+  } else {
+    await runGit(["worktree", "prune"], repoPath, ctx);
+  }
+  if (deleteBranch && branchName) {
+    await runGit(["branch", "-D", branchName], repoPath, ctx);
+  }
+}
+
+export async function getChangedFiles(worktreePath: string, ctx?: GitExecContext): Promise<string[]> {
+  const statusRes = await runGit(["status", "--porcelain", "-uall"], worktreePath, ctx);
+  if (statusRes.exitCode !== 0) {
+    throw new Error(`git status failed: ${statusRes.stderr}`);
+  }
+  const files = new Set<string>();
+  for (const line of statusRes.stdout.split(/\r?\n/)) {
+    if (line.length < 4) continue;
+    const rawPath = line.slice(3).trim();
+    const arrowIdx = rawPath.indexOf(" -> ");
+    const target = arrowIdx >= 0 ? rawPath.slice(arrowIdx + 4) : rawPath;
+    const cleaned = target.replace(/^"|"$/g, "");
+    if (cleaned) {
+      files.add(normalizePosixPath(cleaned));
+    }
+  }
+  return Array.from(files).sort();
+}
+
+export async function getWorktreeDiff(worktreePath: string, maxChars = 24000, ctx?: GitExecContext): Promise<string> {
+  const tracked = await runGit(["diff", "HEAD"], worktreePath, ctx);
+  const changed = await getChangedFiles(worktreePath, ctx);
+  const untrackedRes = await runGit(["ls-files", "--others", "--exclude-standard"], worktreePath, ctx);
+  const untracked = untrackedRes.stdout
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const sections: string[] = [];
+  if (tracked.stdout.trim()) {
+    sections.push(tracked.stdout.trim());
+  }
+  for (const rel of untracked) {
+    const full = path.join(worktreePath, rel);
+    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      const content = fs.readFileSync(full, "utf8");
+      sections.push(`--- /dev/null\n+++ b/${normalizePosixPath(rel)}\n${content}`);
+    }
+  }
+  const combined =
+    sections.length > 0
+      ? sections.join("\n\n")
+      : `Changed files (${changed.length}): ${changed.join(", ")}`;
+  if (combined.length > maxChars) {
+    return `${combined.slice(0, maxChars)}\n... [truncated ${combined.length - maxChars} chars]`;
+  }
+  return combined;
+}
+
+export async function commitWorktree(
+  worktreePath: string,
+  message: string,
+  ctx?: GitExecContext
+): Promise<string | null> {
+  const changed = await getChangedFiles(worktreePath, ctx);
+  if (changed.length === 0) {
+    const head = await runGit(["rev-parse", "HEAD"], worktreePath, ctx);
+    return head.exitCode === 0 ? head.stdout.trim() : null;
+  }
+  const addRes = await runGit(["add", "-A"], worktreePath, ctx);
+  if (addRes.exitCode !== 0) {
+    throw new Error(`git add failed: ${addRes.stderr}`);
+  }
+  const commitRes = await runGit(
+    ["-c", "user.name=Software Factory", "-c", "user.email=factory@personal-hq.local", "commit", "-m", message],
+    worktreePath,
+    ctx
+  );
+  if (commitRes.exitCode !== 0) {
+    throw new Error(`git commit failed: ${commitRes.stderr || commitRes.stdout}`);
+  }
+  const head = await runGit(["rev-parse", "HEAD"], worktreePath, ctx);
+  return head.exitCode === 0 ? head.stdout.trim() : null;
+}
+
+export async function getCommittedChangedFiles(
+  worktreePath: string,
+  baseBranch: string,
+  ctx?: GitExecContext
+): Promise<string[]> {
+  const res = await runGit(["diff", "--name-only", `${baseBranch}...HEAD`], worktreePath, ctx);
+  if (res.exitCode !== 0) return [];
+  return res.stdout
+    .split(/\r?\n/)
+    .map((s) => normalizePosixPath(s.trim()))
+    .filter(Boolean)
+    .sort();
+}

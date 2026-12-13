@@ -1,0 +1,69 @@
+import type {
+  BuildOutcome,
+  CheckResult,
+  ExecutionPlan,
+  ResolvedRoleContext,
+  ReviewOutcome,
+  SilentExecMode,
+  WorkOrder,
+} from "../types.js";
+
+/**
+ * Sanitized view of WorkOrder exposed to Planner and Builder.
+ * Explicitly omits `gates.holdout` so coding agents cannot see holdout tests or scripts.
+ */
+export interface SanitizedWorkOrderView {
+  id: string;
+  title: string;
+  riskLevel: WorkOrder["metadata"]["riskLevel"];
+  intent: WorkOrder["intent"];
+  scope: WorkOrder["scope"];
+  deterministicCheckNames: string[];
+}
+
+export interface AdapterRuntimeContext {
+  runId: string;
+  runDir: string;
+  logsDir: string;
+  worktreePath: string;
+  silentExecMode: SilentExecMode;
+  pythonwPath?: string;
+}
+
+export interface PlanRequest {
+  providerId: string;
+  role?: ResolvedRoleContext;
+  specView: SanitizedWorkOrderView;
+  contextSnippets: Array<{ path: string; content: string }>;
+  runtime: AdapterRuntimeContext;
+}
+
+export interface BuildRequest {
+  providerId: string;
+  role?: ResolvedRoleContext;
+  specView: SanitizedWorkOrderView;
+  plan: ExecutionPlan;
+  round: number;
+  contextSnippets: Array<{ path: string; content: string }>;
+  /** Redacted failure feedback from previous verification round (only on repair). */
+  repairFeedback?: string;
+  runtime: AdapterRuntimeContext;
+}
+
+export interface ReviewRequest {
+  providerId: string;
+  role?: ResolvedRoleContext;
+  specView: SanitizedWorkOrderView;
+  plan: ExecutionPlan;
+  diff: string;
+  changedFiles: string[];
+  checks: CheckResult[];
+  runtime: AdapterRuntimeContext;
+}
+
+export interface AgentAdapter {
+  readonly providerId: string;
+  plan(req: PlanRequest): Promise<ExecutionPlan>;
+  build(req: BuildRequest): Promise<BuildOutcome>;
+  review(req: ReviewRequest): Promise<ReviewOutcome>;
+}

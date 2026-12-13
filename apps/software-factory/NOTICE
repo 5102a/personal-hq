@@ -1,0 +1,9 @@
+Personal HQ Software Factory (@personal-hq/software-factory)
+Copyright 2026 5102a
+
+This product includes software developed by 5102a
+(https://github.com/5102a/personal-hq).
+
+Third-party runtime dependencies:
+- ws (MIT License)
+- yaml (ISC License)

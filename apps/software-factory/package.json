@@ -1,0 +1,85 @@
+{
+  "name": "@personal-hq/software-factory",
+  "version": "0.1.0",
+  "description": "Declarative AI-era Agentic Software Factory with SDK, CLI, MCP Server, HTTP/WS daemon, and Web Control Panel",
+  "license": "Apache-2.0",
+  "author": "5102a",
+  "homepage": "https://github.com/5102a/personal-hq/tree/main/apps/software-factory#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/5102a/personal-hq.git",
+    "directory": "apps/software-factory"
+  },
+  "bugs": {
+    "url": "https://github.com/5102a/personal-hq/issues"
+  },
+  "keywords": [
+    "ai-agents",
+    "software-factory",
+    "a2a",
+    "mcp",
+    "declarative-workflow",
+    "orchestrator"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/src/kernel/index.js",
+  "types": "./dist/src/kernel/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/kernel/index.d.ts",
+      "import": "./dist/src/kernel/index.js"
+    },
+    "./sdk": {
+      "types": "./dist/src/kernel/index.d.ts",
+      "import": "./dist/src/kernel/index.js"
+    },
+    "./server": {
+      "types": "./dist/src/server/index.d.ts",
+      "import": "./dist/src/server/index.js"
+    },
+    "./mcp": {
+      "types": "./dist/src/mcp/index.d.ts",
+      "import": "./dist/src/mcp/index.js"
+    },
+    "./cli": {
+      "types": "./dist/src/cli.d.ts",
+      "import": "./dist/src/cli.js"
+    }
+  },
+  "bin": {
+    "sf": "./dist/src/cli.js"
+  },
+  "files": [
+    "dist/src/**/*",
+    "web/**/*",
+    "factory.yaml",
+    "specs/**/*",
+    "holdout/**/*",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test dist/tests/*.test.js",
+    "test:all": "pnpm run typecheck && pnpm run build && pnpm run test",
+    "prepack": "pnpm run build",
+    "sf": "node dist/src/cli.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "ws": "^8.23.2",
+    "yaml": "^2.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.2",
+    "typescript": "^5.8.3"
+  }
+}

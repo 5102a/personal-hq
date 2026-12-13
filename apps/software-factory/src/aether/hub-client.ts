@@ -1,0 +1,360 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { AetherHubConfig } from "../types.js";
+
+export interface AetherHubDescriptor {
+  pid: number;
+  bind_addr: string;
+  base_url: string;
+  auth_token: string;
+  endpoint_id: string;
+  device_name: string;
+  app_version: string;
+}
+
+export interface AetherAgentSummary {
+  id: string;
+  name: string;
+  description: string;
+  adapter: string;
+  skills: string[];
+  streaming: boolean;
+  auto_wake: boolean;
+  available: boolean;
+  model: string;
+}
+
+export interface AetherRemotePeer {
+  peer_id: string;
+  peer_label: string;
+  discovery_enabled: boolean;
+  online: boolean;
+  agents: AetherAgentSummary[];
+  error?: string | null;
+}
+
+export interface AetherAgentsCatalog {
+  device_name: string;
+  endpoint_id: string;
+  gateway_url: string;
+  local_agents: AetherAgentSummary[];
+  remote_peers: AetherRemotePeer[];
+}
+
+export interface A2aPart {
+  kind?: "text" | "data" | "file";
+  type?: "text" | "data" | "file";
+  text?: string;
+  data?: unknown;
+  file?: {
+    name?: string;
+    mimeType?: string;
+    bytes?: string;
+    uri?: string;
+  };
+  metadata?: unknown;
+}
+
+export interface A2aMessage {
+  role: "user" | "agent";
+  parts: A2aPart[];
+  messageId?: string;
+  contextId?: string;
+  taskId?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface A2aArtifact {
+  artifactId: string;
+  name?: string;
+  description?: string;
+  parts: A2aPart[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface A2aTask {
+  id: string;
+  contextId: string;
+  status: {
+    state: "submitted" | "working" | "input-required" | "completed" | "failed" | "canceled";
+    message?: A2aMessage;
+    timestamp: string;
+  };
+  artifacts?: A2aArtifact[];
+  history?: A2aMessage[];
+  metadata?: Record<string, unknown>;
+}
+
+export interface A2aJsonRpcResponse {
+  jsonrpc: "2.0";
+  id: string | number | null;
+  result?: A2aTask | Record<string, unknown>;
+  error?: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+export function resolveAetherDescriptorPath(cfg?: AetherHubConfig): string {
+  if (cfg?.descriptorPath && cfg.descriptorPath.trim()) {
+    return path.resolve(cfg.descriptorPath);
+  }
+  const envDir = process.env.AETHER_CONFIG_DIR?.trim();
+  if (envDir) {
+    return path.join(envDir, "agent-hub.json");
+  }
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
+    return path.join(appData, "AetherDesk", "agent-hub.json");
+  }
+  if (process.platform === "darwin") {
+    return path.join(os.homedir(), "Library", "Application Support", "AetherDesk", "agent-hub.json");
+  }
+  const xdg = process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
+  return path.join(xdg, "aether-desk", "agent-hub.json");
+}
+
+export function loadAetherHubDescriptor(cfg?: AetherHubConfig): {
+  descriptorPath: string;
+  descriptor: AetherHubDescriptor | null;
+} {
+  const descriptorPath = resolveAetherDescriptorPath(cfg);
+  if (!fs.existsSync(descriptorPath)) {
+    return { descriptorPath, descriptor: null };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(descriptorPath, "utf8")) as AetherHubDescriptor;
+    if (!parsed.base_url || !parsed.auth_token) {
+      return { descriptorPath, descriptor: null };
+    }
+    return { descriptorPath, descriptor: parsed };
+  } catch {
+    return { descriptorPath, descriptor: null };
+  }
+}
+
+export function extractTextFromA2aTask(task: A2aTask): string {
+  const chunks: string[] = [];
+  const collectParts = (parts?: A2aPart[]) => {
+    if (!parts) return;
+    for (const part of parts) {
+      const kind = part.kind ?? part.type;
+      if (kind === "text" && typeof part.text === "string" && part.text.trim()) {
+        chunks.push(part.text);
+      } else if (kind === "data" && part.data !== undefined) {
+        chunks.push(JSON.stringify(part.data, null, 2));
+      }
+    }
+  };
+
+  if (task.artifacts && task.artifacts.length > 0) {
+    for (const art of task.artifacts) {
+      collectParts(art.parts);
+    }
+  }
+  if (chunks.length === 0 && task.status?.message) {
+    collectParts(task.status.message.parts);
+  }
+  if (chunks.length === 0 && task.history) {
+    for (let i = task.history.length - 1; i >= 0; i--) {
+      const msg = task.history[i];
+      if (msg?.role === "agent") {
+        collectParts(msg.parts);
+        if (chunks.length > 0) break;
+      }
+    }
+  }
+  return chunks.join("\n\n");
+}
+
+export class AetherHubClient {
+  constructor(private readonly cfg?: AetherHubConfig) {}
+
+  private requireDescriptor(): AetherHubDescriptor {
+    const { descriptorPath, descriptor } = loadAetherHubDescriptor(this.cfg);
+    if (!descriptor) {
+      throw new Error(
+        `AetherDesk Agent Hub is not running or descriptor not found at '${descriptorPath}'. Start AetherDesk or 'aether-host daemon' first.`
+      );
+    }
+    return descriptor;
+  }
+
+  private async requestJson<T>(
+    endpointPath: string,
+    opts: {
+      method?: "GET" | "POST";
+      body?: unknown;
+      auth?: boolean;
+      timeoutSec?: number;
+      headers?: Record<string, string>;
+    } = {}
+  ): Promise<T> {
+    const desc = this.requireDescriptor();
+    const url = `${desc.base_url.replace(/\/+$/, "")}${endpointPath}`;
+    const headers: Record<string, string> = {
+      ...(opts.headers ?? {}),
+    };
+    if (opts.auth !== false) {
+      headers.Authorization = `Bearer ${desc.auth_token}`;
+    }
+    if (opts.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    const resp = await fetch(url, {
+      method: opts.method ?? "GET",
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+      signal: AbortSignal.timeout(Math.ceil((opts.timeoutSec ?? 15) * 1000)),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => "");
+      throw new Error(`AetherDesk Hub HTTP ${resp.status} on ${endpointPath}: ${txt.slice(0, 300)}`);
+    }
+    return (await resp.json()) as T;
+  }
+
+  async checkHealth(): Promise<{
+    online: boolean;
+    descriptorPath: string;
+    baseUrl?: string;
+    deviceName?: string;
+    endpointId?: string;
+    appVersion?: string;
+    error?: string;
+  }> {
+    const { descriptorPath, descriptor } = loadAetherHubDescriptor(this.cfg);
+    if (!descriptor) {
+      return { online: false, descriptorPath, error: "agent-hub.json not found" };
+    }
+    try {
+      const data = await this.requestJson<{
+        ok: boolean;
+        device_name: string;
+        endpoint_id: string;
+        app_version: string;
+      }>("/health", { auth: false, timeoutSec: 4 });
+      return {
+        online: Boolean(data.ok),
+        descriptorPath,
+        baseUrl: descriptor.base_url,
+        deviceName: data.device_name,
+        endpointId: data.endpoint_id,
+        appVersion: data.app_version,
+      };
+    } catch (err) {
+      return {
+        online: false,
+        descriptorPath,
+        baseUrl: descriptor.base_url,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async listAgents(): Promise<AetherAgentsCatalog> {
+    return this.requestJson<AetherAgentsCatalog>("/hub/v1/agents", { timeoutSec: 8 });
+  }
+
+  async discoverPeers(timeoutSec = 25): Promise<AetherRemotePeer[]> {
+    return this.requestJson<AetherRemotePeer[]>("/hub/v1/discover", {
+      method: "POST",
+      body: {},
+      timeoutSec,
+      headers: {
+        "X-Aether-Caller-Agent": this.cfg?.callerAgent ?? "software-factory",
+      },
+    });
+  }
+
+  async sendMessage(opts: {
+    peer?: string;
+    agentId: string;
+    text: string;
+    metadata?: Record<string, unknown>;
+    traceId?: string;
+    timeoutSec?: number;
+  }): Promise<A2aTask> {
+    const rpcPath =
+      !opts.peer || opts.peer === "local"
+        ? `/a2a/local/${encodeURIComponent(opts.agentId)}/rpc`
+        : `/a2a/peers/${encodeURIComponent(opts.peer)}/${encodeURIComponent(opts.agentId)}/rpc`;
+
+    const rpcBody = {
+      jsonrpc: "2.0",
+      id: `sf-${Date.now()}`,
+      method: "message/send",
+      params: {
+        message: {
+          role: "user",
+          parts: [{ kind: "text", text: opts.text }],
+          metadata: opts.metadata,
+        },
+      },
+    };
+
+    const headers: Record<string, string> = {
+      "X-Aether-Caller-Agent": this.cfg?.callerAgent ?? "software-factory",
+    };
+    if (opts.traceId) {
+      headers["X-Aether-Trace-Id"] = opts.traceId;
+    }
+
+    const resp = await this.requestJson<A2aJsonRpcResponse>(rpcPath, {
+      method: "POST",
+      body: rpcBody,
+      timeoutSec: opts.timeoutSec ?? 600,
+      headers,
+    });
+
+    if (resp.error) {
+      throw new Error(
+        `AetherDesk A2A RPC error (${opts.peer ?? "local"}:${opts.agentId}) [${resp.error.code}]: ${resp.error.message}`
+      );
+    }
+
+    const task = resp.result as A2aTask | undefined;
+    if (!task || !task.status) {
+      throw new Error(`AetherDesk A2A RPC returned malformed result without task status`);
+    }
+    if (task.status.state === "failed" || task.status.state === "canceled") {
+      const detail = extractTextFromA2aTask(task);
+      throw new Error(
+        `Remote A2A task ${task.id} (${opts.peer ?? "local"}:${opts.agentId}) ended in '${task.status.state}': ${detail.slice(0, 400)}`
+      );
+    }
+    return task;
+  }
+
+  async stageArtifact(
+    filename: string,
+    mimeType: string,
+    content: Buffer | string
+  ): Promise<{ artifact_id: string; uri: string; blake3_hex: string; size_bytes: number }> {
+    const desc = this.requireDescriptor();
+    const url = `${desc.base_url.replace(/\/+$/, "")}/hub/v1/artifacts`;
+    const bodyBytes = typeof content === "string" ? Buffer.from(content, "utf8") : content;
+    const resp = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${desc.auth_token}`,
+        "Content-Type": mimeType,
+        "X-Aether-Filename": filename,
+      },
+      body: new Uint8Array(bodyBytes),
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => "");
+      throw new Error(`Failed staging AetherDesk artifact (${resp.status}): ${txt.slice(0, 300)}`);
+    }
+    return (await resp.json()) as {
+      artifact_id: string;
+      uri: string;
+      blake3_hex: string;
+      size_bytes: number;
+    };
+  }
+}

@@ -1,0 +1,170 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://personal-hq.local/schemas/software-factory/spec.schema.json",
+  "title": "Software Factory Declarative WorkOrder (v1)",
+  "type": "object",
+  "required": ["apiVersion", "kind", "metadata", "target", "intent", "scope", "gates"],
+  "properties": {
+    "apiVersion": { "const": "software-factory/v1" },
+    "kind": { "const": "WorkOrder" },
+    "metadata": {
+      "type": "object",
+      "required": ["id", "title", "riskLevel"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-_]{1,63}$" },
+        "title": { "type": "string", "minLength": 1 },
+        "riskLevel": { "enum": ["green", "yellow", "red"] },
+        "owner": { "type": "string" },
+        "tags": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "target": {
+      "type": "object",
+      "required": ["repo"],
+      "properties": {
+        "repo": { "type": "string", "minLength": 1 },
+        "baseBranch": { "type": "string" },
+        "branchPrefix": { "type": "string" }
+      }
+    },
+    "intent": {
+      "type": "object",
+      "required": ["goal", "requirements"],
+      "properties": {
+        "goal": { "type": "string", "minLength": 1 },
+        "requirements": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "nonGoals": { "type": "array", "items": { "type": "string" } },
+        "contextFiles": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "scope": {
+      "type": "object",
+      "required": ["allowedPaths"],
+      "properties": {
+        "allowedPaths": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "forbiddenPaths": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "pipeline": {
+      "type": "object",
+      "properties": {
+        "stages": {
+          "type": "array",
+          "items": { "enum": ["intake", "plan", "build", "verify", "repair", "gate"] }
+        },
+        "roles": {
+          "type": "object",
+          "properties": {
+            "planner": { "type": "string" },
+            "builder": { "type": "string" },
+            "reviewer": { "type": "string" }
+          }
+        },
+        "roleOverrides": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "primary": { "type": "string" },
+              "fallback": { "type": "array", "items": { "type": "string" } },
+              "persona": {
+                "type": "object",
+                "properties": {
+                  "title": { "type": "string" },
+                  "background": { "type": "string" },
+                  "instructions": { "type": "array", "items": { "type": "string" } }
+                }
+              },
+              "capabilities": {
+                "type": "object",
+                "properties": {
+                  "tools": {
+                    "type": "object",
+                    "properties": {
+                      "allow": { "type": "array", "items": { "type": "string" } },
+                      "deny": { "type": "array", "items": { "type": "string" } }
+                    }
+                  },
+                  "mcpServers": {
+                    "type": "object",
+                    "properties": {
+                      "allow": { "type": "array", "items": { "type": "string" } },
+                      "deny": { "type": "array", "items": { "type": "string" } }
+                    }
+                  },
+                  "skills": { "type": "array" },
+                  "directories": {
+                    "type": "object",
+                    "properties": {
+                      "read": { "type": "array", "items": { "type": "string" } },
+                      "write": { "type": "array", "items": { "type": "string" } },
+                      "deny": { "type": "array", "items": { "type": "string" } }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "gates": {
+      "type": "object",
+      "properties": {
+        "deterministic": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "command"],
+            "properties": {
+              "name": { "type": "string" },
+              "command": { "type": "string" },
+              "cwd": { "type": "string" },
+              "timeoutSec": { "type": "number", "minimum": 1 }
+            }
+          }
+        },
+        "holdout": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "type"],
+            "properties": {
+              "name": { "type": "string" },
+              "type": { "enum": ["command", "aap-recipe"] },
+              "command": { "type": "string" },
+              "recipeId": { "type": "string" },
+              "profile": { "type": "string" },
+              "timeoutSec": { "type": "number", "minimum": 1 },
+              "redactOutputOnFailure": { "type": "boolean" }
+            }
+          }
+        },
+        "review": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "requireApprove": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "maxRepairRounds": { "type": "integer", "minimum": 0, "maximum": 10 },
+        "escalateAfterSameCause": { "type": "integer", "minimum": 1, "maximum": 5 },
+        "stepTimeoutSec": { "type": "number", "minimum": 5 },
+        "maxTotalMinutes": { "type": "number", "minimum": 1 }
+      }
+    },
+    "governance": {
+      "type": "object",
+      "properties": {
+        "onYellow": { "enum": ["pause_for_approval", "proceed_with_approval"] },
+        "onRed": { "enum": ["block"] },
+        "autoMergeOnGreen": { "type": "boolean" }
+      }
+    }
+  }
+}

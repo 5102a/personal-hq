@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://personal-hq.local/schemas/software-factory/receipt.schema.json",
+  "title": "Software Factory Structured Evidence Receipt (v1)",
+  "type": "object",
+  "required": [
+    "apiVersion",
+    "kind",
+    "runId",
+    "specId",
+    "status",
+    "riskLevel",
+    "startedAt",
+    "finishedAt",
+    "durationMs",
+    "workspace",
+    "checks",
+    "repairRounds",
+    "providersUsed",
+    "nextAction"
+  ],
+  "properties": {
+    "apiVersion": { "const": "software-factory/v1" },
+    "kind": { "const": "RunReceipt" },
+    "runId": { "type": "string" },
+    "specId": { "type": "string" },
+    "status": {
+      "enum": [
+        "passed",
+        "paused_for_approval",
+        "blocked_red_gate",
+        "failed_scope_violation",
+        "failed_exhausted",
+        "failed_error"
+      ]
+    },
+    "riskLevel": { "enum": ["green", "yellow", "red"] },
+    "startedAt": { "type": "string" },
+    "finishedAt": { "type": "string" },
+    "durationMs": { "type": "number" },
+    "workspace": {
+      "type": "object",
+      "properties": {
+        "targetRepo": { "type": "string" },
+        "baseBranch": { "type": "string" },
+        "worktreeBranch": { "type": "string" },
+        "worktreePath": { "type": "string" },
+        "commitSha": { "type": "string" },
+        "changedFiles": { "type": "array", "items": { "type": "string" } },
+        "scopeViolations": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "checks": { "type": "array" },
+    "review": { "type": ["object", "null"] },
+    "repairRounds": { "type": "integer" },
+    "providersUsed": { "type": "array", "items": { "type": "string" } },
+    "warnings": { "type": "array", "items": { "type": "string" } },
+    "nextAction": { "type": "string" }
+  }
+}

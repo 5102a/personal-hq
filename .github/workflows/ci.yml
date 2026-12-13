@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  repo-governance:
+    name: Repo Governance & OSS Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate offline skill manifest and governance tests
+        run: |
+          python3 -I -B scripts/verify_offline.py skills
+          python3 -I -B tests/test_offline.py
+          python3 -I -B tests/test_check_pr.py
+          python3 -I -B tests/test_watchdog_shadow.py
+
+      - name: Run OSS hygiene and governance file scan
+        run: |
+          python3 -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance
+
+  software-factory:
+    name: Software Factory (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: "apps/software-factory/pnpm-lock.yaml"
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm --dir apps/software-factory install --frozen-lockfile
+
+      - name: Typecheck, build, and run unit tests
+        run: pnpm --dir apps/software-factory run test:all
+
+      - name: Verify npm pack and clean consumer installation
+        run: python -I -B .agents/skills/software-factory-ops/scripts/verify_package.py apps/software-factory
+
+      - name: Audit production dependencies for high/critical advisories
+        if: matrix.os == 'ubuntu-latest'
+        run: pnpm --dir apps/software-factory audit --prod --audit-level=high
+
+  ci-complete:
+    name: CI Complete
+    if: always()
+    needs: [repo-governance, software-factory]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all required CI jobs succeeded
+        env:
+          GOV_RESULT: ${{ needs.repo-governance.result }}
+          SF_RESULT: ${{ needs.software-factory.result }}
+        run: |
+          echo "repo-governance=$GOV_RESULT"
+          echo "software-factory=$SF_RESULT"
+          if [ "$GOV_RESULT" != "success" ] || [ "$SF_RESULT" != "success" ]; then
+            echo "One or more required CI jobs failed."
+            exit 1
+          fi

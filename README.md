@@ -1,0 +1,91 @@
+# Personal HQ
+
+> 开源的 **Personal Super Agent 控制面骨架** 与 **多应用（Multi-App）AI 工程工作区**，内置首个独立应用 [`@personal-hq/software-factory`](apps/software-factory/README.md)（声明式智能体软件工厂）。
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
+## 项目定位
+
+`personal-hq` 采用「**薄控制面 + 独立应用仓（`apps/*`）**」架构：
+
+1. **根控制面（纯文本治理骨架）**：提供可迁移、零框架绑定的 `AGENTS.md`、`GOALS.md`、`REGISTRY.md`、`BRIEFING_TEMPLATE.md`、离线契约校验（`scripts/verify_offline.py`、`scripts/check_pr.py`）与项目级 Agent Skills（`.agents/skills/`）。个人真实账本、每日决策单、私有账号映射与本地配置通过 `.gitignore` 严格排除在版本库之外。
+2. **独立应用工作区（`apps/`）**：承载可独立构建、测试与发版的应用包。当前核心应用为 **`apps/software-factory`（`@personal-hq/software-factory`）**——面向 AI 时代的声明式智能体软件工厂。
+
+## 核心应用：`@personal-hq/software-factory`
+
+- **零模型密钥配置**：通过单一传输轨道编排异构 Agent（默认 `aether-hub` 统一经由 [AetherDesk](https://github.com/5102a/aether-desk) A2A Hub 调度本机与跨设备 Agent；或切换 `local-only` 直连本机 `agy` / `codex` / `claude` CLI）。
+- **声明式契约 & 统一角色编译**：通过 `factory.yaml` 定义角色背景、工具/MCP/Skill/目录边界，通过 `specs/*.yaml` 下发工单，隔离 Git Worktree 编码 + 确定性检查 + 独立盲测 Holdout + 独立 Review + 门禁回执。
+- **单包多界面（内核 SDK + CLI + MCP + HTTP/WS 服务 + 零构建 Web 控制台）**：支持 `@personal-hq/software-factory/sdk`、`/server`、`/mcp`、`/cli` 子路径导出与原生 SVG A2A 拓扑可视化。
+
+详见 [apps/software-factory/README.md](apps/software-factory/README.md)。
+
+## 快速开始
+
+### 前置要求
+
+- Node.js `>= 22.0.0` 与 pnpm `>= 9`
+- Python `>= 3.11`（用于离线治理校验与项目级 Skill 脚本）
+- Git `>= 2.38`
+
+### 1. 运行仓库离线治理与开源合规检查
+
+```bash
+python -I -B scripts/verify_offline.py skills
+python -I -B tests/test_offline.py
+python -I -B tests/test_watchdog_shadow.py
+python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py .
+```
+
+### 2. 构建、测试并启动软件工厂控制台
+
+```bash
+pnpm --dir apps/software-factory install --frozen-lockfile
+pnpm --dir apps/software-factory run build
+pnpm --dir apps/software-factory run test
+
+# 查看可用执行体与角色编译预览
+node apps/software-factory/dist/src/cli.js agents
+node apps/software-factory/dist/src/cli.js doctor
+
+# 启动本地 HTTP/WS 服务与原生 Web 控制面板（默认 http://127.0.0.1:18920）
+node apps/software-factory/dist/src/cli.js serve --port 18920
+```
+
+## 目录结构
+
+```text
+personal-hq/
+├── AGENTS.md                         # 控制面角色分工、红黄绿权限边界与离线校验入口
+├── GOALS.md                          # 目标与止损线模板（个人实例自行定制）
+├── REGISTRY.md                       # 执行体与资源花名册模板（勿写入真实密钥或私密映射）
+├── BRIEFING_TEMPLATE.md              # 每日决策单模板
+├── .harness/skills.json              # 仓库级工程控制技能指纹清单
+├── .agents/skills/                   # 项目级可复用 Agent Skills
+│   ├── software-factory-ops/         # 软件工厂构建、打包试装与发版运维
+│   ├── workorder-authoring/          # 声明式 WorkOrder 与 Holdout 盲测编排
+│   └── oss-hygiene-check/            # 开源合规与敏感信息离线预检
+├── apps/
+│   └── software-factory/             # 声明式智能体软件工厂（SDK / CLI / MCP / Server / Web UI）
+├── ledger/                           # Append-Only 账本规范（真实数据文件由 .gitignore 忽略）
+├── playbooks/                        # 可复用跨项目 SOP 与离线巡检对照
+├── scripts/                          # 离线契约校验、PR 预检、Worktree 只读审计与归档演练
+├── tests/                            # 离线治理脚本回归测试（仅使用合成夹具）
+└── .github/                          # CI 质量门禁、软件工厂发版流水线、Issue/PR 模板
+```
+
+## 项目级 Agent Skills
+
+本仓库在 `.agents/skills/` 沉淀了 3 个开箱即用的项目级 Skill：
+
+| Skill | 职责 | 校验脚本 |
+| --- | --- | --- |
+| [`software-factory-ops`](.agents/skills/software-factory-ops/SKILL.md) | 软件工厂构建、单测、干净环境 `npm pack` 试装与发版前验收 | `scripts/verify_package.py` |
+| [`workorder-authoring`](.agents/skills/workorder-authoring/SKILL.md) | 编写与审查声明式 WorkOrder、角色边界与 Holdout 盲测 | `references/spec-schema.md` |
+| [`oss-hygiene-check`](.agents/skills/oss-hygiene-check/SKILL.md) | 离线扫描个人路径、邮箱、凭据模式、许可证与打包清单 | `scripts/check_oss_hygiene.py` |
+
+## 参与贡献、安全与许可证
+
+- **贡献指南**：请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [行为准则](CODE_OF_CONDUCT.md)。
+- **安全漏洞**：请勿在公开 Issue 披露漏洞，请按 [SECURITY.md](SECURITY.md) 通过 GitHub Private Vulnerability Reporting 私密提交。
+- **使用支持**：参见 [SUPPORT.md](SUPPORT.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+- **开源协议**：本项目采用 [Apache License 2.0](LICENSE) 发布，第三方依赖归属见 [NOTICE](NOTICE)。

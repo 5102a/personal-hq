@@ -1,0 +1,71 @@
+apiVersion: software-factory/v1
+kind: WorkOrder
+metadata:
+  id: example-greet
+  title: Add pure greet(name) helper with whitespace trimming and validation
+  riskLevel: green
+  tags:
+    - example
+    - mvp
+target:
+  # Points to the enclosing personal-hq git repo; work runs in an isolated worktree branch (never touches main)
+  repo: ../../..
+  baseBranch: main
+  branchPrefix: factory/
+intent:
+  goal: Export a pure greet(name) helper that trims whitespace and throws on empty input inside the sandbox demo directory.
+  requirements:
+    - Create and export greet(name) from apps/software-factory/sandbox-demo/src/greet.mjs.
+    - Return "Hello, <trimmed-name>!" for non-empty string names.
+    - Throw a TypeError or Error with a clear message containing "empty" or "name" if input is not a string or trims to empty.
+    - Add unit tests in apps/software-factory/sandbox-demo/tests/greet.test.mjs covering normal, padded, and empty inputs.
+  nonGoals:
+    - Do not install external npm packages.
+    - Do not modify any files outside apps/software-factory/sandbox-demo/.
+scope:
+  allowedPaths:
+    - "apps/software-factory/sandbox-demo/src/**"
+    - "apps/software-factory/sandbox-demo/tests/**"
+  forbiddenPaths:
+    - "package.json"
+    - ".env*"
+    - "holdout/**"
+    - "apps/software-factory/holdout/**"
+pipeline:
+  roles:
+    planner: planner
+    builder: builder
+    reviewer: reviewer
+  roleOverrides:
+    builder:
+      capabilities:
+        directories:
+          read: ["**"]
+          write:
+            - "apps/software-factory/sandbox-demo/src/**"
+            - "apps/software-factory/sandbox-demo/tests/**"
+          deny: [".env*", "holdout/**", "apps/software-factory/holdout/**"]
+gates:
+  deterministic:
+    - name: unit-tests
+      command: "node --test apps/software-factory/sandbox-demo/tests/greet.test.mjs"
+      timeoutSec: 60
+  holdout:
+    # Coding agents NEVER see this section or holdout/example-greet/verify.mjs
+    - name: holdout-contract
+      type: command
+      command: 'node "{{holdoutDir}}/verify.mjs" "{{worktree}}"'
+      timeoutSec: 60
+      redactOutputOnFailure: true
+  review:
+    enabled: true
+    requireApprove: true
+limits:
+  maxRepairRounds: 2
+  escalateAfterSameCause: 2
+  stepTimeoutSec: 180
+  maxTotalMinutes: 15
+governance:
+  onYellow: pause_for_approval
+  onRed: block
+  autoMergeOnGreen: false

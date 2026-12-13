@@ -1,0 +1,58 @@
+# Secrets & local overrides (never commit)
+.env
+.env.*
+*.secret
+*.key
+*.pem
+*credentials*
+*token*
+*.local.*
+
+# Personal runtime control-plane data (keep private per user fork/clone)
+inbox/daily/*.md
+inbox/staging/**
+!inbox/staging/.gitkeep
+inbox/collect/**
+ledger/*.jsonl
+ledger/*.json
+ledger/publishing-accounts.md
+ledger/resources-inventory.md
+reviews/*.md
+
+# Large binaries & generated media
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.wav
+*.flac
+*.mp3
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.psd
+*.safetensors
+*.ckpt
+*.pt
+*.onnx
+*.zip
+*.7z
+
+# OS / Editor / Python cache
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+.tmp/
+tmp/
+
+# Multi-app build artifacts, dependencies, packages & local run workspaces
+apps/*/node_modules/
+apps/*/dist/
+apps/*/runs/
+apps/*/.env*
+apps/*/*.tgz

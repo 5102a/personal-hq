@@ -1,0 +1,190 @@
+name: Release Software Factory
+
+on:
+  push:
+    tags:
+      - "software-factory-v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, test, pack, and generate SBOM/checksums without publishing a GitHub Release"
+        type: boolean
+        default: true
+      release_tag:
+        description: "Optional tag override when dry_run is false (e.g. software-factory-v0.1.0)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-software-factory-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    name: Build, Verify Package & Generate SBOM
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      tarball: ${{ steps.pack.outputs.tarball }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: "apps/software-factory/pnpm-lock.yaml"
+
+      - name: Verify package version matches release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 -I -B - <<'PY'
+          import json, os
+          from pathlib import Path
+
+          pkg = json.loads(Path("apps/software-factory/package.json").read_text(encoding="utf-8"))
+          version = str(pkg["version"]).strip()
+          expected_tag = f"software-factory-v{version}"
+          event_name = os.environ["EVENT_NAME"]
+          ref_name = os.environ["REF_NAME"]
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+
+          if event_name == "push":
+              if ref_name != expected_tag:
+                  raise SystemExit(f"Tag mismatch: ref={ref_name} expected={expected_tag}")
+              resolved_tag = ref_name
+          else:
+              resolved_tag = input_tag or expected_tag
+              if resolved_tag != expected_tag:
+                  raise SystemExit(f"Input tag mismatch: input={resolved_tag} expected={expected_tag}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"version={version}\n")
+              fh.write(f"tag={resolved_tag}\n")
+          PY
+
+      - name: Run OSS hygiene and governance scan
+        run: python3 -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm --dir apps/software-factory install --frozen-lockfile
+
+      - name: Run full typecheck, build, and tests
+        run: pnpm --dir apps/software-factory run test:all
+
+      - name: Pack tarball and verify clean consumer installation
+        id: pack
+        run: |
+          mkdir -p release-artifacts
+          python3 -I -B .agents/skills/software-factory-ops/scripts/verify_package.py apps/software-factory --output-dir release-artifacts | tee release-artifacts/verify-package.json
+          TARBALL_NAME="$(python3 -I -B -c "import json; print(json.load(open('release-artifacts/verify-package.json'))['tarball'])")"
+          rm -f release-artifacts/verify-package.json
+          echo "tarball=${TARBALL_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate CycloneDX SBOM and SHA256SUMS
+        run: |
+          python3 -I -B .agents/skills/software-factory-ops/scripts/generate_sbom.py apps/software-factory release-artifacts
+          (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload verified release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: software-factory-release-${{ steps.meta.outputs.version }}
+          path: release-artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-github-release:
+    name: Publish GitHub Release
+    needs: [build-and-verify]
+    if: >
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/software-factory-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: software-factory-release-${{ needs.build-and-verify.outputs.version }}
+          path: release-artifacts
+
+      - name: Verify SHA256 checksums before publishing
+        run: (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
+
+      - name: Create GitHub Release with tarball, SBOM, and checksums
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ needs.build-and-verify.outputs.tag }}
+          name: "@personal-hq/software-factory v${{ needs.build-and-verify.outputs.version }}"
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-artifacts/*.tgz
+            release-artifacts/sbom.cdx.json
+            release-artifacts/SHA256SUMS.txt
+
+  publish-npm-optional:
+    name: Publish to npm (Optional Opt-In)
+    needs: [build-and-verify, publish-github-release]
+    if: >
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/software-factory-v') &&
+      vars.ENABLE_NPM_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: software-factory-release-${{ needs.build-and-verify.outputs.version }}
+          path: release-artifacts
+
+      - name: Verify SHA256 checksums
+        run: (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
+
+      - name: Publish tarball to npm registry
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          TARBALL: ${{ needs.build-and-verify.outputs.tarball }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish."
+            exit 0
+          fi
+          npm publish "release-artifacts/${TARBALL}" --access public --provenance

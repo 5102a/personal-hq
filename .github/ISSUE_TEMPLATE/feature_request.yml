@@ -1,0 +1,25 @@
+name: 功能提案 / 改进建议
+description: 提出新能力、契约改进或运维增强建议
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 要解决的问题或痛点
+      description: 说明真实使用场景和当前限制（附脱敏证据更佳）。
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 拟议方案与边界
+      description: 简述接口、行为变化、不做什么（non-goals）以及兼容性影响。
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: 验收标准
+      description: 如何客观验证该改动已达成目标？
+    validations:
+      required: true

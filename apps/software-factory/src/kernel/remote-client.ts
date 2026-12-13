@@ -1,0 +1,192 @@
+import WebSocket from "ws";
+import type {
+  FactoryEvent,
+  FactorySummary,
+  RunStatus,
+  SessionDetail,
+  SessionSummary,
+  SpecSummary,
+} from "../types.js";
+import type {
+  ApproveSessionOptions,
+  ResumeSessionOptions,
+  SanitizedFactoryConfigView,
+  StartSessionOptions,
+  StartSessionResult,
+} from "./kernel.js";
+import type { RegisterFactoryInput } from "./registry.js";
+
+export interface RemoteFactoryClientOptions {
+  baseUrl: string;
+  token?: string;
+}
+
+export class RemoteFactoryClient {
+  private readonly baseUrl: string;
+  private readonly token?: string;
+
+  constructor(opts: RemoteFactoryClientOptions) {
+    this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
+    this.token = opts.token;
+  }
+
+  private async request<T>(method: string, pathname: string, body?: unknown): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+    if (this.token) {
+      headers.Authorization = `Bearer ${this.token}`;
+    }
+    const resp = await fetch(`${this.baseUrl}${pathname}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await resp.text();
+    let parsed: unknown;
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      parsed = { raw: text };
+    }
+    if (!resp.ok) {
+      const msg =
+        typeof parsed === "object" && parsed !== null && "error" in parsed
+          ? String((parsed as { error: unknown }).error)
+          : `HTTP ${resp.status}: ${text.slice(0, 200)}`;
+      throw new Error(msg);
+    }
+    return parsed as T;
+  }
+
+  health() {
+    return this.request<Record<string, unknown>>("GET", "/api/v1/health");
+  }
+
+  readonly factories = {
+    list: () => this.request<{ factories: FactorySummary[] }>("GET", "/api/v1/factories"),
+    get: (factoryId: string) =>
+      this.request<FactorySummary>("GET", `/api/v1/factories/${encodeURIComponent(factoryId)}`),
+    register: (input: RegisterFactoryInput) =>
+      this.request<FactorySummary>("POST", "/api/v1/factories", input),
+    unregister: (factoryId: string) =>
+      this.request<{ removed: boolean }>(
+        "DELETE",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}`
+      ),
+    getConfig: (factoryId: string) =>
+      this.request<SanitizedFactoryConfigView>(
+        "GET",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/config`
+      ),
+    listSpecs: (factoryId: string) =>
+      this.request<{ specs: SpecSummary[] }>(
+        "GET",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/specs`
+      ),
+    discoverAgents: (factoryId: string, probeRemote = false) =>
+      this.request<Record<string, unknown>>(
+        "GET",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/agents${probeRemote ? "?probe=1" : ""}`
+      ),
+    compileRole: (
+      factoryId: string,
+      roleName: string,
+      opts?: { target?: string; stage?: string }
+    ) =>
+      this.request<Record<string, unknown>>(
+        "POST",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/roles/${encodeURIComponent(roleName)}/compile`,
+        opts ?? {}
+      ),
+    doctor: (factoryId: string, live = false) =>
+      this.request<Record<string, unknown>>(
+        "GET",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/doctor${live ? "?live=1" : ""}`
+      ),
+  };
+
+  readonly sessions = {
+    list: (filter?: { factoryId?: string; status?: RunStatus; limit?: number }) => {
+      const qs = new URLSearchParams();
+      if (filter?.factoryId) qs.set("factoryId", filter.factoryId);
+      if (filter?.status) qs.set("status", filter.status);
+      if (filter?.limit) qs.set("limit", String(filter.limit));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return this.request<{ sessions: SessionSummary[] }>("GET", `/api/v1/sessions${suffix}`);
+    },
+    get: (sessionId: string) =>
+      this.request<SessionDetail>("GET", `/api/v1/sessions/${encodeURIComponent(sessionId)}`),
+    getEvents: (sessionId: string, afterSeq = 0) =>
+      this.request<{ events: FactoryEvent[] }>(
+        "GET",
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/events?afterSeq=${afterSeq}`
+      ),
+    readLog: (sessionId: string, logName: string) =>
+      this.request<{ name: string; content: string }>(
+        "GET",
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/logs/${encodeURIComponent(logName)}`
+      ),
+    start: (factoryId: string, opts: Omit<StartSessionOptions, "factoryId">) =>
+      this.request<StartSessionResult>(
+        "POST",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/sessions`,
+        opts
+      ),
+    resume: (sessionId: string, opts?: ResumeSessionOptions) =>
+      this.request<StartSessionResult>(
+        "POST",
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/resume`,
+        opts ?? {}
+      ),
+    approve: (sessionId: string, opts: ApproveSessionOptions) =>
+      this.request<StartSessionResult>(
+        "POST",
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/approve`,
+        opts
+      ),
+    cancel: (sessionId: string) =>
+      this.request<{ sessionId: string; cancelled: boolean }>(
+        "POST",
+        `/api/v1/sessions/${encodeURIComponent(sessionId)}/cancel`,
+        {}
+      ),
+  };
+
+  subscribe(
+    filter: { factoryId?: string; sessionId?: string },
+    onEvent: (evt: FactoryEvent) => void,
+    onError?: (err: Error) => void
+  ): () => void {
+    const wsUrl = this.baseUrl.replace(/^http/i, "ws") + "/api/v1/ws";
+    const ws = new WebSocket(wsUrl);
+    ws.on("open", () => {
+      ws.send(JSON.stringify({ type: "subscribe", ...filter }));
+    });
+    ws.on("message", (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString("utf8")) as { type?: string; event?: FactoryEvent };
+        if (msg.type === "event" && msg.event) {
+          onEvent(msg.event);
+        }
+      } catch {
+        // ignore non-event frames
+      }
+    });
+    ws.on("error", (err) => {
+      onError?.(err instanceof Error ? err : new Error(String(err)));
+    });
+    return () => {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    };
+  }
+}
+
+export function createRemoteFactoryClient(opts: RemoteFactoryClientOptions): RemoteFactoryClient {
+  return new RemoteFactoryClient(opts);
+}
