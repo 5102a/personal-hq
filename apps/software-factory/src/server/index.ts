@@ -8,13 +8,19 @@ import { findPackageRoot } from "../kernel/registry.js";
 import { handleMcpJsonRpc, type JsonRpcRequest } from "../mcp/handler.js";
 import type { CompiledStage } from "../profiles/compiler.js";
 import type {
+  AdrAutonomyRule,
+  AdrScope,
   DaemonDescriptor,
+  DecisionGateConfig,
   FactoryEvent,
+  PersistenceScope,
   ReasoningEffort,
   RiskLevel,
   RunStatus,
   SharedAgentPoolConfig,
+  SideEffectKind,
   TransportMode,
+  WorkspaceStatus,
 } from "../types.js";
 import { VALID_REASONING_EFFORTS } from "../config/loader.js";
 
@@ -396,6 +402,13 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             sendJson(res, 201, created);
             return;
           }
+          const projectPromoteMatch = sub.match(/^projects\/([^/]+)\/promote$/);
+          if (projectPromoteMatch && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const projectId = decodeURIComponent(projectPromoteMatch[1]!);
+            sendJson(res, 200, kernel.projects.promote(projectId, factoryId));
+            return;
+          }
           const projectItemMatch = sub.match(/^projects\/([^/]+)$/);
           if (projectItemMatch) {
             const projectId = decodeURIComponent(projectItemMatch[1]!);
@@ -489,6 +502,69 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             sendJson(res, 200, compiled);
             return;
           }
+          if (sub === "decision-units" && method === "GET") {
+            sendJson(res, 200, {
+              factoryId,
+              decisionUnits: kernel.decisions.listUnits(factoryId),
+              decisionGates: kernel.decisions.listGates(factoryId),
+            });
+            return;
+          }
+          if (sub === "decide" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const body = await readJsonBody(req);
+            const result = await kernel.decisions.evaluate({
+              factoryId,
+              projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+              pipelineId: typeof body.pipelineId === "string" ? body.pipelineId : undefined,
+              roleId: typeof body.roleId === "string" ? body.roleId : undefined,
+              gateId: typeof body.gateId === "string" ? body.gateId : undefined,
+              gate:
+                body.gate && typeof body.gate === "object" && !Array.isArray(body.gate)
+                  ? (body.gate as DecisionGateConfig)
+                  : undefined,
+              state: typeof body.state === "string" ? body.state : undefined,
+              items: Array.isArray(body.items) ? (body.items as never) : undefined,
+            });
+            sendJson(res, 200, result);
+            return;
+          }
+          if (sub === "workspaces" && method === "GET") {
+            const projectId = url.searchParams.get("projectId") || undefined;
+            const roleId = url.searchParams.get("roleId") || undefined;
+            const status = (url.searchParams.get("status") || undefined) as WorkspaceStatus | undefined;
+            sendJson(res, 200, {
+              factoryId,
+              workspaces: kernel.workspaces.list({ factoryId, projectId, roleId, status }),
+            });
+            return;
+          }
+          if (sub === "workspaces/prune" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const body = await readJsonBody(req);
+            const result = kernel.workspaces.prune({
+              factoryId,
+              workspaceIds: Array.isArray(body.workspaceIds) ? body.workspaceIds.map(String) : undefined,
+              projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+              roleId: typeof body.roleId === "string" ? body.roleId : undefined,
+              includeActive: Boolean(body.includeActive),
+              deleteBranch: Boolean(body.deleteBranch),
+            });
+            sendJson(res, 200, result);
+            return;
+          }
+          if (sub === "artifacts" && method === "GET") {
+            const runId = url.searchParams.get("runId") || undefined;
+            const projectId = url.searchParams.get("projectId") || undefined;
+            const roleId = url.searchParams.get("roleId") || undefined;
+            const kind = (url.searchParams.get("kind") || undefined) as SideEffectKind | undefined;
+            const limit = url.searchParams.get("limit") ? Number(url.searchParams.get("limit")) : undefined;
+            sendJson(res, 200, {
+              factoryId,
+              artifacts: kernel.artifacts.list({ factoryId, runId, projectId, roleId, kind, limit }),
+            });
+            return;
+          }
           if (sub === "sessions" && method === "POST") {
             if (!checkWriteAuth(req, res)) return;
             const body = await readJsonBody(req);
@@ -508,6 +584,95 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             sendJson(res, result.status === "running" ? 202 : 200, result);
             return;
           }
+        }
+
+        // 5-Scope persistence API: GET/PUT /api/v1/scopes/:scope
+        const scopeMatch = pathname.match(/^\/api\/v1\/scopes\/(global|factory|project|pipeline|role)$/);
+        if (scopeMatch) {
+          const scope = scopeMatch[1] as PersistenceScope;
+          const factoryId = url.searchParams.get("factoryId") || undefined;
+          const id = url.searchParams.get("id") || undefined;
+          if (method === "GET") {
+            sendJson(res, 200, kernel.scopes.get(scope, { factoryId, id }));
+            return;
+          }
+          if (method === "PUT") {
+            if (!checkWriteAuth(req, res)) return;
+            const body = await readJsonBody(req);
+            const fId = typeof body.factoryId === "string" ? body.factoryId : factoryId;
+            const eId = typeof body.id === "string" ? body.id : id;
+            let snap = kernel.scopes.get(scope, { factoryId: fId, id: eId });
+            if (typeof body.memory === "string") {
+              snap = kernel.scopes.updateMemory(scope, body.memory, {
+                factoryId: fId,
+                id: eId,
+                append: Boolean(body.append),
+              });
+            }
+            if (body.context && typeof body.context === "object" && !Array.isArray(body.context)) {
+              snap = kernel.scopes.updateContext(scope, body.context as Record<string, unknown>, {
+                factoryId: fId,
+                id: eId,
+                merge: body.merge !== false,
+              });
+            }
+            sendJson(res, 200, snap);
+            return;
+          }
+        }
+
+        // Layered ADR decision preference store: GET/POST /api/v1/adrs
+        if (pathname === "/api/v1/adrs" && method === "GET") {
+          const factoryId = url.searchParams.get("factoryId") || undefined;
+          const projectId = url.searchParams.get("projectId") || undefined;
+          const scopeParam = url.searchParams.get("scope") as AdrScope | null;
+          const queryText = url.searchParams.get("query") || undefined;
+          const includeInactive = url.searchParams.get("all") !== "0";
+          sendJson(res, 200, {
+            adrs: kernel.adrs.list({
+              factoryId,
+              projectId,
+              scopes: scopeParam ? [scopeParam] : undefined,
+              queryText,
+              includeInactive,
+            }),
+          });
+          return;
+        }
+        if (pathname === "/api/v1/adrs" && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const body = await readJsonBody(req);
+          const rec = kernel.adrs.record({
+            scope: (typeof body.scope === "string" ? body.scope : "factory") as AdrScope,
+            factoryId: typeof body.factoryId === "string" ? body.factoryId : undefined,
+            projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+            title: String(body.title ?? ""),
+            category: typeof body.category === "string" ? body.category : undefined,
+            trigger: String(body.trigger ?? ""),
+            decision: String(body.decision ?? ""),
+            rationale: typeof body.rationale === "string" ? body.rationale : undefined,
+            autonomyRule: (typeof body.autonomyRule === "string"
+              ? body.autonomyRule
+              : "ask_human") as AdrAutonomyRule,
+            supersedesId: typeof body.supersedesId === "string" ? body.supersedesId : undefined,
+            source: "manual_api",
+          });
+          sendJson(res, 201, rec);
+          return;
+        }
+        const adrSupersedeMatch = pathname.match(/^\/api\/v1\/adrs\/([^/]+)\/supersede$/);
+        if (adrSupersedeMatch && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const adrId = decodeURIComponent(adrSupersedeMatch[1]!);
+          const body = await readJsonBody(req);
+          const updated = kernel.adrs.supersede(adrId, {
+            scope: (typeof body.scope === "string" ? body.scope : "factory") as AdrScope,
+            factoryId: typeof body.factoryId === "string" ? body.factoryId : undefined,
+            projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+            supersededBy: typeof body.supersededBy === "string" ? body.supersededBy : null,
+          });
+          sendJson(res, updated ? 200 : 404, { updated: Boolean(updated), adr: updated });
+          return;
         }
 
         // Sessions collection

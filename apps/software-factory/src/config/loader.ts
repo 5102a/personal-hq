@@ -6,6 +6,9 @@ import { importNativeAgentFile } from "../profiles/importer.js";
 import type {
   AetherHubConfig,
   ConcreteReasoningEffort,
+  DecisionBackendKind,
+  DecisionGateConfig,
+  DecisionUnitConfig,
   FactoryConfig,
   FactoryDefaults,
   LocalCliPreset,
@@ -35,12 +38,18 @@ const VALID_RISKS: readonly RiskLevel[] = ["green", "yellow", "red"];
 const VALID_CAPABILITY_KINDS: readonly SharedCapabilityKind[] = ["cli", "mcp", "sdk", "skill"];
 export const VALID_REASONING_EFFORTS: readonly ReasoningEffort[] = [
   "none",
+  "minimal",
   "low",
   "medium",
   "high",
   "xhigh",
   "max",
   "auto",
+];
+const VALID_DECISION_BACKENDS: readonly DecisionBackendKind[] = [
+  "decision-api",
+  "openai-compatible",
+  "mcp-decision",
 ];
 const VALID_STAGES: readonly StageName[] = [
   "intake",
@@ -265,6 +274,50 @@ function validateRoleTarget(
   }
 }
 
+function validateDecisionUnitEntry(
+  id: string,
+  unit: unknown,
+  issues: ValidationIssue[]
+): void {
+  const prefix = `decisionUnits.${id}`;
+  if (!isRecord(unit) || !isNonEmptyString(unit.kind)) {
+    issues.push({ path: prefix, message: "DecisionUnit must be an object with 'kind'" });
+    return;
+  }
+  if (!VALID_DECISION_BACKENDS.includes(unit.kind as DecisionBackendKind)) {
+    issues.push({
+      path: `${prefix}.kind`,
+      message: `Must be one of: ${VALID_DECISION_BACKENDS.join(", ")}`,
+    });
+    return;
+  }
+  if ("apiKey" in unit && isNonEmptyString(unit.apiKey)) {
+    issues.push({
+      path: `${prefix}.apiKey`,
+      message: "Do not hardcode apiKey in declarative config; use apiKeyEnv instead",
+    });
+  }
+  if (unit.kind === "decision-api" || unit.kind === "openai-compatible") {
+    if (!isNonEmptyString(unit.baseUrl)) {
+      issues.push({ path: `${prefix}.baseUrl`, message: `Required for ${unit.kind} decision unit` });
+    }
+    if (!isNonEmptyString(unit.model)) {
+      issues.push({ path: `${prefix}.model`, message: `Required for ${unit.kind} decision unit` });
+    }
+  }
+  if (unit.reasoningEffort !== undefined) {
+    if (!isValidReasoningEffort(unit.reasoningEffort) || unit.reasoningEffort === "auto") {
+      issues.push({
+        path: `${prefix}.reasoningEffort`,
+        message: "Must be a concrete effort: none, minimal, low, medium, high, xhigh, or max",
+      });
+    }
+  }
+  if (unit.fallback !== undefined && !isOptionalStringArray(unit.fallback)) {
+    issues.push({ path: `${prefix}.fallback`, message: "Must be an array of DecisionUnit ids" });
+  }
+}
+
 export function validateAgentPoolConfig(raw: unknown): {
   valid: boolean;
   issues: ValidationIssue[];
@@ -287,6 +340,15 @@ export function validateAgentPoolConfig(raw: unknown): {
       validateProviderEntry(id, prov, issues);
     }
   }
+  if (raw.decisionUnits !== undefined) {
+    if (!isRecord(raw.decisionUnits)) {
+      issues.push({ path: "decisionUnits", message: "Must be an object mapping unit id -> DecisionUnitConfig" });
+    } else {
+      for (const [id, unit] of Object.entries(raw.decisionUnits)) {
+        validateDecisionUnitEntry(id, unit, issues);
+      }
+    }
+  }
   if (issues.length > 0) {
     return { valid: false, issues };
   }
@@ -307,6 +369,9 @@ export function validateAgentPoolConfig(raw: unknown): {
           }
         : {}),
       providers: raw.providers as Record<string, ProviderConfig>,
+      ...(isRecord(raw.decisionUnits)
+        ? { decisionUnits: raw.decisionUnits as Record<string, DecisionUnitConfig> }
+        : {}),
     },
   };
 }
@@ -519,6 +584,16 @@ export function validateFactoryConfig(raw: unknown): {
     }
   }
 
+  if (raw.decisionUnits !== undefined) {
+    if (!isRecord(raw.decisionUnits)) {
+      issues.push({ path: "decisionUnits", message: "Must be an object mapping unit id -> DecisionUnitConfig" });
+    } else {
+      for (const [id, unit] of Object.entries(raw.decisionUnits)) {
+        validateDecisionUnitEntry(id, unit, issues);
+      }
+    }
+  }
+
   if (issues.length > 0) {
     return { valid: false, issues };
   }
@@ -567,6 +642,12 @@ export function validateFactoryConfig(raw: unknown): {
     },
     aetherHub,
     providers: raw.providers as Record<string, ProviderConfig>,
+    ...(isRecord(raw.decisionUnits)
+      ? { decisionUnits: raw.decisionUnits as Record<string, DecisionUnitConfig> }
+      : {}),
+    ...(isRecord(raw.decisionGates)
+      ? { decisionGates: raw.decisionGates as Record<string, DecisionGateConfig> }
+      : {}),
     roles: raw.roles as FactoryConfig["roles"],
     ...(sharedCapabilities ? { sharedCapabilities } : {}),
     defaults,
@@ -800,7 +881,41 @@ export function loadProjectConfig(projectPath: string): ProjectConfig {
     const detail = res.issues.map((i) => `  - ${i.path}: ${i.message}`).join("\n");
     throw new Error(`Invalid ProjectConfig (${absPath}):\n${detail}`);
   }
-  return res.project;
+  const project = res.project;
+  const repoDir = project.target.repo;
+  if (repoDir && fs.existsSync(repoDir)) {
+    const nativeProjectYaml = path.join(repoDir, ".software-factory", "project.yaml");
+    if (fs.existsSync(nativeProjectYaml) && path.resolve(nativeProjectYaml) !== absPath) {
+      try {
+        const nativeRaw = parseStructuredFile(nativeProjectYaml);
+        const nativeCheck = validateProjectConfig(nativeRaw);
+        if (nativeCheck.valid && nativeCheck.project) {
+          const np = nativeCheck.project;
+          return {
+            ...np,
+            ...project,
+            metadata: {
+              ...np.metadata,
+              ...project.metadata,
+              integrationMode: project.metadata.integrationMode ?? "factory-native",
+            },
+            target: {
+              ...np.target,
+              ...project.target,
+              repo: project.target.repo,
+            },
+            defaults: {
+              ...(np.defaults ?? {}),
+              ...(project.defaults ?? {}),
+            },
+          };
+        }
+      } catch {
+        // fallback to managed project.yaml if repo native yaml is malformed
+      }
+    }
+  }
+  return project;
 }
 
 export function loadPipelineConfig(pipelinePath: string, config?: FactoryConfig): PipelineConfig {
@@ -819,6 +934,15 @@ export function findStructuredFileById(dir: string, id: string): string | undefi
   for (const ext of [".yaml", ".yml", ".json"]) {
     const candidate = path.join(dir, `${id}${ext}`);
     if (fs.existsSync(candidate)) return candidate;
+  }
+  const subDir = path.join(dir, id);
+  if (fs.existsSync(subDir) && fs.statSync(subDir).isDirectory()) {
+    for (const base of ["project", "pipeline", "profile"]) {
+      for (const ext of [".yaml", ".yml", ".json"]) {
+        const candidate = path.join(subDir, `${base}${ext}`);
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
   }
   return undefined;
 }
@@ -1342,12 +1466,23 @@ export function loadFactoryConfig(
       const localProviders = isRecord(parsed.providers)
         ? (parsed.providers as Record<string, ProviderConfig>)
         : {};
+      const inheritedDecisionUnits = pool.decisionUnits ?? {};
+      const localDecisionUnits = isRecord(parsed.decisionUnits)
+        ? (parsed.decisionUnits as Record<string, DecisionUnitConfig>)
+        : {};
+      const mergedDecisionUnits = {
+        ...inheritedDecisionUnits,
+        ...localDecisionUnits,
+      };
       effectiveRaw = {
         ...parsed,
         providers: {
           ...inherited,
           ...localProviders,
         },
+        ...(Object.keys(mergedDecisionUnits).length > 0
+          ? { decisionUnits: mergedDecisionUnits }
+          : {}),
       };
     }
   }

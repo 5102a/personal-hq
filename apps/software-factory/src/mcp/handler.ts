@@ -1,6 +1,17 @@
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
 import type { CompiledStage } from "../profiles/compiler.js";
-import type { ReasoningEffort, RiskLevel, RunStatus, TransportMode } from "../types.js";
+import type {
+  AdrAutonomyRule,
+  AdrScope,
+  DecisionGateConfig,
+  PersistenceScope,
+  ReasoningEffort,
+  RiskLevel,
+  RunStatus,
+  SideEffectKind,
+  TransportMode,
+  WorkspaceStatus,
+} from "../types.js";
 
 export interface JsonRpcRequest {
   jsonrpc?: string;
@@ -331,6 +342,137 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "sf_scope_get",
+    description: "Inspect one of the 5 persistence scopes (global, factory, project, pipeline, role): memory, context, state, and recent ledger.",
+    inputSchema: {
+      type: "object",
+      required: ["scope"],
+      properties: {
+        scope: { type: "string", enum: ["global", "factory", "project", "pipeline", "role"] },
+        id: { type: "string", description: "Entity id for project/pipeline/role scopes." },
+        factoryId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_scope_update_memory",
+    description: "Replace or append durable Markdown memory for any of the 5 persistence scopes.",
+    inputSchema: {
+      type: "object",
+      required: ["scope", "markdown"],
+      properties: {
+        scope: { type: "string", enum: ["global", "factory", "project", "pipeline", "role"] },
+        id: { type: "string" },
+        factoryId: { type: "string" },
+        markdown: { type: "string" },
+        append: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_adr_list",
+    description: "List or recall Architecture & Decision Records (ADRs) across global, factory, and project scopes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        scope: { type: "string", enum: ["global", "factory", "project"] },
+        queryText: { type: "string" },
+        includeInactive: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_adr_record",
+    description: "Record a durable user decision preference / ADR that feeds future fast decisions and Agent auto-mode context.",
+    inputSchema: {
+      type: "object",
+      required: ["scope", "title", "trigger", "decision"],
+      properties: {
+        scope: { type: "string", enum: ["global", "factory", "project"] },
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        title: { type: "string" },
+        category: { type: "string" },
+        trigger: { type: "string" },
+        decision: { type: "string" },
+        rationale: { type: "string" },
+        autonomyRule: { type: "string", enum: ["auto_allow", "auto_deny", "ask_human", "escalate_human"] },
+        supersedesId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_decide",
+    description: "Run a stateless composable fast DecisionGate (no heavy CLI Agent launched) using configured DecisionUnits and recalled ADRs.",
+    inputSchema: {
+      type: "object",
+      required: ["state"],
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        gateId: { type: "string" },
+        gate: { type: "object", description: "Inline DecisionGateConfig when gateId is omitted." },
+        state: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_project_promote",
+    description: "Promote an attached project into factory-native mode by creating <repo>/.software-factory/.",
+    inputSchema: {
+      type: "object",
+      required: ["projectId"],
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_workspace_list",
+    description: "List tracked Git worktrees across a factory, optionally filtered by project, role, or status.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        roleId: { type: "string" },
+        status: { type: "string", enum: ["active", "awaiting_merge", "merged", "archived", "pruned"] },
+      },
+    },
+  },
+  {
+    name: "sf_workspace_prune",
+    description: "Prune non-active (or explicitly specified) Git worktrees registered in workspaces.json.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        roleId: { type: "string" },
+        includeActive: { type: "boolean" },
+        deleteBranch: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_artifact_list",
+    description: "List recorded side-effect artifacts (worktrees, diffs, logs, decision audits) across a factory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        factoryId: { type: "string" },
+        runId: { type: "string" },
+        projectId: { type: "string" },
+        roleId: { type: "string" },
+        kind: { type: "string" },
+        limit: { type: "number" },
+      },
+    },
+  },
 ] as const;
 
 function textResult(data: unknown) {
@@ -646,6 +788,100 @@ async function callMcpTool(
       return textResult(
         await kernel.sessions.cancel(String(args.sessionId ?? ""), str("factoryId"))
       );
+    case "sf_scope_get":
+      return textResult(
+        kernel.scopes.get(String(args.scope ?? "factory") as PersistenceScope, {
+          factoryId: str("factoryId"),
+          id: str("id"),
+        })
+      );
+    case "sf_scope_update_memory":
+      return textResult(
+        kernel.scopes.updateMemory(
+          String(args.scope ?? "factory") as PersistenceScope,
+          String(args.markdown ?? ""),
+          {
+            factoryId: str("factoryId"),
+            id: str("id"),
+            append: bool("append"),
+          }
+        )
+      );
+    case "sf_adr_list": {
+      const scope = str("scope") as AdrScope | undefined;
+      return textResult({
+        adrs: kernel.adrs.list({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          scopes: scope ? [scope] : undefined,
+          queryText: str("queryText"),
+          includeInactive: bool("includeInactive") ?? true,
+        }),
+      });
+    }
+    case "sf_adr_record":
+      return textResult(
+        kernel.adrs.record({
+          scope: String(args.scope ?? "factory") as AdrScope,
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          title: String(args.title ?? ""),
+          category: str("category"),
+          trigger: String(args.trigger ?? ""),
+          decision: String(args.decision ?? ""),
+          rationale: str("rationale"),
+          autonomyRule: (str("autonomyRule") ?? "ask_human") as AdrAutonomyRule,
+          supersedesId: str("supersedesId"),
+          source: "manual_api",
+        })
+      );
+    case "sf_decide":
+      return textResult(
+        await kernel.decisions.evaluate({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          gateId: str("gateId"),
+          gate:
+            args.gate && typeof args.gate === "object" && !Array.isArray(args.gate)
+              ? (args.gate as DecisionGateConfig)
+              : undefined,
+          state: String(args.state ?? ""),
+        })
+      );
+    case "sf_project_promote":
+      return textResult(
+        kernel.projects.promote(String(args.projectId ?? ""), str("factoryId"))
+      );
+    case "sf_workspace_list":
+      return textResult({
+        workspaces: kernel.workspaces.list({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          roleId: str("roleId"),
+          status: str("status") as WorkspaceStatus | undefined,
+        }),
+      });
+    case "sf_workspace_prune":
+      return textResult(
+        kernel.workspaces.prune({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          roleId: str("roleId"),
+          includeActive: bool("includeActive"),
+          deleteBranch: bool("deleteBranch"),
+        })
+      );
+    case "sf_artifact_list":
+      return textResult({
+        artifacts: kernel.artifacts.list({
+          factoryId: str("factoryId"),
+          runId: str("runId"),
+          projectId: str("projectId"),
+          roleId: str("roleId"),
+          kind: str("kind") as SideEffectKind | undefined,
+          limit: num("limit"),
+        }),
+      });
     default:
       throw new Error(`Unknown MCP tool: ${name}`);
   }

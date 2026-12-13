@@ -20,7 +20,31 @@ import {
 } from "../config/loader.js";
 import { loadRunState, saveRunState, writeRunReceipt } from "../engine/gate.js";
 import { resumeRun, runWorkOrder } from "../engine/orchestrator.js";
+import { executeDecisionGate } from "../decision/engine.js";
+import type { DecisionQuestionTransport } from "../decision/protocols.js";
 import { execSilent, findPythonw } from "../exec/silent-exec.js";
+import {
+  recallAdrs,
+  recordAdr,
+  supersedeAdr,
+  type CreateAdrInput,
+} from "../state/adr-store.js";
+import {
+  initializeNativeProjectDir,
+  readScopeSnapshot,
+  writeScopeContext,
+  writeScopeMemory,
+  type ScopePathContext,
+} from "../state/scoped-store.js";
+import {
+  listArtifacts,
+  listWorkspaces,
+  pruneWorkspaces,
+  type ListArtifactsFilter,
+  type ListWorkspacesFilter,
+  type PruneWorkspacesOptions,
+  type PruneWorkspacesResult,
+} from "../state/workspace-ledger.js";
 import {
   getBuiltinPreset,
   listBuiltinPresets,
@@ -32,6 +56,12 @@ import {
   type CompiledStage,
 } from "../profiles/compiler.js";
 import type {
+  AdrRecord,
+  AdrScope,
+  DecisionExecutionResult,
+  DecisionGateConfig,
+  DecisionItemInput,
+  DecisionUnitConfig,
   DeterministicCheck,
   FactoryConfig,
   FactoryEvent,
@@ -40,9 +70,11 @@ import type {
   FactoryStorageMode,
   FactorySummary,
   LocalCliPreset,
+  PersistenceScope,
   PipelineConfig,
   PipelineSummary,
   ProjectConfig,
+  ProjectIntegrationMode,
   ProjectSummary,
   ProviderConfig,
   ReasoningEffort,
@@ -52,11 +84,14 @@ import type {
   RunReceipt,
   RunState,
   RunStatus,
+  ScopeSnapshot,
   SessionDetail,
   SessionSummary,
   SharedAgentPoolConfig,
+  SideEffectRecord,
   SpecSummary,
   WorkOrder,
+  WorkspaceRecord,
 } from "../types.js";
 import { removeWorktree } from "../workspace/git-worktree.js";
 import {
@@ -88,6 +123,7 @@ export interface UpsertProjectInput {
   branchPrefix?: string;
   agentsGuide?: string;
   repositoryUrl?: string;
+  integrationMode?: ProjectIntegrationMode;
   tags?: string[];
   defaultPipeline?: string;
   riskLevel?: RiskLevel;
@@ -155,6 +191,21 @@ export interface ApproveSessionOptions {
   decision: "approve" | "reject";
   comment?: string;
   wait?: boolean;
+  recordAdr?: boolean;
+  adrScope?: AdrScope;
+}
+
+export interface EvaluateDecisionInput {
+  factoryId?: string;
+  projectId?: string;
+  pipelineId?: string;
+  roleId?: string;
+  gateId?: string;
+  gate?: DecisionGateConfig;
+  state?: string;
+  item?: DecisionItemInput;
+  items?: DecisionItemInput[];
+  transport?: DecisionQuestionTransport;
 }
 
 export interface SanitizedFactoryConfigView {
@@ -1145,6 +1196,9 @@ export class SoftwareFactoryKernel {
           const resolvedRepo = path.isAbsolute(cfg.target.repo)
             ? cfg.target.repo
             : path.resolve(dirs.rootDir, cfg.target.repo);
+          const nativeDirExists = fs.existsSync(path.join(resolvedRepo, ".software-factory"));
+          const integrationMode: ProjectIntegrationMode =
+            cfg.metadata.integrationMode ?? (nativeDirExists ? "factory-native" : "attached");
           return {
             id: cfg.metadata.id,
             name: cfg.metadata.name,
@@ -1155,6 +1209,8 @@ export class SoftwareFactoryKernel {
             riskLevel: cfg.defaults?.riskLevel,
             tags: cfg.metadata.tags ?? [],
             repositoryUrl: cfg.metadata.repositoryUrl,
+            integrationMode,
+            nativeDirExists,
             fileName,
             projectPath,
             repoExists: fs.existsSync(resolvedRepo),
@@ -1192,6 +1248,9 @@ export class SoftwareFactoryKernel {
       const resolvedRepo = path.isAbsolute(config.target.repo)
         ? config.target.repo
         : path.resolve(dirs.rootDir, config.target.repo);
+      const nativeDirExists = fs.existsSync(path.join(resolvedRepo, ".software-factory"));
+      const integrationMode: ProjectIntegrationMode =
+        config.metadata.integrationMode ?? (nativeDirExists ? "factory-native" : "attached");
       const summary: ProjectSummary = {
         id: config.metadata.id,
         name: config.metadata.name,
@@ -1202,6 +1261,8 @@ export class SoftwareFactoryKernel {
         riskLevel: config.defaults?.riskLevel,
         tags: config.metadata.tags ?? [],
         repositoryUrl: config.metadata.repositoryUrl,
+        integrationMode,
+        nativeDirExists,
         fileName: path.basename(projectPath),
         projectPath,
         repoExists: fs.existsSync(resolvedRepo),
@@ -1297,6 +1358,65 @@ export class SoftwareFactoryKernel {
         payload: { projectId },
       });
       return true;
+    },
+
+    promote: (
+      projectId: string,
+      factoryId?: string
+    ): { summary: ProjectSummary; nativeDir: string; createdFiles: string[] } => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const dirs = this.getFactoryDirs(entry);
+      const { config } = this.projects.get(projectId, entry.id);
+      const resolvedRepo = path.isAbsolute(config.target.repo)
+        ? config.target.repo
+        : path.resolve(dirs.rootDir, config.target.repo);
+      const managedMemoryPath = path.join(dirs.projectsDir, projectId, "memory.md");
+      const existingMemory = fs.existsSync(managedMemoryPath)
+        ? fs.readFileSync(managedMemoryPath, "utf8")
+        : undefined;
+      const init = initializeNativeProjectDir(resolvedRepo, config, existingMemory);
+      // Copy any managed project ADRs into <repo>/.software-factory/adrs/
+      const managedAdrDir = path.join(dirs.projectsDir, projectId, "adrs");
+      const nativeAdrDir = path.join(init.nativeDir, "adrs");
+      if (fs.existsSync(managedAdrDir)) {
+        for (const f of fs.readdirSync(managedAdrDir)) {
+          const src = path.join(managedAdrDir, f);
+          const dst = path.join(nativeAdrDir, f);
+          if (fs.statSync(src).isFile() && !fs.existsSync(dst)) {
+            fs.copyFileSync(src, dst);
+            init.createdFiles.push(dst);
+          }
+        }
+      }
+      const nextConfig: ProjectConfig = {
+        ...config,
+        metadata: {
+          ...config.metadata,
+          integrationMode: "factory-native",
+        },
+      };
+      const summary = this.projects.upsert(
+        { id: projectId, repo: config.target.repo, config: nextConfig },
+        entry.id
+      );
+      this.eventBus.emit({
+        factoryId: entry.id,
+        type: "project.promoted",
+        payload: { projectId, nativeDir: init.nativeDir },
+      });
+      return { summary, nativeDir: init.nativeDir, createdFiles: init.createdFiles };
+    },
+
+    bootstrap: (
+      input: UpsertProjectInput,
+      factoryId?: string
+    ): { summary: ProjectSummary; nativeDir: string; createdFiles: string[] } => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const summary = this.projects.upsert(
+        { ...input, integrationMode: "factory-native" },
+        entry.id
+      );
+      return this.projects.promote(summary.id, entry.id);
     },
   };
 
@@ -1577,6 +1697,27 @@ export class SoftwareFactoryKernel {
         );
       }
 
+      if (opts.comment?.trim() && opts.recordAdr !== false) {
+        try {
+          const scope: AdrScope = opts.adrScope ?? (state.projectId ? "project" : "factory");
+          this.adrs.record({
+            factoryId: loc.entry.id,
+            projectId: scope === "project" ? state.projectId : undefined,
+            scope,
+            title: `${opts.decision === "approve" ? "Approved" : "Rejected"} ${state.specId}`,
+            category: "human-gate",
+            trigger: `Approval decision on session ${sessionId} (${state.specId}, stage=${state.currentStage})`,
+            decision: opts.comment.trim(),
+            autonomyRule: opts.decision === "approve" ? "auto_allow" : "escalate_human",
+            appliesTo: state.pipelineId ? { pipelines: [state.pipelineId] } : undefined,
+            source: "human_approval",
+            sourceRunId: sessionId,
+          });
+        } catch {
+          // Never block approval flow on ADR write error
+        }
+      }
+
       if (opts.decision === "reject") {
         const dirs = this.getFactoryDirs(loc.entry);
         const spec = resolveEffectiveWorkOrder(state.specPath, loc.config, {
@@ -1667,6 +1808,307 @@ export class SoftwareFactoryKernel {
         branch: state.worktreeBranch,
         branchDeleted: deleteBranch,
       };
+    },
+  };
+
+  private buildScopeContext(factoryId?: string, projectId?: string): ScopePathContext {
+    if (!factoryId) {
+      try {
+        const entry = this.resolveFactoryEntry(undefined);
+        const dirs = this.getFactoryDirs(entry);
+        let projectRepo: string | undefined;
+        let integrationMode: ProjectIntegrationMode | undefined;
+        if (projectId) {
+          try {
+            const p = this.projects.get(projectId, entry.id);
+            projectRepo = path.isAbsolute(p.config.target.repo)
+              ? p.config.target.repo
+              : path.resolve(dirs.rootDir, p.config.target.repo);
+            integrationMode = p.summary.integrationMode;
+          } catch {
+            // project optional
+          }
+        }
+        return {
+          homeDir: this.homeDir,
+          factoryRoot: dirs.rootDir,
+          factoryId: entry.id,
+          projectRepo,
+          integrationMode,
+        };
+      } catch {
+        return { homeDir: this.homeDir };
+      }
+    }
+    const entry = this.resolveFactoryEntry(factoryId);
+    const dirs = this.getFactoryDirs(entry);
+    let projectRepo: string | undefined;
+    let integrationMode: ProjectIntegrationMode | undefined;
+    if (projectId) {
+      try {
+        const p = this.projects.get(projectId, entry.id);
+        projectRepo = path.isAbsolute(p.config.target.repo)
+          ? p.config.target.repo
+          : path.resolve(dirs.rootDir, p.config.target.repo);
+        integrationMode = p.summary.integrationMode;
+      } catch {
+        // ignore missing project
+      }
+    }
+    return {
+      homeDir: this.homeDir,
+      factoryRoot: dirs.rootDir,
+      factoryId: entry.id,
+      projectRepo,
+      integrationMode,
+    };
+  }
+
+  readonly scopes = {
+    get: (
+      scope: PersistenceScope,
+      opts?: { factoryId?: string; id?: string; ledgerLimit?: number }
+    ): ScopeSnapshot => {
+      const ctx =
+        scope === "global"
+          ? { homeDir: this.homeDir }
+          : this.buildScopeContext(opts?.factoryId, scope === "project" ? opts?.id : undefined);
+      return readScopeSnapshot(scope, opts?.id, ctx, opts?.ledgerLimit ?? 25);
+    },
+
+    updateMemory: (
+      scope: PersistenceScope,
+      markdown: string,
+      opts?: { factoryId?: string; id?: string; append?: boolean }
+    ): ScopeSnapshot => {
+      const ctx =
+        scope === "global"
+          ? { homeDir: this.homeDir }
+          : this.buildScopeContext(opts?.factoryId, scope === "project" ? opts?.id : undefined);
+      const snap = writeScopeMemory(scope, opts?.id, ctx, markdown, Boolean(opts?.append));
+      this.eventBus.emit({
+        factoryId: ctx.factoryId ?? "global",
+        type: "scope.updated",
+        payload: { scope, id: opts?.id ?? null, field: "memory" },
+      });
+      return snap;
+    },
+
+    updateContext: (
+      scope: PersistenceScope,
+      patch: Record<string, unknown>,
+      opts?: { factoryId?: string; id?: string; merge?: boolean }
+    ): ScopeSnapshot => {
+      const ctx =
+        scope === "global"
+          ? { homeDir: this.homeDir }
+          : this.buildScopeContext(opts?.factoryId, scope === "project" ? opts?.id : undefined);
+      const snap = writeScopeContext(scope, opts?.id, ctx, patch, opts?.merge !== false);
+      this.eventBus.emit({
+        factoryId: ctx.factoryId ?? "global",
+        type: "scope.updated",
+        payload: { scope, id: opts?.id ?? null, field: "context" },
+      });
+      return snap;
+    },
+  };
+
+  readonly adrs = {
+    list: (opts?: {
+      factoryId?: string;
+      projectId?: string;
+      scopes?: AdrScope[];
+      pipelineId?: string;
+      roleId?: string;
+      stage?: string;
+      tags?: string[];
+      queryText?: string;
+      includeInactive?: boolean;
+      limit?: number;
+    }): AdrRecord[] => {
+      const ctx = this.buildScopeContext(opts?.factoryId, opts?.projectId);
+      return recallAdrs(
+        {
+          homeDir: this.homeDir,
+          factoryRoot: ctx.factoryRoot,
+          factoryId: ctx.factoryId,
+          projectId: opts?.projectId,
+          projectRepo: ctx.projectRepo,
+          nativePreferred: ctx.integrationMode === "factory-native",
+        },
+        {
+          scopes: opts?.scopes,
+          pipelineId: opts?.pipelineId,
+          roleId: opts?.roleId,
+          stage: opts?.stage,
+          tags: opts?.tags,
+          queryText: opts?.queryText,
+          includeInactive: opts?.includeInactive ?? true,
+          limit: opts?.limit ?? 100,
+        }
+      );
+    },
+
+    record: (
+      input: CreateAdrInput & { factoryId?: string; projectId?: string }
+    ): AdrRecord => {
+      const ctx =
+        input.scope === "global"
+          ? { homeDir: this.homeDir }
+          : this.buildScopeContext(input.factoryId, input.projectId);
+      const rec = recordAdr(
+        {
+          homeDir: this.homeDir,
+          factoryRoot: ctx.factoryRoot,
+          factoryId: ctx.factoryId,
+          projectId: input.projectId,
+          projectRepo: ctx.projectRepo,
+          nativePreferred: ctx.integrationMode === "factory-native",
+        },
+        input
+      );
+      this.eventBus.emit({
+        factoryId: ctx.factoryId ?? "global",
+        type: "adr.recorded",
+        payload: {
+          adrId: rec.id,
+          scope: rec.scope,
+          projectId: rec.projectId ?? null,
+          autonomyRule: rec.autonomyRule,
+          title: rec.title,
+        },
+      });
+      return rec;
+    },
+
+    supersede: (
+      adrId: string,
+      opts: {
+        scope: AdrScope;
+        factoryId?: string;
+        projectId?: string;
+        supersededBy?: string | null;
+        status?: "superseded" | "deprecated";
+      }
+    ): AdrRecord | null => {
+      const ctx =
+        opts.scope === "global"
+          ? { homeDir: this.homeDir }
+          : this.buildScopeContext(opts.factoryId, opts.projectId);
+      return supersedeAdr(
+        {
+          homeDir: this.homeDir,
+          factoryRoot: ctx.factoryRoot,
+          factoryId: ctx.factoryId,
+          projectId: opts.projectId,
+          projectRepo: ctx.projectRepo,
+          nativePreferred: ctx.integrationMode === "factory-native",
+        },
+        opts.scope,
+        adrId,
+        opts.supersededBy ?? null,
+        opts.status ?? "superseded"
+      );
+    },
+  };
+
+  readonly decisions = {
+    listUnits: (factoryId?: string): Record<string, DecisionUnitConfig> => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const config = this.loadConfigForEntry(entry);
+      return config.decisionUnits ?? {};
+    },
+
+    listGates: (factoryId?: string): Record<string, DecisionGateConfig> => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const config = this.loadConfigForEntry(entry);
+      return config.decisionGates ?? {};
+    },
+
+    evaluate: async (input: EvaluateDecisionInput): Promise<DecisionExecutionResult> => {
+      const entry = this.resolveFactoryEntry(input.factoryId);
+      const config = this.loadConfigForEntry(entry);
+      const units = config.decisionUnits ?? {};
+      const gate: DecisionGateConfig | undefined =
+        input.gate ?? (input.gateId ? config.decisionGates?.[input.gateId] : undefined);
+      if (!gate) {
+        throw new Error(
+          input.gateId
+            ? `DecisionGate '${input.gateId}' not found in factory '${entry.id}'.`
+            : "Either 'gate' or 'gateId' must be provided."
+        );
+      }
+      const queryText =
+        input.state ?? input.item?.state ?? input.items?.map((i) => i.state).join(" ") ?? "";
+      const adrs = this.adrs.list({
+        factoryId: entry.id,
+        projectId: input.projectId,
+        scopes: gate.adrScopes,
+        pipelineId: input.pipelineId,
+        roleId: input.roleId,
+        tags: gate.adrTags,
+        queryText,
+        includeInactive: false,
+        limit: 10,
+      });
+      const res = await executeDecisionGate({
+        gate,
+        units,
+        state: input.state,
+        item: input.item,
+        items: input.items,
+        adrs,
+        transport: input.transport,
+      });
+      this.eventBus.emit({
+        factoryId: entry.id,
+        type: "decision.completed",
+        payload: {
+          gateId: res.gateId ?? null,
+          unitId: res.unitId,
+          strategy: res.strategy,
+          status: res.status,
+          decision: res.decision,
+          confidence: res.confidence ?? null,
+          needsReview: res.needsReview,
+          matchedAdrIds: res.matchedAdrIds,
+          elapsedMs: res.elapsedMs,
+        },
+      });
+      return res;
+    },
+  };
+
+  readonly workspaces = {
+    list: (
+      opts?: ListWorkspacesFilter & { factoryId?: string }
+    ): Array<WorkspaceRecord & { existsOnDisk: boolean }> => {
+      const entry = this.resolveFactoryEntry(opts?.factoryId);
+      const dirs = this.getFactoryDirs(entry);
+      return listWorkspaces(dirs.rootDir, opts);
+    },
+
+    prune: (opts?: PruneWorkspacesOptions & { factoryId?: string }): PruneWorkspacesResult => {
+      const entry = this.resolveFactoryEntry(opts?.factoryId);
+      const dirs = this.getFactoryDirs(entry);
+      const result = pruneWorkspaces(dirs.rootDir, opts);
+      this.eventBus.emit({
+        factoryId: entry.id,
+        type: "workspace.pruned",
+        payload: {
+          prunedCount: result.pruned.length,
+          pruned: result.pruned,
+        },
+      });
+      return result;
+    },
+  };
+
+  readonly artifacts = {
+    list: (opts?: ListArtifactsFilter & { factoryId?: string }): SideEffectRecord[] => {
+      const entry = this.resolveFactoryEntry(opts?.factoryId);
+      const dirs = this.getFactoryDirs(entry);
+      return listArtifacts(dirs.rootDir, opts);
     },
   };
 

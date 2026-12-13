@@ -16,9 +16,393 @@ export type SilentExecMode = "auto" | "pythonw" | "node-hidden";
 
 export type TransportMode = "aether-hub" | "local-only";
 
-export type ReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max" | "auto";
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "auto";
 
 export type ConcreteReasoningEffort = Exclude<ReasoningEffort, "auto">;
+
+export type PersistenceScope = "global" | "factory" | "project" | "pipeline" | "role";
+
+export type ProjectIntegrationMode = "attached" | "factory-native";
+
+export type DecisionBackendKind = "decision-api" | "openai-compatible" | "mcp-decision";
+
+export type DecisionPrimitive = "yes_no" | "choose_one" | "score_levels" | "multi_label";
+
+export type DecisionStrategy =
+  | "direct"
+  | "exclusive_route"
+  | "multi_select_dag"
+  | "multi_dimension"
+  | "three_view_majority"
+  | "counterfactual_verify"
+  | "hierarchical"
+  | "conditional_cascade"
+  | "anchor_ranking"
+  | "custom_graph";
+
+export type DecisionDownstreamTolerance = "verified_search" | "advisory" | "gate";
+
+export type DecisionCombineMode = "all" | "any" | "consensus" | "majority" | "weighted";
+
+export type DecisionEvidenceState = "ready" | "missing" | "conflict" | "not_applicable";
+
+export type DecisionLowConfidenceAction = "escalate_human" | "fallback_review" | "abort";
+
+export interface DecisionUnitConfig {
+  kind: DecisionBackendKind;
+  /** HTTP endpoint URL (supports ${ENV_VAR} expansion). Required for decision-api & openai-compatible. */
+  baseUrl?: string;
+  /** Environment variable name holding the bearer API key. */
+  apiKeyEnv?: string;
+  /** Optional custom HTTP headers (supports ${ENV_VAR} expansion). */
+  extraHeaders?: Record<string, string>;
+  /** Model identifier (e.g. liquid/d1.3-ultra, deepseek-v4.1-flash, gpt-6-luna, claude-haiku-5.5). */
+  model?: string;
+  /** Reasoning effort for LLM backends (none | minimal | low | medium | high | xhigh | max). */
+  reasoningEffort?: ConcreteReasoningEffort;
+  temperature?: number;
+  maxTokens?: number;
+  timeoutSec?: number;
+  /** Ordered fallback DecisionUnit IDs tried when this unit fails or times out. */
+  fallback?: string[];
+  /** MCP server command/args when kind === "mcp-decision". */
+  mcpCommand?: string;
+  mcpArgs?: string[];
+  mcpServerName?: string;
+}
+
+export interface DecisionCondition {
+  ref: string;
+  op: "eq" | "gte" | "lt";
+  value: boolean | string | number;
+}
+
+export interface DecisionQuestionSpec {
+  id: string;
+  primitive: DecisionPrimitive;
+  /** Proposition for yes_no or label prompt. */
+  proposition?: string;
+  /** Question text for choose_one / score_levels / multi_label. */
+  question?: string;
+  /** 2-12 mutually exclusive labels for choose_one (include fallback "其他" / "other" when open). */
+  options?: string[];
+  /** 2-12 ordered anchors from low to high for score_levels. */
+  levels?: string[];
+  /** Candidate definitions for multi_select_dag / multi_label. */
+  candidates?: Array<{
+    id: string;
+    description: string;
+    requires?: string[];
+    after?: string[];
+    counterexample?: string;
+    allowed?: boolean;
+  }>;
+  /** Optional conditional wave reference (Wave 2 only fires when Wave 1 ref reliably satisfies op). */
+  when?: DecisionCondition;
+  /** Optional invert flag for three_view_majority / counterfactual_verify. */
+  invert?: boolean;
+  /** Optional per-question unit override (allows cross-model composition in custom_graph). */
+  unit?: string;
+  /** Optional dependency node IDs for custom_graph execution. */
+  dependsOn?: string[];
+}
+
+export interface DecisionFastRule {
+  id: string;
+  /** Regex or substring match on state or field. */
+  matchRegex?: string;
+  fieldEquals?: { field: string; value: string | number | boolean };
+  result: string | boolean | number;
+  reason?: string;
+}
+
+export interface DecisionBatchConfig {
+  enabled?: boolean;
+  maxItems?: number;
+  maxQuestionsPerItem?: number;
+  parallelism?: number;
+  maxCallsBudget?: number;
+  dedupe?: boolean;
+}
+
+export interface DecisionGateConfig {
+  id?: string;
+  /** Primary DecisionUnit ID from global agents.yaml or factory config. */
+  unit: string;
+  downstream?: DecisionDownstreamTolerance;
+  strategy?: DecisionStrategy;
+  minConfidence?: number;
+  combine?: DecisionCombineMode;
+  adrScopes?: Array<"global" | "factory" | "project">;
+  adrTags?: string[];
+  fastRules?: DecisionFastRule[];
+  batch?: DecisionBatchConfig;
+  questions?: DecisionQuestionSpec[];
+  /** Optional mapping from decision output label/value to next pipeline stage/branch. */
+  routeMap?: Record<string, string>;
+  /** Optional shadow unit ID for offline/advisory comparison (never auto-overrides primary). */
+  shadowUnit?: string;
+  onLowConfidence?: DecisionLowConfidenceAction;
+  inputSpec?: {
+    fields?: string[];
+    maxStateChars?: number;
+  };
+  outputSpec?: {
+    targetField?: string;
+    shortlistLimit?: number;
+    minScore?: number;
+    minGap?: number;
+  };
+}
+
+export interface DecisionQuestionResult {
+  id: string;
+  primitive: DecisionPrimitive;
+  status: "ok" | "not_applicable" | "blocked" | "error";
+  wave: number;
+  unitId?: string;
+  model?: string;
+  answer?: boolean | null;
+  pYes?: number;
+  choice?: string | null;
+  score?: number;
+  levels?: string[];
+  selected?: string[];
+  probabilities?: Record<string, number>;
+  confidence?: number;
+  needsReview: boolean;
+  reason?: string;
+  elapsedMs: number;
+  costUsd?: number | null;
+  error?: string;
+}
+
+export interface DecisionItemInput {
+  id: string;
+  state: string;
+  evidence?: DecisionEvidenceState;
+  highRisk?: boolean;
+  deterministicFacts?: Record<string, unknown>;
+}
+
+export interface DecisionExecutionResult {
+  gateId?: string;
+  unitId: string;
+  strategy: DecisionStrategy;
+  downstream: DecisionDownstreamTolerance;
+  status: "decided" | "review" | "short_circuited" | "blocked_gate" | "error";
+  /** Final normalized decision value (boolean / label / ordered list / object) when status === "decided". */
+  decision: unknown;
+  combined?: boolean | string | null;
+  selectedRoute?: string;
+  confidence?: number;
+  needsReview: boolean;
+  advice: "proceed" | "lm_review" | "human_review" | "check_usage";
+  matchedAdrIds: string[];
+  results: DecisionQuestionResult[];
+  batchResults?: Array<{
+    itemId: string;
+    status: "decided" | "review" | "short_circuited" | "error";
+    decision: unknown;
+    needsReview: boolean;
+    results: DecisionQuestionResult[];
+  }>;
+  shortlist?: Array<{ label: string; score: number; confidence?: number }>;
+  shadow?: {
+    unitId: string;
+    model?: string;
+    decision: unknown;
+    elapsedMs: number;
+    error?: string;
+  };
+  callsUsed: number;
+  elapsedMs: number;
+  knownCostUsd: number | null;
+  reason: string;
+  createdAt: string;
+}
+
+export type AdrScope = "global" | "factory" | "project";
+export type AdrStatus = "active" | "superseded" | "deprecated";
+export type AdrAutonomyRule = "auto_allow" | "auto_deny" | "ask_human" | "escalate_human";
+
+export interface AdrRecord {
+  id: string;
+  scope: AdrScope;
+  factoryId?: string;
+  projectId?: string;
+  title: string;
+  category: string;
+  status: AdrStatus;
+  supersededBy?: string | null;
+  appliesTo?: {
+    pipelines?: string[];
+    roles?: string[];
+    stages?: string[];
+    tags?: string[];
+  };
+  autonomyRule: AdrAutonomyRule;
+  trigger: string;
+  decision: string;
+  rationale?: string;
+  source: "human_approval" | "manual_cli" | "manual_api" | "review_feedback";
+  sourceRunId?: string;
+  createdAt: string;
+  updatedAt: string;
+  filePath?: string;
+}
+
+export interface ProviderMetricEntry {
+  success: number;
+  failure: number;
+  consecutiveFailures: number;
+  avgDurationMs: number;
+  lastUsedAt: string;
+  lastError?: string | null;
+  cooldownUntil?: string | null;
+}
+
+export interface RolePersistentState {
+  roleId: string;
+  factoryId: string;
+  updatedAt: string;
+  stats: {
+    totalInvocations: number;
+    successCount: number;
+    failureCount: number;
+    firstPassRate: number;
+    avgDurationMs: number;
+  };
+  providerMetrics: Record<string, ProviderMetricEntry>;
+}
+
+export interface ScopeSnapshot {
+  scope: PersistenceScope;
+  id?: string;
+  factoryId?: string;
+  rootDir: string;
+  integrationMode?: ProjectIntegrationMode;
+  nativeDir?: string | null;
+  memoryPath: string;
+  contextPath: string;
+  statePath: string;
+  ledgerPath: string;
+  memory: string;
+  context: Record<string, unknown>;
+  state: Record<string, unknown>;
+  recentLedger: Array<Record<string, unknown>>;
+  bridgedGuides?: string[];
+}
+
+export interface HydratedContextLayer {
+  scope: PersistenceScope;
+  id?: string;
+  source: string;
+  memory: string;
+  context: Record<string, unknown>;
+}
+
+export interface HydratedContextBundle {
+  factoryId: string;
+  projectId?: string;
+  pipelineId?: string;
+  roleId: string;
+  runId: string;
+  nodeId: string;
+  layers: HydratedContextLayer[];
+  adrs: AdrRecord[];
+  bridgedProjectGuides: Array<{ path: string; excerpt: string }>;
+  renderedPromptPrefix: string;
+  createdAt: string;
+}
+
+export type WorkspaceStatus = "active" | "awaiting_merge" | "merged" | "archived" | "pruned";
+
+export interface WorkspaceRecord {
+  workspaceId: string;
+  factoryId: string;
+  projectId?: string;
+  pipelineId?: string;
+  runId: string;
+  specId: string;
+  targetRepo: string;
+  baseBranch: string;
+  worktreeBranch: string;
+  worktreePath: string;
+  ownerRoles: string[];
+  status: WorkspaceStatus;
+  commitSha?: string | null;
+  changedFilesCount?: number;
+  createdAt: string;
+  updatedAt: string;
+  prunedAt?: string | null;
+}
+
+export type SideEffectKind =
+  | "git_worktree"
+  | "git_branch"
+  | "code_diff"
+  | "test_report"
+  | "build_artifact"
+  | "role_log"
+  | "compiled_config"
+  | "decision_audit"
+  | "external_action";
+
+export interface SideEffectRecord {
+  id: string;
+  ts: string;
+  factoryId: string;
+  projectId?: string;
+  pipelineId?: string;
+  runId: string;
+  roleId?: string;
+  nodeId?: string;
+  providerId?: string;
+  kind: SideEffectKind;
+  path?: string;
+  summary: string;
+  metadata?: Record<string, unknown>;
+}
+
+export type PipelineNodeKind = "agent" | "decision" | "shell";
+export type PipelineNodeStatus =
+  | "pending"
+  | "running"
+  | "waiting_approval"
+  | "passed"
+  | "degraded_passed"
+  | "failed"
+  | "skipped";
+
+export interface PipelineNodeAttempt {
+  attempt: number;
+  providerId?: string;
+  model?: string;
+  reasoningEffort?: ConcreteReasoningEffort;
+  status: "passed" | "failed" | "review";
+  durationMs: number;
+  artifactDir?: string;
+  error?: string;
+  ts: string;
+}
+
+export interface PipelineNodeState {
+  nodeId: string;
+  stage: StageName;
+  kind: PipelineNodeKind;
+  roleId?: string;
+  status: PipelineNodeStatus;
+  attempts: PipelineNodeAttempt[];
+  assignedProvider?: string;
+  assignedModel?: string;
+  assignedEffort?: ConcreteReasoningEffort;
+  worktreeId?: string;
+  decisionResult?: DecisionExecutionResult;
+  startedAt?: string;
+  finishedAt?: string;
+  error?: string;
+}
 
 export interface ExecutionTargetConfig {
   model?: string;
@@ -193,6 +577,8 @@ export interface SharedAgentPoolConfig {
     description?: string;
   };
   providers: Record<string, ProviderConfig>;
+  /** Global shared stateless fast-decision units (decision-api / openai-compatible / mcp-decision). */
+  decisionUnits?: Record<string, DecisionUnitConfig>;
 }
 
 export interface AetherHubConfig {
@@ -229,6 +615,10 @@ export interface FactoryConfig {
   };
   aetherHub?: AetherHubConfig;
   providers: Record<string, ProviderConfig>;
+  /** Optional factory-scoped fast decision units (merged with global agents.yaml decisionUnits). */
+  decisionUnits?: Record<string, DecisionUnitConfig>;
+  /** Optional named reusable decision gates configured at factory level. */
+  decisionGates?: Record<string, DecisionGateConfig>;
   roles: {
     planner: RoleProfile;
     builder: RoleProfile;
@@ -248,6 +638,8 @@ export interface ProjectConfig {
     description?: string;
     tags?: string[];
     repositoryUrl?: string;
+    /** attached = non-invasive external management for existing repos; factory-native = repo-resident .software-factory/. */
+    integrationMode?: ProjectIntegrationMode;
   };
   target: {
     repo: string;
@@ -300,6 +692,8 @@ export interface PipelineConfig {
     tags?: string[];
   };
   stages?: StageName[];
+  /** Optional named decision gates attached to pipeline lifecycle points (intake / post-verify / pre-gate). */
+  decisionGates?: Record<string, DecisionGateConfig>;
   roles?: {
     planner?: string;
     builder?: string;
@@ -351,6 +745,8 @@ export interface WorkOrderPipelineInline {
   /** Optional reference to a PipelineConfig id in the factory's pipelines/ directory. */
   ref?: string;
   stages?: StageName[];
+  /** Optional named decision gates attached to pipeline lifecycle points (intake / post-verify / pre-gate). */
+  decisionGates?: Record<string, DecisionGateConfig>;
   roles?: {
     planner?: string;
     builder?: string;
@@ -509,6 +905,12 @@ export interface RunState {
   commitSha: string | null;
   warnings: string[];
   error: string | null;
+  /** Explicit pipeline node state machine (v0.4+). */
+  nodes?: PipelineNodeState[];
+  /** Recorded fast decision audits during this run (v0.4+). */
+  decisions?: DecisionExecutionResult[];
+  /** Workspace ID registered in workspaces.json (v0.4+). */
+  workspaceId?: string;
 }
 
 export interface RunReceipt {
@@ -610,6 +1012,8 @@ export interface ProjectSummary {
   riskLevel?: RiskLevel;
   tags: string[];
   repositoryUrl?: string;
+  integrationMode?: ProjectIntegrationMode;
+  nativeDirExists?: boolean;
   fileName: string;
   projectPath: string;
   repoExists: boolean;
@@ -671,7 +1075,12 @@ export type FactoryEventType =
   | "factory.unregistered"
   | "project.upserted"
   | "project.removed"
-  | "agent_pool.updated";
+  | "project.promoted"
+  | "agent_pool.updated"
+  | "decision.completed"
+  | "adr.recorded"
+  | "scope.updated"
+  | "workspace.pruned";
 
 export interface FactoryEvent {
   seq: number;

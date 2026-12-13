@@ -8,6 +8,25 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
+### Added
+
+- **5-Scope Orthogonal Persistence (`ScopedStateStore`)**:
+  - Added unified local filesystem persistence across `global`, `factory`, `project`, `pipeline`, and `role` scopes (`memory.md`, `context.json`, `state.json`, `ledger.jsonl`), keeping underlying Agents/Harnesses strictly stateless while hydrating all 5 layers plus matching ADRs into deterministic `context-bundle.json` snapshots before execution.
+  - Added per-role implicit runtime metrics (`roles/<role>/state.json` tracking provider/model win rate, avg duration, and consecutive failures) and personal execution ledgers (`roles/<role>/ledger.jsonl`), plus per-attempt role artifact buckets (`runs/<run-id>/roles/<role>/attempt-N/`).
+- **Dual-Mode Project Integration (`attached` & `factory-native`)**:
+  - Preserves non-invasive `attached` mode for existing repositories (auto-bridging `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, and project skills) while supporting repo-resident `.software-factory/` (`factory-native`) via `sf project bootstrap` and `sf project promote`.
+- **Composable Fast Decision Engine (`DecisionUnit` & `DecisionGate`)**:
+  - Introduced stateless, zero-side-effect fast decision units configurable in `agents.yaml` (`decisionUnits`) across `decision-api` (native probability decision endpoints), `openai-compatible` (with configurable `reasoningEffort` & strict JSON schema), and `mcp-decision` backends with ordered fallback chains and secret-leak guards.
+  - Built in composable strategies (`direct`, `exclusive_route`, `multi_select_dag`, `multi_dimension`, `three_view_majority`, `counterfactual_verify`, `hierarchical`, `conditional_cascade`, `anchor_ranking`, and `custom_graph`), bounded batching/concurrency, deterministic `fastRules` short-circuiting, and `verified_search | advisory | gate` downstream tolerance enforcement.
+- **Layered ADR Decision Preference Store (`global` / `factory` / `project`)**:
+  - Added Markdown+Frontmatter ADR records (`sf adr list|add|supersede`, MCP `sf_adr_list|record`, HTTP `/api/v1/adrs`) that automatically record human approval decisions, inject active precedents into both `DecisionUnit` calls and Agent context bundles, and establish Auto vs. Human escalation boundaries.
+- **Explicit Pipeline Node State Machine, Worktree Registry & Side-Effect Ledger**:
+  - Added `nodes[]` tracking to `RunState`, `workspaces.json` lifecycle management (`sf workspace list|prune`), and `side-effects.json` / `artifacts.jsonl` auditing (`sf artifact list`).
+- **Web Control Panel Expansion**:
+  - Added **五维记忆 & ADR** (5-scope memory editor, role metrics preview, ADR preference management) and **快决策 & 工作树** (DecisionUnit catalog, interactive fast-decision playground, Worktree & artifact tables), plus `attached` / `factory-native` badges and one-click Promote on Project cards.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

@@ -10,12 +10,21 @@ import { startMcpStdioServer } from "./mcp/index.js";
 import type { CompiledStage } from "./profiles/compiler.js";
 import { startFactoryServer } from "./server/index.js";
 import type {
+  AdrAutonomyRule,
+  AdrScope,
+  DecisionDownstreamTolerance,
+  DecisionGateConfig,
+  DecisionPrimitive,
+  DecisionStrategy,
+  PersistenceScope,
   ReasoningEffort,
   RiskLevel,
   RunReceipt,
   RunState,
   RunStatus,
+  SideEffectKind,
   TransportMode,
+  WorkspaceStatus,
 } from "./types.js";
 import { removeWorktree } from "./workspace/git-worktree.js";
 
@@ -100,9 +109,20 @@ Usage:
     sf project list [--factory <id>]
     sf project show <project-id> [--factory <id>]
     sf project add <project-id> --repo <path> [--name <name>] [--branch main] [--pipeline feature-dev] [--risk green|yellow|red] [--test <cmd>] [--allowed <globs>] [--repo-url <url>] [--agents-guide AGENTS.md] [--tags a,b] [--factory <id>]
+    sf project bootstrap <project-id> --repo <path> [--name <name>] [--factory <id>]
+    sf project promote <project-id> [--factory <id>]
     sf project remove <project-id> [--factory <id>]
     sf pipeline list [--factory <id>]
     sf pipeline show <pipeline-id> [--factory <id>]
+
+  5-Scope Persistence, ADRs, Fast Decisions & Workspaces:
+    sf scope show|memory|context <global|factory|project|pipeline|role> [id] [--factory <id>] [--set <text> | --append <text> | --file <path>]
+    sf adr list [--scope global|factory|project] [--factory <id>] [--project <id>] [--query <text>]
+    sf adr add --scope global|factory|project --title <title> --trigger <when> --decision <choice> [--rationale <why>] [--autonomy auto_allow|auto_deny|ask_human|escalate_human] [--factory <id>] [--project <id>]
+    sf adr supersede <adr-id> --scope global|factory|project [--by <new-id>] [--factory <id>] [--project <id>]
+    sf decide [--gate <gate-id> | --unit <unit-id> --kind yes_no|choose_one|score_levels --state <text> --question <q> [--options a,b,c] [--levels l1,l2,l3]] [--strategy direct|exclusive_route|...] [--factory <id>] [--project <id>]
+    sf workspace list|prune [--factory <id>] [--project <id>] [--role <role>] [--include-active] [--delete-branch]
+    sf artifact list [--factory <id>] [--run <run-id>] [--project <id>] [--role <role>] [--limit <n>]
 
   WorkOrder Dispatch & Execution (pass --factory <id> to target any factory):
     sf init <spec-id> [--factory <id>] [--project <project-id>] [--pipeline <pipeline-id>] [--effort auto|low|medium|high|xhigh|max] [--repo <path>] [--title <title>] [--goal <goal>] [--risk green|yellow|red] [--test <cmd>] [--holdout]
@@ -437,6 +457,37 @@ async function handleProjectCommand(
       console.log(JSON.stringify(summary, null, 2));
       return;
     }
+    case "promote": {
+      const pid = parsed.positionals[1];
+      if (!pid) throw new Error("Missing <project-id>");
+      console.log(JSON.stringify(kernel.projects.promote(pid, factoryId), null, 2));
+      return;
+    }
+    case "bootstrap": {
+      const pid = parsed.positionals[1];
+      if (!pid) throw new Error("Missing <project-id>");
+      const repo = getStringFlag(parsed.flags, "repo");
+      if (!repo) throw new Error("Missing --repo <path>");
+      const testCmd = getStringFlag(parsed.flags, "test");
+      const res = kernel.projects.bootstrap(
+        {
+          id: pid,
+          name: getStringFlag(parsed.flags, "name"),
+          description: getStringFlag(parsed.flags, "description"),
+          repo,
+          baseBranch: getStringFlag(parsed.flags, "branch"),
+          tags: splitCsv(getStringFlag(parsed.flags, "tags")),
+          defaultPipeline: getStringFlag(parsed.flags, "pipeline"),
+          riskLevel: getStringFlag(parsed.flags, "risk") as RiskLevel | undefined,
+          deterministicChecks: testCmd
+            ? [{ name: "tests", command: testCmd, timeoutSec: 120 }]
+            : undefined,
+        },
+        factoryId
+      );
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
     case "remove": {
       const pid = parsed.positionals[1];
       if (!pid) throw new Error("Missing <project-id>");
@@ -446,7 +497,7 @@ async function handleProjectCommand(
       return;
     }
     default:
-      throw new Error(`Unknown project subcommand '${sub}'. Use list|show|add|remove.`);
+      throw new Error(`Unknown project subcommand '${sub}'. Use list|show|add|bootstrap|promote|remove.`);
   }
 }
 
@@ -535,6 +586,217 @@ async function handleSessionCommand(
     default:
       throw new Error(`Unknown session subcommand '${sub}'. Use list|show|events|approve|cancel.`);
   }
+}
+
+async function handleScopeCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "show";
+  const scopeRaw = (parsed.positionals[1] ?? "factory") as PersistenceScope;
+  const id = parsed.positionals[2];
+  const factoryId = getStringFlag(parsed.flags, "factory");
+  if (!["global", "factory", "project", "pipeline", "role"].includes(scopeRaw)) {
+    throw new Error(`Invalid scope '${scopeRaw}'. Allowed: global|factory|project|pipeline|role.`);
+  }
+  if (sub === "show") {
+    console.log(JSON.stringify(kernel.scopes.get(scopeRaw, { factoryId, id }), null, 2));
+    return;
+  }
+  if (sub === "memory") {
+    const fileFlag = getStringFlag(parsed.flags, "file");
+    const setFlag = getStringFlag(parsed.flags, "set");
+    const appendFlag = getStringFlag(parsed.flags, "append");
+    if (fileFlag || setFlag || appendFlag) {
+      const text = fileFlag
+        ? fs.readFileSync(path.resolve(fileFlag), "utf8")
+        : (setFlag ?? appendFlag ?? "");
+      const snap = kernel.scopes.updateMemory(scopeRaw, text, {
+        factoryId,
+        id,
+        append: Boolean(appendFlag),
+      });
+      console.log(JSON.stringify({ updated: true, memoryPath: snap.memoryPath, length: snap.memory.length }, null, 2));
+      return;
+    }
+    const snap = kernel.scopes.get(scopeRaw, { factoryId, id });
+    console.log(snap.memory);
+    return;
+  }
+  if (sub === "context") {
+    const setJson = getStringFlag(parsed.flags, "set");
+    if (setJson) {
+      const patch = JSON.parse(setJson) as Record<string, unknown>;
+      const snap = kernel.scopes.updateContext(scopeRaw, patch, { factoryId, id });
+      console.log(JSON.stringify(snap.context, null, 2));
+      return;
+    }
+    const snap = kernel.scopes.get(scopeRaw, { factoryId, id });
+    console.log(JSON.stringify(snap.context, null, 2));
+    return;
+  }
+  throw new Error(`Unknown scope subcommand '${sub}'. Use show|memory|context.`);
+}
+
+async function handleAdrCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "list";
+  const factoryId = getStringFlag(parsed.flags, "factory");
+  const projectId = getStringFlag(parsed.flags, "project");
+  if (sub === "list") {
+    const scope = getStringFlag(parsed.flags, "scope") as AdrScope | undefined;
+    const adrs = kernel.adrs.list({
+      factoryId,
+      projectId,
+      scopes: scope ? [scope] : undefined,
+      queryText: getStringFlag(parsed.flags, "query"),
+      includeInactive: Boolean(parsed.flags.all),
+    });
+    console.log(JSON.stringify({ count: adrs.length, adrs }, null, 2));
+    return;
+  }
+  if (sub === "add" || sub === "record") {
+    const scope = (getStringFlag(parsed.flags, "scope") ?? (projectId ? "project" : "factory")) as AdrScope;
+    const title = getStringFlag(parsed.flags, "title");
+    const trigger = getStringFlag(parsed.flags, "trigger");
+    const decision = getStringFlag(parsed.flags, "decision");
+    if (!title || !trigger || !decision) {
+      throw new Error("Missing required flags: --title, --trigger, --decision");
+    }
+    const rec = kernel.adrs.record({
+      scope,
+      factoryId,
+      projectId,
+      title,
+      trigger,
+      decision,
+      rationale: getStringFlag(parsed.flags, "rationale"),
+      category: getStringFlag(parsed.flags, "category"),
+      autonomyRule: (getStringFlag(parsed.flags, "autonomy") ?? "ask_human") as AdrAutonomyRule,
+      supersedesId: getStringFlag(parsed.flags, "supersedes"),
+      source: "manual_cli",
+    });
+    console.log(JSON.stringify(rec, null, 2));
+    return;
+  }
+  if (sub === "supersede") {
+    const adrId = parsed.positionals[1];
+    if (!adrId) throw new Error("Missing <adr-id>");
+    const scope = (getStringFlag(parsed.flags, "scope") ?? (projectId ? "project" : "factory")) as AdrScope;
+    const res = kernel.adrs.supersede(adrId, {
+      scope,
+      factoryId,
+      projectId,
+      supersededBy: getStringFlag(parsed.flags, "by") ?? null,
+    });
+    console.log(JSON.stringify({ updated: Boolean(res), adr: res }, null, 2));
+    return;
+  }
+  throw new Error(`Unknown adr subcommand '${sub}'. Use list|add|supersede.`);
+}
+
+async function handleDecideCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const factoryId = getStringFlag(parsed.flags, "factory");
+  const projectId = getStringFlag(parsed.flags, "project");
+  const sub = parsed.positionals[0];
+  if (sub === "units") {
+    console.log(JSON.stringify({ decisionUnits: kernel.decisions.listUnits(factoryId) }, null, 2));
+    return;
+  }
+  const gateId = getStringFlag(parsed.flags, "gate");
+  const state = getStringFlag(parsed.flags, "state") ?? "";
+  if (gateId) {
+    const res = await kernel.decisions.evaluate({ factoryId, projectId, gateId, state });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  const units = kernel.decisions.listUnits(factoryId);
+  const unitId = getStringFlag(parsed.flags, "unit") ?? Object.keys(units)[0];
+  if (!unitId) {
+    throw new Error("No DecisionUnit configured. Pass --unit <id> or define decisionUnits in agents.yaml.");
+  }
+  const primitive = (getStringFlag(parsed.flags, "kind") ?? "yes_no") as DecisionPrimitive;
+  const questionText = getStringFlag(parsed.flags, "question") ?? getStringFlag(parsed.flags, "proposition");
+  if (!state || !questionText) {
+    throw new Error("Missing --state <text> and --question <text> (or --gate <gate-id>).");
+  }
+  const options = splitCsv(getStringFlag(parsed.flags, "options"));
+  const levels = splitCsv(getStringFlag(parsed.flags, "levels"));
+  const strategy = (getStringFlag(parsed.flags, "strategy") ??
+    (primitive === "choose_one" ? "exclusive_route" : "direct")) as DecisionStrategy;
+  const downstream = (getStringFlag(parsed.flags, "downstream") ?? "advisory") as DecisionDownstreamTolerance;
+  const gate: DecisionGateConfig = {
+    id: "cli-ad-hoc",
+    unit: unitId,
+    strategy,
+    downstream,
+    adrScopes: ["global", "factory", "project"],
+    questions: [
+      {
+        id: "q1",
+        primitive,
+        ...(primitive === "yes_no" ? { proposition: questionText } : { question: questionText }),
+        ...(options ? { options } : {}),
+        ...(levels ? { levels } : {}),
+      },
+    ],
+  };
+  const res = await kernel.decisions.evaluate({ factoryId, projectId, gate, state });
+  console.log(JSON.stringify(res, null, 2));
+}
+
+async function handleWorkspaceCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "list";
+  const factoryId = getStringFlag(parsed.flags, "factory");
+  const projectId = getStringFlag(parsed.flags, "project");
+  const roleId = getStringFlag(parsed.flags, "role");
+  if (sub === "list") {
+    const status = getStringFlag(parsed.flags, "status") as WorkspaceStatus | undefined;
+    console.log(
+      JSON.stringify(
+        { workspaces: kernel.workspaces.list({ factoryId, projectId, roleId, status }) },
+        null,
+        2
+      )
+    );
+    return;
+  }
+  if (sub === "prune") {
+    const res = kernel.workspaces.prune({
+      factoryId,
+      projectId,
+      roleId,
+      includeActive: Boolean(parsed.flags["include-active"]),
+      deleteBranch: Boolean(parsed.flags["delete-branch"]),
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+  throw new Error(`Unknown workspace subcommand '${sub}'. Use list|prune.`);
+}
+
+async function handleArtifactCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const factoryId = getStringFlag(parsed.flags, "factory");
+  const artifacts = kernel.artifacts.list({
+    factoryId,
+    runId: getStringFlag(parsed.flags, "run"),
+    projectId: getStringFlag(parsed.flags, "project"),
+    roleId: getStringFlag(parsed.flags, "role"),
+    kind: getStringFlag(parsed.flags, "kind") as SideEffectKind | undefined,
+    limit: parsed.flags.limit ? Number(parsed.flags.limit) : undefined,
+  });
+  console.log(JSON.stringify({ count: artifacts.length, artifacts }, null, 2));
 }
 
 async function handleServeCommand(
@@ -637,6 +899,31 @@ async function main(): Promise<void> {
 
   if (parsed.command === "session") {
     await handleSessionCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "scope") {
+    await handleScopeCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "adr") {
+    await handleAdrCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "decide") {
+    await handleDecideCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "workspace") {
+    await handleWorkspaceCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "artifact") {
+    await handleArtifactCommand(kernel, parsed);
     return;
   }
 
