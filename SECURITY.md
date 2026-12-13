@@ -7,7 +7,7 @@
 | 组件 / 分支 | 安全支持状态 |
 | --- | --- |
 | `main`（最新主分支） | 支持 |
-| `@personal-hq/software-factory` 最新 `0.x` Release | 支持 |
+| `@5102a/software-factory` 最新 `0.x` Release | 支持 |
 | 历史旧版本 | 不提供回溯补丁 |
 
 ## 私密报告安全漏洞

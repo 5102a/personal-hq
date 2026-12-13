@@ -1,7 +1,7 @@
 # 软件工厂发版前验收回执
 
 - **结论**：`PASS | FAIL`
-- **包与版本**：`@personal-hq/software-factory@<version>`
+- **包与版本**：`@5102a/software-factory@<version>`
 - **基线提交**：`<git-sha>`
 
 ## 验证记录

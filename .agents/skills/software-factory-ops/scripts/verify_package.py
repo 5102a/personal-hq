@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pack @personal-hq/software-factory and verify consumer install in an isolated directory."""
+"""Pack @5102a/software-factory and verify consumer install in an isolated directory."""
 
 from __future__ import annotations
 
@@ -154,9 +154,9 @@ def verify_package(pkg_dir: Path, keep_tarball_dir: Path | None = None) -> dict[
             }
 
         smoke_js = (
-            "const sdk = await import('@personal-hq/software-factory/sdk');\n"
-            "const srv = await import('@personal-hq/software-factory/server');\n"
-            "const mcp = await import('@personal-hq/software-factory/mcp');\n"
+            f"const sdk = await import({pkg_name!r} + '/sdk');\n"
+            f"const srv = await import({pkg_name!r} + '/server');\n"
+            f"const mcp = await import({pkg_name!r} + '/mcp');\n"
             "if (typeof sdk.createFactoryKernel !== 'function') throw new Error('missing sdk export');\n"
             "if (typeof srv.startFactoryServer !== 'function') throw new Error('missing server export');\n"
             "if (typeof mcp.startMcpStdioServer !== 'function') throw new Error('missing mcp export');\n"
@@ -171,7 +171,7 @@ def verify_package(pkg_dir: Path, keep_tarball_dir: Path | None = None) -> dict[
                 "stderr": smoke_proc.stderr[-1000:],
             }
 
-        cli_entry = consumer_dir / "node_modules" / "@personal-hq" / "software-factory" / "dist" / "src" / "cli.js"
+        cli_entry = consumer_dir.joinpath("node_modules", *pkg_name.split("/"), "dist", "src", "cli.js")
         cli_proc = run_cmd([node_bin, str(cli_entry), "--help"], cwd=consumer_dir)
         if cli_proc.returncode != 0:
             return {
