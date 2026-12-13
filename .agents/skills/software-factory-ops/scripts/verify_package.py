@@ -181,6 +181,42 @@ def verify_package(pkg_dir: Path, keep_tarball_dir: Path | None = None) -> dict[
                 "stderr": cli_proc.stderr[-1000:],
             }
 
+        sf_home = tmp_dir / "sf-home-smoke"
+        preset_proc = run_cmd(
+            [node_bin, str(cli_entry), "preset", "list", "--home", str(sf_home)],
+            cwd=consumer_dir,
+        )
+        if preset_proc.returncode != 0 or "software-dev" not in preset_proc.stdout:
+            return {
+                "status": "fail",
+                "stage": "cli_preset_list",
+                "exit_code": preset_proc.returncode,
+                "stderr": preset_proc.stderr[-1000:],
+            }
+
+        create_proc = run_cmd(
+            [
+                node_bin,
+                str(cli_entry),
+                "factory",
+                "create",
+                "smoke-dev",
+                "--preset",
+                "minimal",
+                "--default",
+                "--home",
+                str(sf_home),
+            ],
+            cwd=consumer_dir,
+        )
+        if create_proc.returncode != 0 or not (sf_home / "factories" / "smoke-dev" / "factory.yaml").is_file():
+            return {
+                "status": "fail",
+                "stage": "cli_factory_create",
+                "exit_code": create_proc.returncode,
+                "stderr": create_proc.stderr[-1000:],
+            }
+
         digest = sha256_file(tarball)
         size_bytes = tarball.stat().st_size
         copied_path = None

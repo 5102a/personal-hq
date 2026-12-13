@@ -1,12 +1,28 @@
 export * from "../types.js";
 export {
+  findStructuredFileById,
   loadFactoryConfig,
+  loadPipelineConfig,
+  loadProjectConfig,
   loadWorkOrder,
+  resolveEffectiveWorkOrder,
   resolveRoleDefinition,
   resolveRoleProviders,
   validateFactoryConfig,
+  validatePipelineConfig,
+  validateProjectConfig,
   validateWorkOrder,
+  type ResolveWorkOrderOptions,
+  type ResolvedWorkOrderResult,
 } from "../config/loader.js";
+export {
+  DEFAULT_OFFICIAL_PRESET_ID,
+  getBuiltinPreset,
+  listBuiltinPresets,
+  type BuiltinFactoryPreset,
+  type BuiltinPresetRenderOptions,
+  type MaterializedPresetBundle,
+} from "../presets/index.js";
 export { resumeRun, runWorkOrder, type ResumeRunOptions, type RunWorkOrderOptions } from "../engine/orchestrator.js";
 export {
   buildA2aRoleMetadata,
@@ -27,17 +43,20 @@ export {
   defaultFactoryHomeDir,
   findPackageRoot,
   slugifyFactoryId,
+  type CreateManagedFactoryInput,
   type RegisterFactoryInput,
 } from "./registry.js";
 export {
   SoftwareFactoryKernel,
   createFactoryKernel,
   type ApproveSessionOptions,
+  type CreateWorkOrderInput,
   type FactoryKernelOptions,
   type ResumeSessionOptions,
   type SanitizedFactoryConfigView,
   type StartSessionOptions,
   type StartSessionResult,
+  type UpsertProjectInput,
 } from "./kernel.js";
 export {
   RemoteFactoryClient,

@@ -13,9 +13,10 @@
 
 ## 核心应用：`@5102a/software-factory`
 
+- **官方开箱预设 + 本机独立托管目录**：全局安装后首次运行自动在 `~/.software-factory/factories/software-dev/` 物化一份完全可编辑的官方软件研发工厂预设（含 `feature-dev` / `bugfix` / `release` 三条标准流水线），并支持随时新增自定义工厂与 `--factory <id>` 指定派单。
+- **五层声明式研发模型（Factory → Project → Pipeline → WorkOrder → Session）**：一个工厂可统一研发多个 Git 项目（`projects/*.yaml`），并通过 `sharedCapabilities` 表达工具/产品双重身份与能力反哺。
 - **零模型密钥配置**：通过单一传输轨道编排异构 Agent（默认 `aether-hub` 统一经由 [AetherDesk](https://github.com/5102a/aether-desk) A2A Hub 调度本机与跨设备 Agent；或切换 `local-only` 直连本机 `agy` / `codex` / `claude` CLI）。
-- **声明式契约 & 统一角色编译**：通过 `factory.yaml` 定义角色背景、工具/MCP/Skill/目录边界，通过 `specs/*.yaml` 下发工单，隔离 Git Worktree 编码 + 确定性检查 + 独立盲测 Holdout + 独立 Review + 门禁回执。
-- **单包多界面（内核 SDK + CLI + MCP + HTTP/WS 服务 + 零构建 Web 控制台）**：支持 `@5102a/software-factory/sdk`、`/server`、`/mcp`、`/cli` 子路径导出与原生 SVG A2A 拓扑可视化。
+- **单包多界面（内核 SDK + CLI + MCP + HTTP/WS 服务 + 零构建 Web 控制台）**：支持 `@5102a/software-factory/sdk`、`/server`、`/mcp`、`/cli` 子路径导出、项目/流水线管理与原生 SVG A2A 拓扑可视化。
 
 详见 [apps/software-factory/README.md](apps/software-factory/README.md)。
 

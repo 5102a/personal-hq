@@ -4,13 +4,18 @@ const DAEMON_TOKEN =
 const STAGES = ["intake", "plan", "build", "verify", "repair", "gate"];
 
 const state = {
+  presets: [],
   factories: [],
+  defaultFactoryId: null,
   selectedFactoryId: null,
   factoryConfig: null,
+  projects: [],
+  pipelines: [],
   specs: [],
   sessions: [],
   selectedSessionId: null,
   sessionDetail: null,
+  projectFilter: "",
   statusFilter: "",
   compileRoleName: null,
   a2aViewMode: "topology",
@@ -98,9 +103,19 @@ async function refreshHealth() {
   }
 }
 
+async function loadPresets() {
+  try {
+    const data = await api("GET", "/api/v1/presets");
+    state.presets = data.presets || [];
+  } catch {
+    state.presets = [];
+  }
+}
+
 async function loadFactories() {
   const data = await api("GET", "/api/v1/factories");
   state.factories = data.factories || [];
+  state.defaultFactoryId = data.defaultFactoryId || null;
   document.getElementById("factory-count").textContent = String(state.factories.length);
   if (!state.selectedFactoryId || !state.factories.some((f) => f.id === state.selectedFactoryId)) {
     state.selectedFactoryId = data.defaultFactoryId || state.factories[0]?.id || null;
@@ -114,12 +129,14 @@ async function loadFactories() {
 function renderFactoryList() {
   const list = document.getElementById("factory-list");
   if (state.factories.length === 0) {
-    list.innerHTML = `<div class="empty-state">暂无已注册工厂，请点击右上角「注册工厂」。</div>`;
+    list.innerHTML = `<div class="empty-state">暂无已注册工厂，请点击右上角「新建工厂」。</div>`;
     return;
   }
   list.innerHTML = state.factories
     .map((f) => {
       const active = f.id === state.selectedFactoryId ? "active" : "";
+      const defaultTag = f.isDefault ? `<span class="tag tag-allow">默认</span>` : "";
+      const modeTag = f.storageMode === "managed" ? `<span class="tag">托管</span>` : `<span class="tag">外部</span>`;
       const badge = f.valid
         ? f.activeSessions > 0
           ? `<span class="pill pill-info">${f.activeSessions} 运行中</span>`
@@ -131,9 +148,10 @@ function renderFactoryList() {
             <span class="factory-item-name">${esc(f.name)}</span>
             ${badge}
           </div>
+          <div class="tag-row">${defaultTag}${modeTag}${f.preset ? `<span class="tag">preset:${esc(f.preset)}</span>` : ""}</div>
           <div class="factory-item-meta">
-            <span>${f.providerCount} 引擎</span>
-            <span>${f.roleCount} 角色</span>
+            <span>${f.projectCount ?? 0} 项目</span>
+            <span>${f.pipelineCount ?? 0} 流水线</span>
             <span>${f.sessionCount} 会话</span>
           </div>
         </button>
@@ -152,6 +170,9 @@ async function selectFactory(factoryId) {
   state.selectedFactoryId = factoryId;
   state.selectedSessionId = null;
   state.sessionDetail = null;
+  state.projectFilter = "";
+  state.lastDoctor = null;
+  state.lastAgents = null;
   renderFactoryList();
 
   const summary = state.factories.find((f) => f.id === factoryId);
@@ -161,21 +182,59 @@ async function selectFactory(factoryId) {
   const stPill = document.getElementById("current-factory-status");
   stPill.textContent = summary.valid ? "配置有效" : "配置错误";
   stPill.className = `pill ${summary.valid ? "pill-ok" : "pill-err"}`;
+
+  const modePill = document.getElementById("current-factory-mode");
+  if (modePill) {
+    modePill.textContent =
+      summary.storageMode === "managed"
+        ? `本机托管${summary.preset ? ` · ${summary.preset}` : ""}`
+        : "外部挂接";
+    modePill.classList.remove("hidden");
+  }
+  document
+    .getElementById("current-factory-default-badge")
+    ?.classList.toggle("hidden", !summary.isDefault);
+  document
+    .getElementById("btn-set-default")
+    ?.classList.toggle("hidden", Boolean(summary.isDefault));
+
   document.getElementById("current-factory-desc").textContent = summary.description || summary.error || "";
   document.getElementById("current-factory-path").textContent = summary.configPath;
 
-  const [cfgRes, specsRes] = await Promise.allSettled([
+  const [cfgRes, specsRes, projectsRes, pipelinesRes] = await Promise.allSettled([
     api("GET", `/api/v1/factories/${encodeURIComponent(factoryId)}/config`),
     api("GET", `/api/v1/factories/${encodeURIComponent(factoryId)}/specs`),
+    api("GET", `/api/v1/factories/${encodeURIComponent(factoryId)}/projects`),
+    api("GET", `/api/v1/factories/${encodeURIComponent(factoryId)}/pipelines`),
   ]);
 
   if (cfgRes.status === "fulfilled") {
     state.factoryConfig = cfgRes.value;
     renderFactoryConfig(cfgRes.value);
+    renderSharedCapabilities(cfgRes.value.config?.sharedCapabilities || []);
   } else {
     document.getElementById("providers-list").innerHTML = `<p class="error-text">${esc(cfgRes.reason.message)}</p>`;
     document.getElementById("roles-list").innerHTML = "";
     document.getElementById("raw-yaml-code").textContent = "";
+    renderSharedCapabilities([]);
+  }
+
+  if (projectsRes.status === "fulfilled") {
+    state.projects = projectsRes.value.projects || [];
+    renderProjects(state.projects);
+    populateProjectFilters(state.projects);
+  } else {
+    state.projects = [];
+    renderProjects([]);
+    populateProjectFilters([]);
+  }
+
+  if (pipelinesRes.status === "fulfilled") {
+    state.pipelines = pipelinesRes.value.pipelines || [];
+    renderPipelines(state.pipelines);
+  } else {
+    state.pipelines = [];
+    renderPipelines([]);
   }
 
   if (specsRes.status === "fulfilled") {
@@ -184,6 +243,146 @@ async function selectFactory(factoryId) {
   }
 
   await loadSessions();
+}
+
+function populateProjectFilters(projects) {
+  const filterSel = document.getElementById("session-project-filter");
+  if (filterSel) {
+    filterSel.innerHTML =
+      `<option value="">全部项目</option>` +
+      projects.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} · ${esc(p.name)}</option>`).join("");
+    filterSel.value = state.projectFilter;
+  }
+}
+
+function renderProjects(projects) {
+  document.getElementById("projects-count").textContent = String(projects.length);
+  document.getElementById("tab-projects-count").textContent = String(projects.length);
+  const el = document.getElementById("projects-list");
+  if (!el) return;
+  if (projects.length === 0) {
+    el.innerHTML = `<div class="empty-state">该工厂尚未登记项目。点击右上角「+ 添加项目」或运行 <code class="mono">sf project add &lt;id&gt; --repo &lt;path&gt;</code>。</div>`;
+    return;
+  }
+  el.innerHTML = projects
+    .map((p) => {
+      const riskCls =
+        p.riskLevel === "green" ? "pill-ok" : p.riskLevel === "red" ? "pill-err" : "pill-warn";
+      const repoBadge = p.repoExists
+        ? `<span class="pill pill-ok">本机已就绪</span>`
+        : `<span class="pill pill-muted">未检出/远端</span>`;
+      const tagsHtml = (p.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
+      const urlHtml = p.repositoryUrl
+        ? `<a class="link-subtle mono" href="${esc(p.repositoryUrl)}" target="_blank" rel="noreferrer">${esc(p.repositoryUrl)}</a>`
+        : "";
+      return `
+        <div class="item-box">
+          <div class="item-box-row">
+            <strong>${esc(p.name)} <span class="meta-text mono">(${esc(p.id)})</span></strong>
+            <div class="action-group">
+              ${repoBadge}
+              <span class="pill ${riskCls}">${esc(p.riskLevel || "yellow")}</span>
+            </div>
+          </div>
+          ${p.description ? `<div class="meta-text">${esc(p.description)}</div>` : ""}
+          <div class="meta-text mono">${esc(p.repo)} · 分支: ${esc(p.baseBranch || "main")} · 默认流水线: ${esc(p.defaultPipeline || "feature-dev")}</div>
+          ${urlHtml}
+          <div class="tag-row">${tagsHtml}</div>
+          <div class="item-box-row">
+            <span class="meta-text mono">${esc(p.fileName)}</span>
+            <div class="action-group">
+              <button class="btn btn-sm" data-filter-project-sessions="${esc(p.id)}" type="button">看会话</button>
+              <button class="btn btn-primary btn-sm" data-new-spec-project="${esc(p.id)}" type="button">派工单</button>
+              <button class="btn btn-danger btn-sm" data-remove-project="${esc(p.id)}" type="button">移除</button>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  el.querySelectorAll("[data-filter-project-sessions]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.projectFilter = btn.getAttribute("data-filter-project-sessions") || "";
+      const sel = document.getElementById("session-project-filter");
+      if (sel) sel.value = state.projectFilter;
+      switchMainTab("sessions");
+      void loadSessions();
+    });
+  });
+
+  el.querySelectorAll("[data-new-spec-project]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      openCreateSpecModal(btn.getAttribute("data-new-spec-project") || "");
+    });
+  });
+
+  el.querySelectorAll("[data-remove-project]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pid = btn.getAttribute("data-remove-project");
+      if (!pid || !state.selectedFactoryId) return;
+      try {
+        await api(
+          "DELETE",
+          `/api/v1/factories/${encodeURIComponent(state.selectedFactoryId)}/projects/${encodeURIComponent(pid)}`
+        );
+        showToast(`已移除项目: ${pid}`);
+        await selectFactory(state.selectedFactoryId);
+      } catch (err) {
+        showToast(`移除失败: ${err.message}`);
+      }
+    });
+  });
+}
+
+function renderPipelines(pipelines) {
+  document.getElementById("pipelines-count").textContent = String(pipelines.length);
+  const el = document.getElementById("pipelines-list");
+  if (!el) return;
+  if (pipelines.length === 0) {
+    el.innerHTML = `<div class="meta-text">当前工厂 pipelines/ 目录下暂无流水线模板。</div>`;
+    return;
+  }
+  el.innerHTML = pipelines
+    .map(
+      (pl) => `
+      <div class="item-box">
+        <div class="item-box-row">
+          <strong>${esc(pl.name)} <span class="meta-text mono">(${esc(pl.id)})</span></strong>
+          <span class="pill ${pl.valid ? "pill-ok" : "pill-err"}">${pl.valid ? "可用" : "异常"}</span>
+        </div>
+        ${pl.description ? `<div class="meta-text">${esc(pl.description)}</div>` : ""}
+        <div class="meta-text mono">阶段: ${esc((pl.stages || []).join(" → "))}</div>
+        <div class="meta-text mono">角色: planner=${esc(pl.roles?.planner)} · builder=${esc(pl.roles?.builder)} · reviewer=${esc(pl.roles?.reviewer)}</div>
+      </div>`
+    )
+    .join("");
+}
+
+function renderSharedCapabilities(caps) {
+  document.getElementById("capabilities-count").textContent = String(caps.length);
+  const el = document.getElementById("capabilities-list");
+  if (!el) return;
+  if (caps.length === 0) {
+    el.innerHTML = `<div class="meta-text">暂无共享能力登记。可在 <code class="mono">factory.yaml</code> 的 <code class="mono">sharedCapabilities</code> 中声明工具反哺关系（如 <code class="mono">providedByProject: avs</code>）。</div>`;
+    return;
+  }
+  el.innerHTML = caps
+    .map(
+      (c) => `
+      <div class="item-box">
+        <div class="item-box-row">
+          <strong class="mono">${esc(c.id)}</strong>
+          <div class="action-group">
+            <span class="pill pill-info">${esc(c.kind)}</span>
+            ${c.providedByProject ? `<span class="tag tag-allow">由项目 ${esc(c.providedByProject)} 提供</span>` : ""}
+          </div>
+        </div>
+        ${c.description ? `<div class="meta-text">${esc(c.description)}</div>` : ""}
+        <div class="meta-text mono">${esc(c.entry || c.mcpServer || c.skillPath || "--")}</div>
+      </div>`
+    )
+    .join("");
 }
 
 function renderFactoryConfig(cfgView) {
@@ -262,7 +461,11 @@ function renderSpecs(specs) {
         <div class="item-box">
           <div class="item-box-row">
             <strong>${esc(s.id)}</strong>
-            <span class="pill ${riskCls}">${esc(s.riskLevel)}</span>
+            <div class="action-group">
+              ${s.projectId ? `<span class="tag tag-allow">project:${esc(s.projectId)}</span>` : ""}
+              ${s.pipelineId ? `<span class="tag">pipeline:${esc(s.pipelineId)}</span>` : ""}
+              <span class="pill ${riskCls}">${esc(s.riskLevel)}</span>
+            </div>
           </div>
           <div class="meta-text">${esc(s.title)}</div>
           <div class="meta-text mono">目标仓: ${esc(s.repo || "(未配置)")}</div>
@@ -303,6 +506,7 @@ function renderSpecs(specs) {
 async function loadSessions() {
   if (!state.selectedFactoryId) return;
   const qs = new URLSearchParams({ factoryId: state.selectedFactoryId });
+  if (state.projectFilter) qs.set("projectId", state.projectFilter);
   if (state.statusFilter) qs.set("status", state.statusFilter);
   const data = await api("GET", `/api/v1/sessions?${qs.toString()}`);
   state.sessions = data.sessions || [];
@@ -334,6 +538,7 @@ function renderSessionsList() {
             <strong class="mono">${esc(s.specId)}</strong>
             <span class="pill ${statusPillClass(s.status)}">${esc(s.status)}</span>
           </div>
+          ${s.projectId || s.pipelineId ? `<div class="tag-row">${s.projectId ? `<span class="tag tag-allow">project:${esc(s.projectId)}</span>` : ""}${s.pipelineId ? `<span class="tag">pipeline:${esc(s.pipelineId)}</span>` : ""}</div>` : ""}
           <div class="meta-text mono">${esc(s.sessionId)}</div>
           <div class="meta-text">阶段: ${esc(s.currentStage)} · 修复轮次: ${s.repairRound} · ${esc(fmtTime(s.updatedAt))}</div>
         </button>
@@ -370,7 +575,7 @@ function renderSessionDetail(detail) {
   stEl.textContent = summary.status;
   stEl.className = `pill ${statusPillClass(summary.status)}`;
   document.getElementById("sd-meta").textContent =
-    `Spec: ${summary.specId} · 开始: ${fmtTime(summary.startedAt)} · 分支: ${st.worktreeBranch}${st.commitSha ? ` · Commit: ${st.commitSha.slice(0, 10)}` : ""}`;
+    `${summary.projectId ? `Project: ${summary.projectId} · ` : ""}${summary.pipelineId ? `Pipeline: ${summary.pipelineId} · ` : ""}Spec: ${summary.specId} · 开始: ${fmtTime(summary.startedAt)} · 分支: ${st.worktreeBranch}${st.commitSha ? ` · Commit: ${st.commitSha.slice(0, 10)}` : ""}`;
 
   // Action buttons
   const actions = [];
@@ -1067,8 +1272,20 @@ function connectWebSocket() {
       if (msg.type === "event" && msg.event) {
         const evt = msg.event;
         void refreshHealth();
-        if (evt.type === "factory.registered" || evt.type === "factory.unregistered") {
+        if (
+          evt.type === "factory.registered" ||
+          evt.type === "factory.unregistered" ||
+          evt.type === "factory.created" ||
+          evt.type === "factory.default_changed"
+        ) {
           void loadFactories();
+          return;
+        }
+        if (
+          (evt.type === "project.upserted" || evt.type === "project.removed") &&
+          evt.factoryId === state.selectedFactoryId
+        ) {
+          void selectFactory(state.selectedFactoryId);
           return;
         }
         if (evt.factoryId === state.selectedFactoryId) {
@@ -1088,6 +1305,23 @@ function connectWebSocket() {
     badge.className = "pill pill-warn";
     setTimeout(connectWebSocket, 2500);
   });
+}
+
+function openCreateSpecModal(preselectProjectId = "") {
+  if (!state.selectedFactoryId) return;
+  const projSel = document.getElementById("spec-project");
+  const plSel = document.getElementById("spec-pipeline");
+  projSel.innerHTML =
+    `<option value="">(不绑定项目，手动指定)</option>` +
+    state.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} · ${esc(p.name)}</option>`).join("");
+  if (preselectProjectId) projSel.value = preselectProjectId;
+
+  plSel.innerHTML =
+    `<option value="">(使用项目默认流水线)</option>` +
+    state.pipelines.map((pl) => `<option value="${esc(pl.id)}">${esc(pl.id)} · ${esc(pl.name)}</option>`).join("");
+
+  document.getElementById("spec-error").classList.add("hidden");
+  document.getElementById("dialog-create-spec").showModal();
 }
 
 function initEventBindings() {
@@ -1112,6 +1346,11 @@ function initEventBindings() {
     });
   });
 
+  document.getElementById("session-project-filter")?.addEventListener("change", (e) => {
+    state.projectFilter = e.target.value;
+    void loadSessions();
+  });
+
   document.getElementById("session-status-filter").addEventListener("change", (e) => {
     state.statusFilter = e.target.value;
     void loadSessions();
@@ -1120,6 +1359,17 @@ function initEventBindings() {
   document.getElementById("btn-refresh-all").addEventListener("click", () => {
     void refreshHealth();
     void loadFactories();
+  });
+
+  document.getElementById("btn-set-default")?.addEventListener("click", async () => {
+    if (!state.selectedFactoryId) return;
+    try {
+      await api("POST", `/api/v1/factories/${encodeURIComponent(state.selectedFactoryId)}/default`, {});
+      showToast(`已设默认工厂: ${state.selectedFactoryId}`);
+      await loadFactories();
+    } catch (err) {
+      showToast(`设置失败: ${err.message}`);
+    }
   });
 
   document.querySelectorAll("[data-a2a-view]").forEach((btn) => {
@@ -1131,6 +1381,123 @@ function initEventBindings() {
   document.getElementById("btn-discover").addEventListener("click", () => void runDoctor({ probe: true }));
   document.getElementById("btn-probe-a2a").addEventListener("click", () => void runDoctor({ probe: true }));
   document.getElementById("btn-recompile").addEventListener("click", () => void runCompilePreview());
+
+  document.getElementById("btn-open-create-factory")?.addEventListener("click", () => {
+    document.getElementById("cf-error").classList.add("hidden");
+    document.getElementById("dialog-create-factory").showModal();
+  });
+
+  document.getElementById("form-create-factory")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("cf-error");
+    const submitBtn = document.getElementById("btn-submit-create-factory");
+    errEl.classList.add("hidden");
+    const fd = new FormData(e.target);
+    const id = String(fd.get("id") || "").trim();
+    const name = String(fd.get("name") || "").trim() || undefined;
+    const preset = String(fd.get("preset") || "software-dev");
+    const transportMode = String(fd.get("transportMode") || "aether-hub");
+    const setDefault = Boolean(fd.get("setDefault"));
+    submitBtn.disabled = true;
+    try {
+      const created = await api("POST", "/api/v1/factories/create", {
+        id,
+        name,
+        preset,
+        transportMode,
+        setDefault,
+      });
+      document.getElementById("dialog-create-factory").close();
+      e.target.reset();
+      showToast(`已创建托管工厂: ${created.id}`);
+      state.selectedFactoryId = created.id;
+      await loadFactories();
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-open-add-project")?.addEventListener("click", () => {
+    document.getElementById("proj-error").classList.add("hidden");
+    document.getElementById("dialog-add-project").showModal();
+  });
+
+  document.getElementById("form-add-project")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.selectedFactoryId) return;
+    const errEl = document.getElementById("proj-error");
+    const submitBtn = document.getElementById("btn-submit-add-project");
+    errEl.classList.add("hidden");
+    const fd = new FormData(e.target);
+    const tagsRaw = String(fd.get("tags") || "").trim();
+    const payload = {
+      id: String(fd.get("id") || "").trim(),
+      name: String(fd.get("name") || "").trim() || undefined,
+      repo: String(fd.get("repo") || "").trim(),
+      repositoryUrl: String(fd.get("repositoryUrl") || "").trim() || undefined,
+      testCommand: String(fd.get("testCommand") || "").trim() || undefined,
+      riskLevel: String(fd.get("riskLevel") || "yellow"),
+      tags: tagsRaw ? tagsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+    };
+    submitBtn.disabled = true;
+    try {
+      const created = await api(
+        "POST",
+        `/api/v1/factories/${encodeURIComponent(state.selectedFactoryId)}/projects`,
+        payload
+      );
+      document.getElementById("dialog-add-project").close();
+      e.target.reset();
+      showToast(`已保存项目: ${created.id}`);
+      await selectFactory(state.selectedFactoryId);
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-open-create-spec")?.addEventListener("click", () => {
+    openCreateSpecModal("");
+  });
+
+  document.getElementById("form-create-spec")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.selectedFactoryId) return;
+    const errEl = document.getElementById("spec-error");
+    const submitBtn = document.getElementById("btn-submit-create-spec");
+    errEl.classList.add("hidden");
+    const fd = new FormData(e.target);
+    const payload = {
+      id: String(fd.get("id") || "").trim(),
+      project: String(fd.get("project") || "").trim() || undefined,
+      pipeline: String(fd.get("pipeline") || "").trim() || undefined,
+      title: String(fd.get("title") || "").trim(),
+      goal: String(fd.get("goal") || "").trim(),
+    };
+    submitBtn.disabled = true;
+    try {
+      const created = await api(
+        "POST",
+        `/api/v1/factories/${encodeURIComponent(state.selectedFactoryId)}/specs`,
+        payload
+      );
+      document.getElementById("dialog-create-spec").close();
+      e.target.reset();
+      showToast(`已生成工单: ${created.spec.metadata.id}`);
+      await selectFactory(state.selectedFactoryId);
+      switchMainTab("config");
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.classList.remove("hidden");
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
 
   document.getElementById("btn-open-register").addEventListener("click", () => {
     document.getElementById("reg-error").classList.add("hidden");
@@ -1161,5 +1528,6 @@ function initEventBindings() {
 
 initEventBindings();
 connectWebSocket();
+void loadPresets();
 void refreshHealth();
 void loadFactories();

@@ -20,8 +20,8 @@ description: 编写、审查与校验软件工厂声明式 WorkOrder（specs/*.y
 
 ## Standard Flow
 
-1. **核对字段与路径边界**：阅读 [WorkOrder 契约与防线](references/spec-schema.md)，确认 `target.repo` 指向真实 Git 仓库，`scope.allowedPaths` 覆盖且仅覆盖任务最小修改范围。
-2. **编写工单**：基于 [工单模板](assets/templates/workorder.yaml) 创建 `specs/<id>.yaml`，同步设置 `pipeline.roleOverrides.builder.capabilities.directories.write` 与 `scope.allowedPaths` 对齐，确保 `holdout/**` 与 `.env*` 位于 `forbiddenPaths` 和 `deny`。
+1. **核对字段与路径边界**：阅读 [WorkOrder 契约与防线](references/spec-schema.md)，确认通过 `project` 引用已登记项目（`projects/<id>.yaml`）或显式设置 `target.repo` 指向真实 Git 仓库，且 `scope.allowedPaths` 覆盖且仅覆盖任务最小修改范围。
+2. **编写工单**：优先使用 `sf init <id> --factory <fid> --project <pid> --pipeline <pl>` 或基于 [工单模板](assets/templates/workorder.yaml) 创建 `specs/<id>.yaml`，同步设置 `pipeline.roleOverrides.builder.capabilities.directories.write` 与 `scope.allowedPaths` 对齐，确保 `holdout/**` 与 `.env*` 位于 `forbiddenPaths` 和 `deny`（合并规则保证 `forbiddenPaths` 与 `deny` 只增不减）。
 3. **编写独立 Holdout（如适用）**：在 `holdout/<id>/verify.mjs` 中编写不依赖外部私有环境的确定性验证，并对失败输出启用 `redactOutputOnFailure: true`。
 4. **静态校验与预演**：执行以下命令确认工单 schema 与目标仓合法：
    ```bash

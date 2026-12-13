@@ -1,20 +1,28 @@
 import WebSocket from "ws";
 import type {
   FactoryEvent,
+  FactoryPresetSummary,
   FactorySummary,
+  PipelineConfig,
+  PipelineSummary,
+  ProjectConfig,
+  ProjectSummary,
   RunStatus,
   SessionDetail,
   SessionSummary,
   SpecSummary,
+  WorkOrder,
 } from "../types.js";
 import type {
   ApproveSessionOptions,
+  CreateWorkOrderInput,
   ResumeSessionOptions,
   SanitizedFactoryConfigView,
   StartSessionOptions,
   StartSessionResult,
+  UpsertProjectInput,
 } from "./kernel.js";
-import type { RegisterFactoryInput } from "./registry.js";
+import type { CreateManagedFactoryInput, RegisterFactoryInput } from "./registry.js";
 
 export interface RemoteFactoryClientOptions {
   baseUrl: string;
@@ -64,10 +72,26 @@ export class RemoteFactoryClient {
     return this.request<Record<string, unknown>>("GET", "/api/v1/health");
   }
 
+  readonly presets = {
+    list: () => this.request<{ presets: FactoryPresetSummary[] }>("GET", "/api/v1/presets"),
+  };
+
   readonly factories = {
-    list: () => this.request<{ factories: FactorySummary[] }>("GET", "/api/v1/factories"),
+    list: () =>
+      this.request<{ defaultFactoryId: string | null; factories: FactorySummary[] }>(
+        "GET",
+        "/api/v1/factories"
+      ),
     get: (factoryId: string) =>
       this.request<FactorySummary>("GET", `/api/v1/factories/${encodeURIComponent(factoryId)}`),
+    create: (input: CreateManagedFactoryInput) =>
+      this.request<FactorySummary>("POST", "/api/v1/factories/create", input),
+    setDefault: (factoryId: string) =>
+      this.request<FactorySummary>(
+        "POST",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/default`,
+        {}
+      ),
     register: (input: RegisterFactoryInput) =>
       this.request<FactorySummary>("POST", "/api/v1/factories", input),
     unregister: (factoryId: string) =>
@@ -84,6 +108,12 @@ export class RemoteFactoryClient {
       this.request<{ specs: SpecSummary[] }>(
         "GET",
         `/api/v1/factories/${encodeURIComponent(factoryId)}/specs`
+      ),
+    createSpec: (factoryId: string, input: CreateWorkOrderInput) =>
+      this.request<{ factoryId: string; specPath: string; spec: WorkOrder }>(
+        "POST",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/specs`,
+        input
       ),
     discoverAgents: (factoryId: string, probeRemote = false) =>
       this.request<Record<string, unknown>>(
@@ -107,10 +137,53 @@ export class RemoteFactoryClient {
       ),
   };
 
+  readonly projects = {
+    list: (factoryId: string) =>
+      this.request<{ factoryId: string; projects: ProjectSummary[] }>(
+        "GET",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/projects`
+      ),
+    get: (factoryId: string, projectId: string) =>
+      this.request<{ summary: ProjectSummary; config: ProjectConfig; rawYaml: string }>(
+        "GET",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/projects/${encodeURIComponent(projectId)}`
+      ),
+    upsert: (factoryId: string, input: UpsertProjectInput) =>
+      this.request<ProjectSummary>(
+        "POST",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/projects`,
+        input
+      ),
+    remove: (factoryId: string, projectId: string) =>
+      this.request<{ removed: boolean; projectId: string }>(
+        "DELETE",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/projects/${encodeURIComponent(projectId)}`
+      ),
+  };
+
+  readonly pipelines = {
+    list: (factoryId: string) =>
+      this.request<{ factoryId: string; pipelines: PipelineSummary[] }>(
+        "GET",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/pipelines`
+      ),
+    get: (factoryId: string, pipelineId: string) =>
+      this.request<{ summary: PipelineSummary; config: PipelineConfig; rawYaml: string }>(
+        "GET",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/pipelines/${encodeURIComponent(pipelineId)}`
+      ),
+  };
+
   readonly sessions = {
-    list: (filter?: { factoryId?: string; status?: RunStatus; limit?: number }) => {
+    list: (filter?: {
+      factoryId?: string;
+      projectId?: string;
+      status?: RunStatus;
+      limit?: number;
+    }) => {
       const qs = new URLSearchParams();
       if (filter?.factoryId) qs.set("factoryId", filter.factoryId);
+      if (filter?.projectId) qs.set("projectId", filter.projectId);
       if (filter?.status) qs.set("status", filter.status);
       if (filter?.limit) qs.set("limit", String(filter.limit));
       const suffix = qs.toString() ? `?${qs.toString()}` : "";

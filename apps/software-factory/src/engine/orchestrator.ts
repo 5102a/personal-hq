@@ -4,7 +4,11 @@ import path from "node:path";
 import { loadContextSnippets, toSanitizedSpecView } from "../adapters/prompts.js";
 import { createAdapter } from "../adapters/registry.js";
 import type { AdapterRuntimeContext } from "../adapters/types.js";
-import { loadFactoryConfig, loadWorkOrder, resolveRoleDefinition } from "../config/loader.js";
+import {
+  loadFactoryConfig,
+  resolveEffectiveWorkOrder,
+  resolveRoleDefinition,
+} from "../config/loader.js";
 import type {
   ExecutionPlan,
   FactoryConfig,
@@ -35,6 +39,9 @@ export interface RunWorkOrderOptions {
   specPath: string;
   configPath: string;
   factoryId?: string;
+  projectsDir?: string;
+  pipelinesDir?: string;
+  runsDir?: string;
   approve?: boolean;
   dryRunPlanOnly?: boolean;
   runId?: string;
@@ -46,6 +53,9 @@ export interface ResumeRunOptions {
   runId: string;
   configPath: string;
   factoryId?: string;
+  projectsDir?: string;
+  pipelinesDir?: string;
+  runsDir?: string;
   approve?: boolean;
   onEvent?: PipelineEventCallback;
   signal?: AbortSignal;
@@ -509,10 +519,13 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
 
   const absSpecPath = path.resolve(opts.specPath);
   const specDir = path.dirname(absSpecPath);
-  const spec = loadWorkOrder(absSpecPath, config);
+  const projectsDir = opts.projectsDir ?? path.join(configDir, "projects");
+  const pipelinesDir = opts.pipelinesDir ?? path.join(configDir, "pipelines");
+  const resolved = resolveEffectiveWorkOrder(absSpecPath, config, { projectsDir, pipelinesDir });
+  const spec = resolved.spec;
 
   const runId = opts.runId ?? generateRunId(spec.metadata.id);
-  const runsDir = resolveRunsDir(config, configDir);
+  const runsDir = opts.runsDir ? path.resolve(opts.runsDir) : resolveRunsDir(config, configDir);
   const runDir = path.join(runsDir, runId);
   fs.mkdirSync(runDir, { recursive: true });
 
@@ -527,6 +540,8 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
     kind: "RunState",
     runId,
     ...(opts.factoryId ? { factoryId: opts.factoryId } : {}),
+    ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
+    ...(resolved.pipelineId ? { pipelineId: resolved.pipelineId } : {}),
     specId: spec.metadata.id,
     specPath: absSpecPath,
     configPath: absConfigPath,
@@ -556,6 +571,8 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
   opts.onEvent?.("session.created", {
     runId,
     specId: spec.metadata.id,
+    ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
+    ...(resolved.pipelineId ? { pipelineId: resolved.pipelineId } : {}),
     riskLevel: spec.metadata.riskLevel,
     dryRunPlanOnly: Boolean(opts.dryRunPlanOnly),
   });
@@ -575,13 +592,22 @@ export async function resumeRun(opts: ResumeRunOptions): Promise<RunReceipt> {
   const absConfigPath = path.resolve(opts.configPath);
   const configDir = path.dirname(absConfigPath);
   const config = loadFactoryConfig(absConfigPath);
-  const runsDir = resolveRunsDir(config, configDir);
+  const runsDir = opts.runsDir ? path.resolve(opts.runsDir) : resolveRunsDir(config, configDir);
   const runDir = path.join(runsDir, opts.runId);
   const state = loadRunState(runDir);
-  const spec = loadWorkOrder(state.specPath, config);
+  const projectsDir = opts.projectsDir ?? path.join(configDir, "projects");
+  const pipelinesDir = opts.pipelinesDir ?? path.join(configDir, "pipelines");
+  const resolved = resolveEffectiveWorkOrder(state.specPath, config, { projectsDir, pipelinesDir });
+  const spec = resolved.spec;
 
   if (opts.factoryId && !state.factoryId) {
     state.factoryId = opts.factoryId;
+  }
+  if (resolved.projectId && !state.projectId) {
+    state.projectId = resolved.projectId;
+  }
+  if (resolved.pipelineId && !state.pipelineId) {
+    state.pipelineId = resolved.pipelineId;
   }
   if (opts.approve) {
     state.approved = true;

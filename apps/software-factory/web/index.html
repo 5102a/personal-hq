@@ -20,7 +20,8 @@
       <span id="ws-badge" class="pill pill-muted">WS 连接中...</span>
       <span id="health-summary" class="meta-text">加载服务状态...</span>
       <button id="btn-refresh-all" class="btn btn-secondary" type="button">刷新</button>
-      <button id="btn-open-register" class="btn btn-primary" type="button">+ 注册工厂</button>
+      <button id="btn-open-create-factory" class="btn btn-primary" type="button">+ 新建工厂</button>
+      <button id="btn-open-register" class="btn btn-secondary" type="button">+ 注册外部工厂</button>
     </div>
   </header>
 
@@ -39,26 +40,64 @@
           <div class="banner-title-row">
             <h2 id="current-factory-name">请选择一个工厂</h2>
             <span id="current-factory-status" class="pill pill-muted">--</span>
+            <span id="current-factory-mode" class="pill pill-muted hidden">--</span>
+            <span id="current-factory-default-badge" class="pill pill-info hidden">默认工厂</span>
           </div>
           <p id="current-factory-desc" class="meta-text"></p>
           <p id="current-factory-path" class="mono-path"></p>
         </div>
         <div class="banner-actions">
+          <button id="btn-set-default" class="btn btn-secondary hidden" type="button">设为默认</button>
           <button id="btn-doctor" class="btn btn-secondary" type="button">环境体检</button>
           <button id="btn-discover" class="btn btn-secondary" type="button">A2A 节点发现</button>
         </div>
       </section>
 
       <nav class="tabs" role="tablist" aria-label="工厂视图切换">
-        <button class="tab active" data-tab="config" role="tab" aria-selected="true" type="button">工厂配置与角色</button>
+        <button class="tab active" data-tab="projects" role="tab" aria-selected="true" type="button">
+          项目与流水线 <span id="tab-projects-count" class="count-badge">0</span>
+        </button>
+        <button class="tab" data-tab="config" role="tab" aria-selected="false" type="button">工厂配置与角色</button>
         <button class="tab" data-tab="sessions" role="tab" aria-selected="false" type="button">
           会话中心 <span id="tab-sessions-count" class="count-badge">0</span>
         </button>
         <button class="tab" data-tab="doctor" role="tab" aria-selected="false" type="button">运行环境 &amp; A2A</button>
       </nav>
 
+      <!-- Tab 0: Projects, Pipelines & Shared Capabilities -->
+      <section id="panel-projects" class="tab-panel active">
+        <div class="card">
+          <div class="card-header">
+            <div class="banner-title-row">
+              <h3>已登记项目（Projects）</h3>
+              <span id="projects-count" class="count-badge">0</span>
+            </div>
+            <button id="btn-open-add-project" class="btn btn-primary btn-sm" type="button">+ 添加项目</button>
+          </div>
+          <div id="projects-list" class="card-body projects-grid"></div>
+        </div>
+
+        <div class="section-grid">
+          <div class="card">
+            <div class="card-header">
+              <h3>可复用流水线（Pipelines）</h3>
+              <span id="pipelines-count" class="count-badge">0</span>
+            </div>
+            <div id="pipelines-list" class="card-body stack"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>共享能力目录（Shared Capabilities）</h3>
+              <span id="capabilities-count" class="count-badge">0</span>
+            </div>
+            <div id="capabilities-list" class="card-body stack"></div>
+          </div>
+        </div>
+      </section>
+
       <!-- Tab 1: Configuration & Roles & Specs -->
-      <section id="panel-config" class="tab-panel active">
+      <section id="panel-config" class="tab-panel">
         <div class="section-grid">
           <div class="card">
             <div class="card-header">
@@ -70,8 +109,11 @@
 
           <div class="card">
             <div class="card-header">
-              <h3>WorkOrder Specs（声明式工单）</h3>
-              <span id="specs-count" class="count-badge">0</span>
+              <div class="banner-title-row">
+                <h3>WorkOrder Specs（声明式工单）</h3>
+                <span id="specs-count" class="count-badge">0</span>
+              </div>
+              <button id="btn-open-create-spec" class="btn btn-primary btn-sm" type="button">+ 新建工单</button>
             </div>
             <div id="specs-list" class="card-body stack"></div>
           </div>
@@ -100,15 +142,20 @@
           <div class="card sessions-list-card">
             <div class="card-header">
               <h3>会话列表</h3>
-              <select id="session-status-filter" class="select-sm" aria-label="按会话状态筛选">
-                <option value="">全部状态</option>
-                <option value="running">运行中</option>
-                <option value="paused_for_approval">待审批</option>
-                <option value="passed">已通过</option>
-                <option value="failed_error">失败</option>
-                <option value="failed_exhausted">重试耗尽</option>
-                <option value="cancelled">已取消</option>
-              </select>
+              <div class="filter-row">
+                <select id="session-project-filter" class="select-sm" aria-label="按项目筛选">
+                  <option value="">全部项目</option>
+                </select>
+                <select id="session-status-filter" class="select-sm" aria-label="按会话状态筛选">
+                  <option value="">全部状态</option>
+                  <option value="running">运行中</option>
+                  <option value="paused_for_approval">待审批</option>
+                  <option value="passed">已通过</option>
+                  <option value="failed_error">失败</option>
+                  <option value="failed_exhausted">重试耗尽</option>
+                  <option value="cancelled">已取消</option>
+                </select>
+              </div>
             </div>
             <div id="sessions-list" class="card-body stack"></div>
           </div>
@@ -227,26 +274,150 @@
     </main>
   </div>
 
-  <!-- Register Factory Modal (native light-dismiss dialog) -->
-  <dialog id="dialog-register" closedby="any" aria-labelledby="dialog-register-title">
-    <form id="form-register" class="modal-box">
+  <!-- Create Managed Factory Modal (official presets) -->
+  <dialog id="dialog-create-factory" closedby="any" aria-labelledby="dialog-create-factory-title">
+    <form id="form-create-factory" class="modal-box" method="POST" aria-labelledby="dialog-create-factory-title">
       <div class="modal-header">
-        <h3 id="dialog-register-title">注册新工厂</h3>
+        <h3 id="dialog-create-factory-title">基于官方预设新建托管工厂</h3>
+        <button class="icon-btn" type="button" data-close-dialog="dialog-create-factory" aria-label="关闭弹窗">✕</button>
+      </div>
+      <div class="form-field">
+        <label for="cf-id">工厂 ID（必填，小写字母/数字/连字符）</label>
+        <input id="cf-id" name="id" type="text" required pattern="[a-z0-9][a-z0-9\-_]{1,63}" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如 personal-dev">
+      </div>
+      <div class="form-field">
+        <label for="cf-name">显示名称（可选）</label>
+        <input id="cf-name" name="name" type="text" placeholder="例如 个人软件研发工厂">
+      </div>
+      <fieldset class="form-fieldset">
+        <legend>官方预设模板（创建后可在本地自由修改）</legend>
+        <div id="cf-preset-options" class="radio-group">
+          <label class="radio-option"><input type="radio" name="preset" value="software-dev" checked> software-dev（官方软件研发）</label>
+          <label class="radio-option"><input type="radio" name="preset" value="software-dev-local"> software-dev-local（直连本机 CLI）</label>
+          <label class="radio-option"><input type="radio" name="preset" value="minimal"> minimal（极简骨架）</label>
+        </div>
+      </fieldset>
+      <fieldset class="form-fieldset">
+        <legend>执行通道（单轨互斥）</legend>
+        <div class="radio-group">
+          <label class="radio-option"><input type="radio" name="transportMode" value="aether-hub" checked> AetherDesk A2A Hub（本机 + 跨设备统一）</label>
+          <label class="radio-option"><input type="radio" name="transportMode" value="local-only"> 本机直连 CLI（local-only）</label>
+        </div>
+      </fieldset>
+      <label class="checkbox-option">
+        <input id="cf-set-default" name="setDefault" type="checkbox" checked>
+        <span>设为默认工厂（派活未指定 --factory 时默认使用）</span>
+      </label>
+      <p id="cf-error" class="error-text hidden" aria-live="polite"></p>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" type="button" data-close-dialog="dialog-create-factory">取消</button>
+        <button id="btn-submit-create-factory" class="btn btn-primary" type="submit">创建托管工厂</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Add / Update Project Modal -->
+  <dialog id="dialog-add-project" closedby="any" aria-labelledby="dialog-add-project-title">
+    <form id="form-add-project" class="modal-box" method="POST" aria-labelledby="dialog-add-project-title">
+      <div class="modal-header">
+        <h3 id="dialog-add-project-title">登记 / 更新项目</h3>
+        <button class="icon-btn" type="button" data-close-dialog="dialog-add-project" aria-label="关闭弹窗">✕</button>
+      </div>
+      <div class="form-field">
+        <label for="proj-id">项目 ID（必填，小写字母/数字/连字符）</label>
+        <input id="proj-id" name="id" type="text" required pattern="[a-z0-9][a-z0-9\-_]{1,63}" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如 avs 或 aether-desk">
+      </div>
+      <div class="form-field">
+        <label for="proj-name">项目名称</label>
+        <input id="proj-name" name="name" type="text" placeholder="例如 Agent Video Studio">
+      </div>
+      <div class="form-field">
+        <label for="proj-repo">本地 Git 仓库路径（必填）</label>
+        <input id="proj-repo" name="repo" type="text" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如 E:/code/my-project">
+      </div>
+      <div class="form-field">
+        <label for="proj-repo-url">GitHub 仓库 URL（可选）</label>
+        <input id="proj-repo-url" name="repositoryUrl" type="url" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="https://github.com/owner/repo">
+      </div>
+      <div class="form-field">
+        <label for="proj-test">默认测试命令（可选）</label>
+        <input id="proj-test" name="testCommand" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如 pnpm test 或 pytest -q">
+      </div>
+      <fieldset class="form-fieldset">
+        <legend>默认风险基线</legend>
+        <div class="radio-group">
+          <label class="radio-option"><input type="radio" name="riskLevel" value="green"> green（自主执行）</label>
+          <label class="radio-option"><input type="radio" name="riskLevel" value="yellow" checked> yellow（先规划待审批）</label>
+          <label class="radio-option"><input type="radio" name="riskLevel" value="red"> red（物理硬闸）</label>
+        </div>
+      </fieldset>
+      <div class="form-field">
+        <label for="proj-tags">技术栈 / 标签（可选，逗号分隔）</label>
+        <input id="proj-tags" name="tags" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="typescript, python, mcp">
+      </div>
+      <p id="proj-error" class="error-text hidden" aria-live="polite"></p>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" type="button" data-close-dialog="dialog-add-project">取消</button>
+        <button id="btn-submit-add-project" class="btn btn-primary" type="submit">保存项目</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Create WorkOrder Modal -->
+  <dialog id="dialog-create-spec" closedby="any" aria-labelledby="dialog-create-spec-title">
+    <form id="form-create-spec" class="modal-box" method="POST" aria-labelledby="dialog-create-spec-title">
+      <div class="modal-header">
+        <h3 id="dialog-create-spec-title">新建声明式工单（WorkOrder）</h3>
+        <button class="icon-btn" type="button" data-close-dialog="dialog-create-spec" aria-label="关闭弹窗">✕</button>
+      </div>
+      <div class="form-field">
+        <label for="spec-id">工单 ID（必填）</label>
+        <input id="spec-id" name="id" type="text" required pattern="[a-z0-9][a-z0-9\-_]{1,63}" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如 fix-auth-retry">
+      </div>
+      <div class="form-field">
+        <label for="spec-project">目标项目（自动继承仓库、测试与安全护栏）</label>
+        <select id="spec-project" name="project"></select>
+      </div>
+      <div class="form-field">
+        <label for="spec-pipeline">流水线</label>
+        <select id="spec-pipeline" name="pipeline"></select>
+      </div>
+      <div class="form-field">
+        <label for="spec-title">标题</label>
+        <input id="spec-title" name="title" type="text" required placeholder="简述本次交付目标">
+      </div>
+      <div class="form-field">
+        <label for="spec-goal">验收目标（Goal，必填）</label>
+        <textarea id="spec-goal" name="goal" rows="3" required placeholder="清晰描述一个可验证的最终结果"></textarea>
+      </div>
+      <p id="spec-error" class="error-text hidden" aria-live="polite"></p>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" type="button" data-close-dialog="dialog-create-spec">取消</button>
+        <button id="btn-submit-create-spec" class="btn btn-primary" type="submit">生成工单</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Register External Factory Modal (native light-dismiss dialog) -->
+  <dialog id="dialog-register" closedby="any" aria-labelledby="dialog-register-title">
+    <form id="form-register" class="modal-box" method="POST" aria-labelledby="dialog-register-title">
+      <div class="modal-header">
+        <h3 id="dialog-register-title">注册外部工厂配置</h3>
         <button class="icon-btn" type="button" data-close-dialog="dialog-register" aria-label="关闭弹窗">✕</button>
       </div>
       <div class="form-field">
         <label for="reg-config-path">factory.yaml 路径（必填）</label>
-        <input id="reg-config-path" name="configPath" type="text" required placeholder="例如 E:/code/my-app/factory.yaml">
+        <input id="reg-config-path" name="configPath" type="text" required autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如 E:/code/my-app/factory.yaml">
       </div>
       <div class="form-field">
         <label for="reg-id">工厂 ID（可选，默认按配置名称生成）</label>
-        <input id="reg-id" name="id" type="text" placeholder="例如 aether-desk-factory">
+        <input id="reg-id" name="id" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="例如 aether-desk-factory">
       </div>
       <div class="form-field">
         <label for="reg-tags">标签（可选，逗号分隔）</label>
-        <input id="reg-tags" name="tags" type="text" placeholder="local, backend">
+        <input id="reg-tags" name="tags" type="text" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="local, backend">
       </div>
-      <p id="reg-error" class="error-text hidden"></p>
+      <p id="reg-error" class="error-text hidden" aria-live="polite"></p>
       <div class="modal-footer">
         <button class="btn btn-secondary" type="button" data-close-dialog="dialog-register">取消</button>
         <button class="btn btn-primary" type="submit">注册</button>

@@ -4,7 +4,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { loadFactoryConfig } from "../config/loader.js";
-import type { FactoryRegistryEntry, FactoryRegistryFile } from "../types.js";
+import {
+  DEFAULT_OFFICIAL_PRESET_ID,
+  getBuiltinPreset,
+} from "../presets/index.js";
+import type {
+  FactoryRegistryEntry,
+  FactoryRegistryFile,
+  TransportMode,
+} from "../types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FACTORY_ID_PATTERN = /^[a-z0-9][a-z0-9-_]{1,63}$/;
@@ -43,14 +51,30 @@ export interface RegisterFactoryInput {
   name?: string;
   description?: string;
   specsDir?: string;
+  projectsDir?: string;
+  pipelinesDir?: string;
+  runsDir?: string;
   tags?: string[];
   enabled?: boolean;
   setDefault?: boolean;
 }
 
+export interface CreateManagedFactoryInput {
+  id: string;
+  name?: string;
+  description?: string;
+  preset?: string;
+  transportMode?: TransportMode;
+  tags?: string[];
+  setDefault?: boolean;
+  overwrite?: boolean;
+}
+
 export class FactoryRegistryStore {
   readonly homeDir: string;
+  readonly factoriesDir: string;
   readonly registryPath: string;
+  private readonly autoSeedDefaultFactory: boolean;
   private readonly defaultBuiltinConfigPath?: string;
 
   constructor(opts?: {
@@ -59,13 +83,78 @@ export class FactoryRegistryStore {
     defaultConfigPath?: string;
   }) {
     this.homeDir = path.resolve(opts?.homeDir ?? defaultFactoryHomeDir());
+    this.factoriesDir = path.join(this.homeDir, "factories");
     this.registryPath = path.join(this.homeDir, "registry.yaml");
-    if (opts?.autoSeedDefaultFactory !== false) {
-      const candidate = opts?.defaultConfigPath ?? path.join(findPackageRoot(), "factory.yaml");
+    this.autoSeedDefaultFactory = opts?.autoSeedDefaultFactory !== false;
+    if (opts?.defaultConfigPath) {
+      const candidate = path.resolve(opts.defaultConfigPath);
       if (fs.existsSync(candidate)) {
-        this.defaultBuiltinConfigPath = path.resolve(candidate);
+        this.defaultBuiltinConfigPath = candidate;
       }
     }
+  }
+
+  private materializeManagedFactoryFiles(input: CreateManagedFactoryInput): FactoryRegistryEntry {
+    const id = input.id.trim();
+    if (!FACTORY_ID_PATTERN.test(id)) {
+      throw new Error(`Invalid factory id '${id}'. Must match /^[a-z0-9][a-z0-9-_]{1,63}$/.`);
+    }
+    const presetId = input.preset?.trim() || DEFAULT_OFFICIAL_PRESET_ID;
+    const preset = getBuiltinPreset(presetId);
+    if (!preset) {
+      throw new Error(`Unknown official factory preset '${presetId}'.`);
+    }
+
+    const rootDir = path.join(this.factoriesDir, id);
+    const configPath = path.join(rootDir, "factory.yaml");
+    if (fs.existsSync(configPath) && !input.overwrite) {
+      throw new Error(`Managed factory '${id}' already exists at ${rootDir}`);
+    }
+
+    const projectsDir = path.join(rootDir, "projects");
+    const pipelinesDir = path.join(rootDir, "pipelines");
+    const specsDir = path.join(rootDir, "specs");
+    const holdoutDir = path.join(rootDir, "holdout");
+    const runsDir = path.join(rootDir, "runs");
+    const ledgerDir = path.join(rootDir, "ledger");
+
+    for (const dir of [rootDir, projectsDir, pipelinesDir, specsDir, holdoutDir, runsDir, ledgerDir]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+
+    const rendered = preset.render({
+      factoryId: id,
+      name: input.name,
+      description: input.description,
+      transportMode: input.transportMode,
+    });
+    fs.writeFileSync(configPath, rendered.factoryYaml, "utf8");
+    for (const [pipelineId, yamlText] of Object.entries(rendered.pipelines)) {
+      fs.writeFileSync(path.join(pipelinesDir, `${pipelineId}.yaml`), yamlText, "utf8");
+    }
+
+    // Validate generated config immediately so preset regressions fail fast.
+    const cfg = loadFactoryConfig(configPath);
+    const mergedTags = Array.from(
+      new Set([...(input.tags ?? []), "managed", `preset:${preset.summary.id}`])
+    );
+
+    return {
+      id,
+      name: input.name?.trim() || cfg.metadata.name,
+      description: input.description?.trim() || cfg.metadata.description,
+      storageMode: "managed",
+      preset: preset.summary.id,
+      rootDir,
+      configPath,
+      specsDir,
+      projectsDir,
+      pipelinesDir,
+      runsDir,
+      tags: mergedTags,
+      enabled: true,
+      registeredAt: new Date().toISOString(),
+    };
   }
 
   private ensureLoaded(): FactoryRegistryFile {
@@ -75,28 +164,47 @@ export class FactoryRegistryStore {
         kind: "FactoryRegistry",
         factories: [],
       };
-      if (this.defaultBuiltinConfigPath) {
-        let name = "personal-hq-software-factory";
-        let description: string | undefined;
-        try {
-          const cfg = loadFactoryConfig(this.defaultBuiltinConfigPath);
-          name = cfg.metadata.name;
-          description = cfg.metadata.description;
-        } catch {
-          // Keep fallback metadata
+      if (this.autoSeedDefaultFactory) {
+        if (this.defaultBuiltinConfigPath) {
+          let name = "personal-hq-software-factory";
+          let description: string | undefined;
+          try {
+            const cfg = loadFactoryConfig(this.defaultBuiltinConfigPath);
+            name = cfg.metadata.name;
+            description = cfg.metadata.description;
+          } catch {
+            // Keep fallback metadata
+          }
+          const id = slugifyFactoryId(name);
+          const rootDir = path.dirname(this.defaultBuiltinConfigPath);
+          seeded.defaultFactoryId = id;
+          seeded.factories.push({
+            id,
+            name,
+            ...(description ? { description } : {}),
+            storageMode: "external",
+            rootDir,
+            configPath: this.defaultBuiltinConfigPath,
+            specsDir: path.join(rootDir, "specs"),
+            projectsDir: path.join(rootDir, "projects"),
+            pipelinesDir: path.join(rootDir, "pipelines"),
+            tags: ["default", "external"],
+            enabled: true,
+            registeredAt: new Date().toISOString(),
+          });
+        } else {
+          // Materialize an editable local copy of the official preset inside ~/.software-factory/factories/software-dev/
+          // so global npm installations NEVER attempt to write runs/ inside node_modules.
+          const entry = this.materializeManagedFactoryFiles({
+            id: DEFAULT_OFFICIAL_PRESET_ID,
+            name: "Official Software R&D Factory",
+            preset: DEFAULT_OFFICIAL_PRESET_ID,
+            tags: ["default", "official"],
+            overwrite: true,
+          });
+          seeded.defaultFactoryId = entry.id;
+          seeded.factories.push(entry);
         }
-        const id = slugifyFactoryId(name);
-        seeded.defaultFactoryId = id;
-        seeded.factories.push({
-          id,
-          name,
-          ...(description ? { description } : {}),
-          configPath: this.defaultBuiltinConfigPath,
-          specsDir: path.join(path.dirname(this.defaultBuiltinConfigPath), "specs"),
-          tags: ["default", "local"],
-          enabled: true,
-          registeredAt: new Date().toISOString(),
-        });
       }
       this.save(seeded);
       return seeded;
@@ -154,18 +262,33 @@ export class FactoryRegistryStore {
 
     const reg = this.ensureLoaded();
     const existingIdx = reg.factories.findIndex((f) => f.id === id);
+    const rootDir = path.dirname(absConfig);
+    const prev = existingIdx >= 0 ? reg.factories[existingIdx]! : undefined;
     const entry: FactoryRegistryEntry = {
       id,
       name: input.name?.trim() || cfg.metadata.name,
       description: input.description ?? cfg.metadata.description,
+      storageMode: prev?.storageMode ?? "external",
+      ...(prev?.preset ? { preset: prev.preset } : {}),
+      rootDir,
       configPath: absConfig,
       specsDir: input.specsDir
         ? path.resolve(input.specsDir)
-        : path.join(path.dirname(absConfig), "specs"),
-      tags: input.tags ?? (existingIdx >= 0 ? reg.factories[existingIdx]!.tags : []),
+        : prev?.specsDir ?? path.join(rootDir, "specs"),
+      projectsDir: input.projectsDir
+        ? path.resolve(input.projectsDir)
+        : prev?.projectsDir ?? path.join(rootDir, "projects"),
+      pipelinesDir: input.pipelinesDir
+        ? path.resolve(input.pipelinesDir)
+        : prev?.pipelinesDir ?? path.join(rootDir, "pipelines"),
+      ...(input.runsDir
+        ? { runsDir: path.resolve(input.runsDir) }
+        : prev?.runsDir
+          ? { runsDir: prev.runsDir }
+          : {}),
+      tags: input.tags ?? (prev ? prev.tags : []),
       enabled: input.enabled ?? true,
-      registeredAt:
-        existingIdx >= 0 ? reg.factories[existingIdx]!.registeredAt : new Date().toISOString(),
+      registeredAt: prev ? prev.registeredAt : new Date().toISOString(),
     };
 
     if (existingIdx >= 0) {
@@ -176,6 +299,37 @@ export class FactoryRegistryStore {
     if (input.setDefault || !reg.defaultFactoryId) {
       reg.defaultFactoryId = id;
     }
+    this.save(reg);
+    return entry;
+  }
+
+  createManaged(input: CreateManagedFactoryInput): FactoryRegistryEntry {
+    const reg = this.ensureLoaded();
+    const id = input.id.trim();
+    if (!input.overwrite && reg.factories.some((f) => f.id === id)) {
+      throw new Error(`Factory '${id}' is already registered.`);
+    }
+    const entry = this.materializeManagedFactoryFiles(input);
+    const existingIdx = reg.factories.findIndex((f) => f.id === entry.id);
+    if (existingIdx >= 0) {
+      reg.factories[existingIdx] = entry;
+    } else {
+      reg.factories.push(entry);
+    }
+    if (input.setDefault || !reg.defaultFactoryId) {
+      reg.defaultFactoryId = entry.id;
+    }
+    this.save(reg);
+    return entry;
+  }
+
+  setDefault(id: string): FactoryRegistryEntry {
+    const reg = this.ensureLoaded();
+    const entry = reg.factories.find((f) => f.id === id);
+    if (!entry) {
+      throw new Error(`Factory not found: ${id}`);
+    }
+    reg.defaultFactoryId = entry.id;
     this.save(reg);
     return entry;
   }
