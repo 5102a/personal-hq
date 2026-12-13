@@ -1,7 +1,9 @@
 import type {
   BuildOutcome,
   CheckResult,
+  ConcreteReasoningEffort,
   ExecutionPlan,
+  ExecutionTargetConfig,
   ResolvedRoleContext,
   ReviewOutcome,
   SilentExecMode,
@@ -26,6 +28,8 @@ export interface AgentOutputChunk {
   stage: StageName;
   role?: string;
   providerId: string;
+  model?: string;
+  reasoningEffort?: ConcreteReasoningEffort;
   stream?: "text" | "stdout" | "stderr" | "status";
   text: string;
   final?: boolean;
@@ -43,6 +47,7 @@ export interface AdapterRuntimeContext {
 
 export interface PlanRequest {
   providerId: string;
+  execution?: ExecutionTargetConfig;
   role?: ResolvedRoleContext;
   specView: SanitizedWorkOrderView;
   contextSnippets: Array<{ path: string; content: string }>;
@@ -51,6 +56,7 @@ export interface PlanRequest {
 
 export interface BuildRequest {
   providerId: string;
+  execution?: ExecutionTargetConfig;
   role?: ResolvedRoleContext;
   specView: SanitizedWorkOrderView;
   plan: ExecutionPlan;
@@ -63,6 +69,7 @@ export interface BuildRequest {
 
 export interface ReviewRequest {
   providerId: string;
+  execution?: ExecutionTargetConfig;
   role?: ResolvedRoleContext;
   specView: SanitizedWorkOrderView;
   plan: ExecutionPlan;

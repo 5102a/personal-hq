@@ -7,6 +7,7 @@ import type {
   AetherHubConfig,
   BuildOutcome,
   ExecutionPlan,
+  ExecutionTargetConfig,
   FileOperation,
   ReviewOutcome,
 } from "../types.js";
@@ -38,6 +39,20 @@ export class AetherA2aAdapter implements AgentAdapter {
     return `${this.config.peer ?? "local"}:${this.config.agentId}`;
   }
 
+  private resolveExecution(execution?: ExecutionTargetConfig): ExecutionTargetConfig | undefined {
+    const model = execution?.model?.trim() || this.config.model?.trim() || undefined;
+    const reasoningEffort =
+      execution?.reasoningEffort ??
+      (this.config.reasoningEffort && this.config.reasoningEffort !== "auto"
+        ? this.config.reasoningEffort
+        : undefined);
+    if (!model && !reasoningEffort) return undefined;
+    return {
+      ...(model ? { model } : {}),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    };
+  }
+
   private async invokeA2a(
     stage: "plan" | "build" | "verify",
     roleName: string | undefined,
@@ -46,8 +61,10 @@ export class AetherA2aAdapter implements AgentAdapter {
       text: string;
       timeoutSec: number;
       metadata?: Record<string, unknown>;
+      execution?: ExecutionTargetConfig;
     }
   ): Promise<{ task: Awaited<ReturnType<AetherHubClient["sendMessageStream"]>>; text: string }> {
+    const execMeta = this.resolveExecution(opts.execution);
     let streamedChars = 0;
     const task = await this.hub.sendMessageStream({
       peer: this.config.peer,
@@ -68,6 +85,8 @@ export class AetherA2aAdapter implements AgentAdapter {
           stage,
           role: roleName,
           providerId: this.providerId,
+          ...(execMeta?.model ? { model: execMeta.model } : {}),
+          ...(execMeta?.reasoningEffort ? { reasoningEffort: execMeta.reasoningEffort } : {}),
           stream: isStatusLine ? "status" : "text",
           text,
           final: isFinal,
@@ -80,6 +99,8 @@ export class AetherA2aAdapter implements AgentAdapter {
         stage,
         role: roleName,
         providerId: this.providerId,
+        ...(execMeta?.model ? { model: execMeta.model } : {}),
+        ...(execMeta?.reasoningEffort ? { reasoningEffort: execMeta.reasoningEffort } : {}),
         stream: "text",
         text,
         final: true,
@@ -90,15 +111,22 @@ export class AetherA2aAdapter implements AgentAdapter {
 
   async plan(req: PlanRequest): Promise<ExecutionPlan> {
     const prompt = buildPlanPrompt(req);
+    const execMeta = this.resolveExecution(req.execution);
+    const metadata = req.role
+      ? buildA2aRoleMetadata(req.role, "plan", execMeta)
+      : execMeta
+        ? { ...execMeta, executionConfig: execMeta }
+        : undefined;
     const { task, text } = await this.invokeA2a("plan", req.role?.roleName ?? "planner", req.runtime, {
       text: prompt,
       timeoutSec: this.config.timeoutSec ?? 300,
-      metadata: req.role ? buildA2aRoleMetadata(req.role, "plan") : undefined,
+      metadata,
+      execution: execMeta,
     });
 
     fs.writeFileSync(
       path.join(req.runtime.logsDir, `aether-plan-${this.providerId}.json`),
-      JSON.stringify({ target: this.targetLabel(), task, extractedText: text }, null, 2),
+      JSON.stringify({ target: this.targetLabel(), execution: execMeta ?? null, task, extractedText: text }, null, 2),
       "utf8"
     );
 
@@ -115,6 +143,8 @@ export class AetherA2aAdapter implements AgentAdapter {
       plannedFiles: Array.isArray(parsed.plannedFiles) ? parsed.plannedFiles : [],
       risks: Array.isArray(parsed.risks) ? parsed.risks : [],
       providerId: this.providerId,
+      ...(execMeta?.model ? { model: execMeta.model } : {}),
+      ...(execMeta?.reasoningEffort ? { reasoningEffort: execMeta.reasoningEffort } : {}),
       createdAt: new Date().toISOString(),
     };
   }
@@ -123,27 +153,31 @@ export class AetherA2aAdapter implements AgentAdapter {
     const started = Date.now();
     const remoteMode = this.config.remoteMode ?? "patch";
     const prompt = buildBuildPrompt(req, remoteMode === "patch");
+    const execMeta = this.resolveExecution(req.execution);
 
     const { task, text } = await this.invokeA2a("build", req.role?.roleName ?? "builder", req.runtime, {
       text: prompt,
       timeoutSec: this.config.timeoutSec ?? 600,
       metadata: {
-        ...(req.role ? buildA2aRoleMetadata(req.role, "build") : {}),
+        ...(req.role ? buildA2aRoleMetadata(req.role, "build", execMeta) : execMeta ? { ...execMeta, executionConfig: execMeta } : {}),
         remoteMode,
         round: req.round,
       },
+      execution: execMeta,
     });
 
     const rawLogPath = path.join(req.runtime.logsDir, `aether-build-r${req.round}-${this.providerId}.json`);
     fs.writeFileSync(
       rawLogPath,
-      JSON.stringify({ target: this.targetLabel(), remoteMode, task, extractedText: text }, null, 2),
+      JSON.stringify({ target: this.targetLabel(), remoteMode, execution: execMeta ?? null, task, extractedText: text }, null, 2),
       "utf8"
     );
 
     if (remoteMode === "native") {
       return {
         providerId: this.providerId,
+        ...(execMeta?.model ? { model: execMeta.model } : {}),
+        ...(execMeta?.reasoningEffort ? { reasoningEffort: execMeta.reasoningEffort } : {}),
         summary: text.slice(0, 400) || `Remote native A2A execution completed on ${this.targetLabel()}`,
         operationsApplied: [`aether-remote-native:${this.targetLabel()}`],
         rawLogPath,
@@ -167,6 +201,8 @@ export class AetherA2aAdapter implements AgentAdapter {
 
     return {
       providerId: this.providerId,
+      ...(execMeta?.model ? { model: execMeta.model } : {}),
+      ...(execMeta?.reasoningEffort ? { reasoningEffort: execMeta.reasoningEffort } : {}),
       summary: parsed.summary ?? `Applied ${applied.length} remote patch operations from ${this.targetLabel()}`,
       operationsApplied: applied,
       rawLogPath,
@@ -177,14 +213,21 @@ export class AetherA2aAdapter implements AgentAdapter {
   async review(req: ReviewRequest): Promise<ReviewOutcome> {
     const started = Date.now();
     const prompt = buildReviewPrompt(req);
+    const execMeta = this.resolveExecution(req.execution);
+    const metadata = req.role
+      ? buildA2aRoleMetadata(req.role, "review", execMeta)
+      : execMeta
+        ? { ...execMeta, executionConfig: execMeta }
+        : undefined;
     const { task, text } = await this.invokeA2a("verify", req.role?.roleName ?? "reviewer", req.runtime, {
       text: prompt,
       timeoutSec: this.config.timeoutSec ?? 300,
-      metadata: req.role ? buildA2aRoleMetadata(req.role, "review") : undefined,
+      metadata,
+      execution: execMeta,
     });
     fs.writeFileSync(
       path.join(req.runtime.logsDir, `aether-review-${this.providerId}.json`),
-      JSON.stringify({ target: this.targetLabel(), task, extractedText: text }, null, 2),
+      JSON.stringify({ target: this.targetLabel(), execution: execMeta ?? null, task, extractedText: text }, null, 2),
       "utf8"
     );
 
@@ -197,6 +240,8 @@ export class AetherA2aAdapter implements AgentAdapter {
 
     return {
       providerId: this.providerId,
+      ...(execMeta?.model ? { model: execMeta.model } : {}),
+      ...(execMeta?.reasoningEffort ? { reasoningEffort: execMeta.reasoningEffort } : {}),
       approved: Boolean(parsed.approved),
       summary: parsed.summary ?? "",
       blockers: Array.isArray(parsed.blockers) ? parsed.blockers : [],

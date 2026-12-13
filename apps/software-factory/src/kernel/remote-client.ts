@@ -7,9 +7,11 @@ import type {
   PipelineSummary,
   ProjectConfig,
   ProjectSummary,
+  ReasoningEffort,
   RunStatus,
   SessionDetail,
   SessionSummary,
+  SharedAgentPoolConfig,
   SpecSummary,
   WorkOrder,
 } from "../types.js";
@@ -72,6 +74,22 @@ export class RemoteFactoryClient {
     return this.request<Record<string, unknown>>("GET", "/api/v1/health");
   }
 
+  readonly agentPool = {
+    get: () =>
+      this.request<{
+        exists: boolean;
+        poolPath: string;
+        pool: SharedAgentPoolConfig | null;
+        rawYaml: string;
+      }>("GET", "/api/v1/agent-pool"),
+    save: (pool: SharedAgentPoolConfig) =>
+      this.request<{ poolPath: string; pool: SharedAgentPoolConfig }>(
+        "PUT",
+        "/api/v1/agent-pool",
+        pool
+      ),
+  };
+
   readonly presets = {
     list: () => this.request<{ presets: FactoryPresetSummary[] }>("GET", "/api/v1/presets"),
   };
@@ -123,7 +141,7 @@ export class RemoteFactoryClient {
     compileRole: (
       factoryId: string,
       roleName: string,
-      opts?: { target?: string; stage?: string }
+      opts?: { target?: string; stage?: string; model?: string; reasoningEffort?: ReasoningEffort }
     ) =>
       this.request<Record<string, unknown>>(
         "POST",

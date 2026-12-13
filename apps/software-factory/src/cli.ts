@@ -3,13 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AetherHubClient } from "./aether/hub-client.js";
-import { loadFactoryConfig, loadWorkOrder } from "./config/loader.js";
+import { loadFactoryConfig, loadWorkOrder, VALID_REASONING_EFFORTS } from "./config/loader.js";
 import { resumeRun, runWorkOrder } from "./engine/orchestrator.js";
 import { createFactoryKernel, type SoftwareFactoryKernel } from "./kernel/kernel.js";
 import { startMcpStdioServer } from "./mcp/index.js";
 import type { CompiledStage } from "./profiles/compiler.js";
 import { startFactoryServer } from "./server/index.js";
 import type {
+  ReasoningEffort,
   RiskLevel,
   RunReceipt,
   RunState,
@@ -83,9 +84,10 @@ function printHelp(): void {
   console.log(`Software Factory CLI (Kernel SDK + CLI + MCP + HTTP/WS Service + Web Console)
 
 Usage:
-  Official Presets & Multi-Factory Management:
+  Official Presets, Shared Agent Pool & Multi-Factory Management:
     sf preset list
     sf preset show <preset-id>
+    sf agent-pool show | path
     sf factory list
     sf factory create <id> [--preset software-dev|software-dev-local|minimal] [--transport aether-hub|local-only] [--name <name>] [--description <desc>] [--tags a,b] [--default]
     sf factory use <id>
@@ -103,14 +105,14 @@ Usage:
     sf pipeline show <pipeline-id> [--factory <id>]
 
   WorkOrder Dispatch & Execution (pass --factory <id> to target any factory):
-    sf init <spec-id> [--factory <id>] [--project <project-id>] [--pipeline <pipeline-id>] [--repo <path>] [--title <title>] [--goal <goal>] [--risk green|yellow|red] [--test <cmd>] [--holdout]
+    sf init <spec-id> [--factory <id>] [--project <project-id>] [--pipeline <pipeline-id>] [--effort auto|low|medium|high|xhigh|max] [--repo <path>] [--title <title>] [--goal <goal>] [--risk green|yellow|red] [--test <cmd>] [--holdout]
     sf validate <spec-path-or-id> [--factory <id> | --config <factory.yaml>]
     sf agents [--factory <id> | --config <factory.yaml>]
     sf discover [--factory <id> | --config <factory.yaml>]
-    sf compile-role <role-name> [--target agy|codex|claude|aether-a2a] [--stage plan|build|review] [--factory <id> | --config <factory.yaml>]
-    sf plan <spec-path-or-id> [--factory <id> | --config <factory.yaml>]
-    sf run <spec-path-or-id> [--factory <id> | --config <factory.yaml>] [--approve] [--dry-run]
-    sf resume <run-id> [--factory <id> | --config <factory.yaml>] [--approve]
+    sf compile-role <role-name> [--target agy|codex|claude|aether-a2a] [--stage plan|build|review] [--model <model>] [--effort <level>] [--factory <id> | --config <factory.yaml>]
+    sf plan <spec-path-or-id> [--effort <level>] [--factory <id> | --config <factory.yaml>]
+    sf run <spec-path-or-id> [--effort <level>] [--factory <id> | --config <factory.yaml>] [--approve] [--dry-run]
+    sf resume <run-id> [--effort <level>] [--factory <id> | --config <factory.yaml>] [--approve]
     sf status [run-id] [--factory <id> | --config <factory.yaml>]
     sf clean <run-id> [--factory <id> | --config <factory.yaml>] [--delete-branch]
     sf doctor [--factory <id> | --config <factory.yaml>] [--live]
@@ -137,6 +139,15 @@ function splitCsv(raw: string | undefined): string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
+function parseEffortFlag(flags: Record<string, string | boolean>): ReasoningEffort | undefined {
+  const raw = getStringFlag(flags, "effort") ?? getStringFlag(flags, "reasoning-effort");
+  if (!raw) return undefined;
+  if (!VALID_REASONING_EFFORTS.includes(raw as ReasoningEffort)) {
+    throw new Error(`Invalid --effort '${raw}'. Allowed: ${VALID_REASONING_EFFORTS.join(", ")}.`);
+  }
+  return raw as ReasoningEffort;
+}
+
 function cmdInit(
   kernel: SoftwareFactoryKernel,
   specId: string,
@@ -147,6 +158,7 @@ function cmdInit(
     id: specId,
     project: getStringFlag(flags, "project"),
     pipeline: getStringFlag(flags, "pipeline"),
+    reasoningEffort: parseEffortFlag(flags),
     repo: getStringFlag(flags, "repo"),
     baseBranch: getStringFlag(flags, "branch"),
     title: getStringFlag(flags, "title"),
@@ -595,6 +607,19 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (parsed.command === "agent-pool") {
+    const sub = parsed.positionals[0] ?? "show";
+    if (sub === "path") {
+      console.log(JSON.stringify({ poolPath: kernel.agentPool.getPath() }, null, 2));
+      return;
+    }
+    if (sub === "show") {
+      console.log(JSON.stringify(kernel.agentPool.get(), null, 2));
+      return;
+    }
+    throw new Error(`Unknown agent-pool subcommand '${sub}'. Use show|path.`);
+  }
+
   if (parsed.command === "factory") {
     await handleFactoryCommand(kernel, parsed);
     return;
@@ -677,6 +702,8 @@ async function main(): Promise<void> {
       const out = kernel.factories.compileRole(target.factoryId, roleName, {
         target: compileTarget,
         stage,
+        model: getStringFlag(parsed.flags, "model"),
+        reasoningEffort: parseEffortFlag(parsed.flags),
       });
       console.log(JSON.stringify(out, null, 2));
       return;
@@ -684,11 +711,13 @@ async function main(): Promise<void> {
     case "plan": {
       const specPath = parsed.positionals[0];
       if (!specPath) throw new Error("Missing <spec-path>");
+      const effort = parseEffortFlag(parsed.flags);
       if (target.factoryId && !parsed.flags.config) {
         const res = await kernel.sessions.start({
           factoryId: target.factoryId,
           specPath,
           mode: "plan",
+          reasoningEffort: effort,
           wait: true,
         });
         printReceiptSummary(res.receipt!);
@@ -696,6 +725,8 @@ async function main(): Promise<void> {
         const receipt = await runWorkOrder({
           specPath,
           configPath: target.configPath ?? DEFAULT_CONFIG,
+          homeDir: kernel.homeDir,
+          reasoningEffort: effort,
           dryRunPlanOnly: true,
         });
         printReceiptSummary(receipt);
@@ -705,6 +736,7 @@ async function main(): Promise<void> {
     case "run": {
       const specPath = parsed.positionals[0];
       if (!specPath) throw new Error("Missing <spec-path>");
+      const effort = parseEffortFlag(parsed.flags);
       let receipt: RunReceipt;
       if (target.factoryId && !parsed.flags.config) {
         const res = await kernel.sessions.start({
@@ -712,6 +744,7 @@ async function main(): Promise<void> {
           specPath,
           mode: parsed.flags["dry-run"] ? "plan" : "run",
           approve: Boolean(parsed.flags.approve),
+          reasoningEffort: effort,
           wait: true,
         });
         receipt = res.receipt!;
@@ -719,7 +752,9 @@ async function main(): Promise<void> {
         receipt = await runWorkOrder({
           specPath,
           configPath: target.configPath ?? DEFAULT_CONFIG,
+          homeDir: kernel.homeDir,
           approve: Boolean(parsed.flags.approve),
+          reasoningEffort: effort,
           dryRunPlanOnly: Boolean(parsed.flags["dry-run"]),
         });
       }
@@ -732,11 +767,13 @@ async function main(): Promise<void> {
     case "resume": {
       const runId = parsed.positionals[0];
       if (!runId) throw new Error("Missing <run-id>");
+      const effort = parseEffortFlag(parsed.flags);
       let receipt: RunReceipt;
       if (target.factoryId && !parsed.flags.config) {
         const res = await kernel.sessions.resume(runId, {
           factoryId: target.factoryId,
           approve: Boolean(parsed.flags.approve),
+          reasoningEffort: effort,
           wait: true,
         });
         receipt = res.receipt!;
@@ -744,7 +781,9 @@ async function main(): Promise<void> {
         receipt = await resumeRun({
           runId,
           configPath: target.configPath ?? DEFAULT_CONFIG,
+          homeDir: kernel.homeDir,
           approve: Boolean(parsed.flags.approve),
+          reasoningEffort: effort,
         });
       }
       printReceiptSummary(receipt);

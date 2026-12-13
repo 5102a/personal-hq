@@ -8,6 +8,20 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
+### Added
+
+- **Global Shared Agent Pool (`~/.software-factory/agents.yaml`)**:
+  - Multi-factory setups can now declare reusable local and cross-device AetherDesk A2A CLI providers once in `~/.software-factory/agents.yaml` and automatically inherit transport-compatible providers across managed factories (with local per-factory override support and strict `transportMode` isolation).
+  - Added `kernel.agentPool`, `sf agent-pool show|path`, HTTP `GET/PUT /api/v1/agent-pool`, and MCP `sf_get_agent_pool` / `sf://agent-pool`.
+- **Per-Role Model, Reasoning Effort, & Multi-Backup Fallback Chains (`RoleTarget`)**:
+  - Upgraded `RoleProfile` and `RoleOverride` `primary` and `fallback` entries to accept structured `{ provider, model, reasoningEffort }` targets (100% backward-compatible with string provider IDs), enabling multi-tier fallback chains across local and remote peer CLIs (`codex`, `claude`, `agy`).
+  - Added dynamic reasoning effort resolution (`none | low | medium | high | xhigh | max | auto`) with automatic escalation by WorkOrder risk level and repair round, plus runtime override via WorkOrder `pipeline.reasoningEffort`, CLI `--effort`, MCP, HTTP API, and Web Control Panel.
+  - Wired native CLI parameter compilation (`agy --model/--effort`, `codex --model/-c model_reasoning_effort=...`, `claude --model/--effort`) and A2A `message.metadata` (`model`, `reasoningEffort`, `executionConfig`) forwarding.
+- **Control Panel Routing & Effort Visibility**:
+  - Updated the Factory Configuration & Roles view to display shared-pool badges and structured primary/backup routing chains (`[主] → [备1] → [备2]`), added dynamic effort controls on WorkOrder creation/dispatch and role compilation preview, and surfaced executed `model` and `effort` metadata in the Session Center Agent Summary list.
+
 ## [0.2.2] - 2026-12-13
 
 ### Changed

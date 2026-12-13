@@ -1428,6 +1428,37 @@ summary:focus-visible {
   gap: 10px;
 }
 
+.route-chain {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 2px 0 4px;
+}
+
+.route-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+
+.route-step-primary {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+  color: var(--text);
+}
+
+.route-arrow {
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .toast {
   position: fixed;
   right: 20px;

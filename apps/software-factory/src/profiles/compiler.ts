@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import type { LocalCliProviderConfig, ResolvedRoleContext } from "../types.js";
+import type {
+  ConcreteReasoningEffort,
+  ExecutionTargetConfig,
+  LocalCliProviderConfig,
+  ResolvedRoleContext,
+} from "../types.js";
 
 export type CompiledStage = "plan" | "build" | "review";
 
@@ -121,6 +126,17 @@ function writeStageSchema(stage: CompiledStage, artifactsDir: string): string | 
   return schemaPath;
 }
 
+function normalizeCodexEffort(effort: ConcreteReasoningEffort): string {
+  if (effort === "none") return "low";
+  if (effort === "max") return "xhigh";
+  return effort;
+}
+
+function normalizeClaudeEffort(effort: ConcreteReasoningEffort): string {
+  if (effort === "none") return "low";
+  return effort;
+}
+
 /**
  * Compiles a canonical Software Factory RoleProfile into native CLI arguments
  * and ephemeral config files for Antigravity (`agy`), Codex (`codex`), or Claude Code (`claude`).
@@ -131,8 +147,15 @@ export function compileRoleForLocalCli(opts: {
   stage: CompiledStage;
   worktreePath: string;
   artifactsDir: string;
+  execution?: ExecutionTargetConfig;
 }): CompiledCliInvocation {
-  const { provider, role, stage, worktreePath, artifactsDir } = opts;
+  const { provider, role, stage, worktreePath, artifactsDir, execution } = opts;
+  const effectiveModel = execution?.model?.trim() || provider.model?.trim() || undefined;
+  const effectiveEffort: ConcreteReasoningEffort | undefined =
+    execution?.reasoningEffort ??
+    (provider.reasoningEffort && provider.reasoningEffort !== "auto"
+      ? provider.reasoningEffort
+      : undefined);
   fs.mkdirSync(artifactsDir, { recursive: true });
   const generatedArtifacts: string[] = [];
   const appliedMappings: string[] = [];
@@ -158,6 +181,15 @@ export function compileRoleForLocalCli(opts: {
       "--dangerously-skip-permissions",
     ];
     appliedMappings.push(`agy:--mode=${mode}`, "agy:headless-auto-approve");
+
+    if (effectiveModel) {
+      args.push("--model", effectiveModel);
+      appliedMappings.push(`agy:--model=${effectiveModel}`);
+    }
+    if (effectiveEffort) {
+      args.push("--effort", effectiveEffort);
+      appliedMappings.push(`agy:--effort=${effectiveEffort}`);
+    }
 
     if (role.capabilities.toolsAllow.length > 0 || role.capabilities.toolsDeny.length > 0) {
       const settingsFile = path.join(artifactsDir, `agy-${stage}-settings.json`);
@@ -219,6 +251,16 @@ export function compileRoleForLocalCli(opts: {
     ];
     appliedMappings.push(`codex:-s=${sandbox}`, "codex:--ephemeral");
 
+    if (effectiveModel) {
+      args.push("--model", effectiveModel);
+      appliedMappings.push(`codex:--model=${effectiveModel}`);
+    }
+    if (effectiveEffort) {
+      const codexEffort = normalizeCodexEffort(effectiveEffort);
+      args.push("-c", `model_reasoning_effort=${codexEffort}`);
+      appliedMappings.push(`codex:model_reasoning_effort=${codexEffort}`);
+    }
+
     if (schemaPath) {
       args.push("--output-schema", schemaPath);
       appliedMappings.push(`codex:--output-schema=${path.basename(schemaPath)}`);
@@ -268,6 +310,16 @@ export function compileRoleForLocalCli(opts: {
     const args: string[] = ["-p", "--agents", agentsFile, "--agent", agentSlug];
     appliedMappings.push(`claude:--agents=${path.basename(agentsFile)}`, `claude:--agent=${agentSlug}`);
 
+    if (effectiveModel) {
+      args.push("--model", effectiveModel);
+      appliedMappings.push(`claude:--model=${effectiveModel}`);
+    }
+    if (effectiveEffort) {
+      const claudeEffort = normalizeClaudeEffort(effectiveEffort);
+      args.push("--effort", claudeEffort);
+      appliedMappings.push(`claude:--effort=${claudeEffort}`);
+    }
+
     if (claudeAllowed.length > 0) {
       args.push("--allowed-tools", claudeAllowed.join(","));
       appliedMappings.push(`claude:--allowed-tools=${claudeAllowed.join(",")}`);
@@ -305,11 +357,25 @@ export function compileRoleForLocalCli(opts: {
   };
 }
 
-export function buildA2aRoleMetadata(role: ResolvedRoleContext, stage: CompiledStage): Record<string, unknown> {
+export function buildA2aRoleMetadata(
+  role: ResolvedRoleContext,
+  stage: CompiledStage,
+  execution?: ExecutionTargetConfig
+): Record<string, unknown> {
   return {
     softwareFactoryStage: stage,
     roleName: role.roleName,
     nativeAgent: role.nativeAgent ?? null,
+    ...(execution?.model ? { model: execution.model } : {}),
+    ...(execution?.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
+    ...(execution?.model || execution?.reasoningEffort
+      ? {
+          executionConfig: {
+            ...(execution.model ? { model: execution.model } : {}),
+            ...(execution.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
+          },
+        }
+      : {}),
     persona: role.persona ?? null,
     capabilities: role.capabilities,
   };
