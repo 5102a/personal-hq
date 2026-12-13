@@ -7,7 +7,7 @@
   "homepage": "https://github.com/5102a/personal-hq/tree/main/apps/software-factory#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/5102a/personal-hq.git",
+    "url": "git+https://github.com/5102a/personal-hq.git",
     "directory": "apps/software-factory"
   },
   "bugs": {
@@ -50,7 +50,7 @@
     }
   },
   "bin": {
-    "sf": "./dist/src/cli.js"
+    "sf": "dist/src/cli.js"
   },
   "files": [
     "dist/src/**/*",
