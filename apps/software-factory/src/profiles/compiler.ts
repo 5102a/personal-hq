@@ -127,13 +127,13 @@ function writeStageSchema(stage: CompiledStage, artifactsDir: string): string | 
 }
 
 function normalizeCodexEffort(effort: ConcreteReasoningEffort): string {
-  if (effort === "none") return "low";
+  if (effort === "none" || effort === "minimal") return "low";
   if (effort === "max") return "xhigh";
   return effort;
 }
 
 function normalizeClaudeEffort(effort: ConcreteReasoningEffort): string {
-  if (effort === "none") return "low";
+  if (effort === "none" || effort === "minimal") return "low";
   return effort;
 }
 

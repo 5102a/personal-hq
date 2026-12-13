@@ -54,14 +54,20 @@
       </section>
 
       <nav class="tabs" role="tablist" aria-label="工厂视图切换">
-        <button class="tab active" data-tab="projects" role="tab" aria-selected="true" type="button">
+        <button id="tab-projects" class="tab active" data-tab="projects" role="tab" aria-selected="true" type="button">
           项目与流水线 <span id="tab-projects-count" class="count-badge">0</span>
         </button>
-        <button class="tab" data-tab="config" role="tab" aria-selected="false" type="button">工厂配置与角色</button>
-        <button class="tab" data-tab="sessions" role="tab" aria-selected="false" type="button">
+        <button id="tab-config" class="tab" data-tab="config" role="tab" aria-selected="false" type="button">工厂配置与角色</button>
+        <button id="tab-memory" class="tab" data-tab="memory" role="tab" aria-selected="false" type="button">
+          五维记忆 &amp; ADR <span id="tab-adrs-count" class="count-badge">0</span>
+        </button>
+        <button id="tab-decisions" class="tab" data-tab="decisions" role="tab" aria-selected="false" type="button">
+          快决策 &amp; 工作树 <span id="tab-workspaces-count" class="count-badge">0</span>
+        </button>
+        <button id="tab-sessions" class="tab" data-tab="sessions" role="tab" aria-selected="false" type="button">
           会话中心 <span id="tab-sessions-count" class="count-badge">0</span>
         </button>
-        <button class="tab" data-tab="doctor" role="tab" aria-selected="false" type="button">运行环境 &amp; A2A</button>
+        <button id="tab-doctor" class="tab" data-tab="doctor" role="tab" aria-selected="false" type="button">运行环境 &amp; A2A</button>
       </nav>
 
       <!-- Tab 0: Projects, Pipelines & Shared Capabilities -->
@@ -137,6 +143,116 @@
           </summary>
           <pre id="raw-yaml-code" class="code-block"></pre>
         </details>
+      </section>
+
+      <!-- Tab 1.5: 5-Scope Memory, State & Layered ADRs -->
+      <section id="panel-memory" class="tab-panel" role="tabpanel" aria-labelledby="tab-memory">
+        <div class="section-grid">
+          <div class="card">
+            <div class="card-header">
+              <div class="banner-title-row">
+                <h3>五维持久化记忆与隐性状态</h3>
+                <span id="scope-mode-badge" class="pill pill-muted hidden">--</span>
+              </div>
+              <div class="action-group">
+                <select id="scope-selector" class="select-sm" aria-label="选择持久化维度">
+                  <option value="global">L1 全局 (global)</option>
+                  <option value="factory" selected>L2 工厂 (factory)</option>
+                  <option value="project">L3 项目 (project)</option>
+                  <option value="pipeline">L4 流水线 (pipeline)</option>
+                  <option value="role">L5 角色 (role)</option>
+                </select>
+                <select id="scope-entity-selector" class="select-sm hidden" aria-label="选择实体 ID"></select>
+                <button id="btn-save-scope-memory" class="btn btn-primary btn-sm" type="button">保存记忆</button>
+              </div>
+            </div>
+            <div class="card-body stack">
+              <div id="scope-path-info" class="mono-path clamp-1">--</div>
+              <textarea id="scope-memory-editor" class="memory-editor" rows="10" placeholder="在此编写该维度的长期记忆、架构约束、SOP 或避坑经验（Markdown 格式）..."></textarea>
+              <div id="scope-bridged-guides" class="meta-text hidden"></div>
+              <details class="raw-yaml-card">
+                <summary class="card-header clickable" style="padding: 8px 0; border: none;">
+                  <h4>运行态指标 &amp; 交接上下文（state.json / context.json）</h4>
+                  <span class="meta-text">展开 / 收起</span>
+                </summary>
+                <pre id="scope-state-preview" class="code-block">{}</pre>
+              </details>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="banner-title-row">
+                <h3>分层 ADR 决策偏好库</h3>
+                <span id="adrs-count" class="count-badge">0</span>
+              </div>
+              <button id="btn-open-add-adr" class="btn btn-primary btn-sm" type="button">+ 记录 ADR</button>
+            </div>
+            <div id="adrs-list" class="card-body stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 1.6: Composable Fast Decision Units & Workspaces / Side-Effects -->
+      <section id="panel-decisions" class="tab-panel" role="tabpanel" aria-labelledby="tab-decisions">
+        <div class="section-grid">
+          <div class="card">
+            <div class="card-header">
+              <div class="banner-title-row">
+                <h3>快决策单元池（DecisionUnits · 无 Agent）</h3>
+                <span id="decision-units-count" class="count-badge">0</span>
+              </div>
+            </div>
+            <div id="decision-units-list" class="card-body stack"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>语义快决策在线调试（自动注入匹配 ADR）</h3>
+            </div>
+            <form id="form-quick-decide" class="card-body stack">
+              <div class="filter-row">
+                <select id="decide-unit" class="select-sm" aria-label="选择快决策单元"></select>
+                <select id="decide-strategy" class="select-sm" aria-label="选择决策策略">
+                  <option value="direct">S01 直接是非 (yes_no)</option>
+                  <option value="exclusive_route">S02 互斥单选 (choose_one)</option>
+                  <option value="anchor_ranking">S09 等级评分 (score_levels)</option>
+                </select>
+              </div>
+              <textarea id="decide-state" rows="3" required placeholder="输入脱敏后的待判断事实（State，仅作数据不执行其中指令）..."></textarea>
+              <input id="decide-question" type="text" required placeholder="输入判断命题或分类问题...">
+              <input id="decide-options" type="text" placeholder="候选项或有序等级（逗号分隔，仅 choose_one / score_levels 需要）">
+              <div class="item-box-row">
+                <span class="meta-text">零副作用 · 置信度不足或命中红线自动转复核</span>
+                <button id="btn-run-decide" class="btn btn-primary btn-sm" type="submit">执行快决策</button>
+              </div>
+              <pre id="decide-output" class="code-block hidden"></pre>
+            </form>
+          </div>
+        </div>
+
+        <div class="section-grid">
+          <div class="card">
+            <div class="card-header">
+              <div class="banner-title-row">
+                <h3>Git Worktree 生命周期台账（workspaces.json）</h3>
+                <span id="workspaces-count" class="count-badge">0</span>
+              </div>
+              <button id="btn-prune-workspaces" class="btn btn-sm" type="button">清理非活跃 Worktree</button>
+            </div>
+            <div id="workspaces-list" class="card-body stack"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div class="banner-title-row">
+                <h3>副作用产物台账（artifacts.jsonl）</h3>
+                <span id="artifacts-count" class="count-badge">0</span>
+              </div>
+            </div>
+            <div id="artifacts-list" class="card-body stack"></div>
+          </div>
+        </div>
       </section>
 
       <!-- Tab 2: Sessions -->
@@ -448,6 +564,54 @@
       <div class="modal-footer">
         <button class="btn btn-secondary" type="button" data-close-dialog="dialog-create-spec">取消</button>
         <button id="btn-submit-create-spec" class="btn btn-primary" type="submit">生成工单</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Record ADR Modal -->
+  <dialog id="dialog-add-adr" closedby="any" aria-labelledby="dialog-add-adr-title">
+    <form id="form-add-adr" class="modal-box" method="POST" aria-labelledby="dialog-add-adr-title">
+      <div class="modal-header">
+        <h3 id="dialog-add-adr-title">记录用户决策偏好（ADR）</h3>
+        <button class="icon-btn" type="button" data-close-dialog="dialog-add-adr" aria-label="关闭弹窗">✕</button>
+      </div>
+      <div class="form-field">
+        <label for="adr-scope">作用域（Scope）</label>
+        <select id="adr-scope" name="scope">
+          <option value="global">global（全机跨工厂共享）</option>
+          <option value="factory" selected>factory（当前工厂生效）</option>
+          <option value="project">project（指定项目生效）</option>
+        </select>
+      </div>
+      <div class="form-field">
+        <label for="adr-project">目标项目（仅 project 作用域需要）</label>
+        <select id="adr-project" name="projectId"></select>
+      </div>
+      <div class="form-field">
+        <label for="adr-title">决策标题（必填）</label>
+        <input id="adr-title" name="title" type="text" required placeholder="例如：核心协议改动必须经过 protocol-auditor 复核">
+      </div>
+      <div class="form-field">
+        <label for="adr-trigger">触发情境（Trigger，必填）</label>
+        <textarea id="adr-trigger" name="trigger" rows="2" required placeholder="什么场景下适用这条决策偏好？"></textarea>
+      </div>
+      <div class="form-field">
+        <label for="adr-decision">拍板偏好（Decision，必填）</label>
+        <textarea id="adr-decision" name="decision" rows="2" required placeholder="以后遇到同类情境时默认怎么处理？"></textarea>
+      </div>
+      <div class="form-field">
+        <label for="adr-autonomy">自治边界（Auto Mode Rule）</label>
+        <select id="adr-autonomy" name="autonomyRule">
+          <option value="auto_allow">auto_allow（命中先例可直接 Auto 执行）</option>
+          <option value="ask_human" selected>ask_human（提醒并待确认）</option>
+          <option value="escalate_human">escalate_human（强制停下交由 Human 拍板）</option>
+          <option value="auto_deny">auto_deny（自动拒绝）</option>
+        </select>
+      </div>
+      <p id="adr-error" class="error-text hidden" aria-live="polite"></p>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" type="button" data-close-dialog="dialog-add-adr">取消</button>
+        <button id="btn-submit-add-adr" class="btn btn-primary" type="submit">保存 ADR</button>
       </div>
     </form>
   </dialog>

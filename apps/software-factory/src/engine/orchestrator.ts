@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { loadContextSnippets, toSanitizedSpecView } from "../adapters/prompts.js";
 import { createAdapter } from "../adapters/registry.js";
@@ -10,16 +11,37 @@ import {
   resolveEffectiveWorkOrder,
   resolveRoleDefinition,
 } from "../config/loader.js";
+import { executeDecisionGate } from "../decision/engine.js";
+import { recallAdrs } from "../state/adr-store.js";
+import {
+  appendScopeLedger,
+  hydrateContextBundle,
+  recordRoleInvocation,
+  updateScopeState,
+} from "../state/scoped-store.js";
+import {
+  recordSideEffect,
+  updateWorkspaceStatus,
+  upsertWorkspaceRecord,
+} from "../state/workspace-ledger.js";
 import type {
+  BuildOutcome,
+  DecisionExecutionResult,
   ExecutionPlan,
   ExecutionTargetConfig,
   FactoryConfig,
   FactoryEventType,
+  PipelineConfig,
+  PipelineNodeKind,
+  PipelineNodeState,
+  PipelineNodeStatus,
+  ProjectConfig,
   ReasoningEffort,
   ResolvedRoleTarget,
   ReviewOutcome,
   RunReceipt,
   RunState,
+  StageName,
   WorkOrder,
 } from "../types.js";
 import { runVerificationSuite } from "../verifier/verifier.js";
@@ -233,6 +255,91 @@ function createOutputForwarder(
   return { push, flush };
 }
 
+function inferHomeDir(configDir: string, explicitHomeDir?: string): string {
+  if (explicitHomeDir) return path.resolve(explicitHomeDir);
+  const parent = path.dirname(configDir);
+  if (path.basename(parent).toLowerCase() === "factories") {
+    return path.dirname(parent);
+  }
+  return configDir;
+}
+
+function upsertNodeState(
+  state: RunState,
+  patch: {
+    nodeId: string;
+    stage: StageName;
+    kind: PipelineNodeKind;
+    roleId?: string;
+    status: PipelineNodeStatus;
+    assignedProvider?: string;
+    assignedModel?: string;
+    assignedEffort?: ExecutionTargetConfig["reasoningEffort"];
+    worktreeId?: string;
+    decisionResult?: DecisionExecutionResult;
+    error?: string;
+    attempt?: PipelineNodeState["attempts"][number];
+  }
+): PipelineNodeState {
+  if (!state.nodes) state.nodes = [];
+  const now = new Date().toISOString();
+  let node = state.nodes.find((n) => n.nodeId === patch.nodeId);
+  if (!node) {
+    node = {
+      nodeId: patch.nodeId,
+      stage: patch.stage,
+      kind: patch.kind,
+      roleId: patch.roleId,
+      status: patch.status,
+      attempts: [],
+      startedAt: now,
+    };
+    state.nodes.push(node);
+  }
+  node.status = patch.status;
+  if (patch.roleId) node.roleId = patch.roleId;
+  if (patch.assignedProvider) node.assignedProvider = patch.assignedProvider;
+  if (patch.assignedModel) node.assignedModel = patch.assignedModel;
+  if (patch.assignedEffort) node.assignedEffort = patch.assignedEffort;
+  if (patch.worktreeId) node.worktreeId = patch.worktreeId;
+  if (patch.decisionResult) node.decisionResult = patch.decisionResult;
+  if (patch.error !== undefined) node.error = patch.error;
+  if (patch.attempt) node.attempts.push(patch.attempt);
+  if (
+    patch.status === "passed" ||
+    patch.status === "degraded_passed" ||
+    patch.status === "failed" ||
+    patch.status === "skipped"
+  ) {
+    node.finishedAt = now;
+  }
+  return node;
+}
+
+function writeRoleAttemptArtifacts(
+  runDir: string,
+  roleId: string,
+  attemptNum: number,
+  data: {
+    contextBundle?: unknown;
+    result?: unknown;
+    sideEffects?: unknown;
+  }
+): string {
+  const dir = path.join(runDir, "roles", roleId, `attempt-${attemptNum}`);
+  fs.mkdirSync(dir, { recursive: true });
+  if (data.contextBundle !== undefined) {
+    writeJsonAtomic(path.join(dir, "context-bundle.json"), data.contextBundle);
+  }
+  if (data.result !== undefined) {
+    writeJsonAtomic(path.join(dir, "result.json"), data.result);
+  }
+  if (data.sideEffects !== undefined) {
+    writeJsonAtomic(path.join(dir, "side-effects.json"), data.sideEffects);
+  }
+  return dir;
+}
+
 async function executePipeline(
   state: RunState,
   spec: WorkOrder,
@@ -241,8 +348,28 @@ async function executePipeline(
   runDir: string,
   dryRunPlanOnly = false,
   onEvent?: PipelineEventCallback,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  runtimeMeta?: {
+    homeDir?: string;
+    project?: ProjectConfig;
+    pipeline?: PipelineConfig;
+  }
 ): Promise<RunReceipt> {
+  const effectiveHomeDir = inferHomeDir(configDir, runtimeMeta?.homeDir);
+  const factoryId = state.factoryId ?? path.basename(configDir);
+  const scopeCtx = {
+    homeDir: effectiveHomeDir,
+    factoryRoot: configDir,
+    factoryId,
+    projectRepo: state.targetRepo,
+    integrationMode: runtimeMeta?.project?.metadata.integrationMode,
+  };
+  const workspaceId = state.workspaceId ?? `ws-${state.runId}`;
+  state.workspaceId = workspaceId;
+  if (!state.nodes) state.nodes = [];
+  if (!state.decisions) state.decisions = [];
+  let roleAttemptCounter = 0;
+
   const emit = (type: FactoryEventType, payload: Record<string, unknown> = {}) => {
     try {
       onEvent?.(type, payload);
@@ -317,6 +444,7 @@ async function executePipeline(
     // Stage 1: INTAKE
     if (state.currentStage === "intake") {
       checkCancelled();
+      upsertNodeState(state, { nodeId: "intake", stage: "intake", kind: "shell", status: "running" });
       emit("stage.changed", { stage: "intake", status: state.status });
       const inspection = await inspectRepo(state.targetRepo, gitCtx);
       if (!inspection.isGitRepo) {
@@ -333,12 +461,88 @@ async function executePipeline(
 
       // Red Gate: physical hard-block BEFORE planning/building side effects
       if (spec.metadata.riskLevel === "red") {
+        upsertNodeState(state, { nodeId: "intake", stage: "intake", kind: "shell", status: "failed", error: "blocked_red_gate" });
         state.status = "blocked_red_gate";
         state.currentStage = "gate";
         saveRunState(runDir, state);
         const receipt = writeRunReceipt(runDir, state, spec, [], [], ledgerPath);
         emit("session.failed", { status: state.status, reason: "blocked_red_gate" });
         return receipt;
+      }
+      upsertNodeState(state, { nodeId: "intake", stage: "intake", kind: "shell", status: "passed" });
+
+      // Optional Fast DecisionGate at intake (stateless semantic routing / triage without launching any heavy Agent)
+      const intakeGate =
+        runtimeMeta?.pipeline?.decisionGates?.intake ?? config.decisionGates?.intake;
+      if (intakeGate && config.decisionUnits && Object.keys(config.decisionUnits).length > 0) {
+        upsertNodeState(state, { nodeId: "decision:intake", stage: "intake", kind: "decision", status: "running" });
+        const recalledAdrs = recallAdrs(
+          {
+            homeDir: effectiveHomeDir,
+            factoryRoot: configDir,
+            factoryId,
+            projectId: state.projectId,
+            projectRepo: state.targetRepo,
+            nativePreferred: runtimeMeta?.project?.metadata.integrationMode === "factory-native",
+          },
+          {
+            scopes: intakeGate.adrScopes,
+            pipelineId: state.pipelineId,
+            tags: intakeGate.adrTags,
+            queryText: `${spec.metadata.title} ${spec.intent.goal}`,
+            limit: 10,
+          }
+        );
+        const decisionRes = await executeDecisionGate({
+          gate: { ...intakeGate, id: intakeGate.id ?? "intake" },
+          units: config.decisionUnits,
+          state: `WorkOrder: ${spec.metadata.title}\nRisk: ${spec.metadata.riskLevel}\nGoal: ${spec.intent.goal}\nRequirements:\n- ${spec.intent.requirements.join("\n- ")}`,
+          adrs: recalledAdrs,
+        });
+        state.decisions!.push(decisionRes);
+        const decFile = path.join(runDir, "decisions", `intake-${state.decisions!.length}.json`);
+        writeJsonAtomic(decFile, decisionRes);
+        recordSideEffect(configDir, runDir, {
+          factoryId,
+          projectId: state.projectId,
+          pipelineId: state.pipelineId,
+          runId: state.runId,
+          nodeId: "decision:intake",
+          kind: "decision_audit",
+          path: decFile,
+          summary: `Intake decision (${decisionRes.strategy}): ${decisionRes.status} => ${JSON.stringify(decisionRes.decision)}`,
+          metadata: { matchedAdrIds: decisionRes.matchedAdrIds, confidence: decisionRes.confidence },
+        });
+        emit("decision.completed", {
+          gateId: decisionRes.gateId,
+          unitId: decisionRes.unitId,
+          strategy: decisionRes.strategy,
+          status: decisionRes.status,
+          decision: decisionRes.decision,
+          confidence: decisionRes.confidence,
+          needsReview: decisionRes.needsReview,
+          matchedAdrIds: decisionRes.matchedAdrIds,
+          elapsedMs: decisionRes.elapsedMs,
+        });
+        upsertNodeState(state, {
+          nodeId: "decision:intake",
+          stage: "intake",
+          kind: "decision",
+          status: decisionRes.needsReview ? "waiting_approval" : "passed",
+          decisionResult: decisionRes,
+        });
+        if (
+          decisionRes.needsReview &&
+          intakeGate.onLowConfidence === "escalate_human" &&
+          !state.approved
+        ) {
+          state.status = "paused_for_approval";
+          state.currentStage = "plan";
+          saveRunState(runDir, state);
+          const receipt = writeRunReceipt(runDir, state, spec, [], [], ledgerPath);
+          emit("session.paused", { reason: "decision_gate_escalation", nextStage: "plan" });
+          return receipt;
+        }
       }
 
       state.currentStage = "plan";
@@ -348,6 +552,7 @@ async function executePipeline(
     // Stage 2: PLAN
     if (state.currentStage === "plan") {
       checkCancelled();
+      upsertNodeState(state, { nodeId: "plan", stage: "plan", kind: "agent", roleId: plannerRole, status: "running" });
       emit("stage.changed", { stage: "plan", status: state.status });
       const runtimeCtx: AdapterRuntimeContext = {
         runId: state.runId,
@@ -359,6 +564,29 @@ async function executePipeline(
         onOutput: outputForwarder.push,
       };
       const contextSnippets = loadContextSnippets(state.targetRepo, spec.intent.contextFiles);
+      const planBundle = hydrateContextBundle({
+        homeDir: effectiveHomeDir,
+        factoryRoot: configDir,
+        factoryId,
+        projectId: state.projectId,
+        projectRepo: state.targetRepo,
+        projectIntegrationMode: runtimeMeta?.project?.metadata.integrationMode,
+        projectAgentsGuide: runtimeMeta?.project?.target.agentsGuide,
+        pipelineId: state.pipelineId,
+        roleId: plannerRole,
+        runId: state.runId,
+        nodeId: "plan",
+        stage: "plan",
+        queryText: `${spec.metadata.title} ${spec.intent.goal}`,
+      });
+      if (planBundle.renderedPromptPrefix) {
+        contextSnippets.unshift({
+          path: "__layered_context_and_adrs__",
+          content: planBundle.renderedPromptPrefix,
+        });
+      }
+      const planAttemptNum = ++roleAttemptCounter;
+      const planStarted = Date.now();
       const planned = await runWithProviderFallback<ExecutionPlan>(
         plannerTargets,
         0,
@@ -386,6 +614,7 @@ async function executePipeline(
           })
       );
       outputForwarder.flush();
+      const planDurationMs = Date.now() - planStarted;
 
       state.plan = {
         ...planned.result,
@@ -396,6 +625,47 @@ async function executePipeline(
       };
       state.providersUsed.push(planned.providerId);
       writeJsonAtomic(path.join(runDir, "plan.json"), state.plan);
+      const planArtDir = writeRoleAttemptArtifacts(runDir, plannerRole, planAttemptNum, {
+        contextBundle: planBundle,
+        result: state.plan,
+        sideEffects: [{ kind: "compiled_config", path: path.join(runDir, "plan.json") }],
+      });
+      recordRoleInvocation(scopeCtx, {
+        factoryId,
+        roleId: plannerRole,
+        runId: state.runId,
+        nodeId: "plan",
+        stage: "plan",
+        projectId: state.projectId,
+        pipelineId: state.pipelineId,
+        providerId: planned.providerId,
+        model: state.plan.model,
+        reasoningEffort: state.plan.reasoningEffort,
+        success: true,
+        durationMs: planDurationMs,
+        summary: state.plan.summary,
+        artifactDir: planArtDir,
+      });
+      upsertNodeState(state, {
+        nodeId: "plan",
+        stage: "plan",
+        kind: "agent",
+        roleId: plannerRole,
+        status: planned.index > 0 ? "degraded_passed" : "passed",
+        assignedProvider: planned.providerId,
+        assignedModel: state.plan.model,
+        assignedEffort: state.plan.reasoningEffort,
+        attempt: {
+          attempt: planAttemptNum,
+          providerId: planned.providerId,
+          model: state.plan.model,
+          reasoningEffort: state.plan.reasoningEffort,
+          status: "passed",
+          durationMs: planDurationMs,
+          artifactDir: planArtDir,
+          ts: new Date().toISOString(),
+        },
+      });
       emit("provider.invoked", {
         stage: "plan",
         role: plannerRole,
@@ -440,6 +710,31 @@ async function executePipeline(
         gitCtx
       );
     }
+    upsertWorkspaceRecord(configDir, {
+      workspaceId,
+      factoryId,
+      projectId: state.projectId,
+      pipelineId: state.pipelineId,
+      runId: state.runId,
+      specId: state.specId,
+      targetRepo: state.targetRepo,
+      baseBranch: state.baseBranch,
+      worktreeBranch: state.worktreeBranch,
+      worktreePath: state.worktreePath,
+      ownerRoles: [plannerRole, builderRole],
+      status: "active",
+    });
+    recordSideEffect(configDir, runDir, {
+      factoryId,
+      projectId: state.projectId,
+      pipelineId: state.pipelineId,
+      runId: state.runId,
+      roleId: builderRole,
+      nodeId: "build",
+      kind: "git_worktree",
+      path: state.worktreePath,
+      summary: `Isolated worktree on branch '${state.worktreeBranch}' from '${state.baseBranch}'`,
+    });
 
     const worktreeRuntime: AdapterRuntimeContext = {
       runId: state.runId,
@@ -461,14 +756,44 @@ async function executePipeline(
       }
 
       const roundNumber = state.repairRound + 1;
+      const buildNodeId = state.repairRound === 0 ? "build" : `repair-${roundNumber}`;
       state.currentStage = state.repairRound === 0 ? "build" : "repair";
+      upsertNodeState(state, {
+        nodeId: buildNodeId,
+        stage: state.currentStage,
+        kind: "agent",
+        roleId: builderRole,
+        status: "running",
+        worktreeId: workspaceId,
+      });
       saveRunState(runDir, state);
       emit("stage.changed", { stage: state.currentStage, round: roundNumber });
 
       const contextSnippets = loadContextSnippets(state.worktreePath, spec.intent.contextFiles);
+      const buildBundle = hydrateContextBundle({
+        homeDir: effectiveHomeDir,
+        factoryRoot: configDir,
+        factoryId,
+        projectId: state.projectId,
+        projectRepo: state.targetRepo,
+        projectIntegrationMode: runtimeMeta?.project?.metadata.integrationMode,
+        projectAgentsGuide: runtimeMeta?.project?.target.agentsGuide,
+        pipelineId: state.pipelineId,
+        roleId: builderRole,
+        runId: state.runId,
+        nodeId: buildNodeId,
+        stage: state.currentStage,
+        queryText: `${spec.metadata.title} ${spec.intent.goal} ${repairFeedback ?? ""}`,
+      });
+      if (buildBundle.renderedPromptPrefix) {
+        contextSnippets.unshift({
+          path: "__layered_context_and_adrs__",
+          content: buildBundle.renderedPromptPrefix,
+        });
+      }
       const startBuilderIdx = Math.min(state.builderRouteIndex, builderTargets.length - 1);
-
-      const built = await runWithProviderFallback(
+      const buildAttemptNum = ++roleAttemptCounter;
+      const built = await runWithProviderFallback<BuildOutcome>(
         builderTargets,
         startBuilderIdx,
         config,
@@ -504,6 +829,67 @@ async function executePipeline(
       outputForwarder.flush();
 
       state.providersUsed.push(built.providerId);
+      const buildArtDir = writeRoleAttemptArtifacts(runDir, builderRole, buildAttemptNum, {
+        contextBundle: buildBundle,
+        result: built.result,
+        sideEffects: {
+          operationsApplied: built.result.operationsApplied,
+          rawLogPath: built.result.rawLogPath,
+          worktreePath: state.worktreePath,
+        },
+      });
+      recordRoleInvocation(scopeCtx, {
+        factoryId,
+        roleId: builderRole,
+        runId: state.runId,
+        nodeId: buildNodeId,
+        stage: state.currentStage,
+        projectId: state.projectId,
+        pipelineId: state.pipelineId,
+        providerId: built.providerId,
+        model: built.execution.model ?? built.result.model,
+        reasoningEffort: built.execution.reasoningEffort ?? built.result.reasoningEffort,
+        success: true,
+        durationMs: built.result.durationMs,
+        summary: built.result.summary,
+        worktreePath: state.worktreePath,
+        artifactDir: buildArtDir,
+      });
+      if (built.result.rawLogPath) {
+        recordSideEffect(configDir, runDir, {
+          factoryId,
+          projectId: state.projectId,
+          pipelineId: state.pipelineId,
+          runId: state.runId,
+          roleId: builderRole,
+          nodeId: buildNodeId,
+          providerId: built.providerId,
+          kind: "role_log",
+          path: built.result.rawLogPath,
+          summary: `Builder round ${roundNumber} log (${built.providerId})`,
+        });
+      }
+      upsertNodeState(state, {
+        nodeId: buildNodeId,
+        stage: state.currentStage,
+        kind: "agent",
+        roleId: builderRole,
+        status: built.index > startBuilderIdx ? "degraded_passed" : "passed",
+        assignedProvider: built.providerId,
+        assignedModel: built.execution.model ?? built.result.model,
+        assignedEffort: built.execution.reasoningEffort ?? built.result.reasoningEffort,
+        worktreeId: workspaceId,
+        attempt: {
+          attempt: buildAttemptNum,
+          providerId: built.providerId,
+          model: built.execution.model ?? built.result.model,
+          reasoningEffort: built.execution.reasoningEffort ?? built.result.reasoningEffort,
+          status: "passed",
+          durationMs: built.result.durationMs,
+          artifactDir: buildArtDir,
+          ts: new Date().toISOString(),
+        },
+      });
       emit("provider.invoked", {
         stage: state.currentStage,
         role: builderRole,
@@ -562,7 +948,33 @@ async function executePipeline(
 
       if (verification.allPassed && reviewEnabled) {
         checkCancelled();
+        const reviewNodeId = `review-r${roundNumber}`;
+        upsertNodeState(state, {
+          nodeId: reviewNodeId,
+          stage: "verify",
+          kind: "agent",
+          roleId: reviewerRole,
+          status: "running",
+          worktreeId: workspaceId,
+        });
+        updateWorkspaceStatus(configDir, workspaceId, { ownerRole: reviewerRole });
         const diff = await getWorktreeDiff(state.worktreePath, 24000, gitCtx);
+        const reviewBundle = hydrateContextBundle({
+          homeDir: effectiveHomeDir,
+          factoryRoot: configDir,
+          factoryId,
+          projectId: state.projectId,
+          projectRepo: state.targetRepo,
+          projectIntegrationMode: runtimeMeta?.project?.metadata.integrationMode,
+          projectAgentsGuide: runtimeMeta?.project?.target.agentsGuide,
+          pipelineId: state.pipelineId,
+          roleId: reviewerRole,
+          runId: state.runId,
+          nodeId: reviewNodeId,
+          stage: "review",
+          queryText: `${spec.metadata.title} ${changedFiles.join(" ")}`,
+        });
+        const reviewAttemptNum = ++roleAttemptCounter;
         const reviewed = await runWithProviderFallback<ReviewOutcome>(
           reviewerTargets,
           0,
@@ -576,7 +988,9 @@ async function executePipeline(
               role: reviewerDef.roleContext,
               specView,
               plan: state.plan!,
-              diff,
+              diff: reviewBundle.renderedPromptPrefix
+                ? `${reviewBundle.renderedPromptPrefix}\n\n---\n\n${diff}`
+                : diff,
               changedFiles,
               checks: verification.checks,
               runtime: worktreeRuntime,
@@ -601,6 +1015,53 @@ async function executePipeline(
             : {}),
         };
         state.providersUsed.push(reviewed.providerId);
+        const reviewArtDir = writeRoleAttemptArtifacts(runDir, reviewerRole, reviewAttemptNum, {
+          contextBundle: reviewBundle,
+          result: state.lastReview,
+          sideEffects: { changedFiles, approved: state.lastReview.approved },
+        });
+        recordRoleInvocation(scopeCtx, {
+          factoryId,
+          roleId: reviewerRole,
+          runId: state.runId,
+          nodeId: reviewNodeId,
+          stage: "review",
+          projectId: state.projectId,
+          pipelineId: state.pipelineId,
+          providerId: reviewed.providerId,
+          model: state.lastReview.model,
+          reasoningEffort: state.lastReview.reasoningEffort,
+          success: state.lastReview.approved,
+          durationMs: state.lastReview.durationMs,
+          summary: state.lastReview.summary,
+          worktreePath: state.worktreePath,
+          artifactDir: reviewArtDir,
+        });
+        upsertNodeState(state, {
+          nodeId: reviewNodeId,
+          stage: "verify",
+          kind: "agent",
+          roleId: reviewerRole,
+          status: state.lastReview.approved
+            ? reviewed.index > 0
+              ? "degraded_passed"
+              : "passed"
+            : "failed",
+          assignedProvider: reviewed.providerId,
+          assignedModel: state.lastReview.model,
+          assignedEffort: state.lastReview.reasoningEffort,
+          worktreeId: workspaceId,
+          attempt: {
+            attempt: reviewAttemptNum,
+            providerId: reviewed.providerId,
+            model: state.lastReview.model,
+            reasoningEffort: state.lastReview.reasoningEffort,
+            status: state.lastReview.approved ? "passed" : "failed",
+            durationMs: state.lastReview.durationMs,
+            artifactDir: reviewArtDir,
+            ts: new Date().toISOString(),
+          },
+        });
         emit("review.completed", {
           providerId: reviewed.providerId,
           ...(reviewed.execution.model ? { model: reviewed.execution.model } : {}),
@@ -638,11 +1099,76 @@ async function executePipeline(
         }
         state.status = "passed";
         state.currentStage = "gate";
+        upsertNodeState(state, {
+          nodeId: "gate",
+          stage: "gate",
+          kind: "shell",
+          status: "passed",
+          worktreeId: workspaceId,
+        });
         saveRunState(runDir, state);
 
         if (config.defaults.cleanupWorktreeOnPass) {
           await removeWorktree(state.targetRepo, state.worktreePath, state.worktreeBranch, false, gitCtx);
+          updateWorkspaceStatus(configDir, workspaceId, {
+            status: "pruned",
+            commitSha: state.commitSha,
+            changedFilesCount: changedFiles.length,
+            prunedAt: new Date().toISOString(),
+          });
+        } else {
+          updateWorkspaceStatus(configDir, workspaceId, {
+            status: "awaiting_merge",
+            commitSha: state.commitSha,
+            changedFilesCount: changedFiles.length,
+          });
         }
+        recordSideEffect(configDir, runDir, {
+          factoryId,
+          projectId: state.projectId,
+          pipelineId: state.pipelineId,
+          runId: state.runId,
+          nodeId: "gate",
+          kind: "code_diff",
+          path: state.worktreePath,
+          summary: `Committed ${changedFiles.length} file(s) at ${state.commitSha ?? "HEAD"} on ${state.worktreeBranch}`,
+          metadata: { commitSha: state.commitSha, changedFiles },
+        });
+        // Persist Project / Pipeline / Factory durable state & ledgers
+        if (state.projectId) {
+          updateScopeState("project", state.projectId, scopeCtx, {
+            lastPassedRunId: state.runId,
+            lastCommitSha: state.commitSha,
+            lastBranch: state.worktreeBranch,
+            lastChangedFiles: changedFiles,
+          });
+          appendScopeLedger("project", state.projectId, scopeCtx, {
+            runId: state.runId,
+            specId: state.specId,
+            status: "passed",
+            commitSha: state.commitSha,
+            branch: state.worktreeBranch,
+            changedFilesCount: changedFiles.length,
+          });
+        }
+        if (state.pipelineId) {
+          updateScopeState("pipeline", state.pipelineId, scopeCtx, {
+            lastRunId: state.runId,
+            lastStatus: "passed",
+            lastRepairRounds: state.repairRound,
+          });
+          appendScopeLedger("pipeline", state.pipelineId, scopeCtx, {
+            runId: state.runId,
+            specId: state.specId,
+            projectId: state.projectId,
+            status: "passed",
+            repairRounds: state.repairRound,
+          });
+        }
+        updateScopeState("factory", factoryId, scopeCtx, {
+          lastRunId: state.runId,
+          lastStatus: "passed",
+        });
 
         const receipt = writeRunReceipt(runDir, state, spec, changedFiles, [], ledgerPath);
         emit("session.completed", {
@@ -790,7 +1316,12 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
     runDir,
     Boolean(opts.dryRunPlanOnly),
     opts.onEvent,
-    opts.signal
+    opts.signal,
+    {
+      homeDir: opts.homeDir,
+      project: resolved.project,
+      pipeline: resolved.pipeline,
+    }
   );
 }
 
@@ -825,5 +1356,9 @@ export async function resumeRun(opts: ResumeRunOptions): Promise<RunReceipt> {
   state.error = null;
   saveRunState(runDir, state);
 
-  return executePipeline(state, spec, config, configDir, runDir, false, opts.onEvent, opts.signal);
+  return executePipeline(state, spec, config, configDir, runDir, false, opts.onEvent, opts.signal, {
+    homeDir: opts.homeDir,
+    project: resolved.project,
+    pipeline: resolved.pipeline,
+  });
 }

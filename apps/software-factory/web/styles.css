@@ -340,20 +340,27 @@ h1, h2, h3, h4, p {
   color: var(--muted);
 }
 
-/* ── Unified Primary Tabs ── */
+/* ── Unified Primary Tabs (accessible single-row scroll + border indicator) ── */
 .tabs {
   display: flex;
   align-items: center;
   gap: 4px;
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
+  scroll-snap-type: inline proximity;
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .tab {
+  position: relative;
+  flex: none;
   height: 38px;
   background: transparent;
   border: none;
-  border-bottom: 2px solid transparent;
   padding: 0 12px;
   cursor: pointer;
   color: var(--muted);
@@ -363,17 +370,37 @@ h1, h2, h3, h4, p {
   align-items: center;
   gap: 6px;
   white-space: nowrap;
-  transition: color 0.12s ease, border-color 0.12s ease;
+  scroll-snap-align: start;
+  transition: color 0.12s ease;
 }
 
 .tab:hover {
   color: var(--text);
 }
 
-.tab.active {
+.tab[aria-selected="true"] {
   color: var(--accent);
-  border-bottom-color: var(--accent);
-  font-weight: 600;
+}
+
+.tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2px solid var(--accent);
+}
+
+.memory-editor {
+  width: 100%;
+  min-height: 180px;
+  resize: vertical;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle, rgba(0, 0, 0, 0.03));
+  color: var(--text);
 }
 
 .tab-panel {

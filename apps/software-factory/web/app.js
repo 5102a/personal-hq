@@ -28,6 +28,12 @@ const state = {
   lastAgents: null,
   topoNodesById: new Map(),
   selectedTopoNodeId: null,
+  selectedScope: "factory",
+  selectedScopeEntityId: "",
+  adrs: [],
+  decisionUnits: {},
+  workspaces: [],
+  artifacts: [],
   ws: null,
 };
 
@@ -248,6 +254,8 @@ async function selectFactory(factoryId) {
   }
 
   await loadSessions();
+  void refreshMemoryAndAdrs();
+  void refreshDecisionsAndWorkspaces();
 }
 
 function populateProjectFilters(projects) {
@@ -276,6 +284,14 @@ function renderProjects(projects) {
       const repoBadge = p.repoExists
         ? `<span class="pill pill-ok">本机已就绪</span>`
         : `<span class="pill pill-muted">未检出/远端</span>`;
+      const modeBadge =
+        p.integrationMode === "factory-native"
+          ? `<span class="pill pill-info">factory-native</span>`
+          : `<span class="pill pill-muted">attached</span>`;
+      const promoteBtn =
+        p.integrationMode !== "factory-native" && p.repoExists
+          ? `<button class="btn btn-sm" data-promote-project="${esc(p.id)}" type="button">升级原生</button>`
+          : "";
       const tagsHtml = (p.tags || []).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
       const urlHtml = p.repositoryUrl
         ? `<a class="link-subtle mono" href="${esc(p.repositoryUrl)}" target="_blank" rel="noreferrer">${esc(p.repositoryUrl)}</a>`
@@ -285,6 +301,7 @@ function renderProjects(projects) {
           <div class="item-box-row">
             <strong>${esc(p.name)} <span class="meta-text mono">(${esc(p.id)})</span></strong>
             <div class="action-group">
+              ${modeBadge}
               ${repoBadge}
               <span class="pill ${riskCls}">${esc(p.riskLevel || "yellow")}</span>
             </div>
@@ -296,6 +313,7 @@ function renderProjects(projects) {
           <div class="item-box-row">
             <span class="meta-text mono">${esc(p.fileName)}</span>
             <div class="action-group">
+              ${promoteBtn}
               <button class="btn btn-sm" data-filter-project-sessions="${esc(p.id)}" type="button">看会话</button>
               <button class="btn btn-primary btn-sm" data-new-spec-project="${esc(p.id)}" type="button">派工单</button>
               <button class="btn btn-danger btn-sm" data-remove-project="${esc(p.id)}" type="button">移除</button>
@@ -305,6 +323,24 @@ function renderProjects(projects) {
       `;
     })
     .join("");
+
+  el.querySelectorAll("[data-promote-project]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const pid = btn.getAttribute("data-promote-project");
+      if (!pid || !state.selectedFactoryId) return;
+      try {
+        const res = await api(
+          "POST",
+          `/api/v1/factories/${encodeURIComponent(state.selectedFactoryId)}/projects/${encodeURIComponent(pid)}/promote`,
+          {}
+        );
+        showToast(`项目 ${pid} 已升级为 factory-native (${res.nativeDir})`);
+        await selectFactory(state.selectedFactoryId);
+      } catch (err) {
+        showToast(`升级失败: ${err.message}`);
+      }
+    });
+  });
 
   el.querySelectorAll("[data-filter-project-sessions]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1695,16 +1731,305 @@ async function runDoctor(opts = {}) {
   }
 }
 
+async function refreshMemoryAndAdrs() {
+  if (!state.selectedFactoryId) return;
+  syncScopeEntitySelector();
+  await Promise.allSettled([loadCurrentScope(), loadAdrs()]);
+}
+
+function syncScopeEntitySelector() {
+  const scope = state.selectedScope;
+  const sel = document.getElementById("scope-entity-selector");
+  if (!sel) return;
+  if (scope === "global" || scope === "factory") {
+    sel.classList.add("hidden");
+    state.selectedScopeEntityId = "";
+    return;
+  }
+  let options = [];
+  if (scope === "project") {
+    options = state.projects.map((p) => ({ id: p.id, label: `${p.id} · ${p.name}` }));
+  } else if (scope === "pipeline") {
+    options = state.pipelines.map((p) => ({ id: p.id, label: `${p.id} · ${p.name}` }));
+  } else if (scope === "role") {
+    const roles = Object.keys(state.factoryConfig?.config?.roles || {});
+    options = roles.map((r) => ({ id: r, label: r }));
+  }
+  sel.classList.remove("hidden");
+  if (options.length === 0) {
+    sel.innerHTML = `<option value="">(无可用实体)</option>`;
+    state.selectedScopeEntityId = "";
+    return;
+  }
+  if (!options.some((o) => o.id === state.selectedScopeEntityId)) {
+    state.selectedScopeEntityId = options[0].id;
+  }
+  sel.innerHTML = options.map((o) => `<option value="${esc(o.id)}">${esc(o.label)}</option>`).join("");
+  sel.value = state.selectedScopeEntityId;
+}
+
+async function loadCurrentScope() {
+  const scope = state.selectedScope;
+  const editor = document.getElementById("scope-memory-editor");
+  const pathInfo = document.getElementById("scope-path-info");
+  const statePreview = document.getElementById("scope-state-preview");
+  const modeBadge = document.getElementById("scope-mode-badge");
+  const bridgedEl = document.getElementById("scope-bridged-guides");
+  if (!editor || !pathInfo) return;
+  if ((scope === "project" || scope === "pipeline" || scope === "role") && !state.selectedScopeEntityId) {
+    editor.value = "";
+    pathInfo.textContent = "请先选择一个实体";
+    if (statePreview) statePreview.textContent = "{}";
+    return;
+  }
+  const q = new URLSearchParams();
+  if (scope !== "global" && state.selectedFactoryId) q.set("factoryId", state.selectedFactoryId);
+  if (state.selectedScopeEntityId) q.set("id", state.selectedScopeEntityId);
+  try {
+    const snap = await api("GET", `/api/v1/scopes/${encodeURIComponent(scope)}?${q.toString()}`);
+    editor.value = snap.memory || "";
+    pathInfo.textContent = snap.memoryPath || "--";
+    if (modeBadge) {
+      if (snap.integrationMode) {
+        modeBadge.textContent = snap.integrationMode;
+        modeBadge.className = `pill ${snap.integrationMode === "factory-native" ? "pill-info" : "pill-muted"}`;
+        modeBadge.classList.remove("hidden");
+      } else {
+        modeBadge.classList.add("hidden");
+      }
+    }
+    if (bridgedEl) {
+      if (snap.bridgedGuides?.length) {
+        bridgedEl.textContent = `自动桥接仓库规范: ${snap.bridgedGuides.join(" , ")}`;
+        bridgedEl.classList.remove("hidden");
+      } else {
+        bridgedEl.classList.add("hidden");
+      }
+    }
+    if (statePreview) {
+      statePreview.textContent = JSON.stringify(
+        { state: snap.state, context: snap.context, recentLedgerCount: snap.recentLedger?.length || 0 },
+        null,
+        2
+      );
+    }
+  } catch (err) {
+    pathInfo.textContent = `加载失败: ${err.message}`;
+  }
+}
+
+async function loadAdrs() {
+  if (!state.selectedFactoryId) return;
+  const q = new URLSearchParams({ factoryId: state.selectedFactoryId });
+  if (state.projects.length === 1) q.set("projectId", state.projects[0].id);
+  try {
+    const data = await api("GET", `/api/v1/adrs?${q.toString()}`);
+    state.adrs = data.adrs || [];
+    renderAdrs(state.adrs);
+  } catch {
+    state.adrs = [];
+    renderAdrs([]);
+  }
+}
+
+function renderAdrs(adrs) {
+  const cnt = String(adrs.filter((a) => a.status === "active").length);
+  const b1 = document.getElementById("adrs-count");
+  const b2 = document.getElementById("tab-adrs-count");
+  if (b1) b1.textContent = cnt;
+  if (b2) b2.textContent = cnt;
+  const el = document.getElementById("adrs-list");
+  if (!el) return;
+  if (!adrs.length) {
+    el.innerHTML = `<div class="empty-state">暂无 ADR 决策偏好记录。点击「+ 记录 ADR」或在审批挂起会话时填写意见，将自动沉淀偏好并喂给快决策与 Agent。</div>`;
+    return;
+  }
+  el.innerHTML = adrs
+    .map((a) => {
+      const ruleCls =
+        a.autonomyRule === "auto_allow"
+          ? "pill-ok"
+          : a.autonomyRule === "escalate_human" || a.autonomyRule === "auto_deny"
+            ? "pill-err"
+            : "pill-warn";
+      const statusCls = a.status === "active" ? "tag-allow" : "";
+      const supBtn =
+        a.status === "active"
+          ? `<button class="btn btn-sm" data-supersede-adr="${esc(a.id)}" data-adr-scope="${esc(a.scope)}" data-adr-project="${esc(a.projectId || "")}" type="button">标为过时</button>`
+          : "";
+      return `
+        <div class="item-box">
+          <div class="item-box-row">
+            <strong>${esc(a.title)}</strong>
+            <div class="action-group">
+              <span class="tag ${statusCls}">${esc(a.scope)} · ${esc(a.status)}</span>
+              <span class="pill ${ruleCls}">${esc(a.autonomyRule)}</span>
+            </div>
+          </div>
+          <div class="meta-text"><strong>触发:</strong> ${esc(a.trigger)}</div>
+          <div class="meta-text"><strong>偏好:</strong> ${esc(a.decision)}</div>
+          <div class="item-box-row">
+            <span class="meta-text mono">${esc(a.id)} · ${esc(a.source)}</span>
+            ${supBtn}
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+  el.querySelectorAll("[data-supersede-adr]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const adrId = btn.getAttribute("data-supersede-adr");
+      const scope = btn.getAttribute("data-adr-scope");
+      const projectId = btn.getAttribute("data-adr-project") || undefined;
+      try {
+        await api("POST", `/api/v1/adrs/${encodeURIComponent(adrId)}/supersede`, {
+          scope,
+          factoryId: state.selectedFactoryId,
+          projectId,
+        });
+        showToast(`ADR ${adrId} 已标记为 superseded`);
+        await loadAdrs();
+      } catch (err) {
+        showToast(`操作失败: ${err.message}`);
+      }
+    });
+  });
+}
+
+async function refreshDecisionsAndWorkspaces() {
+  if (!state.selectedFactoryId) return;
+  const fid = encodeURIComponent(state.selectedFactoryId);
+  const [duRes, wsRes, artRes] = await Promise.allSettled([
+    api("GET", `/api/v1/factories/${fid}/decision-units`),
+    api("GET", `/api/v1/factories/${fid}/workspaces`),
+    api("GET", `/api/v1/factories/${fid}/artifacts?limit=50`),
+  ]);
+  if (duRes.status === "fulfilled") {
+    state.decisionUnits = duRes.value.decisionUnits || {};
+    renderDecisionUnits(state.decisionUnits);
+  }
+  if (wsRes.status === "fulfilled") {
+    state.workspaces = wsRes.value.workspaces || [];
+    renderWorkspaces(state.workspaces);
+  }
+  if (artRes.status === "fulfilled") {
+    state.artifacts = artRes.value.artifacts || [];
+    renderArtifacts(state.artifacts);
+  }
+}
+
+function renderDecisionUnits(units) {
+  const entries = Object.entries(units || {});
+  const cntEl = document.getElementById("decision-units-count");
+  if (cntEl) cntEl.textContent = String(entries.length);
+  const sel = document.getElementById("decide-unit");
+  if (sel) {
+    sel.innerHTML = entries.length
+      ? entries.map(([id, u]) => `<option value="${esc(id)}">${esc(id)} (${esc(u.model || u.kind)})</option>`).join("")
+      : `<option value="">(未配置 DecisionUnit)</option>`;
+  }
+  const el = document.getElementById("decision-units-list");
+  if (!el) return;
+  if (!entries.length) {
+    el.innerHTML = `<div class="empty-state">尚未配置快决策单元。可在 <code class="mono">~/.software-factory/agents.yaml</code> 的 <code class="mono">decisionUnits</code> 中声明。</div>`;
+    return;
+  }
+  el.innerHTML = entries
+    .map(([id, u]) => {
+      const fb = (u.fallback || []).length ? `降级链: ${u.fallback.join(" → ")}` : "无降级链";
+      return `
+        <div class="item-box">
+          <div class="item-box-row">
+            <strong class="mono">${esc(id)}</strong>
+            <div class="action-group">
+              <span class="tag">${esc(u.kind)}</span>
+              ${u.reasoningEffort ? `<span class="pill pill-info">effort:${esc(u.reasoningEffort)}</span>` : ""}
+            </div>
+          </div>
+          <div class="meta-text mono">${esc(u.model || "--")} · ${esc(fb)}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderWorkspaces(workspaces) {
+  const activeCount = workspaces.filter((w) => w.status === "active" || w.status === "awaiting_merge").length;
+  const b1 = document.getElementById("workspaces-count");
+  const b2 = document.getElementById("tab-workspaces-count");
+  if (b1) b1.textContent = String(workspaces.length);
+  if (b2) b2.textContent = String(activeCount);
+  const el = document.getElementById("workspaces-list");
+  if (!el) return;
+  if (!workspaces.length) {
+    el.innerHTML = `<div class="empty-state">暂无 Worktree 登记记录。运行工单后会自动登记工作树、分支与归属角色。</div>`;
+    return;
+  }
+  el.innerHTML = workspaces
+    .map((w) => {
+      const cls =
+        w.status === "active"
+          ? "pill-info"
+          : w.status === "awaiting_merge"
+            ? "pill-warn"
+            : w.status === "pruned"
+              ? "pill-muted"
+              : "pill-ok";
+      return `
+        <div class="item-box">
+          <div class="item-box-row">
+            <strong class="mono">${esc(w.worktreeBranch)}</strong>
+            <span class="pill ${cls}">${esc(w.status)}</span>
+          </div>
+          <div class="meta-text mono">项目: ${esc(w.projectId || "--")} · 角色: ${esc((w.ownerRoles || []).join(", "))} · 磁盘: ${w.existsOnDisk ? "存在" : "已清理"}</div>
+          <div class="meta-text mono clamp-1">${esc(w.worktreePath)}</div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderArtifacts(artifacts) {
+  const cntEl = document.getElementById("artifacts-count");
+  if (cntEl) cntEl.textContent = String(artifacts.length);
+  const el = document.getElementById("artifacts-list");
+  if (!el) return;
+  if (!artifacts.length) {
+    el.innerHTML = `<div class="empty-state">暂无副作用产物记录。</div>`;
+    return;
+  }
+  el.innerHTML = artifacts
+    .slice(0, 30)
+    .map(
+      (a) => `
+      <div class="item-box">
+        <div class="item-box-row">
+          <span class="tag">${esc(a.kind)}</span>
+          <span class="meta-text mono">${esc(a.roleId || a.nodeId || "--")} · ${fmtTime(a.ts)}</span>
+        </div>
+        <div class="meta-text">${esc(a.summary)}</div>
+      </div>`
+    )
+    .join("");
+}
+
 function switchMainTab(name) {
   document.querySelectorAll(".tab").forEach((t) => {
     const active = t.getAttribute("data-tab") === name;
     t.classList.toggle("active", active);
     t.setAttribute("aria-selected", String(active));
+    if (active) {
+      t.scrollIntoView({ block: "nearest", inline: "nearest", container: "nearest" });
+    }
   });
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `panel-${name}`);
   });
-  if (name === "doctor" && !state.lastDoctor) {
+  if (name === "memory") {
+    void refreshMemoryAndAdrs();
+  } else if (name === "decisions") {
+    void refreshDecisionsAndWorkspaces();
+  } else if (name === "doctor" && !state.lastDoctor) {
     void runDoctor({ switchTab: false });
   }
 }
@@ -1995,6 +2320,143 @@ function initEventBindings() {
       errEl.classList.remove("hidden");
     } finally {
       submitBtn.disabled = false;
+    }
+  });
+
+  document.getElementById("scope-selector")?.addEventListener("change", (e) => {
+    state.selectedScope = e.target.value;
+    syncScopeEntitySelector();
+    void loadCurrentScope();
+  });
+
+  document.getElementById("scope-entity-selector")?.addEventListener("change", (e) => {
+    state.selectedScopeEntityId = e.target.value;
+    void loadCurrentScope();
+  });
+
+  document.getElementById("btn-save-scope-memory")?.addEventListener("click", async () => {
+    const scope = state.selectedScope;
+    const memory = document.getElementById("scope-memory-editor")?.value ?? "";
+    try {
+      await api("PUT", `/api/v1/scopes/${encodeURIComponent(scope)}`, {
+        factoryId: scope === "global" ? undefined : state.selectedFactoryId,
+        id: state.selectedScopeEntityId || undefined,
+        memory,
+      });
+      showToast(`已保存 ${scope} 维度记忆`);
+      await loadCurrentScope();
+    } catch (err) {
+      showToast(`保存失败: ${err.message}`);
+    }
+  });
+
+  document.getElementById("btn-open-add-adr")?.addEventListener("click", () => {
+    const projSel = document.getElementById("adr-project");
+    if (projSel) {
+      projSel.innerHTML =
+        `<option value="">(不指定项目)</option>` +
+        state.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} · ${esc(p.name)}</option>`).join("");
+    }
+    document.getElementById("adr-error")?.classList.add("hidden");
+    document.getElementById("dialog-add-adr")?.showModal();
+  });
+
+  document.getElementById("form-add-adr")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById("adr-error");
+    errEl?.classList.add("hidden");
+    const fd = new FormData(e.target);
+    const scope = String(fd.get("scope") || "factory");
+    try {
+      await api("POST", "/api/v1/adrs", {
+        scope,
+        factoryId: scope === "global" ? undefined : state.selectedFactoryId,
+        projectId: scope === "project" ? String(fd.get("projectId") || "") || undefined : undefined,
+        title: String(fd.get("title") || "").trim(),
+        trigger: String(fd.get("trigger") || "").trim(),
+        decision: String(fd.get("decision") || "").trim(),
+        autonomyRule: String(fd.get("autonomyRule") || "ask_human"),
+      });
+      document.getElementById("dialog-add-adr")?.close();
+      e.target.reset();
+      showToast("已记录新的 ADR 决策偏好");
+      await loadAdrs();
+    } catch (err) {
+      if (errEl) {
+        errEl.textContent = err.message;
+        errEl.classList.remove("hidden");
+      }
+    }
+  });
+
+  document.getElementById("form-quick-decide")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!state.selectedFactoryId) return;
+    const outEl = document.getElementById("decide-output");
+    const btn = document.getElementById("btn-run-decide");
+    const unit = document.getElementById("decide-unit")?.value;
+    const strategy = document.getElementById("decide-strategy")?.value || "direct";
+    const stateText = document.getElementById("decide-state")?.value.trim() || "";
+    const qText = document.getElementById("decide-question")?.value.trim() || "";
+    const optsRaw = document.getElementById("decide-options")?.value.trim() || "";
+    const list = optsRaw ? optsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    const primitive =
+      strategy === "exclusive_route"
+        ? "choose_one"
+        : strategy === "anchor_ranking"
+          ? "score_levels"
+          : "yes_no";
+    if (!unit) {
+      showToast("请先在 agents.yaml 配置快决策单元");
+      return;
+    }
+    btn.disabled = true;
+    outEl.classList.remove("hidden");
+    outEl.textContent = "快决策执行中...";
+    try {
+      const res = await api(
+        "POST",
+        `/api/v1/factories/${encodeURIComponent(state.selectedFactoryId)}/decide`,
+        {
+          state: stateText,
+          gate: {
+            id: "console-playground",
+            unit,
+            strategy,
+            downstream: "advisory",
+            adrScopes: ["global", "factory", "project"],
+            questions: [
+              {
+                id: "q1",
+                primitive,
+                ...(primitive === "yes_no" ? { proposition: qText } : { question: qText }),
+                ...(primitive === "choose_one" && list ? { options: list } : {}),
+                ...(primitive === "score_levels" && list ? { levels: list } : {}),
+              },
+            ],
+          },
+        }
+      );
+      outEl.textContent = JSON.stringify(res, null, 2);
+    } catch (err) {
+      outEl.textContent = `执行失败: ${err.message}`;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("btn-prune-workspaces")?.addEventListener("click", async () => {
+    if (!state.selectedFactoryId) return;
+    try {
+      const res = await api(
+        "POST",
+        `/api/v1/factories/${encodeURIComponent(state.selectedFactoryId)}/workspaces/prune`,
+        {}
+      );
+      showToast(`已清理 ${res.pruned.length} 个 Worktree（跳过 ${res.skipped.length} 个）`);
+      await refreshDecisionsAndWorkspaces();
+    } catch (err) {
+      showToast(`清理失败: ${err.message}`);
     }
   });
 

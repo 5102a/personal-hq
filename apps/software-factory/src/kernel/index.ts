@@ -58,6 +58,7 @@ export {
   createFactoryKernel,
   type ApproveSessionOptions,
   type CreateWorkOrderInput,
+  type EvaluateDecisionInput,
   type FactoryKernelOptions,
   type ResumeSessionOptions,
   type SanitizedFactoryConfigView,
@@ -65,6 +66,54 @@ export {
   type StartSessionResult,
   type UpsertProjectInput,
 } from "./kernel.js";
+export {
+  executeDecisionGate,
+  type RunDecisionGateOptions,
+} from "../decision/engine.js";
+export {
+  invokeDecisionWithFallback,
+  type DecisionInvokeOptions,
+  type DecisionQuestionTransport,
+} from "../decision/protocols.js";
+export {
+  formatAdrsForPrompt,
+  listAdrsInDir,
+  parseAdrMarkdown,
+  recallAdrs,
+  recordAdr,
+  renderAdrMarkdown,
+  supersedeAdr,
+  type AdrDirContext,
+  type CreateAdrInput,
+  type RecallAdrsOptions,
+} from "../state/adr-store.js";
+export {
+  appendScopeLedger,
+  discoverBridgedProjectGuides,
+  hydrateContextBundle,
+  initializeNativeProjectDir,
+  readScopeSnapshot,
+  recordRoleInvocation,
+  resolveScopeFiles,
+  updateScopeState,
+  writeScopeContext,
+  writeScopeMemory,
+  type HydrateBundleInput,
+  type RoleInvocationRecord,
+  type ScopePathContext,
+} from "../state/scoped-store.js";
+export {
+  listArtifacts,
+  listWorkspaces,
+  pruneWorkspaces,
+  recordSideEffect,
+  updateWorkspaceStatus,
+  upsertWorkspaceRecord,
+  type ListArtifactsFilter,
+  type ListWorkspacesFilter,
+  type PruneWorkspacesOptions,
+  type PruneWorkspacesResult,
+} from "../state/workspace-ledger.js";
 export {
   RemoteFactoryClient,
   createRemoteFactoryClient,
