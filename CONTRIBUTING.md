@@ -1,6 +1,6 @@
 # 贡献指南（Contributing）
 
-感谢你关注并参与 `personal-hq` 及 `@personal-hq/software-factory`。提交前请先阅读 [行为准则](CODE_OF_CONDUCT.md) 与 [安全策略](SECURITY.md)。
+感谢你关注并参与 `personal-hq` 及 `@5102a/software-factory`。提交前请先阅读 [行为准则](CODE_OF_CONDUCT.md) 与 [安全策略](SECURITY.md)。
 
 从 `main` 开分支，经 PR 合入。先查已有 PR、工作树和未提交改动，避免重复。
 一个分支解决一个问题。CI、门禁或权限规则的变更单独提 PR，和业务修改分开审查。

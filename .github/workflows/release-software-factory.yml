@@ -146,7 +146,7 @@ jobs:
         uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ needs.build-and-verify.outputs.tag }}
-          name: "@personal-hq/software-factory v${{ needs.build-and-verify.outputs.version }}"
+          name: "@5102a/software-factory v${{ needs.build-and-verify.outputs.version }}"
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |

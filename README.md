@@ -1,6 +1,6 @@
 # Personal HQ
 
-> 开源的 **Personal Super Agent 控制面骨架** 与 **多应用（Multi-App）AI 工程工作区**，内置首个独立应用 [`@personal-hq/software-factory`](apps/software-factory/README.md)（声明式智能体软件工厂）。
+> 开源的 **Personal Super Agent 控制面骨架** 与 **多应用（Multi-App）AI 工程工作区**，内置首个独立应用 [`@5102a/software-factory`](apps/software-factory/README.md)（声明式智能体软件工厂）。
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
@@ -9,13 +9,13 @@
 `personal-hq` 采用「**薄控制面 + 独立应用仓（`apps/*`）**」架构：
 
 1. **根控制面（纯文本治理骨架）**：提供可迁移、零框架绑定的 `AGENTS.md`、`GOALS.md`、`REGISTRY.md`、`BRIEFING_TEMPLATE.md`、离线契约校验（`scripts/verify_offline.py`、`scripts/check_pr.py`）与项目级 Agent Skills（`.agents/skills/`）。个人真实账本、每日决策单、私有账号映射与本地配置通过 `.gitignore` 严格排除在版本库之外。
-2. **独立应用工作区（`apps/`）**：承载可独立构建、测试与发版的应用包。当前核心应用为 **`apps/software-factory`（`@personal-hq/software-factory`）**——面向 AI 时代的声明式智能体软件工厂。
+2. **独立应用工作区（`apps/`）**：承载可独立构建、测试与发版的应用包。当前核心应用为 **`apps/software-factory`（`@5102a/software-factory`）**——面向 AI 时代的声明式智能体软件工厂。
 
-## 核心应用：`@personal-hq/software-factory`
+## 核心应用：`@5102a/software-factory`
 
 - **零模型密钥配置**：通过单一传输轨道编排异构 Agent（默认 `aether-hub` 统一经由 [AetherDesk](https://github.com/5102a/aether-desk) A2A Hub 调度本机与跨设备 Agent；或切换 `local-only` 直连本机 `agy` / `codex` / `claude` CLI）。
 - **声明式契约 & 统一角色编译**：通过 `factory.yaml` 定义角色背景、工具/MCP/Skill/目录边界，通过 `specs/*.yaml` 下发工单，隔离 Git Worktree 编码 + 确定性检查 + 独立盲测 Holdout + 独立 Review + 门禁回执。
-- **单包多界面（内核 SDK + CLI + MCP + HTTP/WS 服务 + 零构建 Web 控制台）**：支持 `@personal-hq/software-factory/sdk`、`/server`、`/mcp`、`/cli` 子路径导出与原生 SVG A2A 拓扑可视化。
+- **单包多界面（内核 SDK + CLI + MCP + HTTP/WS 服务 + 零构建 Web 控制台）**：支持 `@5102a/software-factory/sdk`、`/server`、`/mcp`、`/cli` 子路径导出与原生 SVG A2A 拓扑可视化。
 
 详见 [apps/software-factory/README.md](apps/software-factory/README.md)。
 

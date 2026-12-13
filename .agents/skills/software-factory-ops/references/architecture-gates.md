@@ -2,11 +2,11 @@
 
 ## 1. 单包多子路径契约
 
-`@personal-hq/software-factory` 以单包多子路径方式暴露全部接口，每次发版必须验证以下入口在干净消费方目录均可正常 `import`：
+`@5102a/software-factory` 以单包多子路径方式暴露全部接口，每次发版必须验证以下入口在干净消费方目录均可正常 `import`：
 
-- `@personal-hq/software-factory` / `@personal-hq/software-factory/sdk`：导出 `createFactoryKernel`、`createRemoteFactoryClient`
-- `@personal-hq/software-factory/server`：导出 `startFactoryServer`
-- `@personal-hq/software-factory/mcp`：导出 `startMcpStdioServer`
+- `@5102a/software-factory` / `@5102a/software-factory/sdk`：导出 `createFactoryKernel`、`createRemoteFactoryClient`
+- `@5102a/software-factory/server`：导出 `startFactoryServer`
+- `@5102a/software-factory/mcp`：导出 `startMcpStdioServer`
 - CLI 入口 `sf`（`dist/src/cli.js`）：`sf --help` 返回 `0`
 
 ## 2. 打包内容白名单与黑名单

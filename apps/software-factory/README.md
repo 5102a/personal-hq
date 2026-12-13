@@ -1,4 +1,4 @@
-# `@personal-hq/software-factory` — 声明式智能体软件工厂
+# `@5102a/software-factory` — 声明式智能体软件工厂
 
 Personal HQ 多应用架构下的独立开源应用：**零模型 API Key 配置**，通过声明式 YAML/JSON 契约编排本机与跨设备异构 Agent（`agy` / `codex` / `claude`），完成「接单 → 规划 → 隔离 Worktree 编码 → 三层独立质检 → 有限自愈 → 门禁回执」端到端软件交付。
 
@@ -20,7 +20,7 @@ Personal HQ 多应用架构下的独立开源应用：**零模型 API Key 配置
    - 红/黄/绿治理门禁、同根因连败自动提档、结构化 `events.jsonl` 与 `receipt.json`、Windows 静默无弹窗执行。
 
 4. **单包多界面**
-   - **内核 SDK**：`@personal-hq/software-factory/sdk`（多工厂注册表、会话生命周期、事件流、远端客户端）
+   - **内核 SDK**：`@5102a/software-factory/sdk`（多工厂注册表、会话生命周期、事件流、远端客户端）
    - **CLI (`sf`)**：工单校验、运行、审批、工厂注册、服务与 MCP 启动
    - **MCP Server**：Stdio JSON-RPC 2.0（`sf mcp`）与 Streamable HTTP（`POST /mcp`）
    - **HTTP REST + WebSocket/SSE 服务 & 零构建 Web 控制面板**：默认绑定 `127.0.0.1:18920`，写操作强制校验动态 Bearer Token（`~/.software-factory/daemon.json`）与同源保护，内置可交互 SVG A2A 拓扑图与结构化视图切换。
@@ -55,9 +55,9 @@ node dist/src/cli.js mcp
 ## 内核 SDK（子路径导出）
 
 ```ts
-import { createFactoryKernel, createRemoteFactoryClient } from "@personal-hq/software-factory/sdk";
-import { startFactoryServer } from "@personal-hq/software-factory/server";
-import { startMcpStdioServer } from "@personal-hq/software-factory/mcp";
+import { createFactoryKernel, createRemoteFactoryClient } from "@5102a/software-factory/sdk";
+import { startFactoryServer } from "@5102a/software-factory/server";
+import { startMcpStdioServer } from "@5102a/software-factory/mcp";
 
 const kernel = createFactoryKernel();
 const factories = kernel.factories.list();
