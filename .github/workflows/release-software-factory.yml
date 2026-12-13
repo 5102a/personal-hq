@@ -174,7 +174,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: "https://registry.npmjs.org"
 
       - name: Download verified release artifacts
@@ -196,4 +196,8 @@ jobs:
             echo "Neither NPM_TOKEN secret nor NPM_TRUSTED_PUBLISHING=true is configured; skipping npm publish."
             exit 0
           fi
-          npm publish "release-artifacts/${TARBALL}" --access public --provenance
+          if [ -z "$NODE_AUTH_TOKEN" ] && [ "$NPM_TRUSTED_PUBLISHING" = "true" ]; then
+            unset NPM_CONFIG_USERCONFIG
+          fi
+          npm --version
+          npm publish "./release-artifacts/${TARBALL}" --registry https://registry.npmjs.org --access public --provenance
