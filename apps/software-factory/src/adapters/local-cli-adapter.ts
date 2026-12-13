@@ -5,6 +5,7 @@ import { compileRoleForLocalCli, type CompiledStage } from "../profiles/compiler
 import type {
   BuildOutcome,
   ExecutionPlan,
+  ExecutionTargetConfig,
   LocalCliProviderConfig,
   ResolvedRoleContext,
   ReviewOutcome,
@@ -82,7 +83,8 @@ export class LocalCliAdapter implements AgentAdapter {
     prompt: string,
     role: ResolvedRoleContext,
     runtime: AdapterRuntimeContext,
-    logName: string
+    logName: string,
+    execution?: ExecutionTargetConfig
   ): Promise<{ text: string; durationMs: number; logFile: string; mappings: string[] }> {
     const artifactsDir = path.join(runtime.runDir, "compiled-profiles");
     const compiled = compileRoleForLocalCli({
@@ -91,6 +93,7 @@ export class LocalCliAdapter implements AgentAdapter {
       stage,
       worktreePath: runtime.worktreePath,
       artifactsDir,
+      execution,
     });
 
     const args = compiled.args.map((a) =>
@@ -116,6 +119,8 @@ export class LocalCliAdapter implements AgentAdapter {
           stage: outStage,
           role: role.roleName,
           providerId: this.providerId,
+          ...(execution?.model ? { model: execution.model } : {}),
+          ...(execution?.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
           stream: "stdout",
           text: chunk,
         });
@@ -127,6 +132,8 @@ export class LocalCliAdapter implements AgentAdapter {
           stage: outStage,
           role: role.roleName,
           providerId: this.providerId,
+          ...(execution?.model ? { model: execution.model } : {}),
+          ...(execution?.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
           stream: "stderr",
           text: chunk,
         });
@@ -145,6 +152,8 @@ export class LocalCliAdapter implements AgentAdapter {
         stage: outStage,
         role: role.roleName,
         providerId: this.providerId,
+        ...(execution?.model ? { model: execution.model } : {}),
+        ...(execution?.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
         stream: "text",
         text: unwrapped,
         final: true,
@@ -195,7 +204,18 @@ export class LocalCliAdapter implements AgentAdapter {
   async plan(req: PlanRequest): Promise<ExecutionPlan> {
     const prompt = buildPlanPrompt(req);
     const role = req.role ?? fallbackRoleContext("planner");
-    const res = await this.invoke("plan", prompt, role, req.runtime, `local-cli-plan-${this.providerId}.log`);
+    const res = await this.invoke(
+      "plan",
+      prompt,
+      role,
+      req.runtime,
+      `local-cli-plan-${this.providerId}.log`,
+      req.execution
+    );
+    const meta = {
+      ...(req.execution?.model ? { model: req.execution.model } : {}),
+      ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
+    };
     try {
       const parsed = extractJsonObject<{
         summary?: string;
@@ -209,6 +229,7 @@ export class LocalCliAdapter implements AgentAdapter {
         plannedFiles: Array.isArray(parsed.plannedFiles) ? parsed.plannedFiles : [],
         risks: Array.isArray(parsed.risks) ? parsed.risks : [],
         providerId: this.providerId,
+        ...meta,
         createdAt: new Date().toISOString(),
       };
     } catch {
@@ -218,6 +239,7 @@ export class LocalCliAdapter implements AgentAdapter {
         plannedFiles: [],
         risks: [],
         providerId: this.providerId,
+        ...meta,
         createdAt: new Date().toISOString(),
       };
     }
@@ -231,10 +253,13 @@ export class LocalCliAdapter implements AgentAdapter {
       prompt,
       role,
       req.runtime,
-      `local-cli-build-r${req.round}-${this.providerId}.log`
+      `local-cli-build-r${req.round}-${this.providerId}.log`,
+      req.execution
     );
     return {
       providerId: this.providerId,
+      ...(req.execution?.model ? { model: req.execution.model } : {}),
+      ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
       summary:
         res.text.slice(0, 300) ||
         `Local CLI '${this.providerId}' (${this.config.preset}) completed round ${req.round}`,
@@ -252,7 +277,8 @@ export class LocalCliAdapter implements AgentAdapter {
       prompt,
       role,
       req.runtime,
-      `local-cli-review-${this.providerId}.log`
+      `local-cli-review-${this.providerId}.log`,
+      req.execution
     );
     const parsed = extractJsonObject<{
       approved?: boolean;
@@ -262,6 +288,8 @@ export class LocalCliAdapter implements AgentAdapter {
     }>(res.text);
     return {
       providerId: this.providerId,
+      ...(req.execution?.model ? { model: req.execution.model } : {}),
+      ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
       approved: Boolean(parsed.approved),
       summary: parsed.summary ?? "",
       blockers: Array.isArray(parsed.blockers) ? parsed.blockers : [],

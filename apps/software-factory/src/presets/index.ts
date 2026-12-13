@@ -208,10 +208,14 @@ ${hubSection}${renderProvidersBlock(opts.transportMode)}
 
 roles:
   planner:
-    primary: local-agy
+    primary:
+      provider: local-agy
+      reasoningEffort: high
     fallback:
-      - local-claude
-      - local-codex
+      - provider: local-codex
+        reasoningEffort: high
+      - provider: local-claude
+        reasoningEffort: high
     persona:
       title: Principal Software Architect
       background: >
@@ -234,11 +238,15 @@ roles:
         deny: [".env*", "holdout/**"]
 
   builder:
-    primary: local-codex
+    primary:
+      provider: local-codex
+      reasoningEffort: auto
     escalateAfterFailures: 2
     fallback:
-      - local-claude
-      - local-agy
+      - provider: local-claude
+        reasoningEffort: high
+      - provider: local-agy
+        reasoningEffort: medium
     persona:
       title: Senior Implementation Engineer
       background: >
@@ -261,9 +269,14 @@ roles:
         deny: [".env*", "holdout/**"]
 
   reviewer:
-    primary: local-claude
+    primary:
+      provider: local-claude
+      reasoningEffort: high
     fallback:
-      - local-agy
+      - provider: local-agy
+        reasoningEffort: high
+      - provider: local-codex
+        reasoningEffort: high
     persona:
       title: Independent Staff Code Reviewer
       background: >

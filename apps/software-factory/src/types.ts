@@ -16,6 +16,29 @@ export type SilentExecMode = "auto" | "pythonw" | "node-hidden";
 
 export type TransportMode = "aether-hub" | "local-only";
 
+export type ReasoningEffort = "none" | "low" | "medium" | "high" | "xhigh" | "max" | "auto";
+
+export type ConcreteReasoningEffort = Exclude<ReasoningEffort, "auto">;
+
+export interface ExecutionTargetConfig {
+  model?: string;
+  reasoningEffort?: ConcreteReasoningEffort;
+}
+
+export interface RoleTargetConfig {
+  provider: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+}
+
+export type RoleTarget = string | RoleTargetConfig;
+
+export interface ResolvedRoleTarget {
+  provider: string;
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
+}
+
 export type FactoryStorageMode = "managed" | "external";
 
 export type SharedCapabilityKind = "cli" | "mcp" | "sdk" | "skill";
@@ -42,6 +65,10 @@ export interface LocalCliProviderConfig {
   /** Custom args when preset="custom" or extra flags appended for built-in presets. */
   args?: string[];
   extraArgs?: string[];
+  /** Optional default model passed to the CLI (`--model`). */
+  model?: string;
+  /** Optional default reasoning/thinking effort (`--effort` or `-c model_reasoning_effort=...`). */
+  reasoningEffort?: ReasoningEffort;
   /** Optional build mode for agy preset: accept-edits | auto */
   agyBuildMode?: "accept-edits" | "auto";
   /** Optional sandbox mode for codex preset on build: workspace-write | danger-full-access */
@@ -57,6 +84,10 @@ export interface AetherA2aProviderConfig {
   peer?: string;
   /** Target agent slug on the peer or local AetherDesk Hub (e.g. "claude", "codex", "agy"). */
   agentId: string;
+  /** Optional default model forwarded in A2A message metadata (`model`). */
+  model?: string;
+  /** Optional default reasoning/thinking effort forwarded in A2A message metadata (`reasoningEffort`). */
+  reasoningEffort?: ReasoningEffort;
   /** patch = remote returns structured JSON patches applied to local worktree; native = remote executes natively. */
   remoteMode?: "patch" | "native";
   timeoutSec?: number;
@@ -67,6 +98,7 @@ export interface OpenAICompatibleProviderConfig {
   baseUrl: string;
   apiKeyEnv?: string;
   model: string;
+  reasoningEffort?: ReasoningEffort;
   timeoutSec?: number;
   temperature?: number;
   maxTokens?: number;
@@ -127,9 +159,13 @@ export interface RoleCapabilities {
 }
 
 export interface RoleProfile {
-  primary: string;
+  primary: RoleTarget;
   escalateAfterFailures?: number;
-  fallback?: string[];
+  fallback?: RoleTarget[];
+  /** Optional role-level default model applied to targets that omit `model`. */
+  model?: string;
+  /** Optional role-level default reasoning effort (`none|low|medium|high|xhigh|max|auto`). */
+  reasoningEffort?: ReasoningEffort;
   /** Optional path to an existing Claude/Antigravity (.md/.json) or Codex (.toml) native agent definition to import and merge. */
   fromFile?: string;
   /** Optional pre-installed native agent name (e.g. for `agy --agent` or `claude --agent`). */
@@ -139,12 +175,24 @@ export interface RoleProfile {
 }
 
 export interface RoleOverride {
-  primary?: string;
-  fallback?: string[];
+  primary?: RoleTarget;
+  fallback?: RoleTarget[];
+  model?: string;
+  reasoningEffort?: ReasoningEffort;
   fromFile?: string;
   nativeAgent?: string;
   persona?: Partial<RolePersona>;
   capabilities?: RoleCapabilities;
+}
+
+export interface SharedAgentPoolConfig {
+  apiVersion: "software-factory/v1";
+  kind: "AgentPoolConfig";
+  metadata?: {
+    name?: string;
+    description?: string;
+  };
+  providers: Record<string, ProviderConfig>;
 }
 
 export interface AetherHubConfig {
@@ -174,6 +222,8 @@ export interface FactoryConfig {
     ledgerPath?: string;
     /** Enforces a single unified execution track so local agents are never duplicated across direct CLI + AetherDesk Hub. */
     transportMode?: TransportMode;
+    /** When true (default for managed factories), merges compatible providers from ~/.software-factory/agents.yaml. */
+    useSharedAgentPool?: boolean;
     silentExecMode: SilentExecMode;
     pythonwPath?: string;
   };
@@ -255,6 +305,8 @@ export interface PipelineConfig {
     builder?: string;
     reviewer?: string;
   };
+  /** Optional default reasoning effort for all stages in this pipeline (overridable per role or per work order). */
+  reasoningEffort?: ReasoningEffort;
   roleOverrides?: Record<string, RoleOverride>;
   limits?: {
     maxRepairRounds?: number;
@@ -304,6 +356,8 @@ export interface WorkOrderPipelineInline {
     builder?: string;
     reviewer?: string;
   };
+  /** Optional work-order-level dynamic reasoning effort override across stages. */
+  reasoningEffort?: ReasoningEffort;
   roleOverrides?: Record<string, RoleOverride>;
 }
 
@@ -379,6 +433,8 @@ export interface ExecutionPlan {
   plannedFiles: string[];
   risks: string[];
   providerId: string;
+  model?: string;
+  reasoningEffort?: ConcreteReasoningEffort;
   createdAt: string;
 }
 
@@ -392,6 +448,8 @@ export interface FileOperation {
 
 export interface BuildOutcome {
   providerId: string;
+  model?: string;
+  reasoningEffort?: ConcreteReasoningEffort;
   summary: string;
   operationsApplied: string[];
   rawLogPath?: string;
@@ -411,6 +469,8 @@ export interface CheckResult {
 
 export interface ReviewOutcome {
   providerId: string;
+  model?: string;
+  reasoningEffort?: ConcreteReasoningEffort;
   approved: boolean;
   summary: string;
   blockers: string[];
@@ -442,6 +502,7 @@ export interface RunState {
   consecutiveSameCauseFailures: number;
   lastFailureFingerprint: string | null;
   builderRouteIndex: number;
+  reasoningEffortOverride?: ReasoningEffort;
   providersUsed: string[];
   lastChecks: CheckResult[];
   lastReview: ReviewOutcome | null;
@@ -609,7 +670,8 @@ export type FactoryEventType =
   | "factory.registered"
   | "factory.unregistered"
   | "project.upserted"
-  | "project.removed";
+  | "project.removed"
+  | "agent_pool.updated";
 
 export interface FactoryEvent {
   seq: number;

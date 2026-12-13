@@ -6,13 +6,17 @@ import { createAdapter } from "../adapters/registry.js";
 import type { AdapterRuntimeContext, AgentOutputChunk } from "../adapters/types.js";
 import {
   loadFactoryConfig,
+  resolveEffectiveReasoningEffort,
   resolveEffectiveWorkOrder,
   resolveRoleDefinition,
 } from "../config/loader.js";
 import type {
   ExecutionPlan,
+  ExecutionTargetConfig,
   FactoryConfig,
   FactoryEventType,
+  ReasoningEffort,
+  ResolvedRoleTarget,
   ReviewOutcome,
   RunReceipt,
   RunState,
@@ -38,12 +42,14 @@ export type PipelineEventCallback = (
 export interface RunWorkOrderOptions {
   specPath: string;
   configPath: string;
+  homeDir?: string;
   factoryId?: string;
   projectsDir?: string;
   pipelinesDir?: string;
   runsDir?: string;
   approve?: boolean;
   dryRunPlanOnly?: boolean;
+  reasoningEffort?: ReasoningEffort;
   runId?: string;
   onEvent?: PipelineEventCallback;
   signal?: AbortSignal;
@@ -52,11 +58,13 @@ export interface RunWorkOrderOptions {
 export interface ResumeRunOptions {
   runId: string;
   configPath: string;
+  homeDir?: string;
   factoryId?: string;
   projectsDir?: string;
   pipelinesDir?: string;
   runsDir?: string;
   approve?: boolean;
+  reasoningEffort?: ReasoningEffort;
   onEvent?: PipelineEventCallback;
   signal?: AbortSignal;
 }
@@ -86,31 +94,72 @@ function resolveTargetRepo(spec: WorkOrder, specDir: string): string {
     : path.resolve(specDir, spec.target.repo);
 }
 
+function formatTargetLabel(target: ResolvedRoleTarget, execCfg: ExecutionTargetConfig): string {
+  const parts: string[] = [];
+  if (execCfg.model) parts.push(`model=${execCfg.model}`);
+  if (execCfg.reasoningEffort) parts.push(`effort=${execCfg.reasoningEffort}`);
+  return parts.length > 0 ? `'${target.provider}' (${parts.join(", ")})` : `'${target.provider}'`;
+}
+
 async function runWithProviderFallback<T>(
-  providerIds: string[],
+  targets: ResolvedRoleTarget[],
   startIndex: number,
   config: FactoryConfig,
   configDir: string,
-  fn: (providerId: string, adapter: ReturnType<typeof createAdapter>) => Promise<T>,
-  onStatus?: (providerId: string, text: string) => void
-): Promise<{ result: T; providerId: string; index: number }> {
+  stageCtx: { riskLevel: WorkOrder["metadata"]["riskLevel"]; stage: "plan" | "build" | "repair" | "review"; round?: number },
+  fn: (
+    target: ResolvedRoleTarget,
+    execution: ExecutionTargetConfig,
+    adapter: ReturnType<typeof createAdapter>
+  ) => Promise<T>,
+  onStatus?: (target: ResolvedRoleTarget, execution: ExecutionTargetConfig, text: string) => void
+): Promise<{
+  result: T;
+  providerId: string;
+  target: ResolvedRoleTarget;
+  execution: ExecutionTargetConfig;
+  index: number;
+}> {
   let lastError: unknown;
-  for (let i = startIndex; i < providerIds.length; i++) {
-    const providerId = providerIds[i]!;
-    onStatus?.(providerId, `▶ Invoking provider '${providerId}'...`);
+  for (let i = startIndex; i < targets.length; i++) {
+    const target = targets[i]!;
+    const effectiveEffort = resolveEffectiveReasoningEffort({
+      configured: target.reasoningEffort,
+      riskLevel: stageCtx.riskLevel,
+      stage: stageCtx.stage,
+      round: stageCtx.round,
+    });
+    const execution: ExecutionTargetConfig = {
+      ...(target.model ? { model: target.model } : {}),
+      reasoningEffort: effectiveEffort,
+    };
+    const label = formatTargetLabel(target, execution);
+    onStatus?.(target, execution, `▶ Invoking ${label}...`);
     try {
-      const adapter = createAdapter(providerId, config, configDir);
-      const result = await fn(providerId, adapter);
-      return { result, providerId, index: i };
+      const adapter = createAdapter(target.provider, config, configDir);
+      const result = await fn(target, execution, adapter);
+      return { result, providerId: target.provider, target, execution, index: i };
     } catch (err) {
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
-      const next = providerIds[i + 1];
+      const next = targets[i + 1];
+      const nextLabel = next
+        ? formatTargetLabel(next, {
+            ...(next.model ? { model: next.model } : {}),
+            reasoningEffort: resolveEffectiveReasoningEffort({
+              configured: next.reasoningEffort,
+              riskLevel: stageCtx.riskLevel,
+              stage: stageCtx.stage,
+              round: stageCtx.round,
+            }),
+          })
+        : null;
       onStatus?.(
-        providerId,
-        next
-          ? `⚠ Provider '${providerId}' failed (${msg.slice(0, 180)}); falling back to '${next}'...`
-          : `✖ Provider '${providerId}' failed (${msg.slice(0, 240)}).`
+        target,
+        execution,
+        nextLabel
+          ? `⚠ ${label} failed (${msg.slice(0, 180)}); falling back to ${nextLabel}...`
+          : `✖ ${label} failed (${msg.slice(0, 240)}).`
       );
     }
   }
@@ -140,6 +189,8 @@ function createOutputForwarder(
       stage: chunk.stage,
       ...(chunk.role ? { role: chunk.role } : {}),
       providerId: chunk.providerId,
+      ...(chunk.model ? { model: chunk.model } : {}),
+      ...(chunk.reasoningEffort ? { reasoningEffort: chunk.reasoningEffort } : {}),
       stream: chunk.stream ?? "text",
       text,
       ...(chunk.final ? { final: true } : {}),
@@ -227,28 +278,36 @@ async function executePipeline(
   const builderRole = spec.pipeline?.roles?.builder ?? "builder";
   const reviewerRole = spec.pipeline?.roles?.reviewer ?? "reviewer";
 
+  const roleResolveOpts = {
+    pipelineEffort: spec.pipeline?.reasoningEffort,
+    runtimeEffortOverride: state.reasoningEffortOverride,
+  };
+
   const plannerDef = resolveRoleDefinition(
     config,
     plannerRole,
     spec.pipeline?.roleOverrides?.[plannerRole] ?? spec.pipeline?.roleOverrides?.planner,
-    configDir
+    configDir,
+    roleResolveOpts
   );
   const builderDef = resolveRoleDefinition(
     config,
     builderRole,
     spec.pipeline?.roleOverrides?.[builderRole] ?? spec.pipeline?.roleOverrides?.builder,
-    configDir
+    configDir,
+    roleResolveOpts
   );
   const reviewerDef = resolveRoleDefinition(
     config,
     reviewerRole,
     spec.pipeline?.roleOverrides?.[reviewerRole] ?? spec.pipeline?.roleOverrides?.reviewer,
-    configDir
+    configDir,
+    roleResolveOpts
   );
 
-  const plannerProviders = plannerDef.providers;
-  const builderProviders = builderDef.providers;
-  const reviewerProviders = reviewerDef.providers;
+  const plannerTargets = plannerDef.targets;
+  const builderTargets = builderDef.targets;
+  const reviewerTargets = reviewerDef.targets;
 
   const specView = toSanitizedSpecView(spec);
   let changedFiles: string[] = [];
@@ -301,36 +360,49 @@ async function executePipeline(
       };
       const contextSnippets = loadContextSnippets(state.targetRepo, spec.intent.contextFiles);
       const planned = await runWithProviderFallback<ExecutionPlan>(
-        plannerProviders,
+        plannerTargets,
         0,
         config,
         configDir,
-        (pid, adapter) =>
+        { riskLevel: spec.metadata.riskLevel, stage: "plan" },
+        (target, execution, adapter) =>
           adapter.plan({
-            providerId: pid,
+            providerId: target.provider,
+            execution,
             role: plannerDef.roleContext,
             specView,
             contextSnippets,
             runtime: runtimeCtx,
           }),
-        (pid, text) =>
+        (target, execution, text) =>
           outputForwarder.push({
             stage: "plan",
             role: plannerRole,
-            providerId: pid,
+            providerId: target.provider,
+            ...(execution.model ? { model: execution.model } : {}),
+            ...(execution.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
             stream: "status",
             text,
           })
       );
       outputForwarder.flush();
 
-      state.plan = planned.result;
+      state.plan = {
+        ...planned.result,
+        ...(planned.execution.model && !planned.result.model ? { model: planned.execution.model } : {}),
+        ...(planned.execution.reasoningEffort && !planned.result.reasoningEffort
+          ? { reasoningEffort: planned.execution.reasoningEffort }
+          : {}),
+      };
       state.providersUsed.push(planned.providerId);
       writeJsonAtomic(path.join(runDir, "plan.json"), state.plan);
       emit("provider.invoked", {
         stage: "plan",
         role: plannerRole,
         providerId: planned.providerId,
+        ...(planned.execution.model ? { model: planned.execution.model } : {}),
+        ...(planned.execution.reasoningEffort ? { reasoningEffort: planned.execution.reasoningEffort } : {}),
+        fallbackIndex: planned.index,
         plannedFilesCount: planned.result.plannedFiles.length,
       });
 
@@ -394,16 +466,22 @@ async function executePipeline(
       emit("stage.changed", { stage: state.currentStage, round: roundNumber });
 
       const contextSnippets = loadContextSnippets(state.worktreePath, spec.intent.contextFiles);
-      const startBuilderIdx = Math.min(state.builderRouteIndex, builderProviders.length - 1);
+      const startBuilderIdx = Math.min(state.builderRouteIndex, builderTargets.length - 1);
 
       const built = await runWithProviderFallback(
-        builderProviders,
+        builderTargets,
         startBuilderIdx,
         config,
         configDir,
-        (pid, adapter) =>
+        {
+          riskLevel: spec.metadata.riskLevel,
+          stage: state.repairRound === 0 ? "build" : "repair",
+          round: roundNumber,
+        },
+        (target, execution, adapter) =>
           adapter.build({
-            providerId: pid,
+            providerId: target.provider,
+            execution,
             role: builderDef.roleContext,
             specView,
             plan: state.plan!,
@@ -412,11 +490,13 @@ async function executePipeline(
             repairFeedback,
             runtime: worktreeRuntime,
           }),
-        (pid, text) =>
+        (target, execution, text) =>
           outputForwarder.push({
             stage: state.currentStage,
             role: builderRole,
-            providerId: pid,
+            providerId: target.provider,
+            ...(execution.model ? { model: execution.model } : {}),
+            ...(execution.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
             stream: "status",
             text,
           })
@@ -428,6 +508,9 @@ async function executePipeline(
         stage: state.currentStage,
         role: builderRole,
         providerId: built.providerId,
+        ...(built.execution.model ? { model: built.execution.model } : {}),
+        ...(built.execution.reasoningEffort ? { reasoningEffort: built.execution.reasoningEffort } : {}),
+        fallbackIndex: built.index,
         round: roundNumber,
         durationMs: built.result.durationMs,
       });
@@ -481,13 +564,15 @@ async function executePipeline(
         checkCancelled();
         const diff = await getWorktreeDiff(state.worktreePath, 24000, gitCtx);
         const reviewed = await runWithProviderFallback<ReviewOutcome>(
-          reviewerProviders,
+          reviewerTargets,
           0,
           config,
           configDir,
-          (pid, adapter) =>
+          { riskLevel: spec.metadata.riskLevel, stage: "review", round: roundNumber },
+          (target, execution, adapter) =>
             adapter.review({
-              providerId: pid,
+              providerId: target.provider,
+              execution,
               role: reviewerDef.roleContext,
               specView,
               plan: state.plan!,
@@ -496,20 +581,31 @@ async function executePipeline(
               checks: verification.checks,
               runtime: worktreeRuntime,
             }),
-          (pid, text) =>
+          (target, execution, text) =>
             outputForwarder.push({
               stage: "verify",
               role: reviewerRole,
-              providerId: pid,
+              providerId: target.provider,
+              ...(execution.model ? { model: execution.model } : {}),
+              ...(execution.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
               stream: "status",
               text,
             })
         );
         outputForwarder.flush();
-        state.lastReview = reviewed.result;
+        state.lastReview = {
+          ...reviewed.result,
+          ...(reviewed.execution.model && !reviewed.result.model ? { model: reviewed.execution.model } : {}),
+          ...(reviewed.execution.reasoningEffort && !reviewed.result.reasoningEffort
+            ? { reasoningEffort: reviewed.execution.reasoningEffort }
+            : {}),
+        };
         state.providersUsed.push(reviewed.providerId);
         emit("review.completed", {
           providerId: reviewed.providerId,
+          ...(reviewed.execution.model ? { model: reviewed.execution.model } : {}),
+          ...(reviewed.execution.reasoningEffort ? { reasoningEffort: reviewed.execution.reasoningEffort } : {}),
+          fallbackIndex: reviewed.index,
           approved: reviewed.result.approved,
           blockersCount: reviewed.result.blockers.length,
           durationMs: reviewed.result.durationMs,
@@ -571,13 +667,16 @@ async function executePipeline(
 
       if (
         state.consecutiveSameCauseFailures >= escalateAfterSameCause &&
-        state.builderRouteIndex + 1 < builderProviders.length
+        state.builderRouteIndex + 1 < builderTargets.length
       ) {
         state.builderRouteIndex += 1;
         state.consecutiveSameCauseFailures = 0;
-        const nextProvider = builderProviders[state.builderRouteIndex]!;
+        const nextTarget = builderTargets[state.builderRouteIndex]!;
+        const nextLabel = nextTarget.model
+          ? `${nextTarget.provider} (${nextTarget.model})`
+          : nextTarget.provider;
         state.warnings.push(
-          `Escalated builder provider to '${nextProvider}' after ${escalateAfterSameCause} consecutive same-cause failures.`
+          `Escalated builder provider to '${nextLabel}' after ${escalateAfterSameCause} consecutive same-cause failures.`
         );
       }
 
@@ -621,7 +720,7 @@ async function executePipeline(
 export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceipt> {
   const absConfigPath = path.resolve(opts.configPath);
   const configDir = path.dirname(absConfigPath);
-  const config = loadFactoryConfig(absConfigPath);
+  const config = loadFactoryConfig(absConfigPath, { homeDir: opts.homeDir });
 
   const absSpecPath = path.resolve(opts.specPath);
   const specDir = path.dirname(absSpecPath);
@@ -665,6 +764,7 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
     consecutiveSameCauseFailures: 0,
     lastFailureFingerprint: null,
     builderRouteIndex: 0,
+    ...(opts.reasoningEffort ? { reasoningEffortOverride: opts.reasoningEffort } : {}),
     providersUsed: [],
     lastChecks: [],
     lastReview: null,
@@ -697,7 +797,7 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
 export async function resumeRun(opts: ResumeRunOptions): Promise<RunReceipt> {
   const absConfigPath = path.resolve(opts.configPath);
   const configDir = path.dirname(absConfigPath);
-  const config = loadFactoryConfig(absConfigPath);
+  const config = loadFactoryConfig(absConfigPath, { homeDir: opts.homeDir });
   const runsDir = opts.runsDir ? path.resolve(opts.runsDir) : resolveRunsDir(config, configDir);
   const runDir = path.join(runsDir, opts.runId);
   const state = loadRunState(runDir);
@@ -717,6 +817,9 @@ export async function resumeRun(opts: ResumeRunOptions): Promise<RunReceipt> {
   }
   if (opts.approve) {
     state.approved = true;
+  }
+  if (opts.reasoningEffort) {
+    state.reasoningEffortOverride = opts.reasoningEffort;
   }
   state.status = "running";
   state.error = null;

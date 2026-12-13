@@ -1,24 +1,31 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
 import { importNativeAgentFile } from "../profiles/importer.js";
 import type {
   AetherHubConfig,
+  ConcreteReasoningEffort,
   FactoryConfig,
   FactoryDefaults,
   LocalCliPreset,
   PipelineConfig,
   ProjectConfig,
   ProviderConfig,
+  ReasoningEffort,
   ResolvedRoleContext,
+  ResolvedRoleTarget,
   RiskLevel,
   RoleCapabilities,
   RoleOverride,
   RoleProfile,
   RoleSkillRef,
+  RoleTarget,
+  SharedAgentPoolConfig,
   SharedCapabilityConfig,
   SharedCapabilityKind,
   StageName,
+  TransportMode,
   ValidationIssue,
   WorkOrder,
   WorkOrderPipelineInline,
@@ -26,6 +33,15 @@ import type {
 
 const VALID_RISKS: readonly RiskLevel[] = ["green", "yellow", "red"];
 const VALID_CAPABILITY_KINDS: readonly SharedCapabilityKind[] = ["cli", "mcp", "sdk", "skill"];
+export const VALID_REASONING_EFFORTS: readonly ReasoningEffort[] = [
+  "none",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "auto",
+];
 const VALID_STAGES: readonly StageName[] = [
   "intake",
   "plan",
@@ -124,6 +140,238 @@ function validateCapabilities(cap: unknown, prefix: string, issues: ValidationIs
   }
 }
 
+function isValidReasoningEffort(value: unknown): value is ReasoningEffort {
+  return typeof value === "string" && VALID_REASONING_EFFORTS.includes(value as ReasoningEffort);
+}
+
+function validateProviderEntry(
+  id: string,
+  prov: unknown,
+  issues: ValidationIssue[],
+  transportModeRaw?: unknown
+): void {
+  if (!isRecord(prov) || !isNonEmptyString(prov.kind)) {
+    issues.push({ path: `providers.${id}`, message: "Provider must be an object with 'kind'" });
+    return;
+  }
+  if (prov.model !== undefined && !isNonEmptyString(prov.model)) {
+    issues.push({ path: `providers.${id}.model`, message: "Must be a non-empty string when set" });
+  }
+  if (prov.reasoningEffort !== undefined && !isValidReasoningEffort(prov.reasoningEffort)) {
+    issues.push({
+      path: `providers.${id}.reasoningEffort`,
+      message: `Must be one of: ${VALID_REASONING_EFFORTS.join(", ")}`,
+    });
+  }
+  if (prov.kind === "local-cli") {
+    if (!VALID_LOCAL_CLI_PRESETS.includes(prov.preset as LocalCliPreset)) {
+      issues.push({
+        path: `providers.${id}.preset`,
+        message: `Must be one of: ${VALID_LOCAL_CLI_PRESETS.join(", ")}`,
+      });
+    }
+    if (prov.preset === "custom" && !isNonEmptyString(prov.command)) {
+      issues.push({ path: `providers.${id}.command`, message: "Required when preset='custom'" });
+    }
+  } else if (prov.kind === "aether-a2a") {
+    if (!isNonEmptyString(prov.agentId)) {
+      issues.push({ path: `providers.${id}.agentId`, message: "Required for aether-a2a provider" });
+    }
+    if (prov.remoteMode !== undefined && prov.remoteMode !== "patch" && prov.remoteMode !== "native") {
+      issues.push({ path: `providers.${id}.remoteMode`, message: "Must be 'patch' or 'native'" });
+    }
+    if ("authToken" in prov && isNonEmptyString(prov.authToken)) {
+      issues.push({
+        path: `providers.${id}.authToken`,
+        message: "Do not hardcode AetherDesk authToken; it is loaded dynamically from agent-hub.json",
+      });
+    }
+  } else if (prov.kind === "openai-compatible") {
+    if (!isNonEmptyString(prov.baseUrl)) {
+      issues.push({ path: `providers.${id}.baseUrl`, message: "Required for openai-compatible provider" });
+    }
+    if (!isNonEmptyString(prov.model)) {
+      issues.push({ path: `providers.${id}.model`, message: "Required for openai-compatible provider" });
+    }
+    if ("apiKey" in prov && isNonEmptyString(prov.apiKey)) {
+      issues.push({
+        path: `providers.${id}.apiKey`,
+        message: "Do not hardcode apiKey in declarative config; use apiKeyEnv instead",
+      });
+    }
+  } else if (prov.kind === "cli-agent") {
+    if (!isNonEmptyString(prov.command)) {
+      issues.push({ path: `providers.${id}.command`, message: "Required for cli-agent provider" });
+    }
+    if (!Array.isArray(prov.args)) {
+      issues.push({ path: `providers.${id}.args`, message: "Must be an array of strings" });
+    }
+  } else if (prov.kind !== "mock") {
+    issues.push({
+      path: `providers.${id}.kind`,
+      message: `Unsupported provider kind '${String(prov.kind)}'`,
+    });
+  }
+
+  // Enforce single unified transport track when runtime.transportMode is declared
+  if (transportModeRaw === "aether-hub" && (prov.kind === "local-cli" || prov.kind === "cli-agent")) {
+    issues.push({
+      path: `providers.${id}.kind`,
+      message: `Cannot mix '${prov.kind}' when runtime.transportMode='aether-hub' (use kind='aether-a2a' with peer='local' to avoid duplicate local agents)`,
+    });
+  }
+  if (transportModeRaw === "local-only" && prov.kind === "aether-a2a") {
+    issues.push({
+      path: `providers.${id}.kind`,
+      message: `Cannot use 'aether-a2a' when runtime.transportMode='local-only'`,
+    });
+  }
+}
+
+function validateRoleTarget(
+  raw: unknown,
+  fieldPath: string,
+  providerIds: Set<string> | undefined,
+  issues: ValidationIssue[]
+): void {
+  if (typeof raw === "string") {
+    if (!raw.trim()) {
+      issues.push({ path: fieldPath, message: "Required provider id" });
+      return;
+    }
+    if (providerIds && !providerIds.has(raw)) {
+      issues.push({ path: fieldPath, message: `References unknown provider '${raw}'` });
+    }
+    return;
+  }
+  if (!isRecord(raw) || !isNonEmptyString(raw.provider)) {
+    issues.push({
+      path: fieldPath,
+      message: "Must be a provider id string or object { provider, model?, reasoningEffort? }",
+    });
+    return;
+  }
+  if (providerIds && !providerIds.has(raw.provider)) {
+    issues.push({ path: `${fieldPath}.provider`, message: `References unknown provider '${raw.provider}'` });
+  }
+  if (raw.model !== undefined && !isNonEmptyString(raw.model)) {
+    issues.push({ path: `${fieldPath}.model`, message: "Must be a non-empty string when set" });
+  }
+  if (raw.reasoningEffort !== undefined && !isValidReasoningEffort(raw.reasoningEffort)) {
+    issues.push({
+      path: `${fieldPath}.reasoningEffort`,
+      message: `Must be one of: ${VALID_REASONING_EFFORTS.join(", ")}`,
+    });
+  }
+}
+
+export function validateAgentPoolConfig(raw: unknown): {
+  valid: boolean;
+  issues: ValidationIssue[];
+  pool?: SharedAgentPoolConfig;
+} {
+  const issues: ValidationIssue[] = [];
+  if (!isRecord(raw)) {
+    return { valid: false, issues: [{ path: "$", message: "AgentPoolConfig root must be an object" }] };
+  }
+  if (raw.apiVersion !== "software-factory/v1") {
+    issues.push({ path: "apiVersion", message: "Must equal 'software-factory/v1'" });
+  }
+  if (raw.kind !== "AgentPoolConfig") {
+    issues.push({ path: "kind", message: "Must equal 'AgentPoolConfig'" });
+  }
+  if (!isRecord(raw.providers)) {
+    issues.push({ path: "providers", message: "Must be an object mapping provider id -> ProviderConfig" });
+  } else {
+    for (const [id, prov] of Object.entries(raw.providers)) {
+      validateProviderEntry(id, prov, issues);
+    }
+  }
+  if (issues.length > 0) {
+    return { valid: false, issues };
+  }
+  return {
+    valid: true,
+    issues: [],
+    pool: {
+      apiVersion: "software-factory/v1",
+      kind: "AgentPoolConfig",
+      ...(isRecord(raw.metadata)
+        ? {
+            metadata: {
+              ...(isNonEmptyString(raw.metadata.name) ? { name: String(raw.metadata.name) } : {}),
+              ...(isNonEmptyString(raw.metadata.description)
+                ? { description: String(raw.metadata.description) }
+                : {}),
+            },
+          }
+        : {}),
+      providers: raw.providers as Record<string, ProviderConfig>,
+    },
+  };
+}
+
+export function loadSharedAgentPool(poolPath: string): SharedAgentPoolConfig {
+  const absPath = path.resolve(poolPath);
+  const parsed = parseStructuredFile(absPath);
+  const res = validateAgentPoolConfig(parsed);
+  if (!res.valid || !res.pool) {
+    const detail = res.issues.map((i) => `  - ${i.path}: ${i.message}`).join("\n");
+    throw new Error(`Invalid AgentPoolConfig (${absPath}):\n${detail}`);
+  }
+  return res.pool;
+}
+
+export function isProviderCompatibleWithTransport(
+  prov: ProviderConfig,
+  transportMode?: TransportMode
+): boolean {
+  if (!transportMode) return true;
+  if (transportMode === "aether-hub") {
+    return prov.kind !== "local-cli" && prov.kind !== "cli-agent";
+  }
+  if (transportMode === "local-only") {
+    return prov.kind !== "aether-a2a";
+  }
+  return true;
+}
+
+export interface LoadFactoryConfigOptions {
+  homeDir?: string;
+  sharedPoolPath?: string;
+}
+
+export function resolveSharedAgentPoolPath(
+  configPath: string,
+  opts?: LoadFactoryConfigOptions,
+  explicitFlag?: boolean
+): string | undefined {
+  if (explicitFlag === false) return undefined;
+  if (opts?.sharedPoolPath) {
+    const abs = path.resolve(opts.sharedPoolPath);
+    return fs.existsSync(abs) ? abs : undefined;
+  }
+  if (opts?.homeDir) {
+    const abs = path.join(path.resolve(opts.homeDir), "agents.yaml");
+    return fs.existsSync(abs) ? abs : undefined;
+  }
+  // Auto-detect managed layout: <home>/factories/<factoryId>/factory.yaml -> <home>/agents.yaml
+  const factoryDir = path.dirname(path.resolve(configPath));
+  const parentDir = path.dirname(factoryDir);
+  if (path.basename(parentDir).toLowerCase() === "factories") {
+    const inferredHome = path.dirname(parentDir);
+    const candidate = path.join(inferredHome, "agents.yaml");
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  if (explicitFlag === true) {
+    const envHome = process.env.SF_HOME?.trim();
+    const home = envHome ? path.resolve(envHome) : path.join(os.homedir(), ".software-factory");
+    const candidate = path.join(home, "agents.yaml");
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
 export function validateFactoryConfig(raw: unknown): {
   valid: boolean;
   issues: ValidationIssue[];
@@ -166,73 +414,7 @@ export function validateFactoryConfig(raw: unknown): {
     issues.push({ path: "providers", message: "Must define at least one provider" });
   } else {
     for (const [id, prov] of Object.entries(raw.providers)) {
-      if (!isRecord(prov) || !isNonEmptyString(prov.kind)) {
-        issues.push({ path: `providers.${id}`, message: "Provider must be an object with 'kind'" });
-        continue;
-      }
-      if (prov.kind === "local-cli") {
-        if (!VALID_LOCAL_CLI_PRESETS.includes(prov.preset as LocalCliPreset)) {
-          issues.push({
-            path: `providers.${id}.preset`,
-            message: `Must be one of: ${VALID_LOCAL_CLI_PRESETS.join(", ")}`,
-          });
-        }
-        if (prov.preset === "custom" && !isNonEmptyString(prov.command)) {
-          issues.push({ path: `providers.${id}.command`, message: "Required when preset='custom'" });
-        }
-      } else if (prov.kind === "aether-a2a") {
-        if (!isNonEmptyString(prov.agentId)) {
-          issues.push({ path: `providers.${id}.agentId`, message: "Required for aether-a2a provider" });
-        }
-        if (prov.remoteMode !== undefined && prov.remoteMode !== "patch" && prov.remoteMode !== "native") {
-          issues.push({ path: `providers.${id}.remoteMode`, message: "Must be 'patch' or 'native'" });
-        }
-        if ("authToken" in prov && isNonEmptyString(prov.authToken)) {
-          issues.push({
-            path: `providers.${id}.authToken`,
-            message: "Do not hardcode AetherDesk authToken; it is loaded dynamically from agent-hub.json",
-          });
-        }
-      } else if (prov.kind === "openai-compatible") {
-        if (!isNonEmptyString(prov.baseUrl)) {
-          issues.push({ path: `providers.${id}.baseUrl`, message: "Required for openai-compatible provider" });
-        }
-        if (!isNonEmptyString(prov.model)) {
-          issues.push({ path: `providers.${id}.model`, message: "Required for openai-compatible provider" });
-        }
-        if ("apiKey" in prov && isNonEmptyString(prov.apiKey)) {
-          issues.push({
-            path: `providers.${id}.apiKey`,
-            message: "Do not hardcode apiKey in declarative config; use apiKeyEnv instead",
-          });
-        }
-      } else if (prov.kind === "cli-agent") {
-        if (!isNonEmptyString(prov.command)) {
-          issues.push({ path: `providers.${id}.command`, message: "Required for cli-agent provider" });
-        }
-        if (!Array.isArray(prov.args)) {
-          issues.push({ path: `providers.${id}.args`, message: "Must be an array of strings" });
-        }
-      } else if (prov.kind !== "mock") {
-        issues.push({
-          path: `providers.${id}.kind`,
-          message: `Unsupported provider kind '${String(prov.kind)}'`,
-        });
-      }
-
-      // Enforce single unified transport track when runtime.transportMode is declared
-      if (transportModeRaw === "aether-hub" && (prov.kind === "local-cli" || prov.kind === "cli-agent")) {
-        issues.push({
-          path: `providers.${id}.kind`,
-          message: `Cannot mix '${prov.kind}' when runtime.transportMode='aether-hub' (use kind='aether-a2a' with peer='local' to avoid duplicate local agents)`,
-        });
-      }
-      if (transportModeRaw === "local-only" && prov.kind === "aether-a2a") {
-        issues.push({
-          path: `providers.${id}.kind`,
-          message: `Cannot use 'aether-a2a' when runtime.transportMode='local-only'`,
-        });
-      }
+      validateProviderEntry(id, prov, issues, transportModeRaw);
     }
   }
 
@@ -247,28 +429,30 @@ export function validateFactoryConfig(raw: unknown): {
       }
     }
     for (const [roleName, route] of Object.entries(raw.roles)) {
-      if (!isRecord(route) || !isNonEmptyString(route.primary)) {
-        issues.push({ path: `roles.${roleName}.primary`, message: "Required provider id" });
+      if (!isRecord(route)) {
+        issues.push({ path: `roles.${roleName}`, message: "Role definition must be an object" });
         continue;
       }
-      if (!providerIds.has(route.primary)) {
+      validateRoleTarget(route.primary, `roles.${roleName}.primary`, providerIds, issues);
+      if (route.model !== undefined && !isNonEmptyString(route.model)) {
+        issues.push({ path: `roles.${roleName}.model`, message: "Must be a non-empty string when set" });
+      }
+      if (route.reasoningEffort !== undefined && !isValidReasoningEffort(route.reasoningEffort)) {
         issues.push({
-          path: `roles.${roleName}.primary`,
-          message: `References unknown provider '${route.primary}'`,
+          path: `roles.${roleName}.reasoningEffort`,
+          message: `Must be one of: ${VALID_REASONING_EFFORTS.join(", ")}`,
         });
       }
       if (route.fallback !== undefined) {
         if (!Array.isArray(route.fallback)) {
-          issues.push({ path: `roles.${roleName}.fallback`, message: "Must be an array of provider ids" });
+          issues.push({
+            path: `roles.${roleName}.fallback`,
+            message: "Must be an array of provider ids or { provider, model?, reasoningEffort? } objects",
+          });
         } else {
-          for (const fb of route.fallback) {
-            if (typeof fb !== "string" || !providerIds.has(fb)) {
-              issues.push({
-                path: `roles.${roleName}.fallback`,
-                message: `References unknown fallback provider '${String(fb)}'`,
-              });
-            }
-          }
+          route.fallback.forEach((fb, idx) => {
+            validateRoleTarget(fb, `roles.${roleName}.fallback[${idx}]`, providerIds, issues);
+          });
         }
       }
       if (route.persona !== undefined) {
@@ -375,6 +559,9 @@ export function validateFactoryConfig(raw: unknown): {
       runsDir: isNonEmptyString(runtimeRaw.runsDir) ? String(runtimeRaw.runsDir) : "./runs",
       ledgerPath: isNonEmptyString(runtimeRaw.ledgerPath) ? String(runtimeRaw.ledgerPath) : undefined,
       ...(transportModeRaw ? { transportMode: transportModeRaw as FactoryConfig["runtime"]["transportMode"] } : {}),
+      ...(typeof runtimeRaw.useSharedAgentPool === "boolean"
+        ? { useSharedAgentPool: runtimeRaw.useSharedAgentPool }
+        : {}),
       silentExecMode: silentExecMode as FactoryConfig["runtime"]["silentExecMode"],
       pythonwPath: isNonEmptyString(runtimeRaw.pythonwPath) ? String(runtimeRaw.pythonwPath) : undefined,
     },
@@ -558,19 +745,41 @@ export function validatePipelineConfig(
       }
     }
   }
+  if (raw.reasoningEffort !== undefined && !isValidReasoningEffort(raw.reasoningEffort)) {
+    issues.push({
+      path: "reasoningEffort",
+      message: `Must be one of: ${VALID_REASONING_EFFORTS.join(", ")}`,
+    });
+  }
   if (raw.roleOverrides !== undefined) {
     if (!isRecord(raw.roleOverrides)) {
       issues.push({ path: "roleOverrides", message: "Must be an object" });
     } else {
+      const providerIds = config ? new Set(Object.keys(config.providers)) : undefined;
       for (const [roleKey, ov] of Object.entries(raw.roleOverrides)) {
         if (!isRecord(ov)) {
           issues.push({ path: `roleOverrides.${roleKey}`, message: "Must be an object" });
           continue;
         }
-        if (config && isNonEmptyString(ov.primary) && !config.providers[ov.primary]) {
+        if (ov.primary !== undefined) {
+          validateRoleTarget(ov.primary, `roleOverrides.${roleKey}.primary`, providerIds, issues);
+        }
+        if (ov.fallback !== undefined) {
+          if (!Array.isArray(ov.fallback)) {
+            issues.push({ path: `roleOverrides.${roleKey}.fallback`, message: "Must be an array" });
+          } else {
+            ov.fallback.forEach((fb, idx) => {
+              validateRoleTarget(fb, `roleOverrides.${roleKey}.fallback[${idx}]`, providerIds, issues);
+            });
+          }
+        }
+        if (ov.model !== undefined && !isNonEmptyString(ov.model)) {
+          issues.push({ path: `roleOverrides.${roleKey}.model`, message: "Must be a non-empty string when set" });
+        }
+        if (ov.reasoningEffort !== undefined && !isValidReasoningEffort(ov.reasoningEffort)) {
           issues.push({
-            path: `roleOverrides.${roleKey}.primary`,
-            message: `Unknown provider '${ov.primary}'`,
+            path: `roleOverrides.${roleKey}.reasoningEffort`,
+            message: `Must be one of: ${VALID_REASONING_EFFORTS.join(", ")}`,
           });
         }
         validateCapabilities(ov.capabilities, `roleOverrides.${roleKey}.capabilities`, issues);
@@ -716,6 +925,10 @@ function mergeRoleOverrides(
     out[roleKey] = {
       ...(pOv?.primary || wOv?.primary ? { primary: wOv?.primary ?? pOv?.primary } : {}),
       ...(pOv?.fallback || wOv?.fallback ? { fallback: wOv?.fallback ?? pOv?.fallback } : {}),
+      ...(pOv?.model || wOv?.model ? { model: wOv?.model ?? pOv?.model } : {}),
+      ...(pOv?.reasoningEffort || wOv?.reasoningEffort
+        ? { reasoningEffort: wOv?.reasoningEffort ?? pOv?.reasoningEffort }
+        : {}),
       ...(pOv?.fromFile || wOv?.fromFile ? { fromFile: wOv?.fromFile ?? pOv?.fromFile } : {}),
       ...(pOv?.nativeAgent || wOv?.nativeAgent
         ? { nativeAgent: wOv?.nativeAgent ?? pOv?.nativeAgent }
@@ -843,16 +1056,41 @@ export function validateWorkOrder(
           }
         }
       }
+      if (raw.pipeline.reasoningEffort !== undefined && !isValidReasoningEffort(raw.pipeline.reasoningEffort)) {
+        issues.push({
+          path: "pipeline.reasoningEffort",
+          message: `Must be one of: ${VALID_REASONING_EFFORTS.join(", ")}`,
+        });
+      }
       if (isRecord(raw.pipeline.roleOverrides)) {
+        const providerIds = config ? new Set(Object.keys(config.providers)) : undefined;
         for (const [roleKey, ov] of Object.entries(raw.pipeline.roleOverrides)) {
           if (!isRecord(ov)) {
             issues.push({ path: `pipeline.roleOverrides.${roleKey}`, message: "Must be an object" });
             continue;
           }
-          if (config && isNonEmptyString(ov.primary) && !config.providers[ov.primary]) {
+          if (ov.primary !== undefined) {
+            validateRoleTarget(ov.primary, `pipeline.roleOverrides.${roleKey}.primary`, providerIds, issues);
+          }
+          if (ov.fallback !== undefined) {
+            if (!Array.isArray(ov.fallback)) {
+              issues.push({ path: `pipeline.roleOverrides.${roleKey}.fallback`, message: "Must be an array" });
+            } else {
+              ov.fallback.forEach((fb, idx) => {
+                validateRoleTarget(fb, `pipeline.roleOverrides.${roleKey}.fallback[${idx}]`, providerIds, issues);
+              });
+            }
+          }
+          if (ov.model !== undefined && !isNonEmptyString(ov.model)) {
             issues.push({
-              path: `pipeline.roleOverrides.${roleKey}.primary`,
-              message: `Unknown provider '${ov.primary}'`,
+              path: `pipeline.roleOverrides.${roleKey}.model`,
+              message: "Must be a non-empty string when set",
+            });
+          }
+          if (ov.reasoningEffort !== undefined && !isValidReasoningEffort(ov.reasoningEffort)) {
+            issues.push({
+              path: `pipeline.roleOverrides.${roleKey}.reasoningEffort`,
+              message: `Must be one of: ${VALID_REASONING_EFFORTS.join(", ")}`,
             });
           }
           validateCapabilities(ov.capabilities, `pipeline.roleOverrides.${roleKey}.capabilities`, issues);
@@ -973,12 +1211,14 @@ export function validateWorkOrder(
         }
       : undefined;
   const mergedStages = inlinePipeline?.stages ?? pipeline?.stages;
+  const mergedReasoningEffort = inlinePipeline?.reasoningEffort ?? pipeline?.reasoningEffort;
   const effectivePipeline: WorkOrderPipelineInline | undefined =
-    pipelineId || mergedStages || mergedRoles || mergedRoleOverrides
+    pipelineId || mergedStages || mergedRoles || mergedReasoningEffort || mergedRoleOverrides
       ? {
           ...(pipelineId ? { ref: pipelineId } : {}),
           ...(mergedStages ? { stages: mergedStages } : {}),
           ...(mergedRoles ? { roles: mergedRoles } : {}),
+          ...(mergedReasoningEffort ? { reasoningEffort: mergedReasoningEffort } : {}),
           ...(mergedRoleOverrides ? { roleOverrides: mergedRoleOverrides } : {}),
         }
       : undefined;
@@ -1072,10 +1312,47 @@ export function validateWorkOrder(
   };
 }
 
-export function loadFactoryConfig(configPath: string): FactoryConfig {
+export function loadFactoryConfig(
+  configPath: string,
+  opts?: LoadFactoryConfigOptions
+): FactoryConfig {
   const absPath = path.resolve(configPath);
   const parsed = parseStructuredFile(absPath);
-  const res = validateFactoryConfig(parsed);
+  let effectiveRaw: unknown = parsed;
+
+  if (isRecord(parsed)) {
+    const runtimeRaw = isRecord(parsed.runtime) ? parsed.runtime : undefined;
+    const useSharedFlag =
+      typeof runtimeRaw?.useSharedAgentPool === "boolean"
+        ? runtimeRaw.useSharedAgentPool
+        : undefined;
+    const poolPath = resolveSharedAgentPoolPath(absPath, opts, useSharedFlag);
+    if (poolPath) {
+      const pool = loadSharedAgentPool(poolPath);
+      const transportMode =
+        runtimeRaw?.transportMode === "aether-hub" || runtimeRaw?.transportMode === "local-only"
+          ? (runtimeRaw.transportMode as TransportMode)
+          : undefined;
+      const inherited: Record<string, ProviderConfig> = {};
+      for (const [id, prov] of Object.entries(pool.providers)) {
+        if (isProviderCompatibleWithTransport(prov, transportMode)) {
+          inherited[id] = prov;
+        }
+      }
+      const localProviders = isRecord(parsed.providers)
+        ? (parsed.providers as Record<string, ProviderConfig>)
+        : {};
+      effectiveRaw = {
+        ...parsed,
+        providers: {
+          ...inherited,
+          ...localProviders,
+        },
+      };
+    }
+  }
+
+  const res = validateFactoryConfig(effectiveRaw);
   if (!res.valid || !res.config) {
     const detail = res.issues.map((i) => `  - ${i.path}: ${i.message}`).join("\n");
     throw new Error(`Invalid FactoryConfig (${absPath}):\n${detail}`);
@@ -1121,12 +1398,67 @@ function dedupe(arr: string[]): string[] {
   return Array.from(new Set(arr.filter((s) => s.trim().length > 0)));
 }
 
+function normalizeRoleTargetEntry(
+  raw: RoleTarget,
+  config: FactoryConfig,
+  roleDefaultModel?: string,
+  roleDefaultEffort?: ReasoningEffort,
+  overrideEffort?: ReasoningEffort,
+  runtimeEffortOverride?: ReasoningEffort
+): ResolvedRoleTarget {
+  const providerId = typeof raw === "string" ? raw : raw.provider;
+  const prov = config.providers[providerId];
+  const provModel =
+    prov && ("model" in prov) && typeof prov.model === "string" && prov.model.trim()
+      ? prov.model.trim()
+      : undefined;
+  const provEffort =
+    prov && ("reasoningEffort" in prov) && prov.reasoningEffort
+      ? prov.reasoningEffort
+      : undefined;
+
+  const targetModel = typeof raw === "string" ? undefined : raw.model?.trim() || undefined;
+  const targetEffort = typeof raw === "string" ? undefined : raw.reasoningEffort;
+
+  const model = targetModel ?? roleDefaultModel ?? provModel;
+  const reasoningEffort =
+    runtimeEffortOverride ?? overrideEffort ?? targetEffort ?? roleDefaultEffort ?? provEffort;
+
+  return {
+    provider: providerId,
+    ...(model ? { model } : {}),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+  };
+}
+
+export function resolveEffectiveReasoningEffort(opts: {
+  configured?: ReasoningEffort;
+  riskLevel: RiskLevel;
+  stage: "plan" | "build" | "repair" | "review";
+  round?: number;
+}): ConcreteReasoningEffort {
+  if (opts.configured && opts.configured !== "auto") {
+    return opts.configured;
+  }
+  const round = opts.round ?? 1;
+  if (opts.stage === "plan" || opts.stage === "review") {
+    return opts.riskLevel === "green" ? "medium" : "high";
+  }
+  if (round >= 3) return "xhigh";
+  if (round === 2) return "high";
+  return opts.riskLevel === "green" ? "medium" : "high";
+}
+
 export function resolveRoleDefinition(
   config: FactoryConfig,
   roleName: string,
   override?: RoleOverride,
-  configDir?: string
-): { providers: string[]; roleContext: ResolvedRoleContext } {
+  configDir?: string,
+  opts?: {
+    pipelineEffort?: ReasoningEffort;
+    runtimeEffortOverride?: ReasoningEffort;
+  }
+): { providers: string[]; targets: ResolvedRoleTarget[]; roleContext: ResolvedRoleContext } {
   const base: RoleProfile | undefined = config.roles[roleName];
   if (!base) {
     throw new Error(`Role '${roleName}' is not defined in FactoryConfig`);
@@ -1142,9 +1474,30 @@ export function resolveRoleDefinition(
     imported = importNativeAgentFile(resolvedPath, roleName);
   }
 
-  const primary = override?.primary ?? base.primary;
-  const fallback = override?.fallback ?? base.fallback ?? [];
-  const providers = dedupe([primary, ...fallback]);
+  const primaryRaw = override?.primary ?? base.primary;
+  const fallbackRaw = override?.fallback ?? base.fallback ?? [];
+  const roleDefaultModel = override?.model ?? base.model;
+  const roleDefaultEffort = base.reasoningEffort;
+  const scopedOverrideEffort = override?.reasoningEffort ?? opts?.pipelineEffort;
+
+  const seenTargetKeys = new Set<string>();
+  const targets: ResolvedRoleTarget[] = [];
+  for (const rawTarget of [primaryRaw, ...fallbackRaw]) {
+    const norm = normalizeRoleTargetEntry(
+      rawTarget,
+      config,
+      roleDefaultModel,
+      roleDefaultEffort,
+      scopedOverrideEffort,
+      opts?.runtimeEffortOverride
+    );
+    const key = `${norm.provider}|${norm.model ?? ""}|${norm.reasoningEffort ?? ""}`;
+    if (!seenTargetKeys.has(key)) {
+      seenTargetKeys.add(key);
+      targets.push(norm);
+    }
+  }
+  const providers = dedupe(targets.map((t) => t.provider));
 
   const importedPersona = imported?.persona;
   const basePersona = base.persona;
@@ -1207,7 +1560,7 @@ export function resolveRoleDefinition(
     },
   };
 
-  return { providers, roleContext };
+  return { providers, targets, roleContext };
 }
 
 export function resolveRoleProviders(config: FactoryConfig, roleName: string): string[] {

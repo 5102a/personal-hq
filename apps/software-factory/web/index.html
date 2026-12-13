@@ -101,7 +101,10 @@
         <div class="section-grid">
           <div class="card">
             <div class="card-header">
-              <h3>Providers（执行引擎与跨设备节点）</h3>
+              <div class="banner-title-row">
+                <h3>Providers（执行引擎 · 含全局共享 Agent 池）</h3>
+                <span id="shared-pool-badge" class="pill pill-info hidden">共享池</span>
+              </div>
               <span id="providers-count" class="count-badge">0</span>
             </div>
             <div id="providers-list" class="card-body stack"></div>
@@ -421,6 +424,19 @@
         <select id="spec-pipeline" name="pipeline"></select>
       </div>
       <div class="form-field">
+        <label for="spec-effort">思考强度（Reasoning Effort，可选动态覆盖）</label>
+        <select id="spec-effort" name="reasoningEffort" aria-describedby="spec-effort-hint">
+          <option value="">默认（按角色/风险自动决策）</option>
+          <option value="auto">auto（按风险与重试轮次自动提档）</option>
+          <option value="low">low（低延迟轻量任务）</option>
+          <option value="medium">medium（日常开发均衡档）</option>
+          <option value="high">high（复杂逻辑与架构推荐）</option>
+          <option value="xhigh">xhigh（高难攻关与深度审查）</option>
+          <option value="max">max（最高思考预算）</option>
+        </select>
+        <span id="spec-effort-hint" class="meta-text">支持建单时固定或派单执行前临时覆写。</span>
+      </div>
+      <div class="form-field">
         <label for="spec-title">标题</label>
         <input id="spec-title" name="title" type="text" required placeholder="简述本次交付目标">
       </div>
@@ -484,6 +500,17 @@
             <option value="plan">plan</option>
             <option value="build" selected>build</option>
             <option value="review">review</option>
+          </select>
+        </label>
+        <label>思考强度
+          <select id="compile-effort" class="select-sm">
+            <option value="">角色默认</option>
+            <option value="auto">auto</option>
+            <option value="low">low</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="xhigh">xhigh</option>
+            <option value="max">max</option>
           </select>
         </label>
         <button id="btn-recompile" class="btn btn-primary" type="button">重新编译</button>

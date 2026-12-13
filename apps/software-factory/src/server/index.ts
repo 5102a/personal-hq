@@ -10,10 +10,13 @@ import type { CompiledStage } from "../profiles/compiler.js";
 import type {
   DaemonDescriptor,
   FactoryEvent,
+  ReasoningEffort,
   RiskLevel,
   RunStatus,
+  SharedAgentPoolConfig,
   TransportMode,
 } from "../types.js";
+import { VALID_REASONING_EFFORTS } from "../config/loader.js";
 
 export interface FactoryServerOptions {
   kernel?: SoftwareFactoryKernel;
@@ -248,7 +251,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           sendJson(res, 200, {
             ok: true,
             service: "software-factory",
-            version: "0.2.2",
+            version: "0.3.0",
             pid: process.pid,
             host,
             port: actualPort,
@@ -258,6 +261,19 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             sessionCount: sessions.length,
             activeSessions: sessions.filter((s) => s.live || s.status === "running").length,
           });
+          return;
+        }
+
+        // Global shared Agent Pool
+        if (pathname === "/api/v1/agent-pool" && method === "GET") {
+          sendJson(res, 200, kernel.agentPool.get());
+          return;
+        }
+        if (pathname === "/api/v1/agent-pool" && method === "PUT") {
+          if (!checkWriteAuth(req, res)) return;
+          const body = await readJsonBody(req);
+          const saved = kernel.agentPool.save(body as unknown as SharedAgentPoolConfig);
+          sendJson(res, 200, saved);
           return;
         }
 
@@ -411,11 +427,17 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           if (sub === "specs" && method === "POST") {
             if (!checkWriteAuth(req, res)) return;
             const body = await readJsonBody(req);
+            const effortRaw =
+              typeof body.reasoningEffort === "string" &&
+              VALID_REASONING_EFFORTS.includes(body.reasoningEffort as ReasoningEffort)
+                ? (body.reasoningEffort as ReasoningEffort)
+                : undefined;
             const created = kernel.factories.createSpec(factoryId, {
               id: String(body.id ?? ""),
               title: typeof body.title === "string" ? body.title : undefined,
               project: typeof body.project === "string" ? body.project : undefined,
               pipeline: typeof body.pipeline === "string" ? body.pipeline : undefined,
+              reasoningEffort: effortRaw,
               repo: typeof body.repo === "string" ? body.repo : undefined,
               riskLevel:
                 body.riskLevel === "green" || body.riskLevel === "yellow" || body.riskLevel === "red"
@@ -453,9 +475,16 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             if (!checkWriteAuth(req, res)) return;
             const roleName = decodeURIComponent(roleCompileMatch[1]!);
             const body = await readJsonBody(req);
+            const effortRaw =
+              typeof body.reasoningEffort === "string" &&
+              VALID_REASONING_EFFORTS.includes(body.reasoningEffort as ReasoningEffort)
+                ? (body.reasoningEffort as ReasoningEffort)
+                : undefined;
             const compiled = kernel.factories.compileRole(factoryId, roleName, {
               target: typeof body.target === "string" ? body.target : undefined,
               stage: typeof body.stage === "string" ? (body.stage as CompiledStage) : undefined,
+              model: typeof body.model === "string" ? body.model : undefined,
+              reasoningEffort: effortRaw,
             });
             sendJson(res, 200, compiled);
             return;
@@ -463,11 +492,17 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           if (sub === "sessions" && method === "POST") {
             if (!checkWriteAuth(req, res)) return;
             const body = await readJsonBody(req);
+            const effortRaw =
+              typeof body.reasoningEffort === "string" &&
+              VALID_REASONING_EFFORTS.includes(body.reasoningEffort as ReasoningEffort)
+                ? (body.reasoningEffort as ReasoningEffort)
+                : undefined;
             const result = await kernel.sessions.start({
               factoryId,
               specPath: String(body.specPath ?? ""),
               mode: body.mode === "plan" ? "plan" : "run",
               approve: Boolean(body.approve),
+              reasoningEffort: effortRaw,
               wait: Boolean(body.wait ?? false),
             });
             sendJson(res, result.status === "running" ? 202 : 200, result);
@@ -536,8 +571,14 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           if (sub === "resume" && method === "POST") {
             if (!checkWriteAuth(req, res)) return;
             const body = await readJsonBody(req);
+            const effortRaw =
+              typeof body.reasoningEffort === "string" &&
+              VALID_REASONING_EFFORTS.includes(body.reasoningEffort as ReasoningEffort)
+                ? (body.reasoningEffort as ReasoningEffort)
+                : undefined;
             const result = await kernel.sessions.resume(sessionId, {
               approve: Boolean(body.approve),
+              reasoningEffort: effortRaw,
               wait: Boolean(body.wait ?? false),
             });
             sendJson(res, result.status === "running" ? 202 : 200, result);

@@ -9,8 +9,12 @@ import {
   loadFactoryConfig,
   loadPipelineConfig,
   loadProjectConfig,
+  loadSharedAgentPool,
+  resolveEffectiveReasoningEffort,
   resolveEffectiveWorkOrder,
   resolveRoleDefinition,
+  resolveSharedAgentPoolPath,
+  validateAgentPoolConfig,
   validateProjectConfig,
   type ResolvedWorkOrderResult,
 } from "../config/loader.js";
@@ -41,13 +45,16 @@ import type {
   ProjectConfig,
   ProjectSummary,
   ProviderConfig,
+  ReasoningEffort,
   ResolvedRoleContext,
+  ResolvedRoleTarget,
   RiskLevel,
   RunReceipt,
   RunState,
   RunStatus,
   SessionDetail,
   SessionSummary,
+  SharedAgentPoolConfig,
   SpecSummary,
   WorkOrder,
 } from "../types.js";
@@ -99,6 +106,7 @@ export interface CreateWorkOrderInput {
   title?: string;
   project?: string;
   pipeline?: string;
+  reasoningEffort?: ReasoningEffort;
   repo?: string;
   baseBranch?: string;
   riskLevel?: RiskLevel;
@@ -123,6 +131,7 @@ export interface StartSessionOptions {
   specPath: string;
   mode?: "run" | "plan";
   approve?: boolean;
+  reasoningEffort?: ReasoningEffort;
   wait?: boolean;
   runId?: string;
 }
@@ -137,6 +146,7 @@ export interface StartSessionResult {
 export interface ResumeSessionOptions {
   factoryId?: string;
   approve?: boolean;
+  reasoningEffort?: ReasoningEffort;
   wait?: boolean;
 }
 
@@ -150,9 +160,12 @@ export interface ApproveSessionOptions {
 export interface SanitizedFactoryConfigView {
   entry: FactoryRegistryEntry;
   config: FactoryConfig;
+  sharedAgentPoolPath: string | null;
+  inheritedProviders: string[];
   resolvedRoles: Array<{
     role: string;
     providers: string[];
+    targets: ResolvedRoleTarget[];
     roleContext: ResolvedRoleContext;
   }>;
   rawYaml: string;
@@ -267,6 +280,29 @@ export class SoftwareFactoryKernel {
     return path.resolve(specPathOrId);
   }
 
+  private loadConfigForEntry(entry: FactoryRegistryEntry): FactoryConfig {
+    return loadFactoryConfig(entry.configPath, { homeDir: this.homeDir });
+  }
+
+  private getSharedPoolProviderIds(entry: FactoryRegistryEntry, config: FactoryConfig): {
+    poolPath: string | null;
+    inheritedProviders: string[];
+  } {
+    const poolPath = resolveSharedAgentPoolPath(
+      entry.configPath,
+      { homeDir: this.homeDir },
+      config.runtime.useSharedAgentPool
+    );
+    if (!poolPath) return { poolPath: null, inheritedProviders: [] };
+    try {
+      const pool = loadSharedAgentPool(poolPath);
+      const inherited = Object.keys(pool.providers).filter((id) => id in config.providers);
+      return { poolPath, inheritedProviders: inherited };
+    } catch {
+      return { poolPath, inheritedProviders: [] };
+    }
+  }
+
   private findSessionLocation(
     sessionId: string,
     factoryId?: string
@@ -278,7 +314,7 @@ export class SoftwareFactoryKernel {
     for (const entry of candidates) {
       if (!fs.existsSync(entry.configPath)) continue;
       try {
-        const config = loadFactoryConfig(entry.configPath);
+        const config = this.loadConfigForEntry(entry);
         const runsDir = resolveRunsDirForConfig(config, entry.configPath, entry.runsDir);
         const runDir = path.join(runsDir, sessionId);
         if (fs.existsSync(path.join(runDir, "state.json"))) {
@@ -329,7 +365,7 @@ export class SoftwareFactoryKernel {
     }
 
     try {
-      const config = loadFactoryConfig(entry.configPath);
+      const config = this.loadConfigForEntry(entry);
       const runsDir = resolveRunsDirForConfig(config, entry.configPath, dirs.runsDirOverride);
       const sessions = listSessionSummariesInRunsDir(entry.id, runsDir, this.getActiveRunIds());
       const activeCount = sessions.filter((s) => s.live || s.status === "running").length;
@@ -393,6 +429,64 @@ export class SoftwareFactoryKernel {
       };
     }
   }
+
+  readonly agentPool = {
+    getPath: (): string => path.join(this.homeDir, "agents.yaml"),
+
+    get: (): {
+      exists: boolean;
+      poolPath: string;
+      pool: SharedAgentPoolConfig | null;
+      rawYaml: string;
+    } => {
+      const poolPath = path.join(this.homeDir, "agents.yaml");
+      if (!fs.existsSync(poolPath)) {
+        return { exists: false, poolPath, pool: null, rawYaml: "" };
+      }
+      const rawYaml = fs.readFileSync(poolPath, "utf8");
+      const pool = loadSharedAgentPool(poolPath);
+      return {
+        exists: true,
+        poolPath,
+        pool: {
+          ...pool,
+          providers: sanitizeProvidersForView(pool.providers),
+        },
+        rawYaml,
+      };
+    },
+
+    save: (poolInput: SharedAgentPoolConfig): {
+      poolPath: string;
+      pool: SharedAgentPoolConfig;
+    } => {
+      const check = validateAgentPoolConfig(poolInput);
+      if (!check.valid || !check.pool) {
+        const detail = check.issues.map((i) => `${i.path}: ${i.message}`).join("; ");
+        throw new Error(`Invalid AgentPoolConfig: ${detail}`);
+      }
+      const poolPath = path.join(this.homeDir, "agents.yaml");
+      fs.mkdirSync(this.homeDir, { recursive: true });
+      const tmp = `${poolPath}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, stringifyYaml(check.pool), "utf8");
+      fs.renameSync(tmp, poolPath);
+      this.eventBus.emit({
+        factoryId: this.registry.getDefaultFactoryId() ?? "_global",
+        type: "agent_pool.updated",
+        payload: {
+          poolPath,
+          providerCount: Object.keys(check.pool.providers).length,
+        },
+      });
+      return {
+        poolPath,
+        pool: {
+          ...check.pool,
+          providers: sanitizeProvidersForView(check.pool.providers),
+        },
+      };
+    },
+  };
 
   readonly presets = {
     list: (): FactoryPresetSummary[] => listBuiltinPresets(),
@@ -488,12 +582,18 @@ export class SoftwareFactoryKernel {
 
     getConfig: (factoryId?: string): SanitizedFactoryConfigView => {
       const entry = this.resolveFactoryEntry(factoryId);
-      const config = loadFactoryConfig(entry.configPath);
+      const config = this.loadConfigForEntry(entry);
       const configDir = path.dirname(entry.configPath);
       const rawYaml = fs.readFileSync(entry.configPath, "utf8");
+      const { poolPath, inheritedProviders } = this.getSharedPoolProviderIds(entry, config);
       const resolvedRoles = Object.keys(config.roles).map((role) => {
         const def = resolveRoleDefinition(config, role, undefined, configDir);
-        return { role, providers: def.providers, roleContext: def.roleContext };
+        return {
+          role,
+          providers: def.providers,
+          targets: def.targets,
+          roleContext: def.roleContext,
+        };
       });
       return {
         entry,
@@ -501,6 +601,8 @@ export class SoftwareFactoryKernel {
           ...config,
           providers: sanitizeProvidersForView(config.providers),
         },
+        sharedAgentPoolPath: poolPath,
+        inheritedProviders,
         resolvedRoles,
         rawYaml,
       };
@@ -508,7 +610,7 @@ export class SoftwareFactoryKernel {
 
     listSpecs: (factoryId?: string): SpecSummary[] => {
       const entry = this.resolveFactoryEntry(factoryId);
-      const config = loadFactoryConfig(entry.configPath);
+      const config = this.loadConfigForEntry(entry);
       const dirs = this.getFactoryDirs(entry);
       if (!fs.existsSync(dirs.specsDir)) return [];
 
@@ -563,7 +665,7 @@ export class SoftwareFactoryKernel {
 
     resolveSpec: (factoryId: string | undefined, specPathOrId: string): ResolvedWorkOrderResult => {
       const entry = this.resolveFactoryEntry(factoryId);
-      const config = loadFactoryConfig(entry.configPath);
+      const config = this.loadConfigForEntry(entry);
       const dirs = this.getFactoryDirs(entry);
       const absSpec = this.resolveSpecPath(entry, specPathOrId);
       return resolveEffectiveWorkOrder(absSpec, config, {
@@ -581,7 +683,7 @@ export class SoftwareFactoryKernel {
         throw new Error(`Invalid spec-id '${id}'. Must match /^[a-z0-9][a-z0-9-_]{1,63}$/.`);
       }
       const entry = this.resolveFactoryEntry(factoryId);
-      const config = loadFactoryConfig(entry.configPath);
+      const config = this.loadConfigForEntry(entry);
       const dirs = this.getFactoryDirs(entry);
 
       const specPath = path.join(dirs.specsDir, `${id}.yaml`);
@@ -599,7 +701,16 @@ export class SoftwareFactoryKernel {
           ...(input.riskLevel ? { riskLevel: input.riskLevel } : input.project ? {} : { riskLevel: "green" }),
         },
         ...(input.project ? { project: input.project } : {}),
-        ...(input.pipeline ? { pipeline: input.pipeline } : {}),
+        ...(input.pipeline || input.reasoningEffort
+          ? input.reasoningEffort
+            ? {
+                pipeline: {
+                  ...(input.pipeline ? { ref: input.pipeline } : {}),
+                  reasoningEffort: input.reasoningEffort,
+                },
+              }
+            : { pipeline: input.pipeline }
+          : {}),
         ...(!input.project || input.repo || input.baseBranch
           ? {
               target: {
@@ -705,7 +816,7 @@ export class SoftwareFactoryKernel {
 
     validateSpec: (factoryId: string | undefined, specPathOrId: string) => {
       const entry = this.resolveFactoryEntry(factoryId);
-      const config = loadFactoryConfig(entry.configPath);
+      const config = this.loadConfigForEntry(entry);
       const dirs = this.getFactoryDirs(entry);
       const absSpec = this.resolveSpecPath(entry, specPathOrId);
       const resolved = resolveEffectiveWorkOrder(absSpec, config, {
@@ -736,7 +847,9 @@ export class SoftwareFactoryKernel {
     discoverAgents: async (factoryId?: string, opts?: { probeRemote?: boolean }) => {
       const entry = this.resolveFactoryEntry(factoryId);
       const configDir = path.dirname(entry.configPath);
-      const config = loadFactoryConfig(entry.configPath);
+      const config = this.loadConfigForEntry(entry);
+      const { poolPath, inheritedProviders } = this.getSharedPoolProviderIds(entry, config);
+      const inheritedSet = new Set(inheritedProviders);
       const transportMode = config.runtime.transportMode ?? null;
       const hub = new AetherHubClient(config.aetherHub);
       const hubHealth =
@@ -765,6 +878,7 @@ export class SoftwareFactoryKernel {
         return {
           role: name,
           providers: def.providers,
+          targets: def.targets,
           sourceFormat: def.roleContext.sourceFormat,
           title: def.roleContext.persona?.title ?? null,
           toolsAllow: def.roleContext.capabilities.toolsAllow,
@@ -781,9 +895,13 @@ export class SoftwareFactoryKernel {
         factoryId: entry.id,
         factory: config.metadata.name,
         transportMode,
+        sharedAgentPoolPath: poolPath,
         providers: Object.entries(config.providers).map(([id, p]) => ({
           id,
           kind: p.kind,
+          fromSharedPool: inheritedSet.has(id),
+          ...("model" in p && p.model ? { model: p.model } : {}),
+          ...("reasoningEffort" in p && p.reasoningEffort ? { reasoningEffort: p.reasoningEffort } : {}),
           ...(p.kind === "local-cli" ? { preset: p.preset } : {}),
           ...(p.kind === "aether-a2a"
             ? { peer: p.peer ?? "local", agentId: p.agentId, remoteMode: p.remoteMode ?? "patch" }
@@ -801,14 +919,33 @@ export class SoftwareFactoryKernel {
     compileRole: (
       factoryId: string | undefined,
       roleName: string,
-      opts?: { target?: string; stage?: CompiledStage }
+      opts?: {
+        target?: string;
+        stage?: CompiledStage;
+        model?: string;
+        reasoningEffort?: ReasoningEffort;
+      }
     ) => {
       const entry = this.resolveFactoryEntry(factoryId);
       const configDir = path.dirname(entry.configPath);
-      const config = loadFactoryConfig(entry.configPath);
-      const resolved = resolveRoleDefinition(config, roleName, undefined, configDir);
+      const config = this.loadConfigForEntry(entry);
+      const resolved = resolveRoleDefinition(config, roleName, undefined, configDir, {
+        runtimeEffortOverride: opts?.reasoningEffort,
+      });
       const target = opts?.target ?? "claude";
       const stage: CompiledStage = opts?.stage ?? "build";
+      const primaryTarget = resolved.targets[0];
+      const effectiveModel = opts?.model?.trim() || primaryTarget?.model;
+      const effectiveEffort = resolveEffectiveReasoningEffort({
+        configured: opts?.reasoningEffort ?? primaryTarget?.reasoningEffort,
+        riskLevel: "yellow",
+        stage,
+        round: 1,
+      });
+      const execution = {
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        reasoningEffort: effectiveEffort,
+      };
 
       if (target === "aether-a2a") {
         return {
@@ -816,7 +953,9 @@ export class SoftwareFactoryKernel {
           target: "aether-a2a",
           role: roleName,
           stage,
-          a2aMetadata: buildA2aRoleMetadata(resolved.roleContext, stage),
+          execution,
+          targets: resolved.targets,
+          a2aMetadata: buildA2aRoleMetadata(resolved.roleContext, stage, execution),
         };
       }
 
@@ -833,6 +972,7 @@ export class SoftwareFactoryKernel {
           stage,
           worktreePath: configDir,
           artifactsDir: tmpDir,
+          execution,
         });
         const artifactPreviews: Record<string, unknown> = {};
         for (const f of compiled.generatedArtifacts) {
@@ -862,7 +1002,7 @@ export class SoftwareFactoryKernel {
 
     doctor: async (factoryId?: string, opts?: { live?: boolean }) => {
       const entry = this.resolveFactoryEntry(factoryId);
-      const config = loadFactoryConfig(entry.configPath);
+      const config = this.loadConfigForEntry(entry);
       const gitRes = await execSilent({
         command: "git",
         args: ["--version"],
@@ -1163,7 +1303,7 @@ export class SoftwareFactoryKernel {
   readonly pipelines = {
     list: (factoryId?: string): PipelineSummary[] => {
       const entry = this.resolveFactoryEntry(factoryId);
-      const config = loadFactoryConfig(entry.configPath);
+      const config = this.loadConfigForEntry(entry);
       const dirs = this.getFactoryDirs(entry);
       if (!fs.existsSync(dirs.pipelinesDir)) return [];
 
@@ -1212,7 +1352,7 @@ export class SoftwareFactoryKernel {
       factoryId?: string
     ): { summary: PipelineSummary; config: PipelineConfig; rawYaml: string } => {
       const entry = this.resolveFactoryEntry(factoryId);
-      const config = loadFactoryConfig(entry.configPath);
+      const config = this.loadConfigForEntry(entry);
       const dirs = this.getFactoryDirs(entry);
       const pipelinePath = findStructuredFileById(dirs.pipelinesDir, pipelineId);
       if (!pipelinePath) {
@@ -1255,7 +1395,7 @@ export class SoftwareFactoryKernel {
       for (const entry of entries) {
         if (!fs.existsSync(entry.configPath)) continue;
         try {
-          const config = loadFactoryConfig(entry.configPath);
+          const config = this.loadConfigForEntry(entry);
           const runsDir = resolveRunsDirForConfig(config, entry.configPath, entry.runsDir);
           all.push(...listSessionSummariesInRunsDir(entry.id, runsDir, activeIds));
         } catch {
@@ -1299,7 +1439,7 @@ export class SoftwareFactoryKernel {
 
     start: async (opts: StartSessionOptions): Promise<StartSessionResult> => {
       const entry = this.resolveFactoryEntry(opts.factoryId);
-      const config = loadFactoryConfig(entry.configPath);
+      const config = this.loadConfigForEntry(entry);
       const dirs = this.getFactoryDirs(entry);
       const absSpec = this.resolveSpecPath(entry, opts.specPath);
       const resolved = resolveEffectiveWorkOrder(absSpec, config, {
@@ -1315,12 +1455,14 @@ export class SoftwareFactoryKernel {
       const promise = runWorkOrder({
         specPath: absSpec,
         configPath: entry.configPath,
+        homeDir: this.homeDir,
         factoryId: entry.id,
         projectsDir: dirs.projectsDir,
         pipelinesDir: dirs.pipelinesDir,
         runsDir,
         runId: sessionId,
         approve: opts.approve,
+        reasoningEffort: opts.reasoningEffort,
         dryRunPlanOnly: opts.mode === "plan",
         signal: controller.signal,
         onEvent: (type, payload) => {
@@ -1376,11 +1518,13 @@ export class SoftwareFactoryKernel {
       const promise = resumeRun({
         runId: sessionId,
         configPath: loc.entry.configPath,
+        homeDir: this.homeDir,
         factoryId: loc.entry.id,
         projectsDir: dirs.projectsDir,
         pipelinesDir: dirs.pipelinesDir,
         runsDir: loc.runsDir,
         approve: opts?.approve,
+        reasoningEffort: opts?.reasoningEffort,
         signal: controller.signal,
         onEvent: (type, payload) => {
           this.eventBus.emit({

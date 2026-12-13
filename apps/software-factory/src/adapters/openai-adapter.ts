@@ -3,6 +3,7 @@ import path from "node:path";
 import type {
   BuildOutcome,
   ExecutionPlan,
+  ExecutionTargetConfig,
   FileOperation,
   OpenAICompatibleProviderConfig,
   ReviewOutcome,
@@ -50,7 +51,11 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
     return process.env[this.config.apiKeyEnv] ?? readDotEnvKey(this.appRoot, this.config.apiKeyEnv);
   }
 
-  private async chatCompletion(systemPrompt: string, userPrompt: string): Promise<string> {
+  private async chatCompletion(
+    systemPrompt: string,
+    userPrompt: string,
+    execution?: ExecutionTargetConfig
+  ): Promise<{ content: string; model: string }> {
     const base = this.config.baseUrl.replace(/\/+$/, "");
     const url = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
     const apiKey = this.resolveApiKey();
@@ -62,15 +67,19 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       headers.Authorization = `Bearer ${apiKey}`;
     }
 
+    const model = execution?.model?.trim() || this.config.model;
     const timeoutMs = Math.ceil((this.config.timeoutSec ?? 120) * 1000);
     const body: Record<string, unknown> = {
-      model: this.config.model,
+      model,
       temperature: this.config.temperature ?? 0.2,
       messages: [
         { role: "system", content: systemPrompt },
         { role: "user", content: userPrompt },
       ],
     };
+    if (execution?.reasoningEffort && execution.reasoningEffort !== "none") {
+      body.reasoning_effort = execution.reasoningEffort;
+    }
     if (this.config.maxTokens) {
       body.max_tokens = this.config.maxTokens;
     }
@@ -96,19 +105,22 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
     if (!content) {
       throw new Error(`Provider '${this.providerId}' returned empty completion content`);
     }
-    return content;
+    return { content, model };
   }
 
   async plan(req: PlanRequest): Promise<ExecutionPlan> {
     const prompt = buildPlanPrompt(req);
-    const raw = await this.chatCompletion(
+    const { content: raw, model } = await this.chatCompletion(
       "You are a precise software architect. Always respond with valid JSON only.",
-      prompt
+      prompt,
+      req.execution
     );
     req.runtime.onOutput?.({
       stage: "plan",
       role: req.role?.roleName ?? "planner",
       providerId: this.providerId,
+      model,
+      ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
       stream: "text",
       text: raw,
       final: true,
@@ -127,6 +139,8 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       plannedFiles: Array.isArray(parsed.plannedFiles) ? parsed.plannedFiles : [],
       risks: Array.isArray(parsed.risks) ? parsed.risks : [],
       providerId: this.providerId,
+      model,
+      ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
       createdAt: new Date().toISOString(),
     };
   }
@@ -134,14 +148,17 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
   async build(req: BuildRequest): Promise<BuildOutcome> {
     const started = Date.now();
     const prompt = buildBuildPrompt(req, true);
-    const raw = await this.chatCompletion(
+    const { content: raw, model } = await this.chatCompletion(
       "You are a disciplined software engineer. Output ONLY valid JSON file operations.",
-      prompt
+      prompt,
+      req.execution
     );
     req.runtime.onOutput?.({
       stage: "build",
       role: req.role?.roleName ?? "builder",
       providerId: this.providerId,
+      model,
+      ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
       stream: "text",
       text: raw,
       final: true,
@@ -165,6 +182,8 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
 
     return {
       providerId: this.providerId,
+      model,
+      ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
       summary: parsed.summary ?? `Applied ${applied.length} file operations`,
       operationsApplied: applied,
       rawLogPath,
@@ -175,14 +194,17 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
   async review(req: ReviewRequest): Promise<ReviewOutcome> {
     const started = Date.now();
     const prompt = buildReviewPrompt(req);
-    const raw = await this.chatCompletion(
+    const { content: raw, model } = await this.chatCompletion(
       "You are an independent code reviewer. Output ONLY valid JSON.",
-      prompt
+      prompt,
+      req.execution
     );
     req.runtime.onOutput?.({
       stage: "verify",
       role: req.role?.roleName ?? "reviewer",
       providerId: this.providerId,
+      model,
+      ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
       stream: "text",
       text: raw,
       final: true,
@@ -197,6 +219,8 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
 
     return {
       providerId: this.providerId,
+      model,
+      ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
       approved: Boolean(parsed.approved),
       summary: parsed.summary ?? "",
       blockers: Array.isArray(parsed.blockers) ? parsed.blockers : [],

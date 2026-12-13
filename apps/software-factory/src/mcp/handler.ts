@@ -1,6 +1,6 @@
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
 import type { CompiledStage } from "../profiles/compiler.js";
-import type { RiskLevel, RunStatus, TransportMode } from "../types.js";
+import type { ReasoningEffort, RiskLevel, RunStatus, TransportMode } from "../types.js";
 
 export interface JsonRpcRequest {
   jsonrpc?: string;
@@ -26,6 +26,11 @@ export const MCP_TOOLS = [
   {
     name: "sf_list_presets",
     description: "List built-in official Software Factory presets available for creating new managed factories.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "sf_get_agent_pool",
+    description: "Read the global shared Agent Pool (~/.software-factory/agents.yaml) reused across all managed factories.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
@@ -161,6 +166,10 @@ export const MCP_TOOLS = [
         title: { type: "string" },
         project: { type: "string" },
         pipeline: { type: "string" },
+        reasoningEffort: {
+          type: "string",
+          enum: ["none", "low", "medium", "high", "xhigh", "max", "auto"],
+        },
         repo: { type: "string" },
         riskLevel: { type: "string", enum: ["green", "yellow", "red"] },
         goal: { type: "string" },
@@ -227,6 +236,11 @@ export const MCP_TOOLS = [
         roleName: { type: "string" },
         target: { type: "string", enum: ["agy", "codex", "claude", "aether-a2a"] },
         stage: { type: "string", enum: ["plan", "build", "review"] },
+        model: { type: "string" },
+        reasoningEffort: {
+          type: "string",
+          enum: ["none", "low", "medium", "high", "xhigh", "max", "auto"],
+        },
       },
     },
   },
@@ -241,6 +255,10 @@ export const MCP_TOOLS = [
         specPath: { type: "string" },
         mode: { type: "string", enum: ["run", "plan"] },
         approve: { type: "boolean" },
+        reasoningEffort: {
+          type: "string",
+          enum: ["none", "low", "medium", "high", "xhigh", "max", "auto"],
+        },
         wait: { type: "boolean", description: "Default false (async). Set true only for fast mock/plan runs." },
       },
     },
@@ -293,6 +311,10 @@ export const MCP_TOOLS = [
         sessionId: { type: "string" },
         factoryId: { type: "string" },
         approve: { type: "boolean" },
+        reasoningEffort: {
+          type: "string",
+          enum: ["none", "low", "medium", "high", "xhigh", "max", "auto"],
+        },
         wait: { type: "boolean" },
       },
     },
@@ -348,7 +370,7 @@ export async function handleMcpJsonRpc(
             },
             serverInfo: {
               name: "software-factory",
-              version: "0.2.2",
+              version: "0.3.0",
             },
           },
         };
@@ -374,6 +396,11 @@ export async function handleMcpJsonRpc(
           {
             uri: "sf://presets",
             name: "Official Built-in Software Factory Presets",
+            mimeType: "application/json",
+          },
+          {
+            uri: "sf://agent-pool",
+            name: "Global Shared Agent Pool (agents.yaml)",
             mimeType: "application/json",
           },
           {
@@ -459,6 +486,8 @@ async function callMcpTool(
   switch (name) {
     case "sf_list_presets":
       return textResult({ presets: kernel.presets.list() });
+    case "sf_get_agent_pool":
+      return textResult(kernel.agentPool.get());
     case "sf_list_factories":
       return textResult({
         defaultFactoryId: kernel.factories.getDefaultId() ?? null,
@@ -542,6 +571,7 @@ async function callMcpTool(
           title: str("title"),
           project: str("project"),
           pipeline: str("pipeline"),
+          reasoningEffort: str("reasoningEffort") as ReasoningEffort | undefined,
           repo: str("repo"),
           riskLevel: str("riskLevel") as RiskLevel | undefined,
           goal: str("goal"),
@@ -570,6 +600,8 @@ async function callMcpTool(
         kernel.factories.compileRole(str("factoryId"), String(args.roleName ?? ""), {
           target: str("target"),
           stage: str("stage") as CompiledStage | undefined,
+          model: str("model"),
+          reasoningEffort: str("reasoningEffort") as ReasoningEffort | undefined,
         })
       );
     case "sf_start_session":
@@ -579,6 +611,7 @@ async function callMcpTool(
           specPath: String(args.specPath ?? ""),
           mode: str("mode") as "run" | "plan" | undefined,
           approve: bool("approve"),
+          reasoningEffort: str("reasoningEffort") as ReasoningEffort | undefined,
           wait: bool("wait") ?? false,
         })
       );
@@ -605,6 +638,7 @@ async function callMcpTool(
         await kernel.sessions.resume(String(args.sessionId ?? ""), {
           factoryId: str("factoryId"),
           approve: bool("approve"),
+          reasoningEffort: str("reasoningEffort") as ReasoningEffort | undefined,
           wait: bool("wait") ?? false,
         })
       );
@@ -620,6 +654,9 @@ async function callMcpTool(
 async function readMcpResource(kernel: SoftwareFactoryKernel, uri: string): Promise<unknown> {
   if (uri === "sf://presets") {
     return { presets: kernel.presets.list() };
+  }
+  if (uri === "sf://agent-pool") {
+    return kernel.agentPool.get();
   }
   if (uri === "sf://factories") {
     return {

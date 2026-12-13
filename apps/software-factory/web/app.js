@@ -392,25 +392,39 @@ function renderSharedCapabilities(caps) {
 
 function renderFactoryConfig(cfgView) {
   const providers = Object.entries(cfgView.config.providers || {});
+  const inheritedSet = new Set(cfgView.inheritedProviders || []);
+  const sharedBadge = document.getElementById("shared-pool-badge");
+  if (sharedBadge) {
+    sharedBadge.classList.toggle("hidden", !cfgView.sharedAgentPoolPath || inheritedSet.size === 0);
+    if (cfgView.sharedAgentPoolPath) {
+      sharedBadge.title = cfgView.sharedAgentPoolPath;
+    }
+  }
   document.getElementById("providers-count").textContent = String(providers.length);
   document.getElementById("providers-list").innerHTML = providers
     .map(([id, p]) => {
+      const modelPart = p.model ? ` · model=${p.model}` : "";
+      const effortPart = p.reasoningEffort ? ` · effort=${p.reasoningEffort}` : "";
       const detail =
         p.kind === "local-cli"
-          ? `本机直连 · preset=${p.preset}${p.command ? ` (${p.command})` : ""}`
+          ? `本机直连 · preset=${p.preset}${p.command ? ` (${p.command})` : ""}${modelPart}${effortPart}`
           : p.kind === "aether-a2a"
-            ? `跨设备 A2A · peer=${p.peer ?? "local"} · agent=${p.agentId} · mode=${p.remoteMode ?? "patch"}`
+            ? `跨设备 A2A · peer=${p.peer ?? "local"} · agent=${p.agentId} · mode=${p.remoteMode ?? "patch"}${modelPart}${effortPart}`
             : p.kind === "openai-compatible"
-              ? `HTTP · ${p.baseUrl} · model=${p.model}`
+              ? `HTTP · ${p.baseUrl} · model=${p.model}${effortPart}`
               : p.kind;
       const badgeClass = p.kind === "aether-a2a" ? "pill-info" : p.kind === "mock" ? "pill-muted" : "pill-ok";
+      const poolTag = inheritedSet.has(id) ? `<span class="tag tag-allow">共享池复用</span>` : "";
       return `
         <div class="item-box">
           <div class="item-box-row">
-            <strong class="mono">${esc(id)}</strong>
+            <div class="action-group">
+              <strong class="mono">${esc(id)}</strong>
+              ${poolTag}
+            </div>
             <span class="pill ${badgeClass}">${esc(p.kind)}</span>
           </div>
-          <div class="meta-text">${esc(detail)}</div>
+          <div class="meta-text mono">${esc(detail)}</div>
         </div>
       `;
     })
@@ -419,14 +433,28 @@ function renderFactoryConfig(cfgView) {
   const roles = cfgView.resolvedRoles || [];
   document.getElementById("roles-count").textContent = String(roles.length);
   document.getElementById("roles-list").innerHTML = roles
-    .map(({ role, providers: route, roleContext }) => {
+    .map(({ role, providers: route, targets, roleContext }) => {
       const cap = roleContext.capabilities;
+      const resolvedTargets =
+        Array.isArray(targets) && targets.length > 0
+          ? targets
+          : (route || []).map((p) => ({ provider: p }));
+      const routeChainHtml = resolvedTargets
+        .map((t, idx) => {
+          const rankLabel = idx === 0 ? "主" : `备${idx}`;
+          const cls = idx === 0 ? "route-step route-step-primary" : "route-step";
+          const modelStr = t.model ? ` · ${t.model}` : "";
+          const effortStr = t.reasoningEffort ? ` · ${t.reasoningEffort}` : "";
+          return `<span class="${cls} mono"><strong>${rankLabel}</strong> ${esc(t.provider)}${esc(modelStr)}${esc(effortStr)}</span>`;
+        })
+        .join(`<span class="route-arrow" aria-hidden="true">→</span>`);
       const allowTags = (cap.toolsAllow || []).map((t) => `<span class="tag tag-allow">+${esc(t)}</span>`).join("");
       const denyTags = (cap.toolsDeny || []).map((t) => `<span class="tag tag-deny">-${esc(t)}</span>`).join("");
       const mcpTags = [
         ...(cap.mcpAllow || []).map((m) => `<span class="tag tag-allow">mcp:${esc(m)}</span>`),
         ...(cap.mcpDeny || []).map((m) => `<span class="tag tag-deny">!mcp:${esc(m)}</span>`),
       ].join("");
+      const skillTags = (cap.skills || []).map((s) => `<span class="tag">skill:${esc(s.name || s)}</span>`).join("");
       const dirInfo = `读: ${(cap.readDirs || ["**"]).join(", ")} | 写: ${(cap.writeDirs || []).join(", ") || "只读"} | 禁: ${(cap.denyDirs || []).join(", ") || "无"}`;
       return `
         <div class="item-box">
@@ -434,9 +462,9 @@ function renderFactoryConfig(cfgView) {
             <strong>${esc(role)} · ${esc(roleContext.persona?.title || "")}</strong>
             <button class="btn btn-sm" data-compile-role="${esc(role)}" type="button">编译预览</button>
           </div>
-          <div class="meta-text">路由: <span class="mono">${esc(route.join(" → "))}</span> · 来源: ${esc(roleContext.sourceFormat || "yaml")}</div>
+          <div class="route-chain" aria-label="主备降级路由链">${routeChainHtml}</div>
           <div class="meta-text">${esc(roleContext.persona?.background || "")}</div>
-          <div class="tag-row">${allowTags}${denyTags}${mcpTags}</div>
+          <div class="tag-row">${allowTags}${denyTags}${mcpTags}${skillTags}</div>
           <div class="meta-text mono">${esc(dirInfo)}</div>
         </div>
       `;
@@ -478,6 +506,15 @@ function renderSpecs(specs) {
           <div class="item-box-row">
             <span class="meta-text mono">${esc(s.fileName)}</span>
             <div class="action-group">
+              <select class="select-sm" data-spec-effort="${esc(s.specPath)}" aria-label="本次执行思考强度">
+                <option value="">默认思考</option>
+                <option value="auto">effort: auto</option>
+                <option value="low">effort: low</option>
+                <option value="medium">effort: medium</option>
+                <option value="high">effort: high</option>
+                <option value="xhigh">effort: xhigh</option>
+                <option value="max">effort: max</option>
+              </select>
               <button class="btn btn-sm" data-run-spec="${esc(s.specPath)}" data-mode="plan" type="button">Plan</button>
               <button class="btn btn-primary btn-sm" data-run-spec="${esc(s.specPath)}" data-mode="run" type="button">Run</button>
             </div>
@@ -491,13 +528,15 @@ function renderSpecs(specs) {
     btn.addEventListener("click", async () => {
       const specPath = btn.getAttribute("data-run-spec");
       const mode = btn.getAttribute("data-mode");
+      const effortSel = btn.parentElement?.querySelector("[data-spec-effort]");
+      const reasoningEffort = effortSel && effortSel.value ? effortSel.value : undefined;
       try {
         const res = await api(
           "POST",
           `/api/v1/factories/${encodeURIComponent(state.selectedFactoryId)}/sessions`,
-          { specPath, mode, wait: false }
+          { specPath, mode, ...(reasoningEffort ? { reasoningEffort } : {}), wait: false }
         );
-        showToast(`已启动会话 ${res.sessionId} (${mode})`);
+        showToast(`已启动会话 ${res.sessionId} (${mode}${reasoningEffort ? ` · effort=${reasoningEffort}` : ""})`);
         switchMainTab("sessions");
         await loadSessions();
         await selectSession(res.sessionId);
@@ -627,6 +666,8 @@ function getAgentOutputEntries() {
       stage: String(e.payload?.stage || "plan"),
       role: e.payload?.role ? String(e.payload.role) : "",
       providerId: String(e.payload?.providerId || "agent"),
+      model: e.payload?.model ? String(e.payload.model) : "",
+      reasoningEffort: e.payload?.reasoningEffort ? String(e.payload.reasoningEffort) : "",
       stream: String(e.payload?.stream || "text"),
       text: String(e.payload?.text || ""),
     }));
@@ -701,6 +742,9 @@ function buildAgentSummaryItems(detail, outputEntries) {
     const planRunning = isRunning && st.currentStage === "plan" && !st.plan;
     const planFailed = !st.plan && summary.status.startsWith("failed") && st.currentStage === "plan";
     const provider = st.plan?.providerId || planLatest?.providerId || "planner";
+    const planModel = st.plan?.model || planLatest?.model || "";
+    const planEffort = st.plan?.reasoningEffort || planLatest?.reasoningEffort || "";
+    const planAgentLabel = [provider, planModel, planEffort ? `effort:${planEffort}` : ""].filter(Boolean).join(" · ");
     const parsedFallback = planGroups.length ? extractCleanSummaryFromRawText(planGroups[planGroups.length - 1].text) : null;
     const summaryLine = st.plan?.summary
       ? st.plan.summary
@@ -729,7 +773,7 @@ function buildAgentSummaryItems(detail, outputEntries) {
     items.push({
       id: "plan",
       stage: "PLAN",
-      agent: provider,
+      agent: planAgentLabel,
       status: planRunning ? "running" : planFailed ? "err" : "ok",
       metric,
       text: summaryLine,
@@ -750,7 +794,7 @@ function buildAgentSummaryItems(detail, outputEntries) {
       items.push({
         id: `build-${idx}`,
         stage: stageLabel,
-        agent: g.providerId,
+        agent: [g.providerId, g.model, g.reasoningEffort ? `effort:${g.reasoningEffort}` : ""].filter(Boolean).join(" · "),
         status: isRunning && idx === buildGroups.length - 1 && (st.currentStage === "build" || st.currentStage === "repair") ? "running" : "ok",
         metric: files.length > 0 ? `变更 ${files.length} 文件` : `${g.text.length} 字符`,
         text: parsed.summary || `已完成 ${stageLabel} 实现`,
@@ -829,7 +873,7 @@ function buildAgentSummaryItems(detail, outputEntries) {
     items.push({
       id: "review",
       stage: "REVIEW",
-      agent: rev.providerId,
+      agent: [rev.providerId, rev.model, rev.reasoningEffort ? `effort:${rev.reasoningEffort}` : ""].filter(Boolean).join(" · "),
       status: rev.approved ? "ok" : "err",
       metric: `${rev.approved ? "APPROVED" : "REJECTED"} · ${rev.durationMs}ms`,
       text: rev.summary || (rev.approved ? "独立代码评审通过" : "独立代码评审未通过"),
@@ -1170,13 +1214,14 @@ async function runCompilePreview() {
   if (!state.selectedFactoryId || !state.compileRoleName) return;
   const target = document.getElementById("compile-target").value;
   const stage = document.getElementById("compile-stage").value;
+  const reasoningEffort = document.getElementById("compile-effort")?.value || undefined;
   const out = document.getElementById("compile-output");
   out.textContent = "编译中...";
   try {
     const res = await api(
       "POST",
       `/api/v1/factories/${encodeURIComponent(state.selectedFactoryId)}/roles/${encodeURIComponent(state.compileRoleName)}/compile`,
-      { target, stage }
+      { target, stage, ...(reasoningEffort ? { reasoningEffort } : {}) }
     );
     out.textContent = JSON.stringify(res, null, 2);
   } catch (err) {
@@ -1929,6 +1974,7 @@ function initEventBindings() {
       id: String(fd.get("id") || "").trim(),
       project: String(fd.get("project") || "").trim() || undefined,
       pipeline: String(fd.get("pipeline") || "").trim() || undefined,
+      reasoningEffort: String(fd.get("reasoningEffort") || "").trim() || undefined,
       title: String(fd.get("title") || "").trim(),
       goal: String(fd.get("goal") || "").trim(),
     };
