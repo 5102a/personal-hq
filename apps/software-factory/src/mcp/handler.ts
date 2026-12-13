@@ -348,7 +348,7 @@ export async function handleMcpJsonRpc(
             },
             serverInfo: {
               name: "software-factory",
-              version: "0.2.0",
+              version: "0.2.1",
             },
           },
         };

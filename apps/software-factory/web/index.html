@@ -180,6 +180,9 @@
 
               <div class="subtabs" role="tablist">
                 <button class="subtab active" data-subtab="overview" type="button">概览与门禁</button>
+                <button class="subtab" data-subtab="output" type="button">
+                  Agent 输出流 <span id="sd-output-badge" class="count-badge">0</span>
+                </button>
                 <button class="subtab" data-subtab="events" type="button">实时事件流</button>
                 <button class="subtab" data-subtab="diff" type="button">Diff 与产物</button>
                 <button class="subtab" data-subtab="logs" type="button">阶段日志</button>
@@ -187,9 +190,36 @@
 
               <div id="subpanel-overview" class="subpanel active">
                 <div id="sd-alert" class="detail-section hidden"></div>
+                <div id="sd-live-output-card" class="detail-section hidden">
+                  <div class="item-box-row" style="margin-bottom: 6px;">
+                    <h4>实时 Agent 输出预览</h4>
+                    <button id="btn-jump-full-output" class="btn btn-sm" type="button">查看完整输出流 →</button>
+                  </div>
+                  <pre id="sd-live-output-preview" class="code-block output-preview-box" role="log" aria-live="polite"></pre>
+                </div>
                 <div id="sd-plan" class="detail-section"></div>
                 <div id="sd-checks" class="detail-section"></div>
                 <div id="sd-review" class="detail-section"></div>
+              </div>
+
+              <div id="subpanel-output" class="subpanel">
+                <div class="output-toolbar">
+                  <div class="filter-row">
+                    <select id="output-stage-filter" class="select-sm" aria-label="按阶段筛选 Agent 输出">
+                      <option value="">全部阶段</option>
+                      <option value="plan">plan</option>
+                      <option value="build">build</option>
+                      <option value="repair">repair</option>
+                      <option value="verify">verify / review</option>
+                    </select>
+                    <label class="checkbox-option">
+                      <input id="output-autoscroll" type="checkbox" checked>
+                      <span>自动滚底</span>
+                    </label>
+                  </div>
+                  <button id="btn-copy-output" class="btn btn-sm" type="button">复制文本</button>
+                </div>
+                <div id="sd-agent-output" class="agent-output-stream" role="log" aria-live="polite"></div>
               </div>
 
               <div id="subpanel-events" class="subpanel">

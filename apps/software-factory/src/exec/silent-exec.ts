@@ -32,6 +32,8 @@ export interface SilentExecOptions {
   stdin?: string;
   mode?: SilentExecMode;
   pythonwPath?: string;
+  onStdout?: (text: string) => void;
+  onStderr?: (text: string) => void;
 }
 
 export interface SilentExecResult {
@@ -295,8 +297,14 @@ function execViaNodeHidden(opts: SilentExecOptions): Promise<SilentExecResult> {
       }
     }, timeoutMs);
 
-    child.stdout?.on("data", (d: Buffer) => outChunks.push(d));
-    child.stderr?.on("data", (d: Buffer) => errChunks.push(d));
+    child.stdout?.on("data", (d: Buffer) => {
+      outChunks.push(d);
+      opts.onStdout?.(d.toString("utf8"));
+    });
+    child.stderr?.on("data", (d: Buffer) => {
+      errChunks.push(d);
+      opts.onStderr?.(d.toString("utf8"));
+    });
 
     if (opts.stdin !== undefined) {
       child.stdin?.write(opts.stdin, "utf8");

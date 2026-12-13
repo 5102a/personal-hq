@@ -98,6 +98,8 @@ export class LocalCliAdapter implements AgentAdapter {
     );
     const stdin = compiled.stdinPrompt ? prompt : undefined;
 
+    const outStage = stage === "review" ? "verify" : stage;
+    let streamedAny = false;
     const result = await execSilent({
       command: compiled.command,
       args,
@@ -107,12 +109,46 @@ export class LocalCliAdapter implements AgentAdapter {
       stdin,
       mode: runtime.silentExecMode,
       pythonwPath: runtime.pythonwPath,
+      onStdout: (chunk) => {
+        if (!chunk) return;
+        streamedAny = true;
+        runtime.onOutput?.({
+          stage: outStage,
+          role: role.roleName,
+          providerId: this.providerId,
+          stream: "stdout",
+          text: chunk,
+        });
+      },
+      onStderr: (chunk) => {
+        if (!chunk) return;
+        streamedAny = true;
+        runtime.onOutput?.({
+          stage: outStage,
+          role: role.roleName,
+          providerId: this.providerId,
+          stream: "stderr",
+          text: chunk,
+        });
+      },
     });
 
     let extracted = result.stdout;
     if (compiled.outputFilePath && fs.existsSync(compiled.outputFilePath)) {
       const fileText = fs.readFileSync(compiled.outputFilePath, "utf8").trim();
       if (fileText) extracted = fileText;
+    }
+
+    const unwrapped = unwrapCliTextOutput(extracted);
+    if (!streamedAny && unwrapped.trim()) {
+      runtime.onOutput?.({
+        stage: outStage,
+        role: role.roleName,
+        providerId: this.providerId,
+        stream: "text",
+        text: unwrapped,
+        final: true,
+      });
     }
 
     const logFile = path.join(runtime.logsDir, logName);
@@ -149,7 +185,7 @@ export class LocalCliAdapter implements AgentAdapter {
     }
 
     return {
-      text: unwrapCliTextOutput(extracted),
+      text: unwrapped,
       durationMs: result.durationMs,
       logFile,
       mappings: compiled.appliedMappings,

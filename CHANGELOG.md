@@ -8,6 +8,15 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-13
+
+### Added
+
+- **Live Agent Output Stream in Session Center**:
+  - Added `agent.output` structured event type persisted to `events.jsonl` and `logs/agent-stream.log` and streamed live over WebSocket (`/api/v1/ws`) without redundant session refetches.
+  - Added `AetherHubClient.sendMessageStream()` supporting AetherDesk A2A `message/stream` SSE incremental deltas with automatic fallback to `message/send`, plus live stdout/stderr streaming hooks in `execSilent` and all adapters (`aether-a2a`, `local-cli`, `cli-agent`, `openai-compatible`, `mock`).
+  - Added a live **Agent 输出流** view (with stage filter, auto-scroll toggle, copy button, overview live preview, and log fallback for historical sessions) in the native Web Control Panel.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

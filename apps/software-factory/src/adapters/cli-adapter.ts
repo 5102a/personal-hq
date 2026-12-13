@@ -27,7 +27,13 @@ export class CliAgentAdapter implements AgentAdapter {
     private readonly config: CliAgentProviderConfig
   ) {}
 
-  private async runCli(prompt: string, cwd: string, runtime: AdapterRuntimeContext, logFile: string) {
+  private async runCli(
+    stage: "plan" | "build" | "verify",
+    prompt: string,
+    cwd: string,
+    runtime: AdapterRuntimeContext,
+    logFile: string
+  ) {
     const usesPlaceholder = this.config.args.some((a) => a.includes("{{prompt}}"));
     const resolvedArgs = this.config.args.map((a) =>
       a
@@ -36,6 +42,7 @@ export class CliAgentAdapter implements AgentAdapter {
     );
     const stdin = this.config.stdinPrompt || !usesPlaceholder ? prompt : undefined;
 
+    let streamedAny = false;
     const result = await execSilent({
       command: this.config.command,
       args: resolvedArgs,
@@ -45,7 +52,36 @@ export class CliAgentAdapter implements AgentAdapter {
       stdin,
       mode: runtime.silentExecMode,
       pythonwPath: runtime.pythonwPath,
+      onStdout: (chunk) => {
+        if (!chunk) return;
+        streamedAny = true;
+        runtime.onOutput?.({
+          stage,
+          providerId: this.providerId,
+          stream: "stdout",
+          text: chunk,
+        });
+      },
+      onStderr: (chunk) => {
+        if (!chunk) return;
+        streamedAny = true;
+        runtime.onOutput?.({
+          stage,
+          providerId: this.providerId,
+          stream: "stderr",
+          text: chunk,
+        });
+      },
     });
+    if (!streamedAny && result.stdout.trim()) {
+      runtime.onOutput?.({
+        stage,
+        providerId: this.providerId,
+        stream: "text",
+        text: result.stdout,
+        final: true,
+      });
+    }
 
     const combinedLog = [
       `command: ${this.config.command}`,
@@ -74,7 +110,7 @@ export class CliAgentAdapter implements AgentAdapter {
   async plan(req: PlanRequest): Promise<ExecutionPlan> {
     const prompt = buildPlanPrompt(req);
     const logFile = path.join(req.runtime.logsDir, `cli-plan-${this.providerId}.log`);
-    const res = await this.runCli(prompt, req.runtime.worktreePath, req.runtime, logFile);
+    const res = await this.runCli("plan", prompt, req.runtime.worktreePath, req.runtime, logFile);
     try {
       const parsed = extractJsonObject<{
         summary?: string;
@@ -105,7 +141,7 @@ export class CliAgentAdapter implements AgentAdapter {
   async build(req: BuildRequest): Promise<BuildOutcome> {
     const prompt = buildBuildPrompt(req, false);
     const logFile = path.join(req.runtime.logsDir, `cli-build-r${req.round}-${this.providerId}.log`);
-    const res = await this.runCli(prompt, req.runtime.worktreePath, req.runtime, logFile);
+    const res = await this.runCli("build", prompt, req.runtime.worktreePath, req.runtime, logFile);
     return {
       providerId: this.providerId,
       summary: res.stdout.trim().slice(0, 300) || `CLI agent '${this.providerId}' completed round ${req.round}`,
@@ -118,7 +154,7 @@ export class CliAgentAdapter implements AgentAdapter {
   async review(req: ReviewRequest): Promise<ReviewOutcome> {
     const prompt = buildReviewPrompt(req);
     const logFile = path.join(req.runtime.logsDir, `cli-review-${this.providerId}.log`);
-    const res = await this.runCli(prompt, req.runtime.worktreePath, req.runtime, logFile);
+    const res = await this.runCli("verify", prompt, req.runtime.worktreePath, req.runtime, logFile);
     const parsed = extractJsonObject<{
       approved?: boolean;
       summary?: string;

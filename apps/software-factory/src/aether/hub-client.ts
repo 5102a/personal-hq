@@ -269,6 +269,222 @@ export class AetherHubClient {
     });
   }
 
+  async sendMessageStream(opts: {
+    peer?: string;
+    agentId: string;
+    text: string;
+    metadata?: Record<string, unknown>;
+    traceId?: string;
+    timeoutSec?: number;
+    onDelta?: (delta: { text: string; state?: string; isFinal: boolean }) => void;
+  }): Promise<A2aTask> {
+    const desc = this.requireDescriptor();
+    const rpcPath =
+      !opts.peer || opts.peer === "local"
+        ? `/a2a/local/${encodeURIComponent(opts.agentId)}/rpc`
+        : `/a2a/peers/${encodeURIComponent(opts.peer)}/${encodeURIComponent(opts.agentId)}/rpc`;
+    const url = `${desc.base_url.replace(/\/+$/, "")}${rpcPath}`;
+
+    const rpcBody = {
+      jsonrpc: "2.0",
+      id: `sf-${Date.now()}`,
+      method: "message/stream",
+      params: {
+        message: {
+          role: "user",
+          parts: [{ kind: "text", text: opts.text }],
+          metadata: opts.metadata,
+        },
+      },
+    };
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${desc.auth_token}`,
+      "Content-Type": "application/json",
+      Accept: "text/event-stream, application/json",
+      "X-Aether-Caller-Agent": this.cfg?.callerAgent ?? "software-factory",
+    };
+    if (opts.traceId) {
+      headers["X-Aether-Trace-Id"] = opts.traceId;
+    }
+
+    const resp = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(rpcBody),
+      signal: AbortSignal.timeout(Math.ceil((opts.timeoutSec ?? 600) * 1000)),
+    });
+
+    if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+      return this.sendMessage(opts);
+    }
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => "");
+      throw new Error(`AetherDesk Hub HTTP ${resp.status} on ${rpcPath}: ${txt.slice(0, 300)}`);
+    }
+
+    const contentType = (resp.headers.get("content-type") ?? "").toLowerCase();
+    if (!contentType.includes("text/event-stream") || !resp.body) {
+      const jsonResp = (await resp.json()) as A2aJsonRpcResponse;
+      if (jsonResp.error?.code === -32601) {
+        return this.sendMessage(opts);
+      }
+      if (jsonResp.error) {
+        throw new Error(
+          `AetherDesk A2A RPC error (${opts.peer ?? "local"}:${opts.agentId}) [${jsonResp.error.code}]: ${jsonResp.error.message}`
+        );
+      }
+      const task = jsonResp.result as A2aTask | undefined;
+      if (!task || !task.status) {
+        throw new Error(`AetherDesk A2A RPC returned malformed result without task status`);
+      }
+      if (task.status.state === "failed" || task.status.state === "canceled") {
+        const detail = extractTextFromA2aTask(task);
+        throw new Error(
+          `Remote A2A task ${task.id} (${opts.peer ?? "local"}:${opts.agentId}) ended in '${task.status.state}': ${detail.slice(0, 400)}`
+        );
+      }
+      return task;
+    }
+
+    // Parse SSE stream frames (`data: <JSON-RPC 2.0 event>\n\n`)
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf8");
+    let buffer = "";
+    let streamedText = "";
+    let lastTask: A2aTask | null = null;
+    let taskId = `stream-${Date.now()}`;
+    let contextId = opts.traceId ?? "";
+    let finalState: A2aTask["status"]["state"] = "completed";
+    let finalMessage: A2aMessage | undefined;
+    const collectedArtifacts: A2aArtifact[] = [];
+
+    const extractPartsText = (parts?: A2aPart[]): string => {
+      if (!Array.isArray(parts)) return "";
+      let out = "";
+      for (const p of parts) {
+        if (typeof p.text === "string") out += p.text;
+      }
+      return out;
+    };
+
+    const handleSseData = (rawData: string) => {
+      const trimmed = rawData.trim();
+      if (!trimmed || trimmed === "[DONE]") return;
+      let parsed: A2aJsonRpcResponse;
+      try {
+        parsed = JSON.parse(trimmed) as A2aJsonRpcResponse;
+      } catch {
+        return;
+      }
+      if (parsed.error) {
+        throw new Error(
+          `AetherDesk A2A stream error (${opts.peer ?? "local"}:${opts.agentId}) [${parsed.error.code}]: ${parsed.error.message}`
+        );
+      }
+      const res = parsed.result as Record<string, unknown> | undefined;
+      if (!res) return;
+
+      if (typeof res.taskId === "string") taskId = res.taskId;
+      else if (typeof res.id === "string") taskId = res.id;
+      if (typeof res.contextId === "string") contextId = res.contextId;
+
+      const kind = typeof res.kind === "string" ? res.kind : undefined;
+      const isFinal = Boolean(res.final);
+      const statusObj = res.status as A2aTask["status"] | undefined;
+      if (statusObj?.state) {
+        finalState = statusObj.state;
+      }
+      if (statusObj?.message) {
+        finalMessage = statusObj.message;
+      }
+      if (Array.isArray(res.artifacts)) {
+        for (const art of res.artifacts as A2aArtifact[]) {
+          collectedArtifacts.push(art);
+        }
+      }
+      if (res.artifact && typeof res.artifact === "object") {
+        const art = res.artifact as A2aArtifact;
+        collectedArtifacts.push(art);
+        const artText = extractPartsText(art.parts);
+        if (artText) {
+          streamedText += artText;
+          opts.onDelta?.({ text: artText, state: statusObj?.state, isFinal });
+        }
+      }
+
+      const statusText = extractPartsText(statusObj?.message?.parts);
+      if (kind === "status-update") {
+        if (statusText) {
+          if (!isFinal && !statusText.startsWith("Waking ")) {
+            streamedText += statusText;
+          }
+          opts.onDelta?.({ text: statusText, state: statusObj?.state, isFinal });
+        }
+      } else if (statusObj && !kind) {
+        // Full A2aTask payload delivered on the stream
+        lastTask = res as unknown as A2aTask;
+        const fullText = extractTextFromA2aTask(lastTask);
+        if (fullText && !streamedText) {
+          streamedText = fullText;
+          opts.onDelta?.({ text: fullText, state: lastTask.status.state, isFinal: true });
+        }
+      }
+    };
+
+    let currentDataLines: string[] = [];
+    const flushFrame = () => {
+      if (currentDataLines.length === 0) return;
+      const joined = currentDataLines.join("\n");
+      currentDataLines = [];
+      handleSseData(joined);
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line === "") {
+          flushFrame();
+        } else if (line.startsWith("data:")) {
+          currentDataLines.push(line.slice(5).trimStart());
+        }
+      }
+    }
+    if (buffer.startsWith("data:")) {
+      currentDataLines.push(buffer.slice(5).trimStart());
+    }
+    flushFrame();
+
+    const finalTextFromMsg = extractPartsText(finalMessage?.parts);
+    const mergedText = finalTextFromMsg.trim() ? finalTextFromMsg : streamedText;
+    const task: A2aTask = lastTask ?? {
+      id: taskId,
+      contextId,
+      status: {
+        state: finalState,
+        timestamp: new Date().toISOString(),
+        ...(mergedText
+          ? { message: { role: "agent", parts: [{ kind: "text", text: mergedText }] } }
+          : finalMessage
+            ? { message: finalMessage }
+            : {}),
+      },
+      ...(collectedArtifacts.length > 0 ? { artifacts: collectedArtifacts } : {}),
+    };
+
+    if (task.status.state === "failed" || task.status.state === "canceled") {
+      const detail = extractTextFromA2aTask(task) || mergedText;
+      throw new Error(
+        `Remote A2A task ${task.id} (${opts.peer ?? "local"}:${opts.agentId}) ended in '${task.status.state}': ${detail.slice(0, 400)}`
+      );
+    }
+    return task;
+  }
+
   async sendMessage(opts: {
     peer?: string;
     agentId: string;

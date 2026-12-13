@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { loadContextSnippets, toSanitizedSpecView } from "../adapters/prompts.js";
 import { createAdapter } from "../adapters/registry.js";
-import type { AdapterRuntimeContext } from "../adapters/types.js";
+import type { AdapterRuntimeContext, AgentOutputChunk } from "../adapters/types.js";
 import {
   loadFactoryConfig,
   resolveEffectiveWorkOrder,
@@ -91,20 +91,95 @@ async function runWithProviderFallback<T>(
   startIndex: number,
   config: FactoryConfig,
   configDir: string,
-  fn: (providerId: string, adapter: ReturnType<typeof createAdapter>) => Promise<T>
+  fn: (providerId: string, adapter: ReturnType<typeof createAdapter>) => Promise<T>,
+  onStatus?: (providerId: string, text: string) => void
 ): Promise<{ result: T; providerId: string; index: number }> {
   let lastError: unknown;
   for (let i = startIndex; i < providerIds.length; i++) {
     const providerId = providerIds[i]!;
+    onStatus?.(providerId, `▶ Invoking provider '${providerId}'...`);
     try {
       const adapter = createAdapter(providerId, config, configDir);
       const result = await fn(providerId, adapter);
       return { result, providerId, index: i };
     } catch (err) {
       lastError = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const next = providerIds[i + 1];
+      onStatus?.(
+        providerId,
+        next
+          ? `⚠ Provider '${providerId}' failed (${msg.slice(0, 180)}); falling back to '${next}'...`
+          : `✖ Provider '${providerId}' failed (${msg.slice(0, 240)}).`
+      );
     }
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
+}
+
+function createOutputForwarder(
+  emit: (type: FactoryEventType, payload: Record<string, unknown>) => void,
+  logsDir: string
+): { push: (chunk: AgentOutputChunk) => void; flush: () => void } {
+  const streamLogFile = path.join(logsDir, "agent-stream.log");
+  let pendingKey = "";
+  let pendingChunk: AgentOutputChunk | null = null;
+  let timer: NodeJS.Timeout | null = null;
+
+  const flush = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!pendingChunk) return;
+    const chunk = pendingChunk;
+    pendingChunk = null;
+    pendingKey = "";
+    const text = chunk.text.length > 16_000 ? chunk.text.slice(0, 16_000) + "\n… [truncated]" : chunk.text;
+    emit("agent.output", {
+      stage: chunk.stage,
+      ...(chunk.role ? { role: chunk.role } : {}),
+      providerId: chunk.providerId,
+      stream: chunk.stream ?? "text",
+      text,
+      ...(chunk.final ? { final: true } : {}),
+    });
+    try {
+      fs.appendFileSync(
+        streamLogFile,
+        `[${new Date().toISOString()}] [${chunk.stage}/${chunk.providerId}/${chunk.stream ?? "text"}] ${text}${text.endsWith("\n") ? "" : "\n"}`,
+        "utf8"
+      );
+    } catch {
+      // Never fail pipeline on stream log write
+    }
+  };
+
+  const push = (chunk: AgentOutputChunk) => {
+    if (!chunk.text) return;
+    const key = `${chunk.stage}|${chunk.role ?? ""}|${chunk.providerId}|${chunk.stream ?? "text"}`;
+    if (chunk.stream === "status" || chunk.final) {
+      flush();
+      pendingChunk = { ...chunk };
+      pendingKey = key;
+      flush();
+      return;
+    }
+    if (pendingChunk && pendingKey === key) {
+      pendingChunk.text += chunk.text;
+    } else {
+      flush();
+      pendingChunk = { ...chunk };
+      pendingKey = key;
+    }
+    if (pendingChunk.text.length >= 256 || pendingChunk.text.includes("\n")) {
+      flush();
+    } else if (!timer) {
+      timer = setTimeout(flush, 150);
+    }
+  };
+
+  return { push, flush };
 }
 
 async function executePipeline(
@@ -133,6 +208,7 @@ async function executePipeline(
   };
   const logsDir = path.join(runDir, "logs");
   fs.mkdirSync(logsDir, { recursive: true });
+  const outputForwarder = createOutputForwarder(emit, logsDir);
 
   const holdoutBaseDir = path.resolve(configDir, "holdout");
   const ledgerPath = resolveLedgerPath(config, configDir);
@@ -221,6 +297,7 @@ async function executePipeline(
         worktreePath: state.targetRepo,
         silentExecMode: config.runtime.silentExecMode,
         pythonwPath: config.runtime.pythonwPath,
+        onOutput: outputForwarder.push,
       };
       const contextSnippets = loadContextSnippets(state.targetRepo, spec.intent.contextFiles);
       const planned = await runWithProviderFallback<ExecutionPlan>(
@@ -235,8 +312,17 @@ async function executePipeline(
             specView,
             contextSnippets,
             runtime: runtimeCtx,
+          }),
+        (pid, text) =>
+          outputForwarder.push({
+            stage: "plan",
+            role: plannerRole,
+            providerId: pid,
+            stream: "status",
+            text,
           })
       );
+      outputForwarder.flush();
 
       state.plan = planned.result;
       state.providersUsed.push(planned.providerId);
@@ -290,6 +376,7 @@ async function executePipeline(
       worktreePath: state.worktreePath,
       silentExecMode: config.runtime.silentExecMode,
       pythonwPath: config.runtime.pythonwPath,
+      onOutput: outputForwarder.push,
     };
 
     let repairFeedback: string | undefined;
@@ -324,8 +411,17 @@ async function executePipeline(
             contextSnippets,
             repairFeedback,
             runtime: worktreeRuntime,
+          }),
+        (pid, text) =>
+          outputForwarder.push({
+            stage: state.currentStage,
+            role: builderRole,
+            providerId: pid,
+            stream: "status",
+            text,
           })
       );
+      outputForwarder.flush();
 
       state.providersUsed.push(built.providerId);
       emit("provider.invoked", {
@@ -399,8 +495,17 @@ async function executePipeline(
               changedFiles,
               checks: verification.checks,
               runtime: worktreeRuntime,
+            }),
+          (pid, text) =>
+            outputForwarder.push({
+              stage: "verify",
+              role: reviewerRole,
+              providerId: pid,
+              stream: "status",
+              text,
             })
         );
+        outputForwarder.flush();
         state.lastReview = reviewed.result;
         state.providersUsed.push(reviewed.providerId);
         emit("review.completed", {
@@ -492,6 +597,7 @@ async function executePipeline(
       saveRunState(runDir, state);
     }
   } catch (err) {
+    outputForwarder.flush();
     const isCancelled = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
     state.status = isCancelled ? "cancelled" : "failed_error";
     state.error = err instanceof Error ? err.message : String(err);

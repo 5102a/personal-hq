@@ -595,6 +595,7 @@ export type FactoryEventType =
   | "session.created"
   | "stage.changed"
   | "provider.invoked"
+  | "agent.output"
   | "check.completed"
   | "review.completed"
   | "session.paused"
