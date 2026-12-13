@@ -8,6 +8,23 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
+### Added
+
+- **Official Editable Factory Presets & Managed Per-Factory Local Storage**:
+  - Shipped built-in official presets (`software-dev`, `software-dev-local`, `minimal`) with editable `factory.yaml` and starter pipelines (`feature-dev`, `bugfix`, `release`).
+  - First-run auto-initialization now materializes an editable managed factory under `~/.software-factory/factories/software-dev/` (overrideable via `SF_HOME`), eliminating writes into `node_modules` for global CLI installs.
+  - Added `sf preset list|show`, `sf factory create|use|path`, external `--runs-dir` mount support, and explicit `--factory <id>` dispatch across CLI, SDK, MCP, and HTTP API.
+- **First-Class `Project`, `Pipeline`, `SharedCapability`, & Deterministic Merge Engine**:
+  - Added `ProjectConfig` (`projects/*.yaml`), `PipelineConfig` (`pipelines/*.yaml`), and `sharedCapabilities` (`providedByProject`) on `FactoryConfig`.
+  - Implemented strict merge precedence (`Factory < Pipeline < Project < WorkOrder`) with security monotonicity (union-only `forbiddenPaths` and capability deny lists) and automatic `agentsGuide` context injection while preserving 100% backward compatibility with legacy `WorkOrder`s.
+  - Recorded `projectId` and `pipelineId` across `RunState`, `RunReceipt`, `SessionSummary`, `events.jsonl`, and `ledger/runs.jsonl`.
+- **Full CLI / SDK / MCP / HTTP / Web Control Panel Parity**:
+  - Added `sf project add|list|show|remove`, `sf pipeline list|show`, and upgraded `sf init --project --pipeline`.
+  - Added MCP tools (`sf_list_presets`, `sf_factory_create`, `sf_factory_use`, `sf_project_*`, `sf_pipeline_list`, `sf_workorder_create`) and resources (`sf://presets`, `sf://factories/{id}/projects`, `sf://factories/{id}/pipelines`).
+  - Upgraded the zero-build Web Control Panel with a Projects / Pipelines / Shared Capabilities view, native `<dialog closedby="any">` modals for creating factories/projects/WorkOrders, and project-scoped session filtering.
+
 ## [0.1.2] - 2026-12-13
 
 ### Fixed

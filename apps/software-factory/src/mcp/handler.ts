@@ -1,6 +1,6 @@
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
 import type { CompiledStage } from "../profiles/compiler.js";
-import type { RunStatus } from "../types.js";
+import type { RiskLevel, RunStatus, TransportMode } from "../types.js";
 
 export interface JsonRpcRequest {
   jsonrpc?: string;
@@ -24,13 +24,46 @@ export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 export const MCP_TOOLS = [
   {
-    name: "sf_list_factories",
-    description: "List all registered Software Factories with status, provider/role counts, and session stats.",
+    name: "sf_list_presets",
+    description: "List built-in official Software Factory presets available for creating new managed factories.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
+    name: "sf_list_factories",
+    description: "List all registered Software Factories with storage mode, preset, project/pipeline/provider/role counts, and session stats.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "sf_factory_create",
+    description: "Create a new editable local managed Software Factory under ~/.software-factory/factories/<id>/ from an official preset.",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string", description: "Factory slug id (e.g. personal-dev)." },
+        name: { type: "string" },
+        description: { type: "string" },
+        preset: { type: "string", enum: ["software-dev", "software-dev-local", "minimal"] },
+        transportMode: { type: "string", enum: ["aether-hub", "local-only"] },
+        tags: { type: "array", items: { type: "string" } },
+        setDefault: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_factory_use",
+    description: "Set the default Software Factory ID used when dispatching work without an explicit factoryId.",
+    inputSchema: {
+      type: "object",
+      required: ["factoryId"],
+      properties: {
+        factoryId: { type: "string" },
+      },
+    },
+  },
+  {
     name: "sf_register_factory",
-    description: "Register a declarative factory.yaml into the Software Factory registry.",
+    description: "Register an external declarative factory.yaml into the Software Factory registry.",
     inputSchema: {
       type: "object",
       required: ["configPath"],
@@ -39,7 +72,104 @@ export const MCP_TOOLS = [
         configPath: { type: "string", description: "Path to factory.yaml." },
         name: { type: "string" },
         specsDir: { type: "string" },
+        projectsDir: { type: "string" },
+        pipelinesDir: { type: "string" },
+        runsDir: { type: "string" },
         tags: { type: "array", items: { type: "string" } },
+        setDefault: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_project_list",
+    description: "List all projects registered inside a Software Factory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        factoryId: { type: "string", description: "Factory ID (defaults to default factory)." },
+      },
+    },
+  },
+  {
+    name: "sf_project_get",
+    description: "Get full ProjectConfig and raw YAML for a registered project.",
+    inputSchema: {
+      type: "object",
+      required: ["projectId"],
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_project_upsert",
+    description: "Register or update a Project inside a Software Factory's projects/ directory.",
+    inputSchema: {
+      type: "object",
+      required: ["id", "repo"],
+      properties: {
+        factoryId: { type: "string" },
+        id: { type: "string" },
+        name: { type: "string" },
+        description: { type: "string" },
+        repo: { type: "string" },
+        baseBranch: { type: "string" },
+        branchPrefix: { type: "string" },
+        agentsGuide: { type: "string" },
+        repositoryUrl: { type: "string" },
+        defaultPipeline: { type: "string" },
+        riskLevel: { type: "string", enum: ["green", "yellow", "red"] },
+        allowedPaths: { type: "array", items: { type: "string" } },
+        forbiddenPaths: { type: "array", items: { type: "string" } },
+        testCommand: { type: "string" },
+        tags: { type: "array", items: { type: "string" } },
+      },
+    },
+  },
+  {
+    name: "sf_project_remove",
+    description: "Remove a ProjectConfig from a Software Factory.",
+    inputSchema: {
+      type: "object",
+      required: ["projectId"],
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_pipeline_list",
+    description: "List all reusable Pipelines available inside a Software Factory.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        factoryId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_workorder_create",
+    description: "Create a declarative WorkOrder YAML inside a factory's specs/ directory (optionally referencing a project and pipeline).",
+    inputSchema: {
+      type: "object",
+      required: ["id", "goal"],
+      properties: {
+        factoryId: { type: "string" },
+        id: { type: "string" },
+        title: { type: "string" },
+        project: { type: "string" },
+        pipeline: { type: "string" },
+        repo: { type: "string" },
+        riskLevel: { type: "string", enum: ["green", "yellow", "red"] },
+        goal: { type: "string" },
+        requirements: { type: "array", items: { type: "string" } },
+        nonGoals: { type: "array", items: { type: "string" } },
+        allowedPaths: { type: "array", items: { type: "string" } },
+        forbiddenPaths: { type: "array", items: { type: "string" } },
+        testCommand: { type: "string" },
+        overwrite: { type: "boolean" },
       },
     },
   },
@@ -117,11 +247,12 @@ export const MCP_TOOLS = [
   },
   {
     name: "sf_list_sessions",
-    description: "List historical and active sessions across all factories or a specific factory.",
+    description: "List historical and active sessions across all factories or filtered by factoryId / projectId / status.",
     inputSchema: {
       type: "object",
       properties: {
         factoryId: { type: "string" },
+        projectId: { type: "string" },
         status: { type: "string" },
         limit: { type: "number" },
       },
@@ -241,15 +372,32 @@ export async function handleMcpJsonRpc(
         const sessions = kernel.sessions.list({ limit: 20 });
         const resources = [
           {
+            uri: "sf://presets",
+            name: "Official Built-in Software Factory Presets",
+            mimeType: "application/json",
+          },
+          {
             uri: "sf://factories",
             name: "All Registered Software Factories",
             mimeType: "application/json",
           },
-          ...factories.map((f) => ({
-            uri: `sf://factories/${encodeURIComponent(f.id)}/config`,
-            name: `Factory Config: ${f.name}`,
-            mimeType: "application/json",
-          })),
+          ...factories.flatMap((f) => [
+            {
+              uri: `sf://factories/${encodeURIComponent(f.id)}/config`,
+              name: `Factory Config: ${f.name}`,
+              mimeType: "application/json",
+            },
+            {
+              uri: `sf://factories/${encodeURIComponent(f.id)}/projects`,
+              name: `Factory Projects: ${f.name}`,
+              mimeType: "application/json",
+            },
+            {
+              uri: `sf://factories/${encodeURIComponent(f.id)}/pipelines`,
+              name: `Factory Pipelines: ${f.name}`,
+              mimeType: "application/json",
+            },
+          ]),
           ...sessions.map((s) => ({
             uri: `sf://sessions/${encodeURIComponent(s.sessionId)}`,
             name: `Session ${s.sessionId} (${s.status})`,
@@ -305,9 +453,31 @@ async function callMcpTool(
   const bool = (k: string) => (typeof args[k] === "boolean" ? (args[k] as boolean) : undefined);
   const num = (k: string) => (typeof args[k] === "number" ? (args[k] as number) : undefined);
 
+  const strArr = (k: string) =>
+    Array.isArray(args[k]) ? (args[k] as unknown[]).map(String) : undefined;
+
   switch (name) {
+    case "sf_list_presets":
+      return textResult({ presets: kernel.presets.list() });
     case "sf_list_factories":
-      return textResult({ factories: kernel.factories.list() });
+      return textResult({
+        defaultFactoryId: kernel.factories.getDefaultId() ?? null,
+        factories: kernel.factories.list(),
+      });
+    case "sf_factory_create":
+      return textResult(
+        kernel.factories.create({
+          id: String(args.id ?? ""),
+          name: str("name"),
+          description: str("description"),
+          preset: str("preset"),
+          transportMode: str("transportMode") as TransportMode | undefined,
+          tags: strArr("tags"),
+          setDefault: bool("setDefault"),
+        })
+      );
+    case "sf_factory_use":
+      return textResult(kernel.factories.setDefault(String(args.factoryId ?? "")));
     case "sf_register_factory":
       return textResult(
         kernel.factories.register({
@@ -315,7 +485,72 @@ async function callMcpTool(
           configPath: String(args.configPath ?? ""),
           name: str("name"),
           specsDir: str("specsDir"),
-          tags: Array.isArray(args.tags) ? args.tags.map(String) : undefined,
+          projectsDir: str("projectsDir"),
+          pipelinesDir: str("pipelinesDir"),
+          runsDir: str("runsDir"),
+          tags: strArr("tags"),
+          setDefault: bool("setDefault"),
+        })
+      );
+    case "sf_project_list":
+      return textResult({
+        factoryId: str("factoryId") ?? kernel.factories.getDefaultId() ?? null,
+        projects: kernel.projects.list(str("factoryId")),
+      });
+    case "sf_project_get":
+      return textResult(kernel.projects.get(String(args.projectId ?? ""), str("factoryId")));
+    case "sf_project_upsert": {
+      const testCmd = str("testCommand");
+      return textResult(
+        kernel.projects.upsert(
+          {
+            id: String(args.id ?? ""),
+            name: str("name"),
+            description: str("description"),
+            repo: String(args.repo ?? ""),
+            baseBranch: str("baseBranch"),
+            branchPrefix: str("branchPrefix"),
+            agentsGuide: str("agentsGuide"),
+            repositoryUrl: str("repositoryUrl"),
+            defaultPipeline: str("defaultPipeline"),
+            riskLevel: str("riskLevel") as RiskLevel | undefined,
+            allowedPaths: strArr("allowedPaths"),
+            forbiddenPaths: strArr("forbiddenPaths"),
+            deterministicChecks: testCmd
+              ? [{ name: "tests", command: testCmd, timeoutSec: 120 }]
+              : undefined,
+            tags: strArr("tags"),
+          },
+          str("factoryId")
+        )
+      );
+    }
+    case "sf_project_remove":
+      return textResult({
+        projectId: String(args.projectId ?? ""),
+        removed: kernel.projects.remove(String(args.projectId ?? ""), str("factoryId")),
+      });
+    case "sf_pipeline_list":
+      return textResult({
+        factoryId: str("factoryId") ?? kernel.factories.getDefaultId() ?? null,
+        pipelines: kernel.pipelines.list(str("factoryId")),
+      });
+    case "sf_workorder_create":
+      return textResult(
+        kernel.factories.createSpec(str("factoryId"), {
+          id: String(args.id ?? ""),
+          title: str("title"),
+          project: str("project"),
+          pipeline: str("pipeline"),
+          repo: str("repo"),
+          riskLevel: str("riskLevel") as RiskLevel | undefined,
+          goal: str("goal"),
+          requirements: strArr("requirements"),
+          nonGoals: strArr("nonGoals"),
+          allowedPaths: strArr("allowedPaths"),
+          forbiddenPaths: strArr("forbiddenPaths"),
+          testCommand: str("testCommand"),
+          overwrite: bool("overwrite"),
         })
       );
     case "sf_get_factory_config":
@@ -351,6 +586,7 @@ async function callMcpTool(
       return textResult({
         sessions: kernel.sessions.list({
           factoryId: str("factoryId"),
+          projectId: str("projectId"),
           status: str("status") as RunStatus | undefined,
           limit: num("limit"),
         }),
@@ -382,12 +618,28 @@ async function callMcpTool(
 }
 
 async function readMcpResource(kernel: SoftwareFactoryKernel, uri: string): Promise<unknown> {
+  if (uri === "sf://presets") {
+    return { presets: kernel.presets.list() };
+  }
   if (uri === "sf://factories") {
-    return { factories: kernel.factories.list() };
+    return {
+      defaultFactoryId: kernel.factories.getDefaultId() ?? null,
+      factories: kernel.factories.list(),
+    };
   }
   const factoryCfgMatch = uri.match(/^sf:\/\/factories\/([^/]+)\/config$/);
   if (factoryCfgMatch) {
     return kernel.factories.getConfig(decodeURIComponent(factoryCfgMatch[1]!));
+  }
+  const factoryProjectsMatch = uri.match(/^sf:\/\/factories\/([^/]+)\/projects$/);
+  if (factoryProjectsMatch) {
+    const fid = decodeURIComponent(factoryProjectsMatch[1]!);
+    return { factoryId: fid, projects: kernel.projects.list(fid) };
+  }
+  const factoryPipelinesMatch = uri.match(/^sf:\/\/factories\/([^/]+)\/pipelines$/);
+  if (factoryPipelinesMatch) {
+    const fid = decodeURIComponent(factoryPipelinesMatch[1]!);
+    return { factoryId: fid, pipelines: kernel.pipelines.list(fid) };
   }
   const sessionMatch = uri.match(/^sf:\/\/sessions\/([^/]+)$/);
   if (sessionMatch) {

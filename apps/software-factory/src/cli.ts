@@ -9,7 +9,13 @@ import { createFactoryKernel, type SoftwareFactoryKernel } from "./kernel/kernel
 import { startMcpStdioServer } from "./mcp/index.js";
 import type { CompiledStage } from "./profiles/compiler.js";
 import { startFactoryServer } from "./server/index.js";
-import type { RunReceipt, RunState, RunStatus } from "./types.js";
+import type {
+  RiskLevel,
+  RunReceipt,
+  RunState,
+  RunStatus,
+  TransportMode,
+} from "./types.js";
 import { removeWorktree } from "./workspace/git-worktree.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -77,27 +83,40 @@ function printHelp(): void {
   console.log(`Software Factory CLI (Kernel SDK + CLI + MCP + HTTP/WS Service + Web Console)
 
 Usage:
-  WorkOrder & Pipeline:
-    sf init <spec-id> [--repo <path>]
-    sf validate <spec-path> [--factory <id> | --config <factory.yaml>]
+  Official Presets & Multi-Factory Management:
+    sf preset list
+    sf preset show <preset-id>
+    sf factory list
+    sf factory create <id> [--preset software-dev|software-dev-local|minimal] [--transport aether-hub|local-only] [--name <name>] [--description <desc>] [--tags a,b] [--default]
+    sf factory use <id>
+    sf factory path [id]
+    sf factory register <factory.yaml> [--id <id>] [--name <name>] [--specs-dir <dir>] [--projects-dir <dir>] [--pipelines-dir <dir>] [--runs-dir <dir>] [--default]
+    sf factory unregister <id>
+    sf factory inspect [id]
+
+  Project & Pipeline Management:
+    sf project list [--factory <id>]
+    sf project show <project-id> [--factory <id>]
+    sf project add <project-id> --repo <path> [--name <name>] [--branch main] [--pipeline feature-dev] [--risk green|yellow|red] [--test <cmd>] [--allowed <globs>] [--repo-url <url>] [--agents-guide AGENTS.md] [--tags a,b] [--factory <id>]
+    sf project remove <project-id> [--factory <id>]
+    sf pipeline list [--factory <id>]
+    sf pipeline show <pipeline-id> [--factory <id>]
+
+  WorkOrder Dispatch & Execution (pass --factory <id> to target any factory):
+    sf init <spec-id> [--factory <id>] [--project <project-id>] [--pipeline <pipeline-id>] [--repo <path>] [--title <title>] [--goal <goal>] [--risk green|yellow|red] [--test <cmd>] [--holdout]
+    sf validate <spec-path-or-id> [--factory <id> | --config <factory.yaml>]
     sf agents [--factory <id> | --config <factory.yaml>]
     sf discover [--factory <id> | --config <factory.yaml>]
     sf compile-role <role-name> [--target agy|codex|claude|aether-a2a] [--stage plan|build|review] [--factory <id> | --config <factory.yaml>]
-    sf plan <spec-path> [--factory <id> | --config <factory.yaml>]
-    sf run <spec-path> [--factory <id> | --config <factory.yaml>] [--approve] [--dry-run]
+    sf plan <spec-path-or-id> [--factory <id> | --config <factory.yaml>]
+    sf run <spec-path-or-id> [--factory <id> | --config <factory.yaml>] [--approve] [--dry-run]
     sf resume <run-id> [--factory <id> | --config <factory.yaml>] [--approve]
     sf status [run-id] [--factory <id> | --config <factory.yaml>]
     sf clean <run-id> [--factory <id> | --config <factory.yaml>] [--delete-branch]
     sf doctor [--factory <id> | --config <factory.yaml>] [--live]
 
-  Multi-Factory Management:
-    sf factory list
-    sf factory register <factory.yaml> [--id <id>] [--name <name>] [--specs-dir <dir>] [--default]
-    sf factory unregister <id>
-    sf factory inspect [id]
-
   Session Management:
-    sf session list [--factory <id>] [--status <status>] [--limit <n>]
+    sf session list [--factory <id>] [--project <project-id>] [--status <status>] [--limit <n>]
     sf session show <session-id> [--factory <id>]
     sf session events <session-id> [--after <seq>]
     sf session approve <session-id> [--reject] [--comment <text>]
@@ -109,86 +128,41 @@ Usage:
 `);
 }
 
-function cmdInit(specId: string, repoPath: string): void {
-  if (!/^[a-z0-9][a-z0-9-_]{1,63}$/.test(specId)) {
-    throw new Error(`Invalid spec-id '${specId}'. Use lowercase letters, digits, '-' or '_'.`);
+function splitCsv(raw: string | undefined): string[] | undefined {
+  if (!raw) return undefined;
+  const items = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return items.length > 0 ? items : undefined;
+}
+
+function cmdInit(
+  kernel: SoftwareFactoryKernel,
+  specId: string,
+  flags: Record<string, string | boolean>
+): void {
+  const factoryId = getStringFlag(flags, "factory");
+  const created = kernel.factories.createSpec(factoryId, {
+    id: specId,
+    project: getStringFlag(flags, "project"),
+    pipeline: getStringFlag(flags, "pipeline"),
+    repo: getStringFlag(flags, "repo"),
+    baseBranch: getStringFlag(flags, "branch"),
+    title: getStringFlag(flags, "title"),
+    goal: getStringFlag(flags, "goal"),
+    riskLevel: getStringFlag(flags, "risk") as RiskLevel | undefined,
+    allowedPaths: splitCsv(getStringFlag(flags, "allowed")),
+    forbiddenPaths: splitCsv(getStringFlag(flags, "forbidden")),
+    testCommand: getStringFlag(flags, "test"),
+    createHoldout: Boolean(flags.holdout),
+    overwrite: Boolean(flags.overwrite),
+  });
+
+  console.log(`Created declarative WorkOrder (factory=${created.factoryId}): ${created.specPath}`);
+  if (created.holdoutPath) {
+    console.log(`Created isolated Holdout check: ${created.holdoutPath}`);
   }
-  const specFile = path.join(APP_ROOT, "specs", `${specId}.yaml`);
-  const holdoutFile = path.join(APP_ROOT, "holdout", specId, "verify.mjs");
-
-  if (fs.existsSync(specFile)) {
-    throw new Error(`Spec already exists: ${specFile}`);
-  }
-
-  fs.mkdirSync(path.dirname(specFile), { recursive: true });
-  fs.mkdirSync(path.dirname(holdoutFile), { recursive: true });
-
-  const specYaml = `apiVersion: software-factory/v1
-kind: WorkOrder
-metadata:
-  id: ${specId}
-  title: Describe the deliverable for ${specId}
-  riskLevel: green
-target:
-  repo: ${repoPath}
-  baseBranch: main
-  branchPrefix: factory/
-intent:
-  goal: State one clear, verifiable outcome.
-  requirements:
-    - Requirement 1 (concrete & testable)
-  nonGoals:
-    - Do not modify unrelated files.
-scope:
-  allowedPaths:
-    - "src/**"
-    - "tests/**"
-  forbiddenPaths:
-    - ".env*"
-    - "holdout/**"
-pipeline:
-  roles:
-    planner: planner
-    builder: builder
-    reviewer: reviewer
-gates:
-  deterministic:
-    - name: unit-tests
-      command: "node --test"
-      timeoutSec: 60
-  holdout:
-    - name: holdout-contract
-      type: command
-      command: 'node "{{holdoutDir}}/verify.mjs" "{{worktree}}"'
-      timeoutSec: 60
-      redactOutputOnFailure: true
-  review:
-    enabled: true
-    requireApprove: true
-limits:
-  maxRepairRounds: 2
-  escalateAfterSameCause: 2
-  stepTimeoutSec: 300
-  maxTotalMinutes: 20
-governance:
-  onYellow: pause_for_approval
-  onRed: block
-  autoMergeOnGreen: false
-`;
-
-  const holdoutScript = `import assert from "node:assert/strict";
-import path from "node:path";
-
-const worktree = process.argv[2];
-assert.ok(worktree, "Expected worktree path as argv[2]");
-console.log("Holdout verification placeholder against:", path.resolve(worktree));
-`;
-
-  fs.writeFileSync(specFile, specYaml, "utf8");
-  fs.writeFileSync(holdoutFile, holdoutScript, "utf8");
-
-  console.log(`Created declarative WorkOrder: ${specFile}`);
-  console.log(`Created isolated Holdout check: ${holdoutFile}`);
 }
 
 function resolveFactoryOrConfig(
@@ -266,6 +240,27 @@ function cmdStatusExplicitConfig(runId: string | undefined, configPath: string):
   console.log(JSON.stringify(summary, null, 2));
 }
 
+async function handlePresetCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "list";
+  switch (sub) {
+    case "list": {
+      console.log(JSON.stringify({ presets: kernel.presets.list() }, null, 2));
+      return;
+    }
+    case "show": {
+      const id = parsed.positionals[1];
+      if (!id) throw new Error("Missing <preset-id>");
+      console.log(JSON.stringify(kernel.presets.get(id), null, 2));
+      return;
+    }
+    default:
+      throw new Error(`Unknown preset subcommand '${sub}'. Use list|show.`);
+  }
+}
+
 async function handleFactoryCommand(
   kernel: SoftwareFactoryKernel,
   parsed: ParsedArgs
@@ -286,18 +281,47 @@ async function handleFactoryCommand(
       );
       return;
     }
+    case "create": {
+      const id = parsed.positionals[1];
+      if (!id) throw new Error("Missing <factory-id>");
+      const summary = kernel.factories.create({
+        id,
+        name: getStringFlag(parsed.flags, "name"),
+        description: getStringFlag(parsed.flags, "description"),
+        preset: getStringFlag(parsed.flags, "preset"),
+        transportMode: getStringFlag(parsed.flags, "transport") as TransportMode | undefined,
+        tags: splitCsv(getStringFlag(parsed.flags, "tags")),
+        setDefault: Boolean(parsed.flags.default || parsed.flags["set-default"]),
+        overwrite: Boolean(parsed.flags.overwrite),
+      });
+      console.log(JSON.stringify(summary, null, 2));
+      return;
+    }
+    case "use": {
+      const id = parsed.positionals[1];
+      if (!id) throw new Error("Missing <factory-id>");
+      console.log(JSON.stringify(kernel.factories.setDefault(id), null, 2));
+      return;
+    }
+    case "path": {
+      const id = parsed.positionals[1] ?? getStringFlag(parsed.flags, "factory");
+      console.log(JSON.stringify(kernel.factories.getPath(id), null, 2));
+      return;
+    }
     case "register": {
       const cfgPath = parsed.positionals[1];
       if (!cfgPath) throw new Error("Missing <factory.yaml> path");
-      const tagsRaw = getStringFlag(parsed.flags, "tags");
       const summary = kernel.factories.register({
         id: getStringFlag(parsed.flags, "id"),
         configPath: cfgPath,
         name: getStringFlag(parsed.flags, "name"),
         description: getStringFlag(parsed.flags, "description"),
         specsDir: getStringFlag(parsed.flags, "specs-dir"),
-        tags: tagsRaw ? tagsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
-        setDefault: Boolean(parsed.flags.default),
+        projectsDir: getStringFlag(parsed.flags, "projects-dir"),
+        pipelinesDir: getStringFlag(parsed.flags, "pipelines-dir"),
+        runsDir: getStringFlag(parsed.flags, "runs-dir"),
+        tags: splitCsv(getStringFlag(parsed.flags, "tags")),
+        setDefault: Boolean(parsed.flags.default || parsed.flags["set-default"]),
       });
       console.log(JSON.stringify(summary, null, 2));
       return;
@@ -314,13 +338,18 @@ async function handleFactoryCommand(
       const id = parsed.positionals[1] ?? getStringFlag(parsed.flags, "factory");
       const cfg = kernel.factories.getConfig(id);
       const specs = kernel.factories.listSpecs(cfg.entry.id);
+      const projects = kernel.projects.list(cfg.entry.id);
+      const pipelines = kernel.pipelines.list(cfg.entry.id);
       console.log(
         JSON.stringify(
           {
             entry: cfg.entry,
             providers: cfg.config.providers,
             roles: cfg.resolvedRoles,
+            sharedCapabilities: cfg.config.sharedCapabilities ?? [],
             defaults: cfg.config.defaults,
+            projects,
+            pipelines,
             specs,
           },
           null,
@@ -330,7 +359,114 @@ async function handleFactoryCommand(
       return;
     }
     default:
-      throw new Error(`Unknown factory subcommand '${sub}'. Use list|register|unregister|inspect.`);
+      throw new Error(
+        `Unknown factory subcommand '${sub}'. Use list|create|use|path|register|unregister|inspect.`
+      );
+  }
+}
+
+async function handleProjectCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "list";
+  const factoryId = getStringFlag(parsed.flags, "factory");
+  switch (sub) {
+    case "list": {
+      const resolvedId = factoryId ?? kernel.factories.getDefaultId() ?? null;
+      console.log(
+        JSON.stringify(
+          {
+            factoryId: resolvedId,
+            projects: kernel.projects.list(factoryId),
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+    case "show": {
+      const pid = parsed.positionals[1];
+      if (!pid) throw new Error("Missing <project-id>");
+      console.log(JSON.stringify(kernel.projects.get(pid, factoryId), null, 2));
+      return;
+    }
+    case "add":
+    case "upsert": {
+      const pid = parsed.positionals[1];
+      if (!pid) throw new Error("Missing <project-id>");
+      const repo = getStringFlag(parsed.flags, "repo");
+      if (!repo) throw new Error("Missing --repo <path>");
+      const testCmd = getStringFlag(parsed.flags, "test");
+      const summary = kernel.projects.upsert(
+        {
+          id: pid,
+          name: getStringFlag(parsed.flags, "name"),
+          description: getStringFlag(parsed.flags, "description"),
+          repo,
+          baseBranch: getStringFlag(parsed.flags, "branch"),
+          branchPrefix: getStringFlag(parsed.flags, "branch-prefix"),
+          agentsGuide: getStringFlag(parsed.flags, "agents-guide"),
+          repositoryUrl: getStringFlag(parsed.flags, "repo-url"),
+          tags: splitCsv(getStringFlag(parsed.flags, "tags")),
+          defaultPipeline: getStringFlag(parsed.flags, "pipeline"),
+          riskLevel: getStringFlag(parsed.flags, "risk") as RiskLevel | undefined,
+          allowedPaths: splitCsv(getStringFlag(parsed.flags, "allowed")),
+          forbiddenPaths: splitCsv(getStringFlag(parsed.flags, "forbidden")),
+          deterministicChecks: testCmd
+            ? [{ name: "tests", command: testCmd, timeoutSec: 120 }]
+            : undefined,
+          ciProvider: getStringFlag(parsed.flags, "ci-provider"),
+          releaseTagPrefix: getStringFlag(parsed.flags, "release-tag-prefix"),
+        },
+        factoryId
+      );
+      console.log(JSON.stringify(summary, null, 2));
+      return;
+    }
+    case "remove": {
+      const pid = parsed.positionals[1];
+      if (!pid) throw new Error("Missing <project-id>");
+      const removed = kernel.projects.remove(pid, factoryId);
+      console.log(JSON.stringify({ projectId: pid, removed }, null, 2));
+      if (!removed) process.exitCode = 1;
+      return;
+    }
+    default:
+      throw new Error(`Unknown project subcommand '${sub}'. Use list|show|add|remove.`);
+  }
+}
+
+async function handlePipelineCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "list";
+  const factoryId = getStringFlag(parsed.flags, "factory");
+  switch (sub) {
+    case "list": {
+      const resolvedId = factoryId ?? kernel.factories.getDefaultId() ?? null;
+      console.log(
+        JSON.stringify(
+          {
+            factoryId: resolvedId,
+            pipelines: kernel.pipelines.list(factoryId),
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+    case "show": {
+      const plId = parsed.positionals[1];
+      if (!plId) throw new Error("Missing <pipeline-id>");
+      console.log(JSON.stringify(kernel.pipelines.get(plId, factoryId), null, 2));
+      return;
+    }
+    default:
+      throw new Error(`Unknown pipeline subcommand '${sub}'. Use list|show.`);
   }
 }
 
@@ -342,10 +478,13 @@ async function handleSessionCommand(
   const factoryId = getStringFlag(parsed.flags, "factory");
   switch (sub) {
     case "list": {
+      const projectId = getStringFlag(parsed.flags, "project");
       const status = getStringFlag(parsed.flags, "status") as RunStatus | undefined;
       const limitStr = getStringFlag(parsed.flags, "limit");
       const limit = limitStr ? Number(limitStr) : undefined;
-      console.log(JSON.stringify(kernel.sessions.list({ factoryId, status, limit }), null, 2));
+      console.log(
+        JSON.stringify(kernel.sessions.list({ factoryId, projectId, status, limit }), null, 2)
+      );
       return;
     }
     case "show": {
@@ -442,18 +581,32 @@ async function main(): Promise<void> {
     return;
   }
 
+  const kernel = createFactoryKernel({ homeDir });
+
   if (parsed.command === "init") {
     const specId = parsed.positionals[0];
     if (!specId) throw new Error("Missing <spec-id>");
-    const repo = getStringFlag(parsed.flags, "repo", ".")!;
-    cmdInit(specId, repo);
+    cmdInit(kernel, specId, parsed.flags);
     return;
   }
 
-  const kernel = createFactoryKernel({ homeDir });
+  if (parsed.command === "preset") {
+    await handlePresetCommand(kernel, parsed);
+    return;
+  }
 
   if (parsed.command === "factory") {
     await handleFactoryCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "project") {
+    await handleProjectCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "pipeline") {
+    await handlePipelineCommand(kernel, parsed);
     return;
   }
 

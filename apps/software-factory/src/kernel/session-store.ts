@@ -11,7 +11,14 @@ import type {
 import { getWorktreeDiff } from "../workspace/git-worktree.js";
 import { readSessionEvents } from "./event-bus.js";
 
-export function resolveRunsDirForConfig(config: FactoryConfig, configPath: string): string {
+export function resolveRunsDirForConfig(
+  config: FactoryConfig,
+  configPath: string,
+  runsDirOverride?: string
+): string {
+  if (runsDirOverride && runsDirOverride.trim()) {
+    return path.resolve(runsDirOverride);
+  }
   const configDir = path.dirname(path.resolve(configPath));
   return path.isAbsolute(config.runtime.runsDir)
     ? config.runtime.runsDir
@@ -37,6 +44,8 @@ export function listSessionSummariesInRunsDir(
       summaries.push({
         sessionId: st.runId || dir.name,
         factoryId: st.factoryId || factoryId,
+        ...(st.projectId ? { projectId: st.projectId } : {}),
+        ...(st.pipelineId ? { pipelineId: st.pipelineId } : {}),
         specId: st.specId,
         specPath: st.specPath,
         status: st.status,
@@ -126,6 +135,8 @@ export async function loadSessionDetail(opts: {
   const summary: SessionSummary = {
     sessionId: state.runId,
     factoryId: state.factoryId || opts.factoryId,
+    ...(state.projectId ? { projectId: state.projectId } : {}),
+    ...(state.pipelineId ? { pipelineId: state.pipelineId } : {}),
     specId: state.specId,
     specPath: state.specPath,
     status: state.status,

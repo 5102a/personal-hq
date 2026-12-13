@@ -7,6 +7,8 @@ import type {
   FactoryConfig,
   FactoryDefaults,
   LocalCliPreset,
+  PipelineConfig,
+  ProjectConfig,
   ProviderConfig,
   ResolvedRoleContext,
   RiskLevel,
@@ -14,12 +16,16 @@ import type {
   RoleOverride,
   RoleProfile,
   RoleSkillRef,
+  SharedCapabilityConfig,
+  SharedCapabilityKind,
   StageName,
   ValidationIssue,
   WorkOrder,
+  WorkOrderPipelineInline,
 } from "../types.js";
 
 const VALID_RISKS: readonly RiskLevel[] = ["green", "yellow", "red"];
+const VALID_CAPABILITY_KINDS: readonly SharedCapabilityKind[] = ["cli", "mcp", "sdk", "skill"];
 const VALID_STAGES: readonly StageName[] = [
   "intake",
   "plan",
@@ -283,6 +289,52 @@ export function validateFactoryConfig(raw: unknown): {
     }
   }
 
+  let sharedCapabilities: SharedCapabilityConfig[] | undefined;
+  if (raw.sharedCapabilities !== undefined) {
+    if (!Array.isArray(raw.sharedCapabilities)) {
+      issues.push({ path: "sharedCapabilities", message: "Must be an array of SharedCapability entries" });
+    } else {
+      const parsedCaps: SharedCapabilityConfig[] = [];
+      raw.sharedCapabilities.forEach((cap, idx) => {
+        if (!isRecord(cap)) {
+          issues.push({ path: `sharedCapabilities[${idx}]`, message: "Must be an object" });
+          return;
+        }
+        if (!isNonEmptyString(cap.id) || !SPEC_ID_PATTERN.test(cap.id)) {
+          issues.push({
+            path: `sharedCapabilities[${idx}].id`,
+            message: "Must match /^[a-z0-9][a-z0-9-_]{1,63}$/",
+          });
+        }
+        if (!VALID_CAPABILITY_KINDS.includes(cap.kind as SharedCapabilityKind)) {
+          issues.push({
+            path: `sharedCapabilities[${idx}].kind`,
+            message: `Must be one of: ${VALID_CAPABILITY_KINDS.join(", ")}`,
+          });
+        }
+        if (!isOptionalStringArray(cap.tags)) {
+          issues.push({
+            path: `sharedCapabilities[${idx}].tags`,
+            message: "Must be an array of strings",
+          });
+        }
+        parsedCaps.push({
+          id: String(cap.id ?? ""),
+          kind: cap.kind as SharedCapabilityKind,
+          ...(isNonEmptyString(cap.description) ? { description: String(cap.description) } : {}),
+          ...(isNonEmptyString(cap.providedByProject)
+            ? { providedByProject: String(cap.providedByProject) }
+            : {}),
+          ...(isNonEmptyString(cap.entry) ? { entry: String(cap.entry) } : {}),
+          ...(isNonEmptyString(cap.mcpServer) ? { mcpServer: String(cap.mcpServer) } : {}),
+          ...(isNonEmptyString(cap.skillPath) ? { skillPath: String(cap.skillPath) } : {}),
+          ...(Array.isArray(cap.tags) ? { tags: cap.tags.map(String) } : {}),
+        });
+      });
+      sharedCapabilities = parsedCaps;
+    }
+  }
+
   if (issues.length > 0) {
     return { valid: false, issues };
   }
@@ -329,16 +381,377 @@ export function validateFactoryConfig(raw: unknown): {
     aetherHub,
     providers: raw.providers as Record<string, ProviderConfig>,
     roles: raw.roles as FactoryConfig["roles"],
+    ...(sharedCapabilities ? { sharedCapabilities } : {}),
     defaults,
   };
 
   return { valid: true, issues: [], config };
 }
 
-export function validateWorkOrder(
+function validateGatesObject(gates: unknown, prefix: string, issues: ValidationIssue[]): void {
+  if (!isRecord(gates)) {
+    issues.push({ path: prefix, message: "Must be an object declaring deterministic/holdout/review gates" });
+    return;
+  }
+  if (gates.deterministic !== undefined) {
+    if (!Array.isArray(gates.deterministic)) {
+      issues.push({ path: `${prefix}.deterministic`, message: "Must be an array" });
+    } else {
+      gates.deterministic.forEach((item, idx) => {
+        if (!isRecord(item) || !isNonEmptyString(item.name) || !isNonEmptyString(item.command)) {
+          issues.push({
+            path: `${prefix}.deterministic[${idx}]`,
+            message: "Each deterministic check requires non-empty 'name' and 'command'",
+          });
+        }
+      });
+    }
+  }
+  if (gates.holdout !== undefined) {
+    if (!Array.isArray(gates.holdout)) {
+      issues.push({ path: `${prefix}.holdout`, message: "Must be an array" });
+    } else {
+      gates.holdout.forEach((item, idx) => {
+        if (!isRecord(item) || !isNonEmptyString(item.name)) {
+          issues.push({ path: `${prefix}.holdout[${idx}]`, message: "Requires non-empty 'name'" });
+          return;
+        }
+        if (item.type === "command") {
+          if (!isNonEmptyString(item.command)) {
+            issues.push({ path: `${prefix}.holdout[${idx}].command`, message: "Required when type='command'" });
+          }
+        } else if (item.type === "aap-recipe") {
+          if (!isNonEmptyString(item.recipeId)) {
+            issues.push({ path: `${prefix}.holdout[${idx}].recipeId`, message: "Required when type='aap-recipe'" });
+          }
+        } else {
+          issues.push({
+            path: `${prefix}.holdout[${idx}].type`,
+            message: "Must be 'command' or 'aap-recipe'",
+          });
+        }
+      });
+    }
+  }
+}
+
+export function validateProjectConfig(raw: unknown): {
+  valid: boolean;
+  issues: ValidationIssue[];
+  project?: ProjectConfig;
+} {
+  const issues: ValidationIssue[] = [];
+  if (!isRecord(raw)) {
+    return { valid: false, issues: [{ path: "$", message: "ProjectConfig root must be an object" }] };
+  }
+  if (raw.apiVersion !== "software-factory/v1") {
+    issues.push({ path: "apiVersion", message: "Must equal 'software-factory/v1'" });
+  }
+  if (raw.kind !== "ProjectConfig") {
+    issues.push({ path: "kind", message: "Must equal 'ProjectConfig'" });
+  }
+  if (!isRecord(raw.metadata)) {
+    issues.push({ path: "metadata", message: "Required object" });
+  } else {
+    if (!isNonEmptyString(raw.metadata.id) || !SPEC_ID_PATTERN.test(raw.metadata.id)) {
+      issues.push({ path: "metadata.id", message: "Must match /^[a-z0-9][a-z0-9-_]{1,63}$/" });
+    }
+    if (!isNonEmptyString(raw.metadata.name)) {
+      issues.push({ path: "metadata.name", message: "Required non-empty string" });
+    }
+    if (!isOptionalStringArray(raw.metadata.tags)) {
+      issues.push({ path: "metadata.tags", message: "Must be an array of strings" });
+    }
+  }
+  if (!isRecord(raw.target) || !isNonEmptyString(raw.target.repo)) {
+    issues.push({ path: "target.repo", message: "Required non-empty repository path" });
+  }
+  if (raw.defaults !== undefined) {
+    if (!isRecord(raw.defaults)) {
+      issues.push({ path: "defaults", message: "Must be an object" });
+    } else {
+      if (raw.defaults.pipeline !== undefined && !isNonEmptyString(raw.defaults.pipeline)) {
+        issues.push({ path: "defaults.pipeline", message: "Must be a non-empty pipeline id" });
+      }
+      if (
+        raw.defaults.riskLevel !== undefined &&
+        !VALID_RISKS.includes(raw.defaults.riskLevel as RiskLevel)
+      ) {
+        issues.push({ path: "defaults.riskLevel", message: "Must be 'green', 'yellow', or 'red'" });
+      }
+      if (raw.defaults.scope !== undefined) {
+        if (!isRecord(raw.defaults.scope)) {
+          issues.push({ path: "defaults.scope", message: "Must be an object" });
+        } else {
+          if (!isOptionalStringArray(raw.defaults.scope.allowedPaths)) {
+            issues.push({ path: "defaults.scope.allowedPaths", message: "Must be an array of path globs" });
+          }
+          if (!isOptionalStringArray(raw.defaults.scope.forbiddenPaths)) {
+            issues.push({ path: "defaults.scope.forbiddenPaths", message: "Must be an array of path globs" });
+          }
+        }
+      }
+      if (raw.defaults.gates !== undefined) {
+        validateGatesObject(raw.defaults.gates, "defaults.gates", issues);
+      }
+      if (raw.defaults.capabilities !== undefined) {
+        validateCapabilities(raw.defaults.capabilities, "defaults.capabilities", issues);
+      }
+    }
+  }
+  if (issues.length > 0) {
+    return { valid: false, issues };
+  }
+  return { valid: true, issues: [], project: raw as unknown as ProjectConfig };
+}
+
+export function validatePipelineConfig(
   raw: unknown,
   config?: FactoryConfig
-): { valid: boolean; issues: ValidationIssue[]; spec?: WorkOrder } {
+): {
+  valid: boolean;
+  issues: ValidationIssue[];
+  pipeline?: PipelineConfig;
+} {
+  const issues: ValidationIssue[] = [];
+  if (!isRecord(raw)) {
+    return { valid: false, issues: [{ path: "$", message: "PipelineConfig root must be an object" }] };
+  }
+  if (raw.apiVersion !== "software-factory/v1") {
+    issues.push({ path: "apiVersion", message: "Must equal 'software-factory/v1'" });
+  }
+  if (raw.kind !== "PipelineConfig") {
+    issues.push({ path: "kind", message: "Must equal 'PipelineConfig'" });
+  }
+  if (!isRecord(raw.metadata)) {
+    issues.push({ path: "metadata", message: "Required object" });
+  } else {
+    if (!isNonEmptyString(raw.metadata.id) || !SPEC_ID_PATTERN.test(raw.metadata.id)) {
+      issues.push({ path: "metadata.id", message: "Must match /^[a-z0-9][a-z0-9-_]{1,63}$/" });
+    }
+    if (!isNonEmptyString(raw.metadata.name)) {
+      issues.push({ path: "metadata.name", message: "Required non-empty string" });
+    }
+    if (!isOptionalStringArray(raw.metadata.tags)) {
+      issues.push({ path: "metadata.tags", message: "Must be an array of strings" });
+    }
+  }
+  if (raw.stages !== undefined) {
+    if (
+      !Array.isArray(raw.stages) ||
+      !raw.stages.every((s) => VALID_STAGES.includes(s as StageName))
+    ) {
+      issues.push({ path: "stages", message: `Allowed stages: ${VALID_STAGES.join(", ")}` });
+    }
+  }
+  if (raw.roles !== undefined) {
+    if (!isRecord(raw.roles)) {
+      issues.push({ path: "roles", message: "Must be an object mapping planner/builder/reviewer" });
+    } else if (config) {
+      for (const [k, roleName] of Object.entries(raw.roles)) {
+        if (typeof roleName !== "string" || !config.roles[roleName]) {
+          issues.push({
+            path: `roles.${k}`,
+            message: `Unknown role '${String(roleName)}' in FactoryConfig`,
+          });
+        }
+      }
+    }
+  }
+  if (raw.roleOverrides !== undefined) {
+    if (!isRecord(raw.roleOverrides)) {
+      issues.push({ path: "roleOverrides", message: "Must be an object" });
+    } else {
+      for (const [roleKey, ov] of Object.entries(raw.roleOverrides)) {
+        if (!isRecord(ov)) {
+          issues.push({ path: `roleOverrides.${roleKey}`, message: "Must be an object" });
+          continue;
+        }
+        if (config && isNonEmptyString(ov.primary) && !config.providers[ov.primary]) {
+          issues.push({
+            path: `roleOverrides.${roleKey}.primary`,
+            message: `Unknown provider '${ov.primary}'`,
+          });
+        }
+        validateCapabilities(ov.capabilities, `roleOverrides.${roleKey}.capabilities`, issues);
+      }
+    }
+  }
+  if (issues.length > 0) {
+    return { valid: false, issues };
+  }
+  return { valid: true, issues: [], pipeline: raw as unknown as PipelineConfig };
+}
+
+export function loadProjectConfig(projectPath: string): ProjectConfig {
+  const absPath = path.resolve(projectPath);
+  const parsed = parseStructuredFile(absPath);
+  const res = validateProjectConfig(parsed);
+  if (!res.valid || !res.project) {
+    const detail = res.issues.map((i) => `  - ${i.path}: ${i.message}`).join("\n");
+    throw new Error(`Invalid ProjectConfig (${absPath}):\n${detail}`);
+  }
+  return res.project;
+}
+
+export function loadPipelineConfig(pipelinePath: string, config?: FactoryConfig): PipelineConfig {
+  const absPath = path.resolve(pipelinePath);
+  const parsed = parseStructuredFile(absPath);
+  const res = validatePipelineConfig(parsed, config);
+  if (!res.valid || !res.pipeline) {
+    const detail = res.issues.map((i) => `  - ${i.path}: ${i.message}`).join("\n");
+    throw new Error(`Invalid PipelineConfig (${absPath}):\n${detail}`);
+  }
+  return res.pipeline;
+}
+
+export function findStructuredFileById(dir: string, id: string): string | undefined {
+  if (!fs.existsSync(dir)) return undefined;
+  for (const ext of [".yaml", ".yml", ".json"]) {
+    const candidate = path.join(dir, `${id}${ext}`);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+export interface ResolveWorkOrderOptions {
+  projectsDir?: string;
+  pipelinesDir?: string;
+  project?: ProjectConfig;
+  pipeline?: PipelineConfig;
+}
+
+export interface ResolvedWorkOrderResult {
+  spec: WorkOrder;
+  project?: ProjectConfig;
+  pipeline?: PipelineConfig;
+  projectId?: string;
+  pipelineId?: string;
+}
+
+function mergeCapabilitiesStrict(
+  ...layers: Array<RoleCapabilities | undefined>
+): RoleCapabilities | undefined {
+  const present = layers.filter((l): l is RoleCapabilities => Boolean(l));
+  if (present.length === 0) return undefined;
+
+  let toolsAllow: string[] | undefined;
+  const toolsDeny: string[] = [];
+  let mcpAllow: string[] | undefined;
+  const mcpDeny: string[] = [];
+  const skillsMap = new Map<string, RoleSkillRef>();
+  let readDirs: string[] | undefined;
+  let writeDirs: string[] | undefined;
+  const denyDirs: string[] = [];
+
+  for (const cap of present) {
+    if (cap.tools?.allow !== undefined) toolsAllow = cap.tools.allow;
+    if (cap.tools?.deny) toolsDeny.push(...cap.tools.deny);
+    if (cap.mcpServers?.allow !== undefined) mcpAllow = cap.mcpServers.allow;
+    if (cap.mcpServers?.deny) mcpDeny.push(...cap.mcpServers.deny);
+    for (const s of normalizeSkills(cap.skills)) {
+      skillsMap.set(s.name, s);
+    }
+    if (cap.directories?.read !== undefined) readDirs = cap.directories.read;
+    if (cap.directories?.write !== undefined) writeDirs = cap.directories.write;
+    if (cap.directories?.deny) denyDirs.push(...cap.directories.deny);
+  }
+
+  return {
+    ...(toolsAllow !== undefined || toolsDeny.length > 0
+      ? {
+          tools: {
+            ...(toolsAllow !== undefined ? { allow: toolsAllow } : {}),
+            ...(toolsDeny.length > 0 ? { deny: dedupe(toolsDeny) } : {}),
+          },
+        }
+      : {}),
+    ...(mcpAllow !== undefined || mcpDeny.length > 0
+      ? {
+          mcpServers: {
+            ...(mcpAllow !== undefined ? { allow: mcpAllow } : {}),
+            ...(mcpDeny.length > 0 ? { deny: dedupe(mcpDeny) } : {}),
+          },
+        }
+      : {}),
+    ...(skillsMap.size > 0 ? { skills: Array.from(skillsMap.values()) } : {}),
+    ...(readDirs !== undefined || writeDirs !== undefined || denyDirs.length > 0
+      ? {
+          directories: {
+            ...(readDirs !== undefined ? { read: readDirs } : {}),
+            ...(writeDirs !== undefined ? { write: writeDirs } : {}),
+            ...(denyDirs.length > 0 ? { deny: dedupe(denyDirs) } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+function mergeRoleOverrides(
+  pipelineOverrides?: Record<string, RoleOverride>,
+  projectCaps?: RoleCapabilities,
+  workOrderOverrides?: Record<string, RoleOverride>
+): Record<string, RoleOverride> | undefined {
+  const keys = new Set<string>([
+    ...Object.keys(pipelineOverrides ?? {}),
+    ...Object.keys(workOrderOverrides ?? {}),
+  ]);
+  if (projectCaps) {
+    keys.add("planner");
+    keys.add("builder");
+    keys.add("reviewer");
+  }
+  if (keys.size === 0) return undefined;
+
+  const out: Record<string, RoleOverride> = {};
+  for (const roleKey of keys) {
+    const pOv = pipelineOverrides?.[roleKey];
+    const wOv = workOrderOverrides?.[roleKey];
+    const mergedCaps = mergeCapabilitiesStrict(pOv?.capabilities, projectCaps, wOv?.capabilities);
+    const mergedInstructions = dedupe([
+      ...(pOv?.persona?.instructions ?? []),
+      ...(wOv?.persona?.instructions ?? []),
+    ]);
+    const hasPersona = Boolean(pOv?.persona || wOv?.persona);
+    out[roleKey] = {
+      ...(pOv?.primary || wOv?.primary ? { primary: wOv?.primary ?? pOv?.primary } : {}),
+      ...(pOv?.fallback || wOv?.fallback ? { fallback: wOv?.fallback ?? pOv?.fallback } : {}),
+      ...(pOv?.fromFile || wOv?.fromFile ? { fromFile: wOv?.fromFile ?? pOv?.fromFile } : {}),
+      ...(pOv?.nativeAgent || wOv?.nativeAgent
+        ? { nativeAgent: wOv?.nativeAgent ?? pOv?.nativeAgent }
+        : {}),
+      ...(hasPersona
+        ? {
+            persona: {
+              ...(pOv?.persona?.title || wOv?.persona?.title
+                ? { title: wOv?.persona?.title ?? pOv?.persona?.title }
+                : {}),
+              ...(pOv?.persona?.background || wOv?.persona?.background
+                ? { background: wOv?.persona?.background ?? pOv?.persona?.background }
+                : {}),
+              ...(mergedInstructions.length > 0 ? { instructions: mergedInstructions } : {}),
+            },
+          }
+        : {}),
+      ...(mergedCaps ? { capabilities: mergedCaps } : {}),
+    };
+  }
+  return out;
+}
+
+export function validateWorkOrder(
+  raw: unknown,
+  config?: FactoryConfig,
+  resolveOpts?: ResolveWorkOrderOptions
+): {
+  valid: boolean;
+  issues: ValidationIssue[];
+  spec?: WorkOrder;
+  project?: ProjectConfig;
+  pipeline?: PipelineConfig;
+  projectId?: string;
+  pipelineId?: string;
+} {
   const issues: ValidationIssue[] = [];
   if (!isRecord(raw)) {
     return { valid: false, issues: [{ path: "$", message: "WorkOrder root must be an object" }] };
@@ -351,46 +764,67 @@ export function validateWorkOrder(
     issues.push({ path: "kind", message: "Must equal 'WorkOrder'" });
   }
 
-  if (!isRecord(raw.metadata)) {
-    issues.push({ path: "metadata", message: "Required object" });
-  } else {
-    if (!isNonEmptyString(raw.metadata.id) || !SPEC_ID_PATTERN.test(raw.metadata.id)) {
+  // Optional Project reference
+  let projectId: string | undefined;
+  let project: ProjectConfig | undefined = resolveOpts?.project;
+  if (raw.project !== undefined) {
+    if (!isNonEmptyString(raw.project) || !SPEC_ID_PATTERN.test(raw.project)) {
       issues.push({
-        path: "metadata.id",
-        message: "Must match /^[a-z0-9][a-z0-9-_]{1,63}$/",
+        path: "project",
+        message: "Must be a valid project id matching /^[a-z0-9][a-z0-9-_]{1,63}$/",
       });
-    }
-    if (!isNonEmptyString(raw.metadata.title)) {
-      issues.push({ path: "metadata.title", message: "Required non-empty string" });
-    }
-    if (!VALID_RISKS.includes(raw.metadata.riskLevel as RiskLevel)) {
-      issues.push({ path: "metadata.riskLevel", message: "Must be 'green', 'yellow', or 'red'" });
-    }
-  }
-
-  if (!isRecord(raw.target) || !isNonEmptyString(raw.target.repo)) {
-    issues.push({ path: "target.repo", message: "Required non-empty repository path" });
-  }
-
-  if (!isRecord(raw.intent)) {
-    issues.push({ path: "intent", message: "Required object" });
-  } else {
-    if (!isNonEmptyString(raw.intent.goal)) {
-      issues.push({ path: "intent.goal", message: "Required non-empty goal" });
-    }
-    if (!isStringArray(raw.intent.requirements) || raw.intent.requirements.length === 0) {
-      issues.push({ path: "intent.requirements", message: "Must have at least one requirement" });
-    }
-  }
-
-  if (!isRecord(raw.scope) || !isStringArray(raw.scope.allowedPaths) || raw.scope.allowedPaths.length === 0) {
-    issues.push({ path: "scope.allowedPaths", message: "Must declare at least one allowed path glob" });
-  }
-
-  if (raw.pipeline !== undefined) {
-    if (!isRecord(raw.pipeline)) {
-      issues.push({ path: "pipeline", message: "Must be an object" });
     } else {
+      projectId = raw.project.trim();
+      if (!project && resolveOpts?.projectsDir) {
+        const projFile = findStructuredFileById(resolveOpts.projectsDir, projectId);
+        if (!projFile) {
+          issues.push({
+            path: "project",
+            message: `Project '${projectId}' not found in ${resolveOpts.projectsDir}`,
+          });
+        } else {
+          try {
+            project = loadProjectConfig(projFile);
+          } catch (err) {
+            issues.push({
+              path: "project",
+              message: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      }
+    }
+  } else if (project) {
+    projectId = project.metadata.id;
+  }
+
+  // Optional Pipeline reference (supports shorthand `pipeline: bugfix` OR object `{ ref, stages, roles, roleOverrides }`)
+  let explicitPipelineRef: string | undefined;
+  let inlinePipeline: WorkOrderPipelineInline | undefined;
+  if (raw.pipeline !== undefined) {
+    if (typeof raw.pipeline === "string") {
+      if (!SPEC_ID_PATTERN.test(raw.pipeline.trim())) {
+        issues.push({
+          path: "pipeline",
+          message: "Pipeline id must match /^[a-z0-9][a-z0-9-_]{1,63}$/",
+        });
+      } else {
+        explicitPipelineRef = raw.pipeline.trim();
+        inlinePipeline = { ref: explicitPipelineRef };
+      }
+    } else if (!isRecord(raw.pipeline)) {
+      issues.push({ path: "pipeline", message: "Must be a pipeline id string or object" });
+    } else {
+      if (raw.pipeline.ref !== undefined) {
+        if (!isNonEmptyString(raw.pipeline.ref) || !SPEC_ID_PATTERN.test(raw.pipeline.ref.trim())) {
+          issues.push({
+            path: "pipeline.ref",
+            message: "Must match /^[a-z0-9][a-z0-9-_]{1,63}$/",
+          });
+        } else {
+          explicitPipelineRef = raw.pipeline.ref.trim();
+        }
+      }
       if (raw.pipeline.stages !== undefined) {
         if (
           !Array.isArray(raw.pipeline.stages) ||
@@ -424,59 +858,218 @@ export function validateWorkOrder(
           validateCapabilities(ov.capabilities, `pipeline.roleOverrides.${roleKey}.capabilities`, issues);
         }
       }
+      inlinePipeline = raw.pipeline as unknown as WorkOrderPipelineInline;
     }
   }
 
-  if (!isRecord(raw.gates)) {
-    issues.push({ path: "gates", message: "Required object declaring deterministic/holdout/review gates" });
+  const pipelineId = explicitPipelineRef ?? project?.defaults?.pipeline;
+  let pipeline: PipelineConfig | undefined = resolveOpts?.pipeline;
+  if (!pipeline && pipelineId && resolveOpts?.pipelinesDir) {
+    const plFile = findStructuredFileById(resolveOpts.pipelinesDir, pipelineId);
+    if (!plFile) {
+      if (explicitPipelineRef) {
+        issues.push({
+          path: "pipeline",
+          message: `Pipeline '${pipelineId}' not found in ${resolveOpts.pipelinesDir}`,
+        });
+      }
+    } else {
+      try {
+        pipeline = loadPipelineConfig(plFile, config);
+      } catch (err) {
+        issues.push({
+          path: "pipeline",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  if (!isRecord(raw.metadata)) {
+    issues.push({ path: "metadata", message: "Required object" });
   } else {
-    if (raw.gates.deterministic !== undefined) {
-      if (!Array.isArray(raw.gates.deterministic)) {
-        issues.push({ path: "gates.deterministic", message: "Must be an array" });
-      } else {
-        raw.gates.deterministic.forEach((item, idx) => {
-          if (!isRecord(item) || !isNonEmptyString(item.name) || !isNonEmptyString(item.command)) {
-            issues.push({
-              path: `gates.deterministic[${idx}]`,
-              message: "Each deterministic check requires non-empty 'name' and 'command'",
-            });
-          }
-        });
-      }
+    if (!isNonEmptyString(raw.metadata.id) || !SPEC_ID_PATTERN.test(raw.metadata.id)) {
+      issues.push({
+        path: "metadata.id",
+        message: "Must match /^[a-z0-9][a-z0-9-_]{1,63}$/",
+      });
     }
-    if (raw.gates.holdout !== undefined) {
-      if (!Array.isArray(raw.gates.holdout)) {
-        issues.push({ path: "gates.holdout", message: "Must be an array" });
-      } else {
-        raw.gates.holdout.forEach((item, idx) => {
-          if (!isRecord(item) || !isNonEmptyString(item.name)) {
-            issues.push({ path: `gates.holdout[${idx}]`, message: "Requires non-empty 'name'" });
-            return;
-          }
-          if (item.type === "command") {
-            if (!isNonEmptyString(item.command)) {
-              issues.push({ path: `gates.holdout[${idx}].command`, message: "Required when type='command'" });
-            }
-          } else if (item.type === "aap-recipe") {
-            if (!isNonEmptyString(item.recipeId)) {
-              issues.push({ path: `gates.holdout[${idx}].recipeId`, message: "Required when type='aap-recipe'" });
-            }
-          } else {
-            issues.push({
-              path: `gates.holdout[${idx}].type`,
-              message: "Must be 'command' or 'aap-recipe'",
-            });
-          }
-        });
-      }
+    if (!isNonEmptyString(raw.metadata.title)) {
+      issues.push({ path: "metadata.title", message: "Required non-empty string" });
     }
+    const effectiveRisk = raw.metadata.riskLevel ?? project?.defaults?.riskLevel;
+    if (!VALID_RISKS.includes(effectiveRisk as RiskLevel)) {
+      issues.push({ path: "metadata.riskLevel", message: "Must be 'green', 'yellow', or 'red'" });
+    }
+  }
+
+  const rawTarget = isRecord(raw.target) ? raw.target : undefined;
+  const effectiveRepo =
+    (rawTarget && isNonEmptyString(rawTarget.repo) ? rawTarget.repo : undefined) ??
+    project?.target.repo;
+  if (!isNonEmptyString(effectiveRepo)) {
+    issues.push({ path: "target.repo", message: "Required non-empty repository path" });
+  }
+
+  if (!isRecord(raw.intent)) {
+    issues.push({ path: "intent", message: "Required object" });
+  } else {
+    if (!isNonEmptyString(raw.intent.goal)) {
+      issues.push({ path: "intent.goal", message: "Required non-empty goal" });
+    }
+    if (!isStringArray(raw.intent.requirements) || raw.intent.requirements.length === 0) {
+      issues.push({ path: "intent.requirements", message: "Must have at least one requirement" });
+    }
+  }
+
+  const rawScope = isRecord(raw.scope) ? raw.scope : undefined;
+  const effectiveAllowedPaths =
+    rawScope?.allowedPaths !== undefined
+      ? rawScope.allowedPaths
+      : project?.defaults?.scope?.allowedPaths;
+  if (!isStringArray(effectiveAllowedPaths) || effectiveAllowedPaths.length === 0) {
+    issues.push({ path: "scope.allowedPaths", message: "Must declare at least one allowed path glob" });
+  }
+  if (rawScope?.forbiddenPaths !== undefined && !isOptionalStringArray(rawScope.forbiddenPaths)) {
+    issues.push({ path: "scope.forbiddenPaths", message: "Must be an array of path globs" });
+  }
+
+  if (raw.gates !== undefined) {
+    validateGatesObject(raw.gates, "gates", issues);
+  } else if (!project) {
+    issues.push({ path: "gates", message: "Required object declaring deterministic/holdout/review gates" });
   }
 
   if (issues.length > 0) {
     return { valid: false, issues };
   }
 
-  return { valid: true, issues: [], spec: raw as unknown as WorkOrder };
+  // Merge strictly in precedence order: Factory < Pipeline < Project < WorkOrder
+  // Security monotonicity: forbiddenPaths and capability deny lists are ALWAYS unioned.
+  const rawMeta = raw.metadata as Record<string, unknown>;
+  const rawIntent = raw.intent as Record<string, unknown>;
+  const rawGates = isRecord(raw.gates) ? (raw.gates as WorkOrder["gates"]) : undefined;
+  const projGates = project?.defaults?.gates;
+  const mergedForbiddenPaths = dedupe([
+    ...(project?.defaults?.scope?.forbiddenPaths ?? []),
+    ...(Array.isArray(rawScope?.forbiddenPaths) ? rawScope.forbiddenPaths.map(String) : []),
+  ]);
+
+  const contextFiles = dedupe([
+    ...(project?.target.agentsGuide ? [project.target.agentsGuide] : []),
+    ...(Array.isArray(rawIntent.contextFiles) ? rawIntent.contextFiles.map(String) : []),
+  ]);
+
+  const mergedRoleOverrides = mergeRoleOverrides(
+    pipeline?.roleOverrides,
+    project?.defaults?.capabilities,
+    inlinePipeline?.roleOverrides
+  );
+  const mergedRoles =
+    pipeline?.roles || inlinePipeline?.roles
+      ? {
+          ...(pipeline?.roles ?? {}),
+          ...(inlinePipeline?.roles ?? {}),
+        }
+      : undefined;
+  const mergedStages = inlinePipeline?.stages ?? pipeline?.stages;
+  const effectivePipeline: WorkOrderPipelineInline | undefined =
+    pipelineId || mergedStages || mergedRoles || mergedRoleOverrides
+      ? {
+          ...(pipelineId ? { ref: pipelineId } : {}),
+          ...(mergedStages ? { stages: mergedStages } : {}),
+          ...(mergedRoles ? { roles: mergedRoles } : {}),
+          ...(mergedRoleOverrides ? { roleOverrides: mergedRoleOverrides } : {}),
+        }
+      : undefined;
+
+  const mergedLimits =
+    pipeline?.limits || project?.defaults?.limits || isRecord(raw.limits)
+      ? {
+          ...(pipeline?.limits ?? {}),
+          ...(project?.defaults?.limits ?? {}),
+          ...(isRecord(raw.limits) ? (raw.limits as WorkOrder["limits"]) : {}),
+        }
+      : undefined;
+
+  const mergedGovernance =
+    pipeline?.governance || project?.defaults?.governance || isRecord(raw.governance)
+      ? {
+          ...(pipeline?.governance ?? {}),
+          ...(project?.defaults?.governance ?? {}),
+          ...(isRecord(raw.governance) ? (raw.governance as WorkOrder["governance"]) : {}),
+        }
+      : undefined;
+
+  const mergedReview =
+    projGates?.review || rawGates?.review
+      ? {
+          ...(projGates?.review ?? {}),
+          ...(rawGates?.review ?? {}),
+        }
+      : undefined;
+
+  const spec: WorkOrder = {
+    apiVersion: "software-factory/v1",
+    kind: "WorkOrder",
+    metadata: {
+      id: String(rawMeta.id),
+      title: String(rawMeta.title),
+      riskLevel: (rawMeta.riskLevel ?? project?.defaults?.riskLevel) as RiskLevel,
+      ...(isNonEmptyString(rawMeta.owner) ? { owner: String(rawMeta.owner) } : {}),
+      ...(Array.isArray(rawMeta.tags) ? { tags: rawMeta.tags.map(String) } : {}),
+    },
+    ...(projectId ? { project: projectId } : {}),
+    target: {
+      repo: effectiveRepo!,
+      ...(isNonEmptyString(rawTarget?.baseBranch)
+        ? { baseBranch: String(rawTarget.baseBranch) }
+        : project?.target.baseBranch
+          ? { baseBranch: project.target.baseBranch }
+          : {}),
+      ...(isNonEmptyString(rawTarget?.branchPrefix)
+        ? { branchPrefix: String(rawTarget.branchPrefix) }
+        : project?.target.branchPrefix
+          ? { branchPrefix: project.target.branchPrefix }
+          : {}),
+    },
+    intent: {
+      goal: String(rawIntent.goal),
+      requirements: (rawIntent.requirements as string[]).slice(),
+      ...(Array.isArray(rawIntent.nonGoals) ? { nonGoals: rawIntent.nonGoals.map(String) } : {}),
+      ...(contextFiles.length > 0 ? { contextFiles } : {}),
+    },
+    scope: {
+      allowedPaths: (effectiveAllowedPaths as string[]).slice(),
+      ...(mergedForbiddenPaths.length > 0 ? { forbiddenPaths: mergedForbiddenPaths } : {}),
+    },
+    ...(effectivePipeline ? { pipeline: effectivePipeline } : {}),
+    gates: {
+      ...(rawGates?.deterministic !== undefined
+        ? { deterministic: rawGates.deterministic }
+        : projGates?.deterministic !== undefined
+          ? { deterministic: projGates.deterministic }
+          : {}),
+      ...(rawGates?.holdout !== undefined
+        ? { holdout: rawGates.holdout }
+        : projGates?.holdout !== undefined
+          ? { holdout: projGates.holdout }
+          : {}),
+      ...(mergedReview ? { review: mergedReview } : {}),
+    },
+    ...(mergedLimits ? { limits: mergedLimits } : {}),
+    ...(mergedGovernance ? { governance: mergedGovernance } : {}),
+  };
+
+  return {
+    valid: true,
+    issues: [],
+    spec,
+    project,
+    pipeline,
+    projectId,
+    pipelineId,
+  };
 }
 
 export function loadFactoryConfig(configPath: string): FactoryConfig {
@@ -490,15 +1083,33 @@ export function loadFactoryConfig(configPath: string): FactoryConfig {
   return res.config;
 }
 
-export function loadWorkOrder(specPath: string, config?: FactoryConfig): WorkOrder {
+export function resolveEffectiveWorkOrder(
+  specPath: string,
+  config?: FactoryConfig,
+  resolveOpts?: ResolveWorkOrderOptions
+): ResolvedWorkOrderResult {
   const absPath = path.resolve(specPath);
   const parsed = parseStructuredFile(absPath);
-  const res = validateWorkOrder(parsed, config);
+  const res = validateWorkOrder(parsed, config, resolveOpts);
   if (!res.valid || !res.spec) {
     const detail = res.issues.map((i) => `  - ${i.path}: ${i.message}`).join("\n");
     throw new Error(`Invalid WorkOrder (${absPath}):\n${detail}`);
   }
-  return res.spec;
+  return {
+    spec: res.spec,
+    project: res.project,
+    pipeline: res.pipeline,
+    projectId: res.projectId,
+    pipelineId: res.pipelineId,
+  };
+}
+
+export function loadWorkOrder(
+  specPath: string,
+  config?: FactoryConfig,
+  resolveOpts?: ResolveWorkOrderOptions
+): WorkOrder {
+  return resolveEffectiveWorkOrder(specPath, config, resolveOpts).spec;
 }
 
 function normalizeSkills(skills: RoleCapabilities["skills"]): RoleSkillRef[] {

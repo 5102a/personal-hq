@@ -2,30 +2,54 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { stringify as stringifyYaml } from "yaml";
 import { AetherHubClient } from "../aether/hub-client.js";
-import { loadFactoryConfig, loadWorkOrder, resolveRoleDefinition } from "../config/loader.js";
+import {
+  findStructuredFileById,
+  loadFactoryConfig,
+  loadPipelineConfig,
+  loadProjectConfig,
+  resolveEffectiveWorkOrder,
+  resolveRoleDefinition,
+  validateProjectConfig,
+  type ResolvedWorkOrderResult,
+} from "../config/loader.js";
 import { loadRunState, saveRunState, writeRunReceipt } from "../engine/gate.js";
 import { resumeRun, runWorkOrder } from "../engine/orchestrator.js";
 import { execSilent, findPythonw } from "../exec/silent-exec.js";
+import {
+  getBuiltinPreset,
+  listBuiltinPresets,
+  type MaterializedPresetBundle,
+} from "../presets/index.js";
 import {
   buildA2aRoleMetadata,
   compileRoleForLocalCli,
   type CompiledStage,
 } from "../profiles/compiler.js";
 import type {
+  DeterministicCheck,
   FactoryConfig,
   FactoryEvent,
+  FactoryPresetSummary,
   FactoryRegistryEntry,
+  FactoryStorageMode,
   FactorySummary,
   LocalCliPreset,
+  PipelineConfig,
+  PipelineSummary,
+  ProjectConfig,
+  ProjectSummary,
   ProviderConfig,
   ResolvedRoleContext,
+  RiskLevel,
   RunReceipt,
   RunState,
   RunStatus,
   SessionDetail,
   SessionSummary,
   SpecSummary,
+  WorkOrder,
 } from "../types.js";
 import { removeWorktree } from "../workspace/git-worktree.js";
 import {
@@ -36,6 +60,7 @@ import {
 } from "./event-bus.js";
 import {
   FactoryRegistryStore,
+  type CreateManagedFactoryInput,
   type RegisterFactoryInput,
 } from "./registry.js";
 import {
@@ -44,6 +69,48 @@ import {
   readSessionLogSafe,
   resolveRunsDirForConfig,
 } from "./session-store.js";
+
+const ID_PATTERN = /^[a-z0-9][a-z0-9-_]{1,63}$/;
+
+export interface UpsertProjectInput {
+  id: string;
+  name?: string;
+  description?: string;
+  repo: string;
+  baseBranch?: string;
+  branchPrefix?: string;
+  agentsGuide?: string;
+  repositoryUrl?: string;
+  tags?: string[];
+  defaultPipeline?: string;
+  riskLevel?: RiskLevel;
+  allowedPaths?: string[];
+  forbiddenPaths?: string[];
+  deterministicChecks?: DeterministicCheck[];
+  reviewEnabled?: boolean;
+  requireApprove?: boolean;
+  ciProvider?: string;
+  releaseTagPrefix?: string;
+  config?: ProjectConfig;
+}
+
+export interface CreateWorkOrderInput {
+  id: string;
+  title?: string;
+  project?: string;
+  pipeline?: string;
+  repo?: string;
+  baseBranch?: string;
+  riskLevel?: RiskLevel;
+  goal?: string;
+  requirements?: string[];
+  nonGoals?: string[];
+  allowedPaths?: string[];
+  forbiddenPaths?: string[];
+  testCommand?: string;
+  createHoldout?: boolean;
+  overwrite?: boolean;
+}
 
 export interface FactoryKernelOptions {
   homeDir?: string;
@@ -164,6 +231,25 @@ export class SoftwareFactoryKernel {
     return new Set(this.activeSessions.keys());
   }
 
+  private getFactoryDirs(entry: FactoryRegistryEntry) {
+    const rootDir = entry.rootDir ?? path.dirname(entry.configPath);
+    return {
+      rootDir,
+      specsDir: entry.specsDir ?? path.join(rootDir, "specs"),
+      projectsDir: entry.projectsDir ?? path.join(rootDir, "projects"),
+      pipelinesDir: entry.pipelinesDir ?? path.join(rootDir, "pipelines"),
+      holdoutDir: path.join(rootDir, "holdout"),
+      runsDirOverride: entry.runsDir,
+    };
+  }
+
+  private countStructuredFiles(dir: string): number {
+    if (!fs.existsSync(dir)) return 0;
+    return fs
+      .readdirSync(dir)
+      .filter((f) => f.endsWith(".yaml") || f.endsWith(".yml") || f.endsWith(".json")).length;
+  }
+
   private resolveSpecPath(entry: FactoryRegistryEntry, specPathOrId: string): string {
     if (path.isAbsolute(specPathOrId) && fs.existsSync(specPathOrId)) {
       return specPathOrId;
@@ -171,7 +257,7 @@ export class SoftwareFactoryKernel {
     if (fs.existsSync(specPathOrId)) {
       return path.resolve(specPathOrId);
     }
-    const specsDir = entry.specsDir ?? path.join(path.dirname(entry.configPath), "specs");
+    const { specsDir } = this.getFactoryDirs(entry);
     const directInSpecs = path.resolve(specsDir, specPathOrId);
     if (fs.existsSync(directInSpecs)) return directInSpecs;
     const withYaml = path.resolve(specsDir, `${specPathOrId}.yaml`);
@@ -193,7 +279,7 @@ export class SoftwareFactoryKernel {
       if (!fs.existsSync(entry.configPath)) continue;
       try {
         const config = loadFactoryConfig(entry.configPath);
-        const runsDir = resolveRunsDirForConfig(config, entry.configPath);
+        const runsDir = resolveRunsDirForConfig(config, entry.configPath, entry.runsDir);
         const runDir = path.join(runsDir, sessionId);
         if (fs.existsSync(path.join(runDir, "state.json"))) {
           return { entry, config, runsDir, runDir };
@@ -206,23 +292,34 @@ export class SoftwareFactoryKernel {
   }
 
   private buildFactorySummary(entry: FactoryRegistryEntry): FactorySummary {
-    const specsDir = entry.specsDir ?? path.join(path.dirname(entry.configPath), "specs");
+    const dirs = this.getFactoryDirs(entry);
+    const storageMode: FactoryStorageMode = entry.storageMode ?? "external";
+    const isDefault = this.registry.getDefaultFactoryId() === entry.id;
     const exists = fs.existsSync(entry.configPath);
     if (!exists) {
       return {
         id: entry.id,
         name: entry.name ?? entry.id,
         description: entry.description,
+        storageMode,
+        ...(entry.preset ? { preset: entry.preset } : {}),
+        rootDir: dirs.rootDir,
         configPath: entry.configPath,
-        specsDir,
-        runsDir: path.join(path.dirname(entry.configPath), "runs"),
+        specsDir: dirs.specsDir,
+        projectsDir: dirs.projectsDir,
+        pipelinesDir: dirs.pipelinesDir,
+        runsDir: dirs.runsDirOverride ?? path.join(dirs.rootDir, "runs"),
         tags: entry.tags ?? [],
         enabled: entry.enabled !== false,
+        isDefault,
         exists: false,
         valid: false,
         error: `Config file not found: ${entry.configPath}`,
         providerCount: 0,
         roleCount: 0,
+        projectCount: this.countStructuredFiles(dirs.projectsDir),
+        pipelineCount: this.countStructuredFiles(dirs.pipelinesDir),
+        sharedCapabilityCount: 0,
         specCount: 0,
         sessionCount: 0,
         activeSessions: 0,
@@ -233,28 +330,32 @@ export class SoftwareFactoryKernel {
 
     try {
       const config = loadFactoryConfig(entry.configPath);
-      const runsDir = resolveRunsDirForConfig(config, entry.configPath);
+      const runsDir = resolveRunsDirForConfig(config, entry.configPath, dirs.runsDirOverride);
       const sessions = listSessionSummariesInRunsDir(entry.id, runsDir, this.getActiveRunIds());
       const activeCount = sessions.filter((s) => s.live || s.status === "running").length;
-      const specFiles = fs.existsSync(specsDir)
-        ? fs
-            .readdirSync(specsDir)
-            .filter((f) => f.endsWith(".yaml") || f.endsWith(".yml") || f.endsWith(".json"))
-        : [];
       return {
         id: entry.id,
         name: entry.name || config.metadata.name,
         description: entry.description ?? config.metadata.description,
+        storageMode,
+        ...(entry.preset ? { preset: entry.preset } : {}),
+        rootDir: dirs.rootDir,
         configPath: entry.configPath,
-        specsDir,
+        specsDir: dirs.specsDir,
+        projectsDir: dirs.projectsDir,
+        pipelinesDir: dirs.pipelinesDir,
         runsDir,
         tags: entry.tags ?? [],
         enabled: entry.enabled !== false,
+        isDefault,
         exists: true,
         valid: true,
         providerCount: Object.keys(config.providers).length,
         roleCount: Object.keys(config.roles).length,
-        specCount: specFiles.length,
+        projectCount: this.countStructuredFiles(dirs.projectsDir),
+        pipelineCount: this.countStructuredFiles(dirs.pipelinesDir),
+        sharedCapabilityCount: (config.sharedCapabilities ?? []).length,
+        specCount: this.countStructuredFiles(dirs.specsDir),
         sessionCount: sessions.length,
         activeSessions: activeCount,
         lastSessionAt: sessions[0]?.updatedAt ?? null,
@@ -265,16 +366,25 @@ export class SoftwareFactoryKernel {
         id: entry.id,
         name: entry.name ?? entry.id,
         description: entry.description,
+        storageMode,
+        ...(entry.preset ? { preset: entry.preset } : {}),
+        rootDir: dirs.rootDir,
         configPath: entry.configPath,
-        specsDir,
-        runsDir: path.join(path.dirname(entry.configPath), "runs"),
+        specsDir: dirs.specsDir,
+        projectsDir: dirs.projectsDir,
+        pipelinesDir: dirs.pipelinesDir,
+        runsDir: dirs.runsDirOverride ?? path.join(dirs.rootDir, "runs"),
         tags: entry.tags ?? [],
         enabled: entry.enabled !== false,
+        isDefault,
         exists: true,
         valid: false,
         error: err instanceof Error ? err.message : String(err),
         providerCount: 0,
         roleCount: 0,
+        projectCount: this.countStructuredFiles(dirs.projectsDir),
+        pipelineCount: this.countStructuredFiles(dirs.pipelinesDir),
+        sharedCapabilityCount: 0,
         specCount: 0,
         sessionCount: 0,
         activeSessions: 0,
@@ -283,6 +393,21 @@ export class SoftwareFactoryKernel {
       };
     }
   }
+
+  readonly presets = {
+    list: (): FactoryPresetSummary[] => listBuiltinPresets(),
+
+    get: (presetId: string): { summary: FactoryPresetSummary; preview: MaterializedPresetBundle } => {
+      const preset = getBuiltinPreset(presetId);
+      if (!preset) {
+        throw new Error(`Preset not found: ${presetId}`);
+      }
+      return {
+        summary: preset.summary,
+        preview: preset.render({ factoryId: preset.summary.id }),
+      };
+    },
+  };
 
   readonly factories = {
     list: (): FactorySummary[] => {
@@ -296,6 +421,47 @@ export class SoftwareFactoryKernel {
 
     getDefaultId: (): string | undefined => {
       return this.registry.getDefaultFactoryId();
+    },
+
+    create: (input: CreateManagedFactoryInput): FactorySummary => {
+      const entry = this.registry.createManaged(input);
+      this.eventBus.emit({
+        factoryId: entry.id,
+        type: "factory.created",
+        payload: {
+          configPath: entry.configPath,
+          rootDir: entry.rootDir,
+          preset: entry.preset,
+          name: entry.name,
+        },
+      });
+      return this.buildFactorySummary(entry);
+    },
+
+    setDefault: (factoryId: string): FactorySummary => {
+      const entry = this.registry.setDefault(factoryId);
+      this.eventBus.emit({
+        factoryId: entry.id,
+        type: "factory.default_changed",
+        payload: { factoryId: entry.id },
+      });
+      return this.buildFactorySummary(entry);
+    },
+
+    getPath: (factoryId?: string) => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const summary = this.buildFactorySummary(entry);
+      return {
+        factoryId: summary.id,
+        storageMode: summary.storageMode,
+        preset: summary.preset ?? null,
+        rootDir: summary.rootDir,
+        configPath: summary.configPath,
+        projectsDir: summary.projectsDir,
+        pipelinesDir: summary.pipelinesDir,
+        specsDir: summary.specsDir,
+        runsDir: summary.runsDir,
+      };
     },
 
     register: (input: RegisterFactoryInput): FactorySummary => {
@@ -343,22 +509,28 @@ export class SoftwareFactoryKernel {
     listSpecs: (factoryId?: string): SpecSummary[] => {
       const entry = this.resolveFactoryEntry(factoryId);
       const config = loadFactoryConfig(entry.configPath);
-      const specsDir = entry.specsDir ?? path.join(path.dirname(entry.configPath), "specs");
-      if (!fs.existsSync(specsDir)) return [];
+      const dirs = this.getFactoryDirs(entry);
+      if (!fs.existsSync(dirs.specsDir)) return [];
 
       const files = fs
-        .readdirSync(specsDir)
+        .readdirSync(dirs.specsDir)
         .filter((f) => f.endsWith(".yaml") || f.endsWith(".yml") || f.endsWith(".json"))
         .sort();
 
       return files.map((fileName) => {
-        const specPath = path.join(specsDir, fileName);
+        const specPath = path.join(dirs.specsDir, fileName);
         try {
-          const spec = loadWorkOrder(specPath, config);
+          const resolved = resolveEffectiveWorkOrder(specPath, config, {
+            projectsDir: dirs.projectsDir,
+            pipelinesDir: dirs.pipelinesDir,
+          });
+          const spec = resolved.spec;
           return {
             id: spec.metadata.id,
             title: spec.metadata.title,
             riskLevel: spec.metadata.riskLevel,
+            ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
+            ...(resolved.pipelineId ? { pipelineId: resolved.pipelineId } : {}),
             fileName,
             specPath,
             repo: spec.target.repo,
@@ -389,17 +561,167 @@ export class SoftwareFactoryKernel {
       });
     },
 
+    resolveSpec: (factoryId: string | undefined, specPathOrId: string): ResolvedWorkOrderResult => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const config = loadFactoryConfig(entry.configPath);
+      const dirs = this.getFactoryDirs(entry);
+      const absSpec = this.resolveSpecPath(entry, specPathOrId);
+      return resolveEffectiveWorkOrder(absSpec, config, {
+        projectsDir: dirs.projectsDir,
+        pipelinesDir: dirs.pipelinesDir,
+      });
+    },
+
+    createSpec: (
+      factoryId: string | undefined,
+      input: CreateWorkOrderInput
+    ): { factoryId: string; specPath: string; holdoutPath?: string; spec: WorkOrder } => {
+      const id = input.id.trim();
+      if (!ID_PATTERN.test(id)) {
+        throw new Error(`Invalid spec-id '${id}'. Must match /^[a-z0-9][a-z0-9-_]{1,63}$/.`);
+      }
+      const entry = this.resolveFactoryEntry(factoryId);
+      const config = loadFactoryConfig(entry.configPath);
+      const dirs = this.getFactoryDirs(entry);
+
+      const specPath = path.join(dirs.specsDir, `${id}.yaml`);
+      if (fs.existsSync(specPath) && !input.overwrite) {
+        throw new Error(`Spec already exists: ${specPath}`);
+      }
+      fs.mkdirSync(dirs.specsDir, { recursive: true });
+
+      const rawDoc: Record<string, unknown> = {
+        apiVersion: "software-factory/v1",
+        kind: "WorkOrder",
+        metadata: {
+          id,
+          title: input.title?.trim() || `Deliverable for ${id}`,
+          ...(input.riskLevel ? { riskLevel: input.riskLevel } : input.project ? {} : { riskLevel: "green" }),
+        },
+        ...(input.project ? { project: input.project } : {}),
+        ...(input.pipeline ? { pipeline: input.pipeline } : {}),
+        ...(!input.project || input.repo || input.baseBranch
+          ? {
+              target: {
+                ...(input.repo ? { repo: input.repo } : !input.project ? { repo: "." } : {}),
+                ...(input.baseBranch ? { baseBranch: input.baseBranch } : !input.project ? { baseBranch: "main" } : {}),
+                ...(!input.project ? { branchPrefix: "factory/" } : {}),
+              },
+            }
+          : {}),
+        intent: {
+          goal: input.goal?.trim() || "State one clear, verifiable outcome.",
+          requirements:
+            input.requirements && input.requirements.length > 0
+              ? input.requirements
+              : ["Requirement 1 (concrete & testable)"],
+          nonGoals:
+            input.nonGoals && input.nonGoals.length > 0
+              ? input.nonGoals
+              : ["Do not modify unrelated files."],
+        },
+        ...(!input.project || input.allowedPaths || input.forbiddenPaths
+          ? {
+              scope: {
+                ...(input.allowedPaths
+                  ? { allowedPaths: input.allowedPaths }
+                  : !input.project
+                    ? { allowedPaths: ["src/**", "tests/**"] }
+                    : {}),
+                ...(input.forbiddenPaths
+                  ? { forbiddenPaths: input.forbiddenPaths }
+                  : !input.project
+                    ? { forbiddenPaths: [".env*", "holdout/**"] }
+                    : {}),
+              },
+            }
+          : {}),
+        ...(!input.project || input.testCommand || input.createHoldout
+          ? {
+              gates: {
+                ...(input.testCommand
+                  ? {
+                      deterministic: [
+                        { name: "tests", command: input.testCommand, timeoutSec: 120 },
+                      ],
+                    }
+                  : !input.project
+                    ? {
+                        deterministic: [
+                          { name: "unit-tests", command: "node --test", timeoutSec: 60 },
+                        ],
+                      }
+                    : {}),
+                ...(input.createHoldout
+                  ? {
+                      holdout: [
+                        {
+                          name: "holdout-contract",
+                          type: "command",
+                          command: 'node "{{holdoutDir}}/verify.mjs" "{{worktree}}"',
+                          timeoutSec: 60,
+                          redactOutputOnFailure: true,
+                        },
+                      ],
+                    }
+                  : {}),
+                review: { enabled: true, requireApprove: true },
+              },
+            }
+          : {}),
+      };
+
+      const tmpSpec = `${specPath}.tmp.${process.pid}`;
+      fs.writeFileSync(tmpSpec, stringifyYaml(rawDoc), "utf8");
+      try {
+        const resolved = resolveEffectiveWorkOrder(tmpSpec, config, {
+          projectsDir: dirs.projectsDir,
+          pipelinesDir: dirs.pipelinesDir,
+        });
+        fs.renameSync(tmpSpec, specPath);
+        let holdoutPath: string | undefined;
+        if (input.createHoldout) {
+          holdoutPath = path.join(dirs.holdoutDir, id, "verify.mjs");
+          fs.mkdirSync(path.dirname(holdoutPath), { recursive: true });
+          if (!fs.existsSync(holdoutPath) || input.overwrite) {
+            fs.writeFileSync(
+              holdoutPath,
+              `import assert from "node:assert/strict";\nimport path from "node:path";\n\nconst worktree = process.argv[2];\nassert.ok(worktree, "Expected worktree path as argv[2]");\nconsole.log("Holdout verification placeholder against:", path.resolve(worktree));\n`,
+              "utf8"
+            );
+          }
+        }
+        return {
+          factoryId: entry.id,
+          specPath,
+          ...(holdoutPath ? { holdoutPath } : {}),
+          spec: resolved.spec,
+        };
+      } catch (err) {
+        if (fs.existsSync(tmpSpec)) fs.unlinkSync(tmpSpec);
+        throw err;
+      }
+    },
+
     validateSpec: (factoryId: string | undefined, specPathOrId: string) => {
       const entry = this.resolveFactoryEntry(factoryId);
       const config = loadFactoryConfig(entry.configPath);
+      const dirs = this.getFactoryDirs(entry);
       const absSpec = this.resolveSpecPath(entry, specPathOrId);
-      const spec = loadWorkOrder(absSpec, config);
+      const resolved = resolveEffectiveWorkOrder(absSpec, config, {
+        projectsDir: dirs.projectsDir,
+        pipelinesDir: dirs.pipelinesDir,
+      });
+      const spec = resolved.spec;
       return {
         valid: true,
         factoryId: entry.id,
         factory: config.metadata.name,
+        ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
+        ...(resolved.pipelineId ? { pipelineId: resolved.pipelineId } : {}),
         specPath: absSpec,
         specId: spec.metadata.id,
+        repo: spec.target.repo,
         riskLevel: spec.metadata.riskLevel,
         roles: {
           planner: spec.pipeline?.roles?.planner ?? "planner",
@@ -665,9 +987,262 @@ export class SoftwareFactoryKernel {
     },
   };
 
+  readonly projects = {
+    list: (factoryId?: string): ProjectSummary[] => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const dirs = this.getFactoryDirs(entry);
+      if (!fs.existsSync(dirs.projectsDir)) return [];
+
+      const files = fs
+        .readdirSync(dirs.projectsDir)
+        .filter((f) => f.endsWith(".yaml") || f.endsWith(".yml") || f.endsWith(".json"))
+        .sort();
+
+      return files.map((fileName) => {
+        const projectPath = path.join(dirs.projectsDir, fileName);
+        try {
+          const cfg = loadProjectConfig(projectPath);
+          const resolvedRepo = path.isAbsolute(cfg.target.repo)
+            ? cfg.target.repo
+            : path.resolve(dirs.rootDir, cfg.target.repo);
+          return {
+            id: cfg.metadata.id,
+            name: cfg.metadata.name,
+            description: cfg.metadata.description,
+            repo: cfg.target.repo,
+            baseBranch: cfg.target.baseBranch ?? "main",
+            defaultPipeline: cfg.defaults?.pipeline,
+            riskLevel: cfg.defaults?.riskLevel,
+            tags: cfg.metadata.tags ?? [],
+            repositoryUrl: cfg.metadata.repositoryUrl,
+            fileName,
+            projectPath,
+            repoExists: fs.existsSync(resolvedRepo),
+            valid: true,
+          };
+        } catch (err) {
+          return {
+            id: path.basename(fileName, path.extname(fileName)),
+            name: fileName,
+            repo: "",
+            baseBranch: "main",
+            tags: [],
+            fileName,
+            projectPath,
+            repoExists: false,
+            valid: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      });
+    },
+
+    get: (
+      projectId: string,
+      factoryId?: string
+    ): { summary: ProjectSummary; config: ProjectConfig; rawYaml: string } => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const dirs = this.getFactoryDirs(entry);
+      const projectPath = findStructuredFileById(dirs.projectsDir, projectId);
+      if (!projectPath) {
+        throw new Error(`Project '${projectId}' not found in factory '${entry.id}'`);
+      }
+      const config = loadProjectConfig(projectPath);
+      const rawYaml = fs.readFileSync(projectPath, "utf8");
+      const resolvedRepo = path.isAbsolute(config.target.repo)
+        ? config.target.repo
+        : path.resolve(dirs.rootDir, config.target.repo);
+      const summary: ProjectSummary = {
+        id: config.metadata.id,
+        name: config.metadata.name,
+        description: config.metadata.description,
+        repo: config.target.repo,
+        baseBranch: config.target.baseBranch ?? "main",
+        defaultPipeline: config.defaults?.pipeline,
+        riskLevel: config.defaults?.riskLevel,
+        tags: config.metadata.tags ?? [],
+        repositoryUrl: config.metadata.repositoryUrl,
+        fileName: path.basename(projectPath),
+        projectPath,
+        repoExists: fs.existsSync(resolvedRepo),
+        valid: true,
+      };
+      return { summary, config, rawYaml };
+    },
+
+    upsert: (input: UpsertProjectInput, factoryId?: string): ProjectSummary => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const dirs = this.getFactoryDirs(entry);
+      const projectConfig: ProjectConfig = input.config ?? {
+        apiVersion: "software-factory/v1",
+        kind: "ProjectConfig",
+        metadata: {
+          id: input.id.trim(),
+          name: input.name?.trim() || input.id.trim(),
+          ...(input.description ? { description: input.description } : {}),
+          ...(input.tags && input.tags.length > 0 ? { tags: input.tags } : {}),
+          ...(input.repositoryUrl ? { repositoryUrl: input.repositoryUrl } : {}),
+        },
+        target: {
+          repo: input.repo,
+          baseBranch: input.baseBranch?.trim() || "main",
+          branchPrefix: input.branchPrefix?.trim() || `factory/${input.id.trim()}/`,
+          ...(input.agentsGuide ? { agentsGuide: input.agentsGuide } : {}),
+        },
+        defaults: {
+          pipeline: input.defaultPipeline?.trim() || "feature-dev",
+          riskLevel: input.riskLevel ?? "yellow",
+          scope: {
+            allowedPaths:
+              input.allowedPaths && input.allowedPaths.length > 0
+                ? input.allowedPaths
+                : ["**"],
+            forbiddenPaths:
+              input.forbiddenPaths && input.forbiddenPaths.length > 0
+                ? input.forbiddenPaths
+                : [".env*", "*.secret", "holdout/**"],
+          },
+          gates: {
+            ...(input.deterministicChecks && input.deterministicChecks.length > 0
+              ? { deterministic: input.deterministicChecks }
+              : {}),
+            review: {
+              enabled: input.reviewEnabled !== false,
+              requireApprove: input.requireApprove !== false,
+            },
+          },
+        },
+        ...(input.ciProvider || input.releaseTagPrefix
+          ? {
+              ci: {
+                ...(input.ciProvider ? { provider: input.ciProvider } : {}),
+                ...(input.releaseTagPrefix ? { releaseTagPrefix: input.releaseTagPrefix } : {}),
+              },
+            }
+          : {}),
+      };
+
+      const check = validateProjectConfig(projectConfig);
+      if (!check.valid || !check.project) {
+        const detail = check.issues.map((i) => `${i.path}: ${i.message}`).join("; ");
+        throw new Error(`Invalid ProjectConfig: ${detail}`);
+      }
+
+      fs.mkdirSync(dirs.projectsDir, { recursive: true });
+      const filePath = path.join(dirs.projectsDir, `${check.project.metadata.id}.yaml`);
+      const tmp = `${filePath}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, stringifyYaml(check.project), "utf8");
+      fs.renameSync(tmp, filePath);
+
+      this.eventBus.emit({
+        factoryId: entry.id,
+        type: "project.upserted",
+        payload: {
+          projectId: check.project.metadata.id,
+          repo: check.project.target.repo,
+        },
+      });
+      return this.projects.get(check.project.metadata.id, entry.id).summary;
+    },
+
+    remove: (projectId: string, factoryId?: string): boolean => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const dirs = this.getFactoryDirs(entry);
+      const filePath = findStructuredFileById(dirs.projectsDir, projectId);
+      if (!filePath || !fs.existsSync(filePath)) return false;
+      fs.unlinkSync(filePath);
+      this.eventBus.emit({
+        factoryId: entry.id,
+        type: "project.removed",
+        payload: { projectId },
+      });
+      return true;
+    },
+  };
+
+  readonly pipelines = {
+    list: (factoryId?: string): PipelineSummary[] => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const config = loadFactoryConfig(entry.configPath);
+      const dirs = this.getFactoryDirs(entry);
+      if (!fs.existsSync(dirs.pipelinesDir)) return [];
+
+      const files = fs
+        .readdirSync(dirs.pipelinesDir)
+        .filter((f) => f.endsWith(".yaml") || f.endsWith(".yml") || f.endsWith(".json"))
+        .sort();
+
+      return files.map((fileName) => {
+        const pipelinePath = path.join(dirs.pipelinesDir, fileName);
+        try {
+          const pl = loadPipelineConfig(pipelinePath, config);
+          return {
+            id: pl.metadata.id,
+            name: pl.metadata.name,
+            description: pl.metadata.description,
+            stages: pl.stages ?? ["intake", "plan", "build", "verify", "repair", "gate"],
+            roles: {
+              planner: pl.roles?.planner ?? "planner",
+              builder: pl.roles?.builder ?? "builder",
+              reviewer: pl.roles?.reviewer ?? "reviewer",
+            },
+            tags: pl.metadata.tags ?? [],
+            fileName,
+            pipelinePath,
+            valid: true,
+          };
+        } catch (err) {
+          return {
+            id: path.basename(fileName, path.extname(fileName)),
+            name: fileName,
+            stages: [],
+            roles: { planner: "planner", builder: "builder", reviewer: "reviewer" },
+            tags: [],
+            fileName,
+            pipelinePath,
+            valid: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      });
+    },
+
+    get: (
+      pipelineId: string,
+      factoryId?: string
+    ): { summary: PipelineSummary; config: PipelineConfig; rawYaml: string } => {
+      const entry = this.resolveFactoryEntry(factoryId);
+      const config = loadFactoryConfig(entry.configPath);
+      const dirs = this.getFactoryDirs(entry);
+      const pipelinePath = findStructuredFileById(dirs.pipelinesDir, pipelineId);
+      if (!pipelinePath) {
+        throw new Error(`Pipeline '${pipelineId}' not found in factory '${entry.id}'`);
+      }
+      const pl = loadPipelineConfig(pipelinePath, config);
+      const rawYaml = fs.readFileSync(pipelinePath, "utf8");
+      const summary: PipelineSummary = {
+        id: pl.metadata.id,
+        name: pl.metadata.name,
+        description: pl.metadata.description,
+        stages: pl.stages ?? ["intake", "plan", "build", "verify", "repair", "gate"],
+        roles: {
+          planner: pl.roles?.planner ?? "planner",
+          builder: pl.roles?.builder ?? "builder",
+          reviewer: pl.roles?.reviewer ?? "reviewer",
+        },
+        tags: pl.metadata.tags ?? [],
+        fileName: path.basename(pipelinePath),
+        pipelinePath,
+        valid: true,
+      };
+      return { summary, config: pl, rawYaml };
+    },
+  };
+
   readonly sessions = {
     list: (filter?: {
       factoryId?: string;
+      projectId?: string;
       status?: RunStatus;
       limit?: number;
     }): SessionSummary[] => {
@@ -681,7 +1256,7 @@ export class SoftwareFactoryKernel {
         if (!fs.existsSync(entry.configPath)) continue;
         try {
           const config = loadFactoryConfig(entry.configPath);
-          const runsDir = resolveRunsDirForConfig(config, entry.configPath);
+          const runsDir = resolveRunsDirForConfig(config, entry.configPath, entry.runsDir);
           all.push(...listSessionSummariesInRunsDir(entry.id, runsDir, activeIds));
         } catch {
           // Skip invalid factory configs
@@ -689,7 +1264,13 @@ export class SoftwareFactoryKernel {
       }
 
       all.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
-      const filtered = filter?.status ? all.filter((s) => s.status === filter.status) : all;
+      let filtered = all;
+      if (filter?.projectId) {
+        filtered = filtered.filter((s) => s.projectId === filter.projectId);
+      }
+      if (filter?.status) {
+        filtered = filtered.filter((s) => s.status === filter.status);
+      }
       return filter?.limit && filter.limit > 0 ? filtered.slice(0, filter.limit) : filtered;
     },
 
@@ -719,9 +1300,14 @@ export class SoftwareFactoryKernel {
     start: async (opts: StartSessionOptions): Promise<StartSessionResult> => {
       const entry = this.resolveFactoryEntry(opts.factoryId);
       const config = loadFactoryConfig(entry.configPath);
+      const dirs = this.getFactoryDirs(entry);
       const absSpec = this.resolveSpecPath(entry, opts.specPath);
-      const spec = loadWorkOrder(absSpec, config);
-      const runsDir = resolveRunsDirForConfig(config, entry.configPath);
+      const resolved = resolveEffectiveWorkOrder(absSpec, config, {
+        projectsDir: dirs.projectsDir,
+        pipelinesDir: dirs.pipelinesDir,
+      });
+      const spec = resolved.spec;
+      const runsDir = resolveRunsDirForConfig(config, entry.configPath, dirs.runsDirOverride);
       const sessionId = opts.runId ?? generateSessionId(spec.metadata.id);
       const runDir = path.join(runsDir, sessionId);
 
@@ -730,6 +1316,9 @@ export class SoftwareFactoryKernel {
         specPath: absSpec,
         configPath: entry.configPath,
         factoryId: entry.id,
+        projectsDir: dirs.projectsDir,
+        pipelinesDir: dirs.pipelinesDir,
+        runsDir,
         runId: sessionId,
         approve: opts.approve,
         dryRunPlanOnly: opts.mode === "plan",
@@ -782,11 +1371,15 @@ export class SoftwareFactoryKernel {
         throw new Error(`Session '${sessionId}' is already running.`);
       }
       const loc = this.findSessionLocation(sessionId, opts?.factoryId);
+      const dirs = this.getFactoryDirs(loc.entry);
       const controller = new AbortController();
       const promise = resumeRun({
         runId: sessionId,
         configPath: loc.entry.configPath,
         factoryId: loc.entry.id,
+        projectsDir: dirs.projectsDir,
+        pipelinesDir: dirs.pipelinesDir,
+        runsDir: loc.runsDir,
         approve: opts?.approve,
         signal: controller.signal,
         onEvent: (type, payload) => {
@@ -841,7 +1434,11 @@ export class SoftwareFactoryKernel {
       }
 
       if (opts.decision === "reject") {
-        const spec = loadWorkOrder(state.specPath, loc.config);
+        const dirs = this.getFactoryDirs(loc.entry);
+        const spec = resolveEffectiveWorkOrder(state.specPath, loc.config, {
+          projectsDir: dirs.projectsDir,
+          pipelinesDir: dirs.pipelinesDir,
+        }).spec;
         state.status = "cancelled";
         state.error = opts.comment?.trim() || "Rejected at approval gate";
         saveRunState(loc.runDir, state);
@@ -889,7 +1486,11 @@ export class SoftwareFactoryKernel {
       const loc = this.findSessionLocation(sessionId, factoryId);
       const state: RunState = loadRunState(loc.runDir);
       if (state.status === "paused_for_approval" || state.status === "running") {
-        const spec = loadWorkOrder(state.specPath, loc.config);
+        const dirs = this.getFactoryDirs(loc.entry);
+        const spec = resolveEffectiveWorkOrder(state.specPath, loc.config, {
+          projectsDir: dirs.projectsDir,
+          pipelinesDir: dirs.pipelinesDir,
+        }).spec;
         state.status = "cancelled";
         state.error = "Cancelled by operator";
         saveRunState(loc.runDir, state);

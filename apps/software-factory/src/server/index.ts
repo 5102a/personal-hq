@@ -7,7 +7,13 @@ import { createFactoryKernel, type SoftwareFactoryKernel } from "../kernel/kerne
 import { findPackageRoot } from "../kernel/registry.js";
 import { handleMcpJsonRpc, type JsonRpcRequest } from "../mcp/handler.js";
 import type { CompiledStage } from "../profiles/compiler.js";
-import type { DaemonDescriptor, FactoryEvent, RunStatus } from "../types.js";
+import type {
+  DaemonDescriptor,
+  FactoryEvent,
+  RiskLevel,
+  RunStatus,
+  TransportMode,
+} from "../types.js";
 
 export interface FactoryServerOptions {
   kernel?: SoftwareFactoryKernel;
@@ -255,12 +261,37 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           return;
         }
 
+        // Official presets collection
+        if (pathname === "/api/v1/presets" && method === "GET") {
+          sendJson(res, 200, { presets: kernel.presets.list() });
+          return;
+        }
+
         // Factories collection
         if (pathname === "/api/v1/factories" && method === "GET") {
           sendJson(res, 200, {
             defaultFactoryId: kernel.factories.getDefaultId() ?? null,
             factories: kernel.factories.list(),
           });
+          return;
+        }
+        if (pathname === "/api/v1/factories/create" && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const body = await readJsonBody(req);
+          const created = kernel.factories.create({
+            id: String(body.id ?? ""),
+            name: typeof body.name === "string" ? body.name : undefined,
+            description: typeof body.description === "string" ? body.description : undefined,
+            preset: typeof body.preset === "string" ? body.preset : undefined,
+            transportMode:
+              body.transportMode === "aether-hub" || body.transportMode === "local-only"
+                ? (body.transportMode as TransportMode)
+                : undefined,
+            tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+            setDefault: Boolean(body.setDefault),
+            overwrite: Boolean(body.overwrite),
+          });
+          sendJson(res, 201, created);
           return;
         }
         if (pathname === "/api/v1/factories" && method === "POST") {
@@ -272,6 +303,9 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             name: typeof body.name === "string" ? body.name : undefined,
             description: typeof body.description === "string" ? body.description : undefined,
             specsDir: typeof body.specsDir === "string" ? body.specsDir : undefined,
+            projectsDir: typeof body.projectsDir === "string" ? body.projectsDir : undefined,
+            pipelinesDir: typeof body.pipelinesDir === "string" ? body.pipelinesDir : undefined,
+            runsDir: typeof body.runsDir === "string" ? body.runsDir : undefined,
             tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
             setDefault: Boolean(body.setDefault),
           });
@@ -295,12 +329,113 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             sendJson(res, removed ? 200 : 404, { removed, factoryId });
             return;
           }
+          if (sub === "default" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            sendJson(res, 200, kernel.factories.setDefault(factoryId));
+            return;
+          }
           if (sub === "config" && method === "GET") {
             sendJson(res, 200, kernel.factories.getConfig(factoryId));
             return;
           }
+          if (sub === "projects" && method === "GET") {
+            sendJson(res, 200, { factoryId, projects: kernel.projects.list(factoryId) });
+            return;
+          }
+          if (sub === "projects" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const body = await readJsonBody(req);
+            const testCmd = typeof body.testCommand === "string" && body.testCommand.trim()
+              ? body.testCommand.trim()
+              : undefined;
+            const created = kernel.projects.upsert(
+              {
+                id: String(body.id ?? ""),
+                name: typeof body.name === "string" ? body.name : undefined,
+                description: typeof body.description === "string" ? body.description : undefined,
+                repo: String(body.repo ?? ""),
+                baseBranch: typeof body.baseBranch === "string" ? body.baseBranch : undefined,
+                branchPrefix: typeof body.branchPrefix === "string" ? body.branchPrefix : undefined,
+                agentsGuide: typeof body.agentsGuide === "string" ? body.agentsGuide : undefined,
+                repositoryUrl: typeof body.repositoryUrl === "string" ? body.repositoryUrl : undefined,
+                defaultPipeline:
+                  typeof body.defaultPipeline === "string" ? body.defaultPipeline : undefined,
+                riskLevel:
+                  body.riskLevel === "green" || body.riskLevel === "yellow" || body.riskLevel === "red"
+                    ? (body.riskLevel as RiskLevel)
+                    : undefined,
+                allowedPaths: Array.isArray(body.allowedPaths)
+                  ? body.allowedPaths.map(String)
+                  : undefined,
+                forbiddenPaths: Array.isArray(body.forbiddenPaths)
+                  ? body.forbiddenPaths.map(String)
+                  : undefined,
+                deterministicChecks: testCmd
+                  ? [{ name: "tests", command: testCmd, timeoutSec: 120 }]
+                  : undefined,
+                tags: Array.isArray(body.tags) ? body.tags.map(String) : undefined,
+              },
+              factoryId
+            );
+            sendJson(res, 201, created);
+            return;
+          }
+          const projectItemMatch = sub.match(/^projects\/([^/]+)$/);
+          if (projectItemMatch) {
+            const projectId = decodeURIComponent(projectItemMatch[1]!);
+            if (method === "GET") {
+              sendJson(res, 200, kernel.projects.get(projectId, factoryId));
+              return;
+            }
+            if (method === "DELETE") {
+              if (!checkWriteAuth(req, res)) return;
+              const removed = kernel.projects.remove(projectId, factoryId);
+              sendJson(res, removed ? 200 : 404, { removed, projectId });
+              return;
+            }
+          }
+          if (sub === "pipelines" && method === "GET") {
+            sendJson(res, 200, { factoryId, pipelines: kernel.pipelines.list(factoryId) });
+            return;
+          }
+          const pipelineItemMatch = sub.match(/^pipelines\/([^/]+)$/);
+          if (pipelineItemMatch && method === "GET") {
+            const pipelineId = decodeURIComponent(pipelineItemMatch[1]!);
+            sendJson(res, 200, kernel.pipelines.get(pipelineId, factoryId));
+            return;
+          }
           if (sub === "specs" && method === "GET") {
             sendJson(res, 200, { factoryId, specs: kernel.factories.listSpecs(factoryId) });
+            return;
+          }
+          if (sub === "specs" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const body = await readJsonBody(req);
+            const created = kernel.factories.createSpec(factoryId, {
+              id: String(body.id ?? ""),
+              title: typeof body.title === "string" ? body.title : undefined,
+              project: typeof body.project === "string" ? body.project : undefined,
+              pipeline: typeof body.pipeline === "string" ? body.pipeline : undefined,
+              repo: typeof body.repo === "string" ? body.repo : undefined,
+              riskLevel:
+                body.riskLevel === "green" || body.riskLevel === "yellow" || body.riskLevel === "red"
+                  ? (body.riskLevel as RiskLevel)
+                  : undefined,
+              goal: typeof body.goal === "string" ? body.goal : undefined,
+              requirements: Array.isArray(body.requirements)
+                ? body.requirements.map(String)
+                : undefined,
+              nonGoals: Array.isArray(body.nonGoals) ? body.nonGoals.map(String) : undefined,
+              allowedPaths: Array.isArray(body.allowedPaths)
+                ? body.allowedPaths.map(String)
+                : undefined,
+              forbiddenPaths: Array.isArray(body.forbiddenPaths)
+                ? body.forbiddenPaths.map(String)
+                : undefined,
+              testCommand: typeof body.testCommand === "string" ? body.testCommand : undefined,
+              overwrite: Boolean(body.overwrite),
+            });
+            sendJson(res, 201, created);
             return;
           }
           if (sub === "agents" && method === "GET") {
@@ -343,11 +478,12 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
         // Sessions collection
         if (pathname === "/api/v1/sessions" && method === "GET") {
           const factoryId = url.searchParams.get("factoryId") || undefined;
+          const projectId = url.searchParams.get("projectId") || undefined;
           const status = (url.searchParams.get("status") || undefined) as RunStatus | undefined;
           const limitRaw = url.searchParams.get("limit");
           const limit = limitRaw ? Number(limitRaw) : undefined;
           sendJson(res, 200, {
-            sessions: kernel.sessions.list({ factoryId, status, limit }),
+            sessions: kernel.sessions.list({ factoryId, projectId, status, limit }),
           });
           return;
         }

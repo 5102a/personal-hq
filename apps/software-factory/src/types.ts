@@ -16,6 +16,22 @@ export type SilentExecMode = "auto" | "pythonw" | "node-hidden";
 
 export type TransportMode = "aether-hub" | "local-only";
 
+export type FactoryStorageMode = "managed" | "external";
+
+export type SharedCapabilityKind = "cli" | "mcp" | "sdk" | "skill";
+
+export interface SharedCapabilityConfig {
+  id: string;
+  kind: SharedCapabilityKind;
+  description?: string;
+  /** Optional project ID that builds/provides this capability back to the factory. */
+  providedByProject?: string;
+  entry?: string;
+  mcpServer?: string;
+  skillPath?: string;
+  tags?: string[];
+}
+
 export type LocalCliPreset = "agy" | "codex" | "claude" | "custom";
 
 export interface LocalCliProviderConfig {
@@ -169,7 +185,97 @@ export interface FactoryConfig {
     reviewer: RoleProfile;
     [roleName: string]: RoleProfile;
   };
+  sharedCapabilities?: SharedCapabilityConfig[];
   defaults: FactoryDefaults;
+}
+
+export interface ProjectConfig {
+  apiVersion: "software-factory/v1";
+  kind: "ProjectConfig";
+  metadata: {
+    id: string;
+    name: string;
+    description?: string;
+    tags?: string[];
+    repositoryUrl?: string;
+  };
+  target: {
+    repo: string;
+    baseBranch?: string;
+    branchPrefix?: string;
+    agentsGuide?: string;
+  };
+  defaults?: {
+    pipeline?: string;
+    riskLevel?: RiskLevel;
+    scope?: {
+      allowedPaths?: string[];
+      forbiddenPaths?: string[];
+    };
+    gates?: {
+      deterministic?: DeterministicCheck[];
+      holdout?: HoldoutCheck[];
+      review?: {
+        enabled?: boolean;
+        requireApprove?: boolean;
+      };
+    };
+    capabilities?: RoleCapabilities;
+    limits?: {
+      maxRepairRounds?: number;
+      escalateAfterSameCause?: number;
+      stepTimeoutSec?: number;
+      maxTotalMinutes?: number;
+    };
+    governance?: {
+      onYellow?: "pause_for_approval" | "proceed_with_approval";
+      onRed?: "block";
+      autoMergeOnGreen?: boolean;
+    };
+  };
+  ci?: {
+    provider?: string;
+    releaseTagPrefix?: string;
+    workflowFile?: string;
+  };
+}
+
+export interface PipelineConfig {
+  apiVersion: "software-factory/v1";
+  kind: "PipelineConfig";
+  metadata: {
+    id: string;
+    name: string;
+    description?: string;
+    tags?: string[];
+  };
+  stages?: StageName[];
+  roles?: {
+    planner?: string;
+    builder?: string;
+    reviewer?: string;
+  };
+  roleOverrides?: Record<string, RoleOverride>;
+  limits?: {
+    maxRepairRounds?: number;
+    escalateAfterSameCause?: number;
+    stepTimeoutSec?: number;
+    maxTotalMinutes?: number;
+  };
+  governance?: {
+    onYellow?: "pause_for_approval" | "proceed_with_approval";
+    onRed?: "block";
+    autoMergeOnGreen?: boolean;
+  };
+}
+
+export interface FactoryPresetSummary {
+  id: string;
+  name: string;
+  description: string;
+  defaultTransportMode: TransportMode;
+  pipelines: string[];
+  tags: string[];
 }
 
 export interface DeterministicCheck {
@@ -189,6 +295,18 @@ export interface HoldoutCheck {
   redactOutputOnFailure?: boolean;
 }
 
+export interface WorkOrderPipelineInline {
+  /** Optional reference to a PipelineConfig id in the factory's pipelines/ directory. */
+  ref?: string;
+  stages?: StageName[];
+  roles?: {
+    planner?: string;
+    builder?: string;
+    reviewer?: string;
+  };
+  roleOverrides?: Record<string, RoleOverride>;
+}
+
 export interface WorkOrder {
   apiVersion: "software-factory/v1";
   kind: "WorkOrder";
@@ -199,6 +317,8 @@ export interface WorkOrder {
     owner?: string;
     tags?: string[];
   };
+  /** Optional reference to a ProjectConfig id in the factory's projects/ directory. */
+  project?: string;
   target: {
     repo: string;
     baseBranch?: string;
@@ -214,15 +334,7 @@ export interface WorkOrder {
     allowedPaths: string[];
     forbiddenPaths?: string[];
   };
-  pipeline?: {
-    stages?: StageName[];
-    roles?: {
-      planner?: string;
-      builder?: string;
-      reviewer?: string;
-    };
-    roleOverrides?: Record<string, RoleOverride>;
-  };
+  pipeline?: WorkOrderPipelineInline;
   gates: {
     deterministic?: DeterministicCheck[];
     holdout?: HoldoutCheck[];
@@ -311,6 +423,8 @@ export interface RunState {
   kind: "RunState";
   runId: string;
   factoryId?: string;
+  projectId?: string;
+  pipelineId?: string;
   specId: string;
   specPath: string;
   configPath: string;
@@ -340,6 +454,9 @@ export interface RunReceipt {
   apiVersion: "software-factory/v1";
   kind: "RunReceipt";
   runId: string;
+  factoryId?: string;
+  projectId?: string;
+  pipelineId?: string;
   specId: string;
   status: Exclude<RunStatus, "running">;
   riskLevel: RiskLevel;
@@ -372,8 +489,14 @@ export interface FactoryRegistryEntry {
   id: string;
   name?: string;
   description?: string;
+  storageMode?: FactoryStorageMode;
+  preset?: string;
+  rootDir?: string;
   configPath: string;
   specsDir?: string;
+  projectsDir?: string;
+  pipelinesDir?: string;
+  runsDir?: string;
   tags?: string[];
   enabled?: boolean;
   registeredAt: string;
@@ -390,16 +513,25 @@ export interface FactorySummary {
   id: string;
   name: string;
   description?: string;
+  storageMode: FactoryStorageMode;
+  preset?: string;
+  rootDir: string;
   configPath: string;
   specsDir: string;
+  projectsDir: string;
+  pipelinesDir: string;
   runsDir: string;
   tags: string[];
   enabled: boolean;
+  isDefault: boolean;
   exists: boolean;
   valid: boolean;
   error?: string;
   providerCount: number;
   roleCount: number;
+  projectCount: number;
+  pipelineCount: number;
+  sharedCapabilityCount: number;
   specCount: number;
   sessionCount: number;
   activeSessions: number;
@@ -407,10 +539,46 @@ export interface FactorySummary {
   lastSessionStatus: RunStatus | null;
 }
 
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  description?: string;
+  repo: string;
+  baseBranch: string;
+  defaultPipeline?: string;
+  riskLevel?: RiskLevel;
+  tags: string[];
+  repositoryUrl?: string;
+  fileName: string;
+  projectPath: string;
+  repoExists: boolean;
+  valid: boolean;
+  error?: string;
+}
+
+export interface PipelineSummary {
+  id: string;
+  name: string;
+  description?: string;
+  stages: StageName[];
+  roles: {
+    planner: string;
+    builder: string;
+    reviewer: string;
+  };
+  tags: string[];
+  fileName: string;
+  pipelinePath: string;
+  valid: boolean;
+  error?: string;
+}
+
 export interface SpecSummary {
   id: string;
   title: string;
   riskLevel: RiskLevel;
+  projectId?: string;
+  pipelineId?: string;
   fileName: string;
   specPath: string;
   repo: string;
@@ -435,8 +603,12 @@ export type FactoryEventType =
   | "session.cancelled"
   | "session.completed"
   | "session.failed"
+  | "factory.created"
+  | "factory.default_changed"
   | "factory.registered"
-  | "factory.unregistered";
+  | "factory.unregistered"
+  | "project.upserted"
+  | "project.removed";
 
 export interface FactoryEvent {
   seq: number;
@@ -450,6 +622,8 @@ export interface FactoryEvent {
 export interface SessionSummary {
   sessionId: string;
   factoryId: string;
+  projectId?: string;
+  pipelineId?: string;
   specId: string;
   specPath: string;
   status: RunStatus;
