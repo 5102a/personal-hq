@@ -8,6 +8,13 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-13
+
+### Fixed
+
+- Normalized `bin.sf` path and `repository.url` in `apps/software-factory/package.json`.
+- Completed end-to-end GitHub Actions OIDC Trusted Publishing (`--provenance`) to npmjs.org under `@5102a/software-factory`.
+
 ## [0.1.1] - 2026-12-13
 
 ### Changed
