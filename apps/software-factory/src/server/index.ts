@@ -248,7 +248,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           sendJson(res, 200, {
             ok: true,
             service: "software-factory",
-            version: "0.2.1",
+            version: "0.2.2",
             pid: process.pid,
             host,
             port: actualPort,
