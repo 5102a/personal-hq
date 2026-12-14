@@ -40,7 +40,7 @@ export interface DecomposeRequirementInput {
 export interface QueuedWorkOrderRecord {
   apiVersion: "software-factory/v1";
   kind: "QueuedWorkOrder";
-  status: "queued";
+  status: "queued" | "dispatched";
   factoryId: string;
   projectId: string;
   requirementId: string;
@@ -49,6 +49,8 @@ export interface QueuedWorkOrderRecord {
   riskLevel: RiskLevel;
   dependsOn: string[];
   enqueuedAt: string;
+  dispatchedAt?: string;
+  runId?: string;
 }
 
 export interface CandidateWorkOrderRecord {
@@ -173,6 +175,7 @@ export function listQueuedWorkOrders(
     factoryId?: string;
     projectId?: string;
     requirementId?: string;
+    status?: QueuedWorkOrderRecord["status"];
   }
 ): QueuedWorkOrderRecord[] {
   const dir = path.join(runsDir, ".requirements", "queue");
@@ -186,12 +189,45 @@ export function listQueuedWorkOrders(
       if (filter?.factoryId && parsed.factoryId !== filter.factoryId) continue;
       if (filter?.projectId && parsed.projectId !== filter.projectId) continue;
       if (filter?.requirementId && parsed.requirementId !== filter.requirementId) continue;
+      if (filter?.status && parsed.status !== filter.status) continue;
       results.push(parsed);
     } catch {
       // Ignore corrupt queue files
     }
   }
   return results;
+}
+
+export function markQueuedWorkOrderDispatched(
+  runsDir: string,
+  match: { specId?: string; specPath?: string; requirementId?: string },
+  runId: string
+): boolean {
+  const dir = path.join(runsDir, ".requirements", "queue");
+  if (!fs.existsSync(dir)) return false;
+  for (const name of fs.readdirSync(dir).sort()) {
+    if (!name.endsWith(".json")) continue;
+    const filePath = path.join(dir, name);
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8")) as QueuedWorkOrderRecord;
+      if (parsed.kind !== "QueuedWorkOrder" || parsed.status !== "queued") continue;
+      const specMatches =
+        (match.specPath && path.resolve(parsed.specPath) === path.resolve(match.specPath)) ||
+        (match.specId && parsed.specId === match.specId);
+      if (!specMatches) continue;
+      if (match.requirementId && parsed.requirementId !== match.requirementId) continue;
+      writeJsonAtomic(filePath, {
+        ...parsed,
+        status: "dispatched",
+        dispatchedAt: new Date().toISOString(),
+        runId,
+      } satisfies QueuedWorkOrderRecord);
+      return true;
+    } catch {
+      // Ignore corrupt queue files
+    }
+  }
+  return false;
 }
 
 export async function decomposeRequirement(input: DecomposeRequirementInput): Promise<RequirementDecomposePlan> {

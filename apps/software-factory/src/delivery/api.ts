@@ -3,6 +3,11 @@ import type { SoftwareFactoryKernel, StartSessionResult } from "../kernel/kernel
 import type { ProjectCheckOptions } from "../onboarding/check.js";
 import type { DeliveryTree } from "../onboarding/model.js";
 import { approvalRequests, validateApprovalDecision, type ApprovalDecision } from "./approvals.js";
+import {
+  decomposeRequirement,
+  type DecomposeRequirementInput,
+  type RequirementDecomposePlan,
+} from "./decompose.js";
 import { buildRequirements, listRequirementMetadata, saveRequirement, type RequirementInput } from "./requirements.js";
 import { workflowStore } from "./workflows.js";
 
@@ -51,6 +56,14 @@ export function createDeliveryApi(kernel: SoftwareFactoryKernel) {
     save: (input: RequirementInput, factoryId?: string) => {
       const { factory } = scope(input.projectId, factoryId);
       return saveRequirement(factory.runsDir, factory.id, input);
+    },
+    decompose: async (
+      input: Omit<DecomposeRequirementInput, "kernel">
+    ): Promise<RequirementDecomposePlan> => {
+      return decomposeRequirement({
+        ...input,
+        kernel,
+      });
     },
   };
 

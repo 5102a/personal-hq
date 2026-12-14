@@ -778,6 +778,20 @@ export class GlobalPoolRuntime {
   }
 
   /**
+   * Alias for `getSnapshot(nowMs)` for kernel/server callers.
+   */
+  status(nowMs = Date.now()): PoolRuntimeSnapshot {
+    return this.getSnapshot(nowMs);
+  }
+
+  /**
+   * Alias for `resetCircuit(key, nowMs)` for kernel/server callers.
+   */
+  reset(key: string, nowMs = Date.now()): CircuitBreakerState {
+    return this.resetCircuit(key, nowMs);
+  }
+
+  /**
    * Returns a read-through snapshot of circuits, active leases (filtering expired leases as of `nowMs`),
    * and aggregated pool summary metrics.
    */

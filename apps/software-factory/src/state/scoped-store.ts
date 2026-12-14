@@ -331,6 +331,7 @@ export interface RoleInvocationRecord {
   durationMs: number;
   summary?: string;
   error?: string;
+  cooldownUntil?: string | null;
   worktreePath?: string;
   artifactDir?: string;
 }
@@ -381,7 +382,10 @@ export function recordRoleInvocation(
     ),
     lastUsedAt: now,
     lastError: inv.success ? null : (inv.error ?? "unknown error"),
-    cooldownUntil: curMetric.cooldownUntil ?? null,
+    cooldownUntil:
+      inv.cooldownUntil !== undefined
+        ? inv.cooldownUntil
+        : (curMetric.cooldownUntil ?? null),
   };
 
   const nextState: RolePersistentState = {
@@ -450,6 +454,57 @@ export function recordRoleInvocation(
     ) + "\n"
   );
 
+  return nextState;
+}
+
+/**
+ * Synchronizes active circuit cooldown state into `roles/<role>/state.json`
+ * without altering existing invocation stats or schema.
+ */
+export function syncRoleCooldown(
+  ctx: ScopePathContext,
+  roleId: string,
+  providerId: string,
+  model: string | undefined,
+  cooldownUntil: string | null,
+  lastError?: string | null
+): RolePersistentState {
+  const files = resolveScopeFiles("role", roleId, ctx);
+  const raw = readJsonSafe(files.statePath) as Partial<RolePersistentState>;
+  const now = new Date().toISOString();
+  const prevStats = raw.stats ?? {
+    totalInvocations: 0,
+    successCount: 0,
+    failureCount: 0,
+    firstPassRate: 0,
+    avgDurationMs: 0,
+  };
+  const metrics: Record<string, ProviderMetricEntry> = { ...(raw.providerMetrics ?? {}) };
+  const metricKey = model ? `${providerId}::${model}` : providerId;
+  const curMetric = metrics[metricKey] ?? {
+    success: 0,
+    failure: 0,
+    consecutiveFailures: 0,
+    avgDurationMs: 0,
+    lastUsedAt: now,
+    lastError: null,
+    cooldownUntil: null,
+  };
+  metrics[metricKey] = {
+    ...curMetric,
+    cooldownUntil,
+    ...(lastError !== undefined ? { lastError } : {}),
+  };
+
+  const nextState: RolePersistentState = {
+    roleId,
+    factoryId: raw.factoryId ?? ctx.factoryId ?? "",
+    updatedAt: now,
+    stats: prevStats,
+    providerMetrics: metrics,
+  };
+
+  atomicWriteText(files.statePath, JSON.stringify(nextState, null, 2) + "\n");
   return nextState;
 }
 

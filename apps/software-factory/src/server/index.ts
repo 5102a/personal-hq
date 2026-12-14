@@ -14,7 +14,22 @@ import {
   rollbackVersion,
 } from "../daemon/version.js";
 import { writeJsonAtomic } from "../engine/gate.js";
-import { createFactoryKernel, type SoftwareFactoryKernel } from "../kernel/kernel.js";
+import { VALID_REASONING_EFFORTS } from "../config/loader.js";
+import { type DecomposeTaskInput } from "../delivery/decompose.js";
+import {
+  buildGlobalOverview,
+  createConfiguredScheduler,
+  createFactoryKernel,
+  resolveKernelException,
+  type SoftwareFactoryKernel,
+} from "../kernel/kernel.js";
+import {
+  type ExceptionCategory,
+  type ExceptionSeverity,
+} from "../runtime/exceptions.js";
+import { type NotificationCategory } from "../runtime/notifier.js";
+import { reconcileOnStartup } from "../runtime/recovery.js";
+import { TaskWatchdog } from "../runtime/watchdog.js";
 import { findPackageRoot } from "../kernel/registry.js";
 import { handleMcpJsonRpc, type JsonRpcRequest } from "../mcp/handler.js";
 import type { CompiledStage } from "../profiles/compiler.js";
@@ -34,7 +49,6 @@ import type {
   TransportMode,
   WorkspaceStatus,
 } from "../types.js";
-import { VALID_REASONING_EFFORTS } from "../config/loader.js";
 
 export interface FactoryServerOptions {
   kernel?: SoftwareFactoryKernel;
@@ -44,6 +58,10 @@ export interface FactoryServerOptions {
   token?: string;
   webDir?: string;
   writeDescriptor?: boolean;
+  enableAutonomy?: boolean;
+  schedulerIntervalMs?: number;
+  watchdogIntervalMs?: number;
+  watchdogSilentTimeoutMs?: number;
   onShutdown?: () => void;
 }
 
@@ -137,6 +155,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
   const token = opts?.token ?? crypto.randomBytes(24).toString("hex");
   const webDir = path.resolve(opts?.webDir ?? path.join(findPackageRoot(), "web"));
   const writeDescriptor = opts?.writeDescriptor !== false;
+  const enableAutonomy = opts?.enableAutonomy ?? writeDescriptor;
   const packageRoot = findPackageRoot();
   const buildFingerprint = computeBuildFingerprint(packageRoot, webDir);
   const entryPath = fs.existsSync(buildFingerprint.cliEntryPath)
@@ -173,6 +192,50 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
   });
 
   const traceStreams = createTraceStreams(kernel);
+  const watchdog = new TaskWatchdog({
+    kernel,
+    intervalMs: opts?.watchdogIntervalMs,
+    silentTimeoutMs: opts?.watchdogSilentTimeoutMs,
+    onEscalate: (alert) => {
+      const kind =
+        alert.status === "owner_dead"
+          ? "watchdog_owner_dead"
+          : alert.status === "timeout"
+            ? "watchdog_timeout"
+            : "watchdog_escalated";
+      kernel.notifications.notify({
+        kind,
+        severity:
+          alert.status === "owner_dead" || alert.status === "timeout" ? "critical" : "warning",
+        title: `Watchdog ${alert.status}`,
+        message: `Run '${alert.runId}' (${alert.stage}): ${alert.reason}`,
+        dedupeKey: `watchdog:${alert.factoryId}:${alert.runId}:${alert.stage}:${alert.status}`,
+        factoryId: alert.factoryId,
+        projectId: alert.projectId,
+        specId: alert.specId,
+        runId: alert.runId,
+        source: "watchdog",
+        metadata: {
+          status: alert.status,
+          stage: alert.stage,
+          nodeId: alert.nodeId,
+          silentMs: alert.silentMs,
+        },
+      });
+    },
+  });
+  kernel.setWatchdogAlertsProvider(() =>
+    watchdog.getAlerts().map((a) => ({
+      ...a,
+      silentMs: a.silentMs ?? undefined,
+    }))
+  );
+
+  const scheduler = createConfiguredScheduler(kernel, {
+    intervalMs: opts?.schedulerIntervalMs,
+  });
+  kernel.setSchedulerProvider(scheduler);
+
   const wss = new WebSocketServer({ noServer: true });
   const wsClients = new Map<
     WebSocket,
@@ -419,6 +482,160 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           return;
         }
 
+        // Global Overview (aggregated factories, sessions, pool, scheduler, watchdog, exceptions, notifications, peers)
+        if (pathname === "/api/v1/global/overview" && method === "GET") {
+          const probePeers = url.searchParams.get("peers") !== "0";
+          const overview = await buildGlobalOverview(kernel, {
+            probeRemotePeers: probePeers,
+            autonomyEnabled: enableAutonomy,
+            watchdogStatus: watchdog.getStatus(),
+          });
+          sendJson(res, 200, overview);
+          return;
+        }
+
+        // Global Pool Runtime & Circuit Breakers
+        if (pathname === "/api/v1/pool/runtime" && method === "GET") {
+          sendJson(res, 200, kernel.pool.status());
+          return;
+        }
+        const poolResetMatch = pathname.match(/^\/api\/v1\/pool\/breakers\/([^/]+)\/reset$/);
+        if (poolResetMatch && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const key = decodeURIComponent(poolResetMatch[1]!);
+          await readJsonBody(req);
+          const circuit = kernel.pool.reset(key);
+          sendJson(res, 200, { reset: true, key, circuit });
+          return;
+        }
+
+        // Exception Center
+        if (pathname === "/api/v1/exceptions" && method === "GET") {
+          const factoryId = url.searchParams.get("factoryId") || undefined;
+          const projectId = url.searchParams.get("projectId") || undefined;
+          const requirementId = url.searchParams.get("requirementId") || undefined;
+          const specId = url.searchParams.get("specId") || undefined;
+          const runId = url.searchParams.get("runId") || undefined;
+          const category = (url.searchParams.get("category") || undefined) as ExceptionCategory | undefined;
+          const severity = (url.searchParams.get("severity") || undefined) as ExceptionSeverity | undefined;
+          const includeResolvedRaw = url.searchParams.get("includeResolved");
+          const includeResolved = includeResolvedRaw === "1" || includeResolvedRaw === "true";
+          const ackRaw = url.searchParams.get("acknowledged");
+          const acknowledged =
+            ackRaw === "true" || ackRaw === "1"
+              ? true
+              : ackRaw === "false" || ackRaw === "0"
+                ? false
+                : undefined;
+          const items = kernel.exceptions.list({
+            factoryId,
+            projectId,
+            requirementId,
+            specId,
+            runId,
+            category,
+            severity,
+            includeResolved,
+            acknowledged,
+          });
+          sendJson(res, 200, { count: items.length, exceptions: items });
+          return;
+        }
+        const excAckMatch = pathname.match(/^\/api\/v1\/exceptions\/([^/]+)\/ack$/);
+        if (excAckMatch && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const id = decodeURIComponent(excAckMatch[1]!);
+          await readJsonBody(req);
+          const updated = kernel.exceptions.acknowledge(id);
+          sendJson(res, 200, updated);
+          return;
+        }
+        const excResolveMatch = pathname.match(/^\/api\/v1\/exceptions\/([^/]+)\/resolve$/);
+        if (excResolveMatch && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const id = decodeURIComponent(excResolveMatch[1]!);
+          const body = await readJsonBody(req);
+          const action = typeof body.action === "string" ? body.action.trim() : "";
+          if (!action) {
+            sendJson(res, 400, { error: "Missing resolution action" });
+            return;
+          }
+          try {
+            const resolved = await resolveKernelException(kernel, id, action, {
+              note: typeof body.note === "string" ? body.note : undefined,
+              replanHint: typeof body.replanHint === "string" ? body.replanHint : undefined,
+            });
+            sendJson(res, 200, resolved);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const status = /not found/i.test(msg)
+              ? 404
+              : /cannot bypass|cannot be resolved directly/i.test(msg)
+                ? 403
+                : 400;
+            sendJson(res, status, { error: msg });
+          }
+          return;
+        }
+
+        // Quiet Notifications
+        if (pathname === "/api/v1/notifications" && method === "GET") {
+          const unreadRaw = url.searchParams.get("unreadOnly");
+          const unreadOnly = unreadRaw === "1" || unreadRaw === "true";
+          const limitRaw = url.searchParams.get("limit");
+          const limit = limitRaw ? Number(limitRaw) : undefined;
+          const category = (url.searchParams.get("category") || undefined) as NotificationCategory | undefined;
+          const factoryId = url.searchParams.get("factoryId") || undefined;
+          const notifications = kernel.notifications.list({
+            unreadOnly,
+            limit,
+            category,
+            factoryId,
+          });
+          const unreadCount = kernel.notifications.list({ unreadOnly: true }).length;
+          sendJson(res, 200, {
+            unreadCount,
+            count: notifications.length,
+            notifications,
+          });
+          return;
+        }
+        if (pathname === "/api/v1/notifications/read-all" && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          await readJsonBody(req);
+          const updatedCount = kernel.notifications.markAllRead();
+          sendJson(res, 200, { ok: true, updatedCount });
+          return;
+        }
+        const notifReadMatch = pathname.match(/^\/api\/v1\/notifications\/([^/]+)\/read$/);
+        if (notifReadMatch && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const id = decodeURIComponent(notifReadMatch[1]!);
+          await readJsonBody(req);
+          const updated = kernel.notifications.markRead(id);
+          if (!updated) {
+            sendJson(res, 404, { error: `Notification not found: ${id}` });
+            return;
+          }
+          sendJson(res, 200, { ok: true, id, read: true });
+          return;
+        }
+
+        // Autonomous Scheduler
+        if (pathname === "/api/v1/scheduler/status" && method === "GET") {
+          sendJson(res, 200, scheduler.getStatus());
+          return;
+        }
+        if (pathname === "/api/v1/scheduler/tick" && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const body = await readJsonBody(req);
+          const waitForInFlight =
+            typeof body.waitForInFlight === "boolean" ? body.waitForInFlight : true;
+          const summary = await scheduler.tickOnce({ waitForInFlight });
+          sendJson(res, 200, summary);
+          return;
+        }
+
         // Official presets collection
         if (pathname === "/api/v1/presets" && method === "GET") {
           sendJson(res, 200, { presets: kernel.presets.list() });
@@ -513,6 +730,48 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
               const error = traceError(err);
               sendJson(res, error === "Trace not found" ? 404 : error === "Invalid trace request" ? 400 : 503, { error });
             }
+            return;
+          }
+          const decomposeMatch = sub.match(/^delivery\/requirements\/([^/]+)\/decompose$/);
+          if (decomposeMatch && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const requirementId = decodeURIComponent(decomposeMatch[1]!);
+            const body = await readJsonBody(req);
+            const queryProject = url.searchParams.get("projectId")?.trim();
+            const bodyProject =
+              typeof body.projectId === "string" ? body.projectId.trim() : undefined;
+            if (queryProject && bodyProject && queryProject !== bodyProject) {
+              throw new Error("Invalid delivery scope");
+            }
+            const projectId = queryProject || bodyProject;
+            if (!projectId) {
+              throw new Error("Invalid or missing projectId");
+            }
+            if (body.factoryId !== undefined && body.factoryId !== factoryId) {
+              throw new Error("Invalid delivery scope");
+            }
+            const riskLevel =
+              body.riskLevel === "green" || body.riskLevel === "yellow" || body.riskLevel === "red"
+                ? (body.riskLevel as RiskLevel)
+                : undefined;
+            const plan = await kernel.requirements.decompose({
+              factoryId,
+              projectId,
+              requirementId,
+              riskLevel,
+              tasks: Array.isArray(body.tasks)
+                ? (body.tasks as DecomposeTaskInput[])
+                : undefined,
+              autoEnqueue:
+                typeof body.autoEnqueue === "boolean" ? body.autoEnqueue : undefined,
+              overwrite: typeof body.overwrite === "boolean" ? body.overwrite : undefined,
+            });
+            if (enableAutonomy && plan.autoEnqueued) {
+              setImmediate(() => {
+                void scheduler.tickOnce({ waitForInFlight: false }).catch(() => undefined);
+              });
+            }
+            sendJson(res, 200, plan);
             return;
           }
           if (sub.startsWith("delivery/")) {
@@ -1129,10 +1388,59 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
   }
 
   const recovery = writeDescriptor ? watchTraceRecovery(kernel) : undefined;
+  let startedAutonomy = false;
+  if (enableAutonomy) {
+    try {
+      const startupSummary = await reconcileOnStartup(kernel);
+      for (const rec of startupSummary.needsReconciliation) {
+        kernel.notifications.notify({
+          kind: "needs_reconciliation",
+          factoryId: rec.factoryId,
+          runId: rec.runId,
+          message: `Run '${rec.runId}' needs reconciliation: ${rec.reason}`,
+          source: "startup_recovery",
+          dedupeKey: `reconciliation:${rec.factoryId}:${rec.runId}`,
+        });
+      }
+      kernel.notifications.start();
+      watchdog.start();
+      scheduler.start();
+      startedAutonomy = true;
+    } catch (err) {
+      await scheduler.stop().catch(() => undefined);
+      await watchdog.stop().catch(() => undefined);
+      kernel.notifications.stop();
+      kernel.setWatchdogAlertsProvider(undefined);
+      kernel.setSchedulerProvider(undefined);
+      clearInterval(recovery);
+      if (descriptorPath && fs.existsSync(descriptorPath)) {
+        try {
+          fs.unlinkSync(descriptorPath);
+        } catch {
+          // ignore
+        }
+      }
+      await new Promise<void>((resolve) => {
+        wss.close(() => {
+          server.close(() => resolve());
+        });
+      });
+      lockHandle?.release();
+      throw err;
+    }
+  }
+
   let closingPromise: Promise<void> | null = null;
   const close = async (): Promise<void> => {
     if (closingPromise) return closingPromise;
     closingPromise = (async () => {
+      if (startedAutonomy) {
+        await scheduler.stop().catch(() => undefined);
+        await watchdog.stop().catch(() => undefined);
+        kernel.notifications.stop();
+      }
+      kernel.setWatchdogAlertsProvider(undefined);
+      kernel.setSchedulerProvider(undefined);
       clearInterval(recovery);
       traceStreams.close();
       for (const [ws, st] of wsClients.entries()) {

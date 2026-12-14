@@ -11,6 +11,7 @@ import {
 } from "./config/loader.js";
 import {
   getDaemonStatus,
+  readDaemonDescriptor,
   restartDaemon,
   startDaemonDetached,
   stopDaemon,
@@ -23,8 +24,15 @@ import {
   recordVersionSnapshot,
   rollbackVersion,
 } from "./daemon/version.js";
+import type { DecomposeTaskInput } from "./delivery/decompose.js";
 import { checkRunId, resumeRun, runWorkOrder } from "./engine/orchestrator.js";
-import { createFactoryKernel, type SoftwareFactoryKernel } from "./kernel/kernel.js";
+import {
+  createFactoryKernel,
+  resolveKernelException,
+  type SoftwareFactoryKernel,
+} from "./kernel/kernel.js";
+import type { ExceptionCategory, ExceptionSeverity } from "./runtime/exceptions.js";
+import type { NotificationCategory } from "./runtime/notifier.js";
 import { localMappingAgent } from "./onboarding/agent.js";
 import { checkProject } from "./onboarding/check.js";
 import { inside } from "./onboarding/trial.js";
@@ -185,6 +193,13 @@ Usage:
     sf version check|history|rollback [--id <snapshot-id>] [--version <ver>] [--dry-run] [--home <dir>] [--json]
     sf mcp [--home <dir>]
     sf --version [--json]
+
+  Autonomous Runtime & Requirement Decomposition:
+    sf scheduler status|tick [--home <dir>]
+    sf pool status|reset <key> [--home <dir>]
+    sf exceptions list|ack <id>|resolve <id> --action <action> [--factory <id>] [--project <id>] [--category <cat>] [--severity <sev>] [--all] [--note <text>] [--replan-hint <text>]
+    sf notifications list|read <id>|read-all [--unread] [--limit <n>] [--category <cat>] [--factory <id>]
+    sf requirement decompose <req-id> --project <id> [--factory <id>] [--risk green|yellow|red] [--no-enqueue] [--overwrite] [--goal <text>] [--tasks <json>]
 `);
 }
 
@@ -868,6 +883,178 @@ async function handleArtifactCommand(
   console.log(JSON.stringify({ count: artifacts.length, artifacts }, null, 2));
 }
 
+async function handleSchedulerCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "status";
+  if (sub !== "status" && sub !== "tick") {
+    throw new Error(`Unknown scheduler subcommand '${sub}'. Use status|tick.`);
+  }
+  const desc = readDaemonDescriptor(kernel.homeDir);
+  if (desc) {
+    try {
+      const endpoint = sub === "status" ? "/api/v1/scheduler/status" : "/api/v1/scheduler/tick";
+      const resp = await fetch(`${desc.url.replace(/\/+$/, "")}${endpoint}`, {
+        method: sub === "status" ? "GET" : "POST",
+        headers: {
+          ...(sub === "tick"
+            ? {
+                Authorization: `Bearer ${desc.token}`,
+                "Content-Type": "application/json",
+              }
+            : {}),
+        },
+        body: sub === "tick" ? JSON.stringify({ waitForInFlight: true }) : undefined,
+        signal: AbortSignal.timeout(5000),
+      });
+      if (resp.ok) {
+        console.log(JSON.stringify(await resp.json(), null, 2));
+        return;
+      }
+    } catch {
+      // Daemon unreachable; fall back to local kernel scheduler
+    }
+  }
+  if (sub === "status") {
+    console.log(JSON.stringify(kernel.getSchedulerStatus(), null, 2));
+    return;
+  }
+  console.log(JSON.stringify(await kernel.tickScheduler({ waitForInFlight: true }), null, 2));
+}
+
+async function handlePoolCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "status";
+  if (sub === "status") {
+    console.log(JSON.stringify(kernel.pool.status(), null, 2));
+    return;
+  }
+  if (sub === "reset") {
+    const key = parsed.positionals[1];
+    if (!key) throw new Error("Missing <key>");
+    const circuit = kernel.pool.reset(key);
+    console.log(JSON.stringify({ reset: true, key, circuit }, null, 2));
+    return;
+  }
+  throw new Error(`Unknown pool subcommand '${sub}'. Use status|reset <key>.`);
+}
+
+async function handleExceptionsCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "list";
+  if (sub === "list") {
+    const items = kernel.exceptions.list({
+      factoryId: getStringFlag(parsed.flags, "factory"),
+      projectId: getStringFlag(parsed.flags, "project"),
+      requirementId: getStringFlag(parsed.flags, "requirement"),
+      specId: getStringFlag(parsed.flags, "spec"),
+      runId: getStringFlag(parsed.flags, "run"),
+      category: getStringFlag(parsed.flags, "category") as ExceptionCategory | undefined,
+      severity: getStringFlag(parsed.flags, "severity") as ExceptionSeverity | undefined,
+      includeResolved: Boolean(parsed.flags.all),
+    });
+    console.log(JSON.stringify({ count: items.length, exceptions: items }, null, 2));
+    return;
+  }
+  if (sub === "ack") {
+    const id = parsed.positionals[1];
+    if (!id) throw new Error("Missing <exception-id>");
+    console.log(JSON.stringify(kernel.exceptions.acknowledge(id), null, 2));
+    return;
+  }
+  if (sub === "resolve") {
+    const id = parsed.positionals[1];
+    if (!id) throw new Error("Missing <exception-id>");
+    const action = getStringFlag(parsed.flags, "action") ?? parsed.positionals[2];
+    if (!action) throw new Error("Missing --action <action>");
+    const resolved = await resolveKernelException(kernel, id, action, {
+      note: getStringFlag(parsed.flags, "note"),
+      replanHint: getStringFlag(parsed.flags, "replan-hint"),
+    });
+    console.log(JSON.stringify(resolved, null, 2));
+    return;
+  }
+  throw new Error(`Unknown exceptions subcommand '${sub}'. Use list|ack|resolve <id>.`);
+}
+
+async function handleNotificationsCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "list";
+  if (sub === "list") {
+    const notifications = kernel.notifications.list({
+      unreadOnly: Boolean(parsed.flags.unread),
+      limit: parsed.flags.limit ? Number(parsed.flags.limit) : undefined,
+      category: getStringFlag(parsed.flags, "category") as NotificationCategory | undefined,
+      factoryId: getStringFlag(parsed.flags, "factory"),
+    });
+    const unreadCount = kernel.notifications.list({ unreadOnly: true }).length;
+    console.log(
+      JSON.stringify({ unreadCount, count: notifications.length, notifications }, null, 2)
+    );
+    return;
+  }
+  if (sub === "read-all") {
+    console.log(JSON.stringify({ ok: true, updatedCount: kernel.notifications.markAllRead() }, null, 2));
+    return;
+  }
+  if (sub === "read") {
+    const id = parsed.positionals[1];
+    if (!id) throw new Error("Missing <notification-id>");
+    if (id === "all") {
+      console.log(JSON.stringify({ ok: true, updatedCount: kernel.notifications.markAllRead() }, null, 2));
+      return;
+    }
+    const ok = kernel.notifications.markRead(id);
+    if (!ok) {
+      throw new Error(`Notification not found: ${id}`);
+    }
+    console.log(JSON.stringify({ ok: true, id, read: true }, null, 2));
+    return;
+  }
+  throw new Error(`Unknown notifications subcommand '${sub}'. Use list|read <id>|read-all.`);
+}
+
+async function handleRequirementCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0];
+  if (sub !== "decompose") {
+    throw new Error(`Unknown requirement subcommand '${sub ?? ""}'. Use decompose <reqId> --project <id>.`);
+  }
+  const requirementId = parsed.positionals[1];
+  if (!requirementId) throw new Error("Missing <requirement-id>");
+  const projectId = getStringFlag(parsed.flags, "project");
+  if (!projectId) throw new Error("Missing --project <project-id>");
+  const tasksJson = getStringFlag(parsed.flags, "tasks");
+  const goal = getStringFlag(parsed.flags, "goal");
+  let tasks: DecomposeTaskInput[] | undefined;
+  if (tasksJson) {
+    const parsedTasks = JSON.parse(tasksJson);
+    if (!Array.isArray(parsedTasks)) throw new Error("--tasks must be a JSON array");
+    tasks = parsedTasks as DecomposeTaskInput[];
+  } else if (goal) {
+    tasks = [{ goal }];
+  }
+  const plan = await kernel.requirements.decompose({
+    factoryId: getStringFlag(parsed.flags, "factory"),
+    projectId,
+    requirementId,
+    riskLevel: getStringFlag(parsed.flags, "risk") as RiskLevel | undefined,
+    tasks,
+    autoEnqueue: parsed.flags["no-enqueue"] ? false : undefined,
+    overwrite: Boolean(parsed.flags.overwrite),
+  });
+  console.log(JSON.stringify(plan, null, 2));
+}
+
 async function handleServeCommand(
   kernel: SoftwareFactoryKernel,
   parsed: ParsedArgs
@@ -1236,6 +1423,31 @@ async function main(): Promise<void> {
 
   if (parsed.command === "serve") {
     await handleServeCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "scheduler") {
+    await handleSchedulerCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "pool") {
+    await handlePoolCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "exceptions") {
+    await handleExceptionsCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "notifications") {
+    await handleNotificationsCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "requirement" || parsed.command === "requirements") {
+    await handleRequirementCommand(kernel, parsed);
     return;
   }
 

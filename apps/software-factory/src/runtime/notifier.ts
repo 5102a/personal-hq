@@ -56,6 +56,7 @@ export interface ListNotificationsOptions {
 export interface QuietNotifierOptions {
   homeDir?: string;
   kernel?: SoftwareFactoryKernel;
+  autoStart?: boolean;
   dedupeWindowMs?: number;
   sink?: (notification: QuietNotification) => void | Promise<void>;
   now?: () => number;
@@ -170,6 +171,7 @@ function defaultSeverityFor(category: NotificationCategory): "critical" | "warni
 
 export class QuietNotifier {
   readonly filePath: string;
+  private readonly kernel?: SoftwareFactoryKernel;
   private readonly dedupeWindowMs: number;
   private readonly sink?: (notification: QuietNotification) => void | Promise<void>;
   private readonly now: () => number;
@@ -178,15 +180,31 @@ export class QuietNotifier {
   constructor(opts: QuietNotifierOptions = {}) {
     const homeDir = path.resolve(opts.homeDir ?? opts.kernel?.homeDir ?? ".");
     this.filePath = path.join(homeDir, "notifications.jsonl");
+    this.kernel = opts.kernel;
     this.dedupeWindowMs = opts.dedupeWindowMs ?? DEFAULT_DEDUPE_WINDOW_MS;
     this.sink = opts.sink;
     this.now = opts.now ?? (() => Date.now());
 
-    if (opts.kernel) {
-      this.unsubscribe = opts.kernel.eventBus.subscribe({}, (event) => {
-        this.handleEvent(event);
-      });
+    if (opts.kernel && opts.autoStart !== false) {
+      this.start(opts.kernel);
     }
+  }
+
+  start(kernel?: SoftwareFactoryKernel): void {
+    if (this.unsubscribe) return;
+    const target = kernel ?? this.kernel;
+    if (!target) return;
+    this.unsubscribe = target.eventBus.subscribe({}, (event) => {
+      this.handleEvent(event);
+    });
+  }
+
+  stop(): void {
+    this.dispose();
+  }
+
+  isRunning(): boolean {
+    return Boolean(this.unsubscribe);
   }
 
   dispose(): void {

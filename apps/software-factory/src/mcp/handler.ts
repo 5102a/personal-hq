@@ -1,7 +1,14 @@
 import { traceError, traceIdParam, traceQuery } from "../trace/http.js";
-import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
+import type { DecomposeTaskInput } from "../delivery/decompose.js";
+import {
+  buildGlobalOverview,
+  resolveKernelException,
+  type SoftwareFactoryKernel,
+} from "../kernel/kernel.js";
 import { getPackageVersion } from "../kernel/registry.js";
 import type { CompiledStage } from "../profiles/compiler.js";
+import type { ExceptionCategory, ExceptionSeverity } from "../runtime/exceptions.js";
+import type { NotificationCategory } from "../runtime/notifier.js";
 import type {
   AdrAutonomyRule,
   AdrScope,
@@ -529,6 +536,129 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "sf_global_overview",
+    description: "Read aggregated global control-plane overview across factories, sessions, pool breakers, scheduler, watchdog alerts, open exceptions, unread notifications, and optional peers.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        probeRemotePeers: { type: "boolean", description: "Probe remote AetherDesk peers (default false)." },
+      },
+    },
+  },
+  {
+    name: "sf_pool_status",
+    description: "Inspect global runtime agent pool circuit breakers and active concurrency leases.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "sf_pool_reset_breaker",
+    description: "Manually reset a circuit breaker key in the global runtime pool back to closed.",
+    inputSchema: {
+      type: "object",
+      required: ["key"],
+      additionalProperties: false,
+      properties: {
+        key: { type: "string", description: "Canonical provider or provider::model key." },
+      },
+    },
+  },
+  {
+    name: "sf_scheduler_status",
+    description: "Inspect AutonomousScheduler lock, running state, tick counts, and active factories.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "sf_scheduler_tick",
+    description: "Trigger a single AutonomousScheduler evaluation tick across waiting_inputs and queued green WorkOrders.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        waitForInFlight: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_exceptions_list",
+    description: "List prioritized exception items from ExceptionCenter across enabled factories, pool breakers, and watchdog alerts.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        requirementId: { type: "string" },
+        specId: { type: "string" },
+        runId: { type: "string" },
+        category: {
+          type: "string",
+          enum: [
+            "approval_required",
+            "needs_reconciliation",
+            "watchdog_stall",
+            "circuit_open",
+            "run_failed",
+            "blocked_wait",
+          ],
+        },
+        severity: { type: "string", enum: ["critical", "warning", "info"] },
+        includeResolved: { type: "boolean" },
+        acknowledged: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_exception_resolve",
+    description: "Acknowledge or resolve an exception item in ExceptionCenter (never bypasses human approval gates).",
+    inputSchema: {
+      type: "object",
+      required: ["id", "action"],
+      additionalProperties: false,
+      properties: {
+        id: { type: "string" },
+        action: { type: "string" },
+        note: { type: "string" },
+        replanHint: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_notifications_list",
+    description: "List low-noise QuietNotifier notifications (human intervention, critical failures, delivery completions).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        unreadOnly: { type: "boolean" },
+        limit: { type: "number" },
+        category: {
+          type: "string",
+          enum: ["human_intervention_required", "critical_failure", "delivery_completed"],
+        },
+        factoryId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_requirement_decompose",
+    description: "Decompose a requirement into risk-gated WorkOrders (auto-enqueuing green tasks and holding yellow/red candidates for approval).",
+    inputSchema: {
+      type: "object",
+      required: ["projectId", "requirementId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        requirementId: { type: "string" },
+        riskLevel: { type: "string", enum: ["green", "yellow", "red"] },
+        tasks: { type: "array", items: { type: "object" } },
+        autoEnqueue: { type: "boolean" },
+        overwrite: { type: "boolean" },
+      },
+    },
+  },
 ] as const;
 
 function textResult(data: unknown) {
@@ -969,6 +1099,82 @@ async function callMcpTool(
       return textResult(
         await kernel.version.check({
           probeRemotePeers: bool("probeRemotePeers") ?? true,
+        })
+      );
+    case "sf_global_overview":
+      return textResult(
+        await buildGlobalOverview(kernel, {
+          probeRemotePeers: bool("probeRemotePeers") ?? false,
+        })
+      );
+    case "sf_pool_status":
+      return textResult(kernel.pool.status());
+    case "sf_pool_reset_breaker": {
+      const key = String(args.key ?? "");
+      return textResult({
+        reset: true,
+        key,
+        circuit: kernel.pool.reset(key),
+      });
+    }
+    case "sf_scheduler_status":
+      return textResult(kernel.getSchedulerStatus());
+    case "sf_scheduler_tick":
+      return textResult(
+        await kernel.tickScheduler({
+          waitForInFlight: bool("waitForInFlight") ?? true,
+        })
+      );
+    case "sf_exceptions_list": {
+      const items = kernel.exceptions.list({
+        factoryId: str("factoryId"),
+        projectId: str("projectId"),
+        requirementId: str("requirementId"),
+        specId: str("specId"),
+        runId: str("runId"),
+        category: str("category") as ExceptionCategory | undefined,
+        severity: str("severity") as ExceptionSeverity | undefined,
+        includeResolved: bool("includeResolved"),
+        acknowledged: bool("acknowledged"),
+      });
+      return textResult({ count: items.length, exceptions: items });
+    }
+    case "sf_exception_resolve":
+      return textResult(
+        await resolveKernelException(
+          kernel,
+          String(args.id ?? ""),
+          String(args.action ?? ""),
+          {
+            note: str("note"),
+            replanHint: str("replanHint"),
+          }
+        )
+      );
+    case "sf_notifications_list": {
+      const notifications = kernel.notifications.list({
+        unreadOnly: bool("unreadOnly"),
+        limit: num("limit"),
+        category: str("category") as NotificationCategory | undefined,
+        factoryId: str("factoryId"),
+      });
+      const unreadCount = kernel.notifications.list({ unreadOnly: true }).length;
+      return textResult({
+        unreadCount,
+        count: notifications.length,
+        notifications,
+      });
+    }
+    case "sf_requirement_decompose":
+      return textResult(
+        await kernel.requirements.decompose({
+          factoryId: str("factoryId"),
+          projectId: String(args.projectId ?? ""),
+          requirementId: String(args.requirementId ?? ""),
+          riskLevel: str("riskLevel") as RiskLevel | undefined,
+          tasks: Array.isArray(args.tasks) ? (args.tasks as DecomposeTaskInput[]) : undefined,
+          autoEnqueue: bool("autoEnqueue"),
+          overwrite: bool("overwrite"),
         })
       );
     default:
