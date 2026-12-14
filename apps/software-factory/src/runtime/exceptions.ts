@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic } from "../engine/gate.js";
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
+import { listParallelPlansInRunsDir } from "../parallel/service.js";
 import type { SessionSummary } from "../types.js";
 
 export type ExceptionSeverity = "critical" | "warning" | "info";
@@ -488,6 +489,45 @@ export class ExceptionCenter {
             kind: "candidate_work_order",
             candidatePath: candidate.filePath,
             riskLevel: candidate.riskLevel ?? "yellow",
+          },
+        });
+      }
+
+      for (const planRec of listParallelPlansInRunsDir(factory.runsDir, { factoryId: factory.id })) {
+        const conflict = planRec.conflict;
+        const escalated =
+          planRec.status === "conflict_escalated" ||
+          conflict?.requiresHumanDecision === true ||
+          conflict?.classification === "escalate_human";
+        if (!escalated) continue;
+        const taskId = conflict?.taskId ?? "unknown";
+        rawItems.push({
+          id: `exc:parallel_conflict:${factory.id}:${planRec.plan.planId}:${taskId}`,
+          severity: "critical",
+          category: "approval_required",
+          factoryId: factory.id,
+          projectId: planRec.plan.projectId,
+          requirementId: planRec.plan.requirementId,
+          ...(conflict?.specId ? { specId: conflict.specId } : {}),
+          summary: `Parallel plan '${planRec.plan.planId}' merge conflict on '${taskId}' requires human decision`,
+          rootCauseHint:
+            conflict?.message ??
+            `Merge conflict on branch '${conflict?.branch ?? "unknown"}' escalated for human decision.`,
+          suggestedActions: ["manual_conflict_resolution", "rollback_branch", "abort_integration"],
+          createdAt: planRec.updatedAt || planRec.createdAt || nowIso,
+          acknowledged: false,
+          resolved: false,
+          metadata: {
+            kind: "parallel_merge_conflict",
+            planId: planRec.plan.planId,
+            taskId,
+            ...(conflict?.branch ? { branch: conflict.branch } : {}),
+            classification: conflict?.classification ?? "escalate_human",
+            requiresHumanDecision: true,
+            conflictingFiles: conflict?.conflictingFiles ?? [],
+            forbiddenMatchedFiles: conflict?.forbiddenMatchedFiles ?? [],
+            highRiskMatchedFiles: conflict?.highRiskMatchedFiles ?? [],
+            reasons: conflict?.reasons ?? [],
           },
         });
       }

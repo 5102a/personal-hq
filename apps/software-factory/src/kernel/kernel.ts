@@ -24,6 +24,7 @@ import {
 } from "../delivery/decompose.js";
 import { createDeliveryApi } from "../delivery/api.js";
 import { decorateNodes } from "../delivery/nodes.js";
+import { createParallelApi } from "../parallel/service.js";
 import { createTraceApi } from "../trace/api.js";
 import { freezeLegacyBeforeMutation } from "../trace/store.js";
 import { closeTraceWait, traceReceipt, waitSpanId } from "../trace/runtime.js";
@@ -2120,6 +2121,7 @@ export class SoftwareFactoryKernel {
   readonly workflows = this.delivery.workflows;
   readonly nodes = this.delivery.nodes;
   readonly approvals = this.delivery.approvals;
+  readonly parallel = createParallelApi(this);
 
   private buildScopeContext(factoryId?: string, projectId?: string): ScopePathContext {
     if (!factoryId) {
@@ -2623,6 +2625,7 @@ export async function buildGlobalOverview(
   const watchdogAlerts = kernel.getWatchdogAlerts();
   const openExceptions = kernel.exceptions.list();
   const unreadNotifications = kernel.notifications.list({ unreadOnly: true });
+  const parallelPlans = kernel.parallel.list();
 
   let versionCoherence: {
     coherent: boolean;
@@ -2756,6 +2759,7 @@ export async function buildGlobalOverview(
       unreadCount: unreadNotifications.length,
       recent: unreadNotifications.slice(0, 10),
     },
+    parallelPlans,
     peers: peersInfo,
     ...(versionCoherence ? { versionCoherence } : {}),
     ...(costCoverage ? { costCoverage } : {}),

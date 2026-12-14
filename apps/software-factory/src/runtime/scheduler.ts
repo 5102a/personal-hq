@@ -4,6 +4,7 @@ import path from "node:path";
 import { isPidAlive } from "../daemon/lock.js";
 import { writeJsonAtomic } from "../engine/gate.js";
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
+import { getReadyTasks, type DagTaskStatus } from "../parallel/dag.js";
 import { claim } from "../state/actions.js";
 import type { SignalResult } from "../state/signals.js";
 import type { FactoryEvent, FactoryEventType, FactorySummary, RunWait, SessionSummary } from "../types.js";
@@ -19,6 +20,8 @@ const SCHEDULER_EVENT_TYPES: FactoryEventType[] = [
   "project.upserted",
   "session.created",
   "session.paused",
+  "parallel.planned",
+  "parallel.task_updated",
 ];
 
 type ResumableWaitReason =
@@ -51,9 +54,10 @@ export interface PoolCheckResult {
 }
 
 export interface DispatchPolicyContext {
-  kind: "resume_waiting" | "queued_run" | "queued_spec";
+  kind: "resume_waiting" | "queued_run" | "queued_spec" | "parallel_task";
   factoryId: string;
   runId?: string;
+  planId?: string;
   specId?: string;
   specPath?: string;
   projectId?: string;
@@ -79,9 +83,10 @@ export interface QueuedCandidate {
 }
 
 export interface SchedulerDispatchResult {
-  kind: "resume_waiting" | "queued_run" | "queued_spec";
+  kind: "resume_waiting" | "queued_run" | "queued_spec" | "parallel_task";
   factoryId: string;
   runId: string;
+  planId?: string;
   specId?: string;
   outcome: "dispatched" | "waiting" | "deferred" | "skipped" | "error";
   signalResult?: SignalResult;
@@ -836,6 +841,118 @@ export class AutonomousScheduler {
           this.onError?.(err);
           await this.emitDispatch(item);
         }
+      }
+    }
+
+    // 3. Advance active ParallelPlans ready DAG tasks safely (respecting ScopeLockManager & pool capacity)
+    for (const factory of factories) {
+      let plans: ReturnType<SoftwareFactoryKernel["parallel"]["list"]> = [];
+      try {
+        plans = this.kernel.parallel.list(factory.id);
+      } catch {
+        continue;
+      }
+
+      for (const planRec of plans) {
+        // HARD INVARIANT: never auto-advance or auto-merge escalate_human conflicts
+        if (planRec.status === "conflict_escalated" || planRec.conflict?.requiresHumanDecision) {
+          continue;
+        }
+        if (planRec.status !== "planned" && planRec.status !== "running") {
+          continue;
+        }
+
+        const stateById: Record<string, DagTaskStatus> = {};
+        for (const node of planRec.plan.nodes) {
+          stateById[node.id] = planRec.tasks[node.id]?.status ?? node.status ?? "pending";
+        }
+        const readyNodes = getReadyTasks(planRec.plan, stateById);
+        if (readyNodes.length === 0) continue;
+
+        const planKey = `parallel:${factory.id}:${planRec.plan.planId}`;
+        if (this.inFlightTasks.has(planKey)) continue;
+
+        const admission = await this.checkDispatchAdmission({
+          kind: "parallel_task",
+          factoryId: factory.id,
+          planId: planRec.plan.planId,
+          runId: planRec.plan.planId,
+          specId: readyNodes[0]?.specId,
+          projectId: planRec.plan.projectId,
+          runningCount,
+          maxConcurrentRuns: this.maxConcurrentRuns,
+        });
+
+        if (!admission.allowed) {
+          this.deferredCount += 1;
+          const item: SchedulerDispatchResult = {
+            kind: "parallel_task",
+            factoryId: factory.id,
+            planId: planRec.plan.planId,
+            runId: planRec.plan.planId,
+            specId: readyNodes[0]?.specId,
+            outcome: "deferred",
+            reason: admission.reason,
+          };
+          deferred.push(item);
+          await this.emitDispatch(item);
+          continue;
+        }
+
+        const availableSlots = Math.max(1, this.maxConcurrentRuns - runningCount);
+        const reserved = Math.min(readyNodes.length, availableSlots);
+        runningCount += reserved;
+
+        const task = (async () => {
+          try {
+            const stepRes = await this.kernel.parallel.step(planRec.plan.planId, factory.id, {
+              maxConcurrency: availableSlots,
+            });
+            if (stepRes.dispatchedTaskIds.length > 0) {
+              this.dispatchedCount += stepRes.dispatchedTaskIds.length;
+              const item: SchedulerDispatchResult = {
+                kind: "parallel_task",
+                factoryId: factory.id,
+                planId: planRec.plan.planId,
+                runId: planRec.plan.planId,
+                specId: stepRes.dispatchedTaskIds.join(","),
+                outcome: "dispatched",
+              };
+              dispatched.push(item);
+              await this.emitDispatch(item);
+            } else if (stepRes.deferredTaskIds.length > 0) {
+              this.deferredCount += 1;
+              const item: SchedulerDispatchResult = {
+                kind: "parallel_task",
+                factoryId: factory.id,
+                planId: planRec.plan.planId,
+                runId: planRec.plan.planId,
+                outcome: "deferred",
+                reason: "Deferred by ScopeLockManager runtime mutex contention",
+              };
+              deferred.push(item);
+              await this.emitDispatch(item);
+            }
+          } catch (err) {
+            const item: SchedulerDispatchResult = {
+              kind: "parallel_task",
+              factoryId: factory.id,
+              planId: planRec.plan.planId,
+              runId: planRec.plan.planId,
+              outcome: "error",
+              error: err instanceof Error ? err.message : String(err),
+            };
+            this.onError?.(err);
+            await this.emitDispatch(item);
+          }
+        })().finally(() => {
+          if (this.inFlightTasks.get(planKey) === task) {
+            this.inFlightTasks.delete(planKey);
+          }
+        });
+
+        this.inFlightTasks.set(planKey, task);
+        launchedThisTick.push(task);
       }
     }
 

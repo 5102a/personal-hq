@@ -508,3 +508,329 @@ export function renderTraceGraph(target, options) {
     (restore || viewport).focus({ preventScroll: true });
   }
 }
+
+const pgCardWidth = 196, pgCardHeight = 102, pgStepX = pgCardWidth + 56, pgStepY = pgCardHeight + 24, pgPad = 20;
+
+/**
+ * Pure layout builder for ParallelPlanRecord (Node-testable, no DOM dependency).
+ * Computes swimlanes by topological depth, static overlap serialization edges,
+ * Merge Gate node, conflict badge, and selective rollback timeline items.
+ */
+export function buildParallelDagLayout(planRecord) {
+  const plan = planRecord?.plan ?? planRecord ?? {};
+  const rawNodes = Array.isArray(plan.nodes) ? plan.nodes : [];
+  const tasksMap = planRecord?.tasks ?? {};
+  const addedEdgeSet = new Set(
+    (planRecord?.addedEdges ?? []).map((e) => `${e.from}->${e.to}`)
+  );
+  const criticalSet = new Set(planRecord?.criticalPath?.criticalPathIds ?? []);
+  const slackById = planRecord?.criticalPath?.slackById ?? {};
+
+  const nodeById = new Map();
+  for (const n of rawNodes) {
+    const rt = tasksMap[n.id] ?? {};
+    const status = rt.status ?? n.status ?? "pending";
+    nodeById.set(n.id, {
+      id: n.id,
+      title: rt.title || n.title || n.specId || n.id,
+      role: rt.role || n.role || "builder",
+      status,
+      dependsOn: [...(n.dependsOn ?? [])],
+      allowedPaths: [...(rt.allowedPaths ?? n.allowedPaths ?? [])],
+      lockKeys: [...(rt.lockKeys ?? n.lockKeys ?? [])],
+      branch: rt.branch || "",
+      commitSha: rt.commitSha || "",
+      sessionId: rt.sessionId || "",
+      error: rt.error || "",
+      isCritical: criticalSet.has(n.id),
+      slackMs: slackById[n.id],
+      rank: 0,
+      lane: 0,
+      x: pgPad,
+      y: pgPad,
+    });
+  }
+
+  // Iterative longest-path rank assignment (safe on arbitrary DAGs)
+  const depthMemo = new Map();
+  const visiting = new Set();
+  function calcRank(id) {
+    if (depthMemo.has(id)) return depthMemo.get(id);
+    if (visiting.has(id)) return 0;
+    visiting.add(id);
+    const node = nodeById.get(id);
+    let maxParent = -1;
+    for (const dep of node?.dependsOn ?? []) {
+      if (nodeById.has(dep)) {
+        maxParent = Math.max(maxParent, calcRank(dep));
+      }
+    }
+    visiting.delete(id);
+    const r = maxParent + 1;
+    depthMemo.set(id, r);
+    return r;
+  }
+
+  const columns = [];
+  for (const node of nodeById.values()) {
+    node.rank = calcRank(node.id);
+    const col = (columns[node.rank] ??= []);
+    col.push(node);
+  }
+
+  const maxRows = Math.max(1, ...columns.map((c) => c.length));
+  columns.forEach((col, rank) => {
+    col.forEach((node, idx) => {
+      node.lane = idx;
+      node.x = pgPad + rank * pgStepX;
+      node.y = pgPad + idx * pgStepY;
+    });
+  });
+
+  const edges = [];
+  for (const node of nodeById.values()) {
+    for (const dep of node.dependsOn) {
+      const from = nodeById.get(dep);
+      if (!from) continue;
+      const serialized = addedEdgeSet.has(`${dep}->${node.id}`);
+      edges.push({
+        from: from.id,
+        to: node.id,
+        type: serialized ? "overlap_serialized" : "dependency",
+        x1: from.x + pgCardWidth,
+        y1: from.y + pgCardHeight / 2,
+        x2: node.x,
+        y2: node.y + pgCardHeight / 2,
+      });
+    }
+  }
+
+  // Merge Gate node at final column
+  const gateRank = Math.max(1, columns.length);
+  const integration = planRecord?.integration;
+  const conflict = planRecord?.conflict ?? integration?.conflict;
+  const gateStatus =
+    planRecord?.status === "conflict_escalated" || conflict?.requiresHumanDecision
+      ? "conflict_escalated"
+      : integration?.status ?? (planRecord?.status === "ready_to_integrate" ? "ready" : "pending");
+
+  const gateY = pgPad + Math.max(0, ((maxRows - 1) * pgStepY) / 2);
+  const mergeGate = {
+    id: "__merge_gate__",
+    title: "集成门禁 (Merge Gate)",
+    branch: integration?.integrationBranch || plan.integrationBranch || "sf/integrate/pending",
+    status: gateStatus,
+    mergedCount: integration?.mergedTaskIds?.length ?? 0,
+    rolledBackCount: integration?.rolledBackTaskIds?.length ?? 0,
+    qaSummary: integration?.qaResult?.summary ?? "",
+    requiresHumanDecision: Boolean(conflict?.requiresHumanDecision),
+    rank: gateRank,
+    x: pgPad + gateRank * pgStepX,
+    y: gateY,
+  };
+
+  // Connect terminal task nodes (with no downstream dependents) into Merge Gate
+  const hasDependents = new Set();
+  for (const node of nodeById.values()) {
+    for (const dep of node.dependsOn) hasDependents.add(dep);
+  }
+  for (const node of nodeById.values()) {
+    if (!hasDependents.has(node.id)) {
+      edges.push({
+        from: node.id,
+        to: mergeGate.id,
+        type: node.status === "rolled_back" ? "rolled_back" : "merge_gate",
+        x1: node.x + pgCardWidth,
+        y1: node.y + pgCardHeight / 2,
+        x2: mergeGate.x,
+        y2: mergeGate.y + pgCardHeight / 2,
+      });
+    }
+  }
+
+  const timeline = [];
+  if (conflict) {
+    timeline.push({
+      kind: "conflict",
+      taskId: conflict.taskId,
+      classification: conflict.classification,
+      requiresHumanDecision: Boolean(conflict.requiresHumanDecision),
+      files: conflict.conflictingFiles ?? [],
+      summary: conflict.message,
+      at: integration?.createdAt ?? planRecord?.updatedAt ?? "",
+    });
+  }
+  for (const rb of planRecord?.rollbackHistory ?? []) {
+    timeline.push({
+      kind: "rollback",
+      taskId: rb.failedTaskId,
+      rolledBackTaskIds: rb.rolledBackTaskIds ?? [],
+      preservedTaskIds: rb.preservedTaskIds ?? [],
+      headSha: rb.newIntegrationHeadSha,
+      at: rb.at,
+    });
+  }
+
+  return {
+    planId: plan.planId ?? "",
+    status: planRecord?.status ?? "planned",
+    nodes: [...nodeById.values()],
+    columns,
+    edges,
+    mergeGate,
+    overlapsCount: planRecord?.overlaps?.length ?? 0,
+    addedEdgesCount: planRecord?.addedEdges?.length ?? 0,
+    timeline,
+    width: (gateRank + 1) * pgStepX - (pgStepX - pgCardWidth) + 2 * pgPad,
+    height: maxRows * pgStepY - (pgStepY - pgCardHeight) + 2 * pgPad,
+  };
+}
+
+/**
+ * Renders ParallelPlan DAG swimlanes, Merge Gate, and conflict/rollback timeline.
+ */
+export function renderParallelDagGraph(target, options) {
+  const { planRecord, selectedTaskId, onSelectTask, onIntegrate, onRollback } = options ?? {};
+  if (!planRecord || !planRecord.plan) {
+    target.replaceChildren(element("p", "tg-empty", "暂无可展示的并行任务 DAG"));
+    return;
+  }
+
+  const layoutData = buildParallelDagLayout(planRecord);
+  const shell = element("section", "pg-shell");
+
+  // Header toolbar
+  const toolbar = element("div", "tg-toolbar pg-toolbar");
+  const summaryLeft = element("div", "tg-legend");
+  summaryLeft.append(
+    element("span", "pg-badge", `Plan: ${layoutData.planId}`),
+    element("span", "pg-badge", `状态: ${layoutData.status}`),
+    element("span", "pg-badge", `静态冲突: ${layoutData.overlapsCount} · 自动串行边: ${layoutData.addedEdgesCount}`)
+  );
+  const actionsRight = element("div", "tg-actions");
+  if (onIntegrate && planRecord.status !== "conflict_escalated" && planRecord.status !== "integrated") {
+    const canIntegrate = Object.values(planRecord.tasks ?? {}).some((t) => t.status === "passed");
+    if (canIntegrate) {
+      actionsRight.append(
+        button("执行集成门禁", () => onIntegrate(layoutData.planId), "合并已通过分支并运行集成后 QA")
+      );
+    }
+  }
+  toolbar.append(summaryLeft, actionsRight);
+
+  // Viewport + SVG canvas
+  const viewport = element("div", "tg-viewport pg-viewport");
+  const canvas = element("div", "tg-canvas pg-canvas");
+  canvas.style.width = layoutData.width + "px";
+  canvas.style.height = layoutData.height + "px";
+
+  const svgEl = svg("svg", { width: layoutData.width, height: layoutData.height, "aria-hidden": true });
+  for (const edge of layoutData.edges) {
+    const dx = Math.max(26, (edge.x2 - edge.x1) * 0.45);
+    const d = `M${edge.x1} ${edge.y1} C${edge.x1 + dx} ${edge.y1} ${edge.x2 - dx} ${edge.y2} ${edge.x2 - 6} ${edge.y2}`;
+    const arrow = `M${edge.x2 - 8} ${edge.y2 - 4} l8 4 -8 4Z`;
+    const grp = svg("g", { class: `pg-edge pg-edge-${edge.type}` });
+    grp.append(svg("path", { d, class: "tg-line" }), svg("path", { d: arrow, fill: "currentColor" }));
+    svgEl.append(grp);
+  }
+  canvas.append(svgEl);
+
+  for (const node of layoutData.nodes) {
+    const cardEl = element("div", "tg-card pg-card");
+    cardEl.style.left = node.x + "px";
+    cardEl.style.top = node.y + "px";
+    cardEl.style.width = pgCardWidth + "px";
+    cardEl.style.height = pgCardHeight + "px";
+    cardEl.dataset.status = node.status;
+    cardEl.dataset.taskId = node.id;
+    if (node.isCritical) cardEl.classList.add("pg-critical");
+    if (selectedTaskId === node.id) cardEl.setAttribute("aria-pressed", "true");
+
+    const topRow = element("div", "tg-row");
+    const roleLabel = node.role + (node.isCritical ? " · 关键路径" : "");
+    topRow.append(element("span", "tg-detail", roleLabel), element("span", "tg-seq", `L${node.rank}`));
+
+    const titleEl = element("b", "tg-name", node.title);
+    const subParts = [];
+    if (node.allowedPaths.length) subParts.push(node.allowedPaths.join(", "));
+    if (node.branch) subParts.push(node.branch);
+    if (node.lockKeys.length) subParts.push(`lock:${node.lockKeys.length}`);
+    const subEl = element("span", "tg-detail", subParts.join(" · ") || "全仓隔离 worktree");
+
+    const botRow = element("div", "tg-row");
+    const stText = statuses[node.status] || node.status;
+    botRow.append(element("strong", "tg-status", stText));
+    if (onRollback && (node.status === "failed" || node.status === "passed")) {
+      const rbBtn = button("回滚", (e) => {
+        e.stopPropagation();
+        onRollback(layoutData.planId, node.id);
+      }, `选择性回滚 ${node.id} 及其下游依赖`);
+      rbBtn.classList.add("pg-rb-btn");
+      botRow.append(rbBtn);
+    }
+
+    cardEl.append(topRow, titleEl, subEl, botRow);
+    cardEl.title = `${node.id} (${stText})${node.error ? " · " + node.error : ""}`;
+    if (onSelectTask) {
+      cardEl.onclick = () => onSelectTask(node.id);
+    }
+    canvas.append(cardEl);
+  }
+
+  // Merge Gate Card
+  const gate = layoutData.mergeGate;
+  const gateEl = element("div", "tg-card pg-card pg-gate-card");
+  gateEl.style.left = gate.x + "px";
+  gateEl.style.top = gate.y + "px";
+  gateEl.style.width = pgCardWidth + "px";
+  gateEl.style.height = pgCardHeight + "px";
+  gateEl.dataset.status =
+    gate.status === "conflict_escalated" || gate.status === "conflict" || gate.status === "qa_failed"
+      ? "failed"
+      : gate.status === "passed"
+        ? "passed"
+        : "waiting";
+  const gTop = element("div", "tg-row");
+  gTop.append(element("span", "tg-detail", "合并门禁"), element("span", "tg-seq", `${gate.mergedCount} 合并`));
+  const gTitle = element("b", "tg-name", gate.branch);
+  const gSub = element(
+    "span",
+    "tg-detail",
+    gate.requiresHumanDecision ? "⚠ escalate_human · 禁止自动合并" : gate.qaSummary || "等待所有分支就绪"
+  );
+  const gBot = element("div", "tg-row");
+  gBot.append(
+    element(
+      "strong",
+      "tg-status",
+      gate.status === "conflict_escalated"
+        ? "⛔ 需人工裁决"
+        : statuses[gate.status] || gate.status
+    ),
+    element("span", "tg-seq", gate.rolledBackCount > 0 ? `回滚 ${gate.rolledBackCount}` : "")
+  );
+  gateEl.append(gTop, gTitle, gSub, gBot);
+  canvas.append(gateEl);
+
+  viewport.append(canvas);
+  shell.append(toolbar, viewport);
+
+  // Conflict & Selective Rollback timeline strip
+  if (layoutData.timeline.length > 0) {
+    const tl = element("div", "pg-timeline");
+    for (const item of layoutData.timeline) {
+      const row = element("div", `pg-tl-item pg-tl-${item.kind}`);
+      if (item.kind === "conflict") {
+        row.textContent =
+          `[${item.classification}] 分支任务 ${item.taskId} 冲突 (${item.files.join(", ") || "merge error"}): ${item.summary}`;
+      } else {
+        row.textContent =
+          `[选择性回滚] 触发任务 ${item.taskId} · 已回滚 [${item.rolledBackTaskIds.join(", ")}] · 保留并行分支 [${item.preservedTaskIds.join(", ") || "无"}] · Head ${String(item.headSha || "").slice(0, 8)}`;
+      }
+      tl.append(row);
+    }
+    shell.append(tl);
+  }
+
+  target.replaceChildren(shell);
+}

@@ -1174,7 +1174,12 @@ export type FactoryEventType =
   | "decision.completed"
   | "adr.recorded"
   | "scope.updated"
-  | "workspace.pruned";
+  | "workspace.pruned"
+  | "parallel.planned"
+  | "parallel.task_updated"
+  | "parallel.integrated"
+  | "parallel.conflict_escalated"
+  | "parallel.rolled_back";
 
 export interface FactoryEvent {
   seq: number;

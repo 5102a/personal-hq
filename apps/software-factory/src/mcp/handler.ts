@@ -5,6 +5,11 @@ import {
   resolveKernelException,
   type SoftwareFactoryKernel,
 } from "../kernel/kernel.js";
+import type {
+  ParallelFailurePolicy,
+  ParallelTaskInput,
+  ScopeOverlapPolicy,
+} from "../kernel/index.js";
 import { getPackageVersion } from "../kernel/registry.js";
 import type { CompiledStage } from "../profiles/compiler.js";
 import type { ExceptionCategory, ExceptionSeverity } from "../runtime/exceptions.js";
@@ -13,6 +18,7 @@ import type {
   AdrAutonomyRule,
   AdrScope,
   DecisionGateConfig,
+  DeterministicCheck,
   ExecutionNode,
   PersistenceScope,
   ReasoningEffort,
@@ -721,6 +727,86 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "sf_parallel_plan",
+    description: "Create and persist a parallel task DAG plan after validating acyclicity and detecting/resolving static write-scope overlaps.",
+    inputSchema: {
+      type: "object",
+      required: ["projectId", "requirementId", "nodes"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        planId: { type: "string" },
+        projectId: { type: "string" },
+        requirementId: { type: "string" },
+        repoPath: { type: "string" },
+        baseSha: { type: "string" },
+        integrationBranch: { type: "string" },
+        failurePolicy: { type: "string", enum: ["isolate", "fail_fast"] },
+        overlapPolicy: { type: "string", enum: ["auto_serialize", "shared_lock"] },
+        nodes: { type: "array", items: { type: "object" } },
+      },
+    },
+  },
+  {
+    name: "sf_parallel_list",
+    description: "List persisted parallel DAG plans across factories or filtered by factoryId / projectId.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_parallel_status",
+    description: "Inspect the current state, task statuses, critical path, conflict record, and integration receipt of a parallel plan.",
+    inputSchema: {
+      type: "object",
+      required: ["planId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        planId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_parallel_integrate",
+    description: "Integrate passed parallel child branches into an isolated sf/integrate/... worktree and run post-integration QA (escalating high-risk conflicts to humans without auto-merging).",
+    inputSchema: {
+      type: "object",
+      required: ["planId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        planId: { type: "string" },
+        branchPrefix: { type: "string" },
+        prepareFresh: { type: "boolean" },
+        forbiddenPaths: { type: "array", items: { type: "string" } },
+        highRiskPaths: { type: "array", items: { type: "string" } },
+        mechanicalFileThreshold: { type: "number" },
+        deterministicChecks: { type: "array", items: { type: "object" } },
+      },
+    },
+  },
+  {
+    name: "sf_parallel_rollback",
+    description: "Selectively roll back a failed parallel branch and its transitive dependents while preserving passed sibling branches and worktrees.",
+    inputSchema: {
+      type: "object",
+      required: ["planId", "failedTaskId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        planId: { type: "string" },
+        failedTaskId: { type: "string" },
+        preserveWorktrees: { type: "boolean" },
+      },
+    },
+  },
 ] as const;
 
 function textResult(data: unknown) {
@@ -1298,6 +1384,51 @@ async function callMcpTool(
           autoEnqueue: bool("autoEnqueue"),
           overwrite: bool("overwrite"),
         })
+      );
+    case "sf_parallel_plan":
+      return textResult(
+        await kernel.parallel.plan({
+          factoryId: str("factoryId"),
+          planId: str("planId"),
+          projectId: String(args.projectId ?? ""),
+          requirementId: String(args.requirementId ?? ""),
+          repoPath: str("repoPath"),
+          baseSha: str("baseSha"),
+          integrationBranch: str("integrationBranch"),
+          failurePolicy: str("failurePolicy") as ParallelFailurePolicy | undefined,
+          overlapPolicy: str("overlapPolicy") as ScopeOverlapPolicy | undefined,
+          nodes: Array.isArray(args.nodes) ? (args.nodes as ParallelTaskInput[]) : [],
+        })
+      );
+    case "sf_parallel_list": {
+      const plans = kernel.parallel.list(str("factoryId"), str("projectId"));
+      return textResult({ count: plans.length, plans });
+    }
+    case "sf_parallel_status":
+      return textResult(kernel.parallel.get(String(args.planId ?? ""), str("factoryId")));
+    case "sf_parallel_integrate":
+      return textResult(
+        await kernel.parallel.integrate(String(args.planId ?? ""), str("factoryId"), {
+          branchPrefix: str("branchPrefix"),
+          prepareFresh: bool("prepareFresh"),
+          forbiddenPaths: strArr("forbiddenPaths"),
+          highRiskPaths: strArr("highRiskPaths"),
+          mechanicalFileThreshold: num("mechanicalFileThreshold"),
+          deterministicChecks: Array.isArray(args.deterministicChecks)
+            ? (args.deterministicChecks as DeterministicCheck[])
+            : undefined,
+        })
+      );
+    case "sf_parallel_rollback":
+      return textResult(
+        await kernel.parallel.rollback(
+          String(args.planId ?? ""),
+          String(args.failedTaskId ?? ""),
+          str("factoryId"),
+          {
+            preserveWorktrees: bool("preserveWorktrees") ?? true,
+          }
+        )
       );
     default:
       throw new Error(`Unknown MCP tool: ${name}`);

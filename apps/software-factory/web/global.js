@@ -1,8 +1,9 @@
 /**
- * Global Scheduling Center (v0.7-M3) — zero-build vanilla ES module.
+ * Global Scheduling Center (v0.7-M3 + v0.8 Parallel Swimlanes) — zero-build vanilla ES module.
  * Discovers nodes/peers dynamically from /api/v1/global/overview, never hardcodes hostnames,
  * and enforces honest cost accounting (missing costs explicitly shown as unreported).
  */
+import { renderParallelDagGraph } from "./trace-graph.js";
 export function createGlobalConsole({
   api,
   esc,
@@ -21,6 +22,8 @@ export function createGlobalConsole({
   let overview = null;
   let costCoverage = null;
   let requirements = [];
+  let parallelPlans = [];
+  let selectedParallelPlanId = null;
   let sessions = [];
   let attentionFilter = "all";
   let countdownTimer = null;
@@ -662,7 +665,11 @@ export function createGlobalConsole({
           ? `自动诊断 [${diag.failureMode || "unknown"}]: ${diag.firstFailureSpan ? `${diag.firstFailureSpan.spanId} (${diag.firstFailureSpan.reason || diag.firstFailureSpan.status})` : ""} ${diag.remediationHints?.[0] ? "· " + diag.remediationHints[0] : ""}`
           : "";
         const actions = [];
-        if (item.category === "approval_required" && item.runId) {
+        if (item.category === "approval_required" && item.metadata?.kind === "parallel_merge_conflict") {
+          actions.push(
+            `<button type="button" class="btn btn-sm" data-exc-parallel-plan="${esc(item.metadata.planId || "")}">定位并行泳道</button>`
+          );
+        } else if (item.category === "approval_required" && item.runId) {
           actions.push(`<button type="button" class="btn btn-ok btn-sm" data-exc-approve="${esc(item.id)}" data-exc-run="${esc(item.runId)}" data-exc-factory="${esc(item.factoryId)}">审批决定</button>`);
         }
         if (item.category === "circuit_open" && item.metadata?.circuitKey) {
@@ -762,6 +769,17 @@ export function createGlobalConsole({
       });
     });
 
+    body.querySelectorAll("[data-exc-parallel-plan]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const pid = btn.getAttribute("data-exc-parallel-plan");
+        if (pid) {
+          selectedParallelPlanId = pid;
+          renderParallelPlans(parallelPlans);
+          document.getElementById("global-parallel-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      });
+    });
+
     if (triggerEnrich) {
       void enrichDiagnosisHints(filtered);
     }
@@ -842,6 +860,93 @@ export function createGlobalConsole({
     `;
   }
 
+  function renderParallelPlans(plans) {
+    const body = document.getElementById("global-parallel-body");
+    const cnt = document.getElementById("global-parallel-count");
+    if (cnt) cnt.textContent = String(plans.length);
+    if (!body) return;
+    if (!plans.length) {
+      body.innerHTML = `<div class="empty-state">暂无并行 DAG 执行计划。通过 <code class="mono">sf parallel plan</code> 或 <code class="mono">POST /api/v1/factories/:id/parallel/plans</code> 创建后将展示泳道与合并门禁。</div>`;
+      return;
+    }
+
+    if (!selectedParallelPlanId || !plans.some((p) => p.plan?.planId === selectedParallelPlanId)) {
+      selectedParallelPlanId = plans[0].plan.planId;
+    }
+    const activePlan = plans.find((p) => p.plan?.planId === selectedParallelPlanId) || plans[0];
+
+    const listHtml = plans
+      .slice(0, 8)
+      .map((rec) => {
+        const p = rec.plan;
+        const tasks = Object.values(rec.tasks || {});
+        const passed = tasks.filter((t) => t.status === "passed").length;
+        const active = p.planId === activePlan.plan.planId;
+        const stCls =
+          rec.status === "integrated"
+            ? "pill-ok"
+            : rec.status === "conflict_escalated" || rec.status === "failed" || rec.status === "qa_failed"
+              ? "pill-err"
+              : rec.status === "rolled_back" || rec.status === "conflict"
+                ? "pill-warn"
+                : "pill-info";
+        return `
+        <button type="button" class="parallel-plan-pill ${active ? "active" : ""}" data-select-parallel="${esc(p.planId)}">
+          <span class="mono">${esc(p.planId)}</span>
+          <span class="pill ${stCls}">${esc(rec.status)}</span>
+          <span class="meta-text num">${passed}/${tasks.length}</span>
+        </button>`;
+      })
+      .join("");
+
+    body.innerHTML = `
+      <div class="parallel-plan-strip">${listHtml}</div>
+      <div id="global-parallel-graph"></div>
+    `;
+
+    body.querySelectorAll("[data-select-parallel]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        selectedParallelPlanId = btn.getAttribute("data-select-parallel");
+        renderParallelPlans(plans);
+      });
+    });
+
+    const graphHost = document.getElementById("global-parallel-graph");
+    if (graphHost && activePlan) {
+      renderParallelDagGraph(graphHost, {
+        planRecord: activePlan,
+        onIntegrate: async (planId) => {
+          try {
+            const fid = activePlan.plan.factoryId;
+            const receipt = await api(
+              "POST",
+              `/api/v1/factories/${encodeURIComponent(fid)}/parallel/plans/${encodeURIComponent(planId)}/integrate`,
+              {}
+            );
+            showToast(receipt.ok ? `集成通过: ${receipt.integrationBranch}` : `集成结果: ${receipt.status}`);
+            await refresh();
+          } catch (err) {
+            showToast(`集成失败: ${err.message}`);
+          }
+        },
+        onRollback: async (planId, taskId) => {
+          try {
+            const fid = activePlan.plan.factoryId;
+            const rb = await api(
+              "POST",
+              `/api/v1/factories/${encodeURIComponent(fid)}/parallel/plans/${encodeURIComponent(planId)}/rollback`,
+              { failedTaskId: taskId, preserveWorktrees: true }
+            );
+            showToast(`已选择性回滚 [${(rb.rolledBackTaskIds || []).join(", ")}]`);
+            await refresh();
+          } catch (err) {
+            showToast(`回滚失败: ${err.message}`);
+          }
+        },
+      });
+    }
+  }
+
   async function loadAllRequirements(factories) {
     const tasks = [];
     for (const f of factories) {
@@ -897,6 +1002,7 @@ export function createGlobalConsole({
         if (overview?.factories) {
           requirements = await loadAllRequirements(overview.factories);
         }
+        parallelPlans = Array.isArray(overview?.parallelPlans) ? overview.parallelPlans : [];
         renderTopbar(overview);
         renderBreadcrumb();
         renderKpis(overview);
@@ -904,6 +1010,7 @@ export function createGlobalConsole({
         renderPool(overview);
         renderRequirements(requirements);
         renderAttention(overview);
+        renderParallelPlans(parallelPlans);
         renderFooter(overview, costCoverage, sessions);
       } catch {
         // Non-fatal UI refresh guard

@@ -27,6 +27,7 @@ import {
   type ExceptionCategory,
   type ExceptionSeverity,
 } from "../runtime/exceptions.js";
+import type { ParallelFailurePolicy, ParallelTaskInput, ScopeOverlapPolicy } from "../kernel/index.js";
 import { type NotificationCategory } from "../runtime/notifier.js";
 import { reconcileOnStartup } from "../runtime/recovery.js";
 import { TaskWatchdog } from "../runtime/watchdog.js";
@@ -38,6 +39,7 @@ import type {
   AdrScope,
   DaemonDescriptor,
   DecisionGateConfig,
+  DeterministicCheck,
   FactoryEvent,
   ExecutionNode,
   PersistenceScope,
@@ -1235,6 +1237,134 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             });
             sendJson(res, result.status === "running" ? 202 : 200, result);
             return;
+          }
+
+          // Parallel DAG Planning, Execution, Integration & Selective Rollback (v0.8)
+          if (sub === "parallel/plans" && method === "GET") {
+            const projectId = url.searchParams.get("projectId") || undefined;
+            sendJson(res, 200, {
+              factoryId,
+              plans: kernel.parallel.list(factoryId, projectId),
+            });
+            return;
+          }
+          if (sub === "parallel/plans" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const body = await readJsonBody(req);
+            const nodes = Array.isArray(body.nodes)
+              ? (body.nodes as ParallelTaskInput[])
+              : Array.isArray(body.tasks)
+                ? (body.tasks as ParallelTaskInput[])
+                : [];
+            const created = await kernel.parallel.plan({
+              factoryId,
+              planId: typeof body.planId === "string" ? body.planId : undefined,
+              projectId: String(body.projectId ?? ""),
+              requirementId: String(body.requirementId ?? ""),
+              repoPath: typeof body.repoPath === "string" ? body.repoPath : undefined,
+              baseSha: typeof body.baseSha === "string" ? body.baseSha : undefined,
+              integrationBranch:
+                typeof body.integrationBranch === "string" ? body.integrationBranch : undefined,
+              failurePolicy:
+                body.failurePolicy === "fail_fast" || body.failurePolicy === "isolate"
+                  ? (body.failurePolicy as ParallelFailurePolicy)
+                  : undefined,
+              overlapPolicy:
+                body.overlapPolicy === "shared_lock" || body.overlapPolicy === "auto_serialize"
+                  ? (body.overlapPolicy as ScopeOverlapPolicy)
+                  : undefined,
+              nodes,
+            });
+            sendJson(res, 201, created);
+            return;
+          }
+          const parallelPlanMatch = sub.match(/^parallel\/plans\/([^/]+)$/);
+          if (parallelPlanMatch && method === "GET") {
+            const planId = decodeURIComponent(parallelPlanMatch[1]!);
+            sendJson(res, 200, kernel.parallel.get(planId, factoryId));
+            return;
+          }
+          const parallelActionMatch = sub.match(/^parallel\/plans\/([^/]+)\/(run|integrate|rollback)$/);
+          if (parallelActionMatch && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const planId = decodeURIComponent(parallelActionMatch[1]!);
+            const action = parallelActionMatch[2]!;
+            const body = await readJsonBody(req);
+            if (action === "run") {
+              const opts = {
+                maxConcurrency:
+                  typeof body.maxConcurrency === "number" ? body.maxConcurrency : undefined,
+                approve: typeof body.approve === "boolean" ? body.approve : undefined,
+                retryFailedOrRolledBack:
+                  typeof body.retryFailedOrRolledBack === "boolean"
+                    ? body.retryFailedOrRolledBack
+                    : undefined,
+                autoIntegrate:
+                  typeof body.autoIntegrate === "boolean" ? body.autoIntegrate : undefined,
+              };
+              const resRun =
+                body.stepOnly === true
+                  ? await kernel.parallel.step(planId, factoryId, opts)
+                  : await kernel.parallel.run(planId, factoryId, opts);
+              sendJson(res, 200, resRun);
+              return;
+            }
+            if (action === "integrate") {
+              try {
+                const receipt = await kernel.parallel.integrate(planId, factoryId, {
+                  integrationRootDir:
+                    typeof body.integrationRootDir === "string"
+                      ? body.integrationRootDir
+                      : undefined,
+                  branchPrefix:
+                    typeof body.branchPrefix === "string" ? body.branchPrefix : undefined,
+                  prepareFresh:
+                    typeof body.prepareFresh === "boolean" ? body.prepareFresh : undefined,
+                  forbiddenPaths: Array.isArray(body.forbiddenPaths)
+                    ? body.forbiddenPaths.map(String)
+                    : undefined,
+                  highRiskPaths: Array.isArray(body.highRiskPaths)
+                    ? body.highRiskPaths.map(String)
+                    : undefined,
+                  mechanicalFileThreshold:
+                    typeof body.mechanicalFileThreshold === "number"
+                      ? body.mechanicalFileThreshold
+                      : undefined,
+                  deterministicChecks: Array.isArray(body.deterministicChecks)
+                    ? (body.deterministicChecks as DeterministicCheck[])
+                    : undefined,
+                });
+                sendJson(res, 200, receipt);
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (/escalate_human|unresolved/i.test(msg)) {
+                  sendJson(res, 409, { error: msg });
+                  return;
+                }
+                throw err;
+              }
+              return;
+            }
+            if (action === "rollback") {
+              const failedTaskId =
+                typeof body.failedTaskId === "string" ? body.failedTaskId.trim() : "";
+              if (!failedTaskId) {
+                sendJson(res, 400, { error: "Missing failedTaskId" });
+                return;
+              }
+              const rb = await kernel.parallel.rollback(planId, failedTaskId, factoryId, {
+                preserveWorktrees:
+                  typeof body.preserveWorktrees === "boolean" ? body.preserveWorktrees : true,
+                forbiddenPaths: Array.isArray(body.forbiddenPaths)
+                  ? body.forbiddenPaths.map(String)
+                  : undefined,
+                highRiskPaths: Array.isArray(body.highRiskPaths)
+                  ? body.highRiskPaths.map(String)
+                  : undefined,
+              });
+              sendJson(res, 200, rb);
+              return;
+            }
           }
         }
 

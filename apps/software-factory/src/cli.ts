@@ -29,8 +29,11 @@ import { checkRunId, resumeRun, runWorkOrder } from "./engine/orchestrator.js";
 import {
   createFactoryKernel,
   resolveKernelException,
+  type ParallelFailurePolicy,
+  type ParallelTaskInput,
+  type ScopeOverlapPolicy,
   type SoftwareFactoryKernel,
-} from "./kernel/kernel.js";
+} from "./kernel/index.js";
 import type { ExceptionCategory, ExceptionSeverity } from "./runtime/exceptions.js";
 import type { NotificationCategory } from "./runtime/notifier.js";
 import { localMappingAgent } from "./onboarding/agent.js";
@@ -205,6 +208,12 @@ Usage:
     sf exceptions list|ack <id>|resolve <id> --action <action> [--factory <id>] [--project <id>] [--category <cat>] [--severity <sev>] [--all] [--note <text>] [--replan-hint <text>]
     sf notifications list|read <id>|read-all [--unread] [--limit <n>] [--category <cat>] [--factory <id>]
     sf requirement decompose <req-id> --project <id> [--factory <id>] [--risk green|yellow|red] [--no-enqueue] [--overwrite] [--goal <text>] [--tasks <json>]
+    sf parallel plan --project <id> --requirement <id> (--nodes <json> | --file <path>) [--plan-id <id>] [--failure-policy isolate|fail_fast] [--overlap-policy auto_serialize|shared_lock] [--base-sha <sha>] [--factory <id>]
+    sf parallel list [--factory <id>] [--project <id>]
+    sf parallel status <plan-id> [--factory <id>]
+    sf parallel run <plan-id> [--factory <id>] [--step] [--max-concurrency <n>] [--approve] [--integrate]
+    sf parallel integrate <plan-id> [--factory <id>] [--branch-prefix <prefix>] [--checks <json>]
+    sf parallel rollback <plan-id> --task <task-id> [--factory <id>] [--no-preserve-worktrees]
 `);
 }
 
@@ -1239,6 +1248,116 @@ async function handleRequirementCommand(
   console.log(JSON.stringify(plan, null, 2));
 }
 
+async function handleParallelCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "list";
+  const factoryId = getStringFlag(parsed.flags, "factory");
+
+  switch (sub) {
+    case "plan": {
+      const projectId = getStringFlag(parsed.flags, "project");
+      const requirementId = getStringFlag(parsed.flags, "requirement");
+      if (!projectId) throw new Error("Missing --project <project-id>");
+      if (!requirementId) throw new Error("Missing --requirement <requirement-id>");
+
+      const fileFlag = getStringFlag(parsed.flags, "file");
+      const nodesJson = getStringFlag(parsed.flags, "nodes");
+      let nodesRaw: unknown;
+      if (fileFlag) {
+        nodesRaw = JSON.parse(fs.readFileSync(path.resolve(fileFlag), "utf8"));
+      } else if (nodesJson) {
+        nodesRaw = JSON.parse(nodesJson);
+      } else {
+        throw new Error("Missing --nodes <json> or --file <path>");
+      }
+
+      const nodes = Array.isArray(nodesRaw)
+        ? (nodesRaw as ParallelTaskInput[])
+        : nodesRaw &&
+            typeof nodesRaw === "object" &&
+            Array.isArray((nodesRaw as { nodes?: unknown }).nodes)
+          ? ((nodesRaw as { nodes: ParallelTaskInput[] }).nodes)
+          : null;
+      if (!nodes) {
+        throw new Error("Parallel plan nodes must be a JSON array or an object with a nodes array");
+      }
+
+      const res = await kernel.parallel.plan({
+        factoryId,
+        planId: getStringFlag(parsed.flags, "plan-id"),
+        projectId,
+        requirementId,
+        repoPath: getStringFlag(parsed.flags, "repo"),
+        baseSha: getStringFlag(parsed.flags, "base-sha"),
+        failurePolicy: getStringFlag(parsed.flags, "failure-policy") as ParallelFailurePolicy | undefined,
+        overlapPolicy: getStringFlag(parsed.flags, "overlap-policy") as ScopeOverlapPolicy | undefined,
+        nodes,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    case "list": {
+      const projectId = getStringFlag(parsed.flags, "project");
+      const plans = kernel.parallel.list(factoryId, projectId);
+      console.log(JSON.stringify({ count: plans.length, plans }, null, 2));
+      return;
+    }
+    case "status": {
+      const planId = parsed.positionals[1];
+      if (!planId) throw new Error("Missing <plan-id>");
+      console.log(JSON.stringify(kernel.parallel.get(planId, factoryId), null, 2));
+      return;
+    }
+    case "run": {
+      const planId = parsed.positionals[1];
+      if (!planId) throw new Error("Missing <plan-id>");
+      const maxConcurrencyRaw = getStringFlag(parsed.flags, "max-concurrency");
+      const maxConcurrency = maxConcurrencyRaw ? Number(maxConcurrencyRaw) : undefined;
+      const opts = {
+        maxConcurrency,
+        approve: Boolean(parsed.flags.approve),
+        retryFailedOrRolledBack: Boolean(parsed.flags.retry),
+        autoIntegrate: Boolean(parsed.flags.integrate),
+      };
+      const res = parsed.flags.step
+        ? await kernel.parallel.step(planId, factoryId, opts)
+        : await kernel.parallel.run(planId, factoryId, opts);
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    case "integrate": {
+      const planId = parsed.positionals[1];
+      if (!planId) throw new Error("Missing <plan-id>");
+      const checksRaw = getStringFlag(parsed.flags, "checks");
+      const deterministicChecks = checksRaw ? JSON.parse(checksRaw) : undefined;
+      const receipt = await kernel.parallel.integrate(planId, factoryId, {
+        branchPrefix: getStringFlag(parsed.flags, "branch-prefix"),
+        prepareFresh: Boolean(parsed.flags.fresh),
+        deterministicChecks,
+      });
+      console.log(JSON.stringify(receipt, null, 2));
+      return;
+    }
+    case "rollback": {
+      const planId = parsed.positionals[1];
+      if (!planId) throw new Error("Missing <plan-id>");
+      const failedTaskId = getStringFlag(parsed.flags, "task") ?? parsed.positionals[2];
+      if (!failedTaskId) throw new Error("Missing --task <task-id>");
+      const rb = await kernel.parallel.rollback(planId, failedTaskId, factoryId, {
+        preserveWorktrees: !parsed.flags["no-preserve-worktrees"],
+      });
+      console.log(JSON.stringify(rb, null, 2));
+      return;
+    }
+    default:
+      throw new Error(
+        `Unknown parallel subcommand '${sub}'. Use plan|list|status|run|integrate|rollback.`
+      );
+  }
+}
+
 async function handleServeCommand(
   kernel: SoftwareFactoryKernel,
   parsed: ParsedArgs
@@ -1635,6 +1754,11 @@ async function main(): Promise<void> {
 
   if (parsed.command === "requirement" || parsed.command === "requirements") {
     await handleRequirementCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "parallel") {
+    await handleParallelCommand(kernel, parsed);
     return;
   }
 
