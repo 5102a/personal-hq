@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { pinWorkflow } from "../delivery/workflows.js";
+import { matchesWaitingReceipt, recordApprovalRequest, recordApprovalDecision } from "../delivery/approvals.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +15,7 @@ import {
 } from "../config/loader.js";
 import { executeDecisionGate } from "../decision/engine.js";
 import { claim, digest } from "../state/actions.js";
-import { confirmExecutionNode, dependencyRuns, matchingResources, nodePolicyDigest, reserveResource } from "./execution-nodes.js";
+import { confirmExecutionNode, dependencyRuns, expiredBuildGrant, matchingResources, nodePolicyDigest, reserveResource } from "./execution-nodes.js";
 import { resolveInputs } from "./inputs.js";
 import { recallAdrs } from "../state/adr-store.js";
 import {
@@ -85,6 +87,8 @@ export interface RunWorkOrderOptions {
 export interface ResumeRunOptions {
   expectedReceiptDigest?: string;
   approvalExpiresAt?: string;
+  approvalEvidenceRef?: string;
+  approvalBasis?: string;
   approvalId?: string;
   runId: string;
   configPath: string;
@@ -142,6 +146,7 @@ async function runWithProviderFallback<T>(
     execution: ExecutionTargetConfig,
     adapter: ReturnType<typeof createAdapter>
   ) => Promise<T>,
+  onStart: (providerId: string) => void,
   onStatus?: (target: ResolvedRoleTarget, execution: ExecutionTargetConfig, text: string) => void
 ): Promise<{
   result: T;
@@ -164,6 +169,7 @@ async function runWithProviderFallback<T>(
       reasoningEffort: effectiveEffort,
     };
     const label = formatTargetLabel(target, execution);
+    onStart(target.provider);
     onStatus?.(target, execution, `▶ Invoking ${label}...`);
     try {
       const adapter = createAdapter(target.provider, config, configDir);
@@ -300,6 +306,7 @@ function upsertNodeState(
       roleId: patch.roleId,
       status: patch.status,
       attempts: [],
+      ...(patch.kind === "agent" ? { invocationCount: 0 } : {}),
       startedAt: now,
     };
     state.nodes.push(node);
@@ -364,7 +371,7 @@ function runSnapshot(state: RunState, spec: WorkOrder, config: FactoryConfig, pi
   // Host inventory can change while a run waits. Role and policy changes still invalidate the plan.
   const { resources, ...runtime } = config.runtime;
   return digest({
-    spec, config: { ...config, runtime }, pipeline, runId: state.runId, factory: state.factoryId, specPath: state.specPath,
+    spec, config: { ...config, runtime }, pipeline, workflowVersion: state.workflowVersion, runId: state.runId, factory: state.factoryId, specPath: state.specPath,
     repo: fs.realpathSync(state.targetRepo), baseBranch: state.baseBranch, baseSha: state.baseSha,
     branch: state.worktreeBranch, path: state.worktreePath, plan: state.plan,
     roles: effectiveRoles(state, spec, config),
@@ -372,7 +379,7 @@ function runSnapshot(state: RunState, spec: WorkOrder, config: FactoryConfig, pi
   });
 }
 
-function checkDependencies(
+export function checkDependencies(
   runDir: string, state: RunState, config: FactoryConfig, projectsDir?: string, pipelinesDir?: string
 ) {
   return dependencyRuns(runDir, state, upstream => {
@@ -433,7 +440,14 @@ async function executePipeline(
   state.workspaceId = workspaceId;
   if (!state.nodes) state.nodes = [];
   if (!state.decisions) state.decisions = [];
-  let roleAttemptCounter = 0;
+  let roleAttemptCounter = state.nodes.reduce((max, node) =>
+    Math.max(max, ...node.attempts.map(a => a.attempt)), 0);
+  const trackInvocation = (nodeId: string) => (providerId: string) => {
+    const node = state.nodes!.find(n => n.nodeId === nodeId)!;
+    node.assignedProvider = providerId;
+    node.invocationCount = (node.invocationCount ?? 0) + 1;
+    saveRunState(runDir, state);
+  };
 
   const emit = (type: FactoryEventType, payload: Record<string, unknown> = {}) => {
     try {
@@ -493,13 +507,15 @@ async function executePipeline(
     state.status = gaps.length ? "waiting_inputs" : "paused_for_approval";
     state.approved = false;
     state.wait = { reason, nodeId, gaps, since: new Date().toISOString() };
-    if (state.status === "paused_for_approval" && state.executionNodes?.length) {
+    if (state.status === "paused_for_approval" &&
+        (state.executionNodes?.length || reason === "decision_gate_escalation" || state.approvalHistory?.length)) {
       state.wait.approvalId = crypto.randomUUID();
     }
     state.inputDigest = runSnapshot(state, spec, config, runtimeMeta?.pipeline);
     state.inputVersions = resolveInputs(spec, runtimeMeta?.project).versions;
-    saveRunState(runDir, state);
     const receipt = writeRunReceipt(runDir, state, spec, [], [], ledgerPath);
+    if (state.status === "paused_for_approval") recordApprovalRequest(state, receipt, spec);
+    saveRunState(runDir, state);
     emit("session.paused", { reason, nodeId, approvalId: state.wait.approvalId, nextStage: state.currentStage, gaps });
     return receipt;
   };
@@ -683,6 +699,7 @@ async function executePipeline(
             contextSnippets,
             runtime: runtimeCtx,
           }),
+        trackInvocation("plan"),
         (target, execution, text) =>
           outputForwarder.push({
             stage: "plan",
@@ -767,12 +784,23 @@ async function executePipeline(
     if (!runtimeMeta?.verifierReady && !await hasVerifierCapabilities(spec, holdoutBaseDir, gitCtx)) {
       return pause("verifier_environment", [{ owner: "environment", inputs: ["aap recipe run"] }]);
     }
+    const renewExpiredGrant = () => {
+      const grant = expiredBuildGrant(state);
+      if (!grant) return;
+      if (!grant.nodeId) return pause("yellow_gate_approval");
+      const confirmation = state.confirmations![grant.nodeId]!;
+      confirmation.status = "review";
+      return pause("node_review", [], grant.nodeId);
+    };
+    const renewal = renewExpiredGrant();
+    if (renewal) return renewal;
     const resourceGap = () => pause("resources", [{ owner: "host", inputs: resource!.capabilities }], resource!.id);
     if (resource && !matchingResources(config, resource.capabilities).length) return resourceGap();
     for (const node of spec.executionNodes ?? []) {
       if (node.kind !== "approval" && node.kind !== "work_order") continue;
       state.confirmations ??= {};
       if (state.confirmations[node.id]?.status === "confirmed") continue;
+      const startedAt = new Date().toISOString();
       const confirmation = await confirmExecutionNode(node, config, {
         runId: state.runId, specId: state.specId, risk: spec.metadata.riskLevel,
         goal: spec.intent.goal, plan: state.plan?.summary, requirements: spec.intent.requirements,
@@ -780,14 +808,17 @@ async function executePipeline(
         ...(node.kind === "work_order" ? { upstream: node.specId, upstreamRun: state.dependencyRuns?.[node.specId] } : {}),
       });
       state.confirmations[node.id] = confirmation;
+      (state.executionTimings ??= {})[node.id] = { startedAt, finishedAt: new Date().toISOString() };
       checkExecution();
       if (confirmation.status !== "confirmed") return pause("node_review", [], node.id);
     }
     if (spec.metadata.riskLevel === "yellow" && !state.approved) return pause("yellow_gate_approval");
     if (resource) {
+      const startedAt = new Date().toISOString();
       lease = reserveResource(effectiveHomeDir, matchingResources(config, resource.capabilities));
       if (!lease) return resourceGap();
       state.resourceId = lease.id;
+      (state.executionTimings ??= {})[resource.id] = { startedAt, finishedAt: new Date().toISOString() };
       (state.confirmations ??= {})[resource.id] = { status: "confirmed", source: "evidence" };
     }
     if (spec.metadata.riskLevel === "yellow" && state.approved && !state.operatorActions?.length) {
@@ -801,6 +832,8 @@ async function executePipeline(
     state.inputVersions = versions;
     state.inputDigest = runSnapshot(state, spec, config, runtimeMeta?.pipeline);
     assertFresh(state.inputDigest, versions);
+    const expiredBeforeBuild = renewExpiredGrant();
+    if (expiredBeforeBuild) return expiredBeforeBuild;
     saveRunState(runDir, state);
     await createWorktree(
       state.targetRepo, state.baseSha!, state.worktreeBranch, state.worktreePath, gitCtx
@@ -910,6 +943,7 @@ async function executePipeline(
             repairFeedback,
             runtime: worktreeRuntime,
           }),
+        trackInvocation(buildNodeId),
         (target, execution, text) =>
           outputForwarder.push({
             stage: state.currentStage,
@@ -997,6 +1031,8 @@ async function executePipeline(
       });
       checkExecution();
       state.currentStage = "verify";
+      const verifyNodeId = `verify-r${roundNumber}`;
+      upsertNodeState(state, { nodeId: verifyNodeId, stage: "verify", kind: "shell", status: "running" });
       saveRunState(runDir, state);
       emit("stage.changed", { stage: "verify", round: roundNumber });
 
@@ -1018,6 +1054,8 @@ async function executePipeline(
       });
 
       state.lastChecks = verification.checks;
+      upsertNodeState(state, { nodeId: verifyNodeId, stage: "verify", kind: "shell",
+        status: verification.allPassed && verification.scopePassed ? "passed" : "failed" });
       changedFiles = verification.changedFiles;
       scopeViolations = verification.scopeViolations;
       emit("check.completed", {
@@ -1094,6 +1132,7 @@ async function executePipeline(
               checks: verification.checks,
               runtime: worktreeRuntime,
             }),
+          trackInvocation(reviewNodeId),
           (target, execution, text) =>
             outputForwarder.push({
               stage: "verify",
@@ -1182,6 +1221,8 @@ async function executePipeline(
       if (verification.allPassed && reviewApproved) {
         // Stage 6: GATE & COMMIT
         checkExecution();
+        upsertNodeState(state, { nodeId: "gate", stage: "gate", kind: "shell", status: "running" });
+        saveRunState(runDir, state);
         emit("stage.changed", { stage: "gate", round: roundNumber });
         if (await resolveBase(state.worktreePath, "HEAD", gitCtx) !== state.baseSha) {
           throw new Error("Unexpected Git commit in worktree");
@@ -1326,6 +1367,12 @@ async function executePipeline(
   } catch (err) {
     outputForwarder.flush();
     const isCancelled = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
+    for (const node of state.nodes) {
+      if (node.status === "running") {
+        node.status = "failed";
+        node.finishedAt = new Date().toISOString();
+      }
+    }
     state.status = isCancelled ? "cancelled" : "failed_error";
     if (isCancelled && signal?.aborted) (state.operatorActions ??= []).push("cancel");
     state.error = err instanceof Error ? err.message : String(err);
@@ -1363,11 +1410,16 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
   const runId = opts.runId ?? generateRunId(spec.metadata.id);
   const runsDir = opts.runsDir ? path.resolve(opts.runsDir) : resolveRunsDir(config, configDir);
   checkRunId(runId);
+  const targetRepo = resolveTargetRepo(spec, specDir);
+  const workflowVersion = resolved.projectId
+    ? pinWorkflow(configDir, opts.factoryId ?? path.basename(configDir), resolved.projectId, resolved.pipeline, {
+      spec, targetRepo, registeredRepo: resolved.project?.target.repo,
+    })
+    : undefined;
   const runDir = path.join(runsDir, runId);
   fs.mkdirSync(runsDir, { recursive: true });
   fs.mkdirSync(runDir);
 
-  const targetRepo = resolveTargetRepo(spec, specDir);
   const branchPrefix = spec.target.branchPrefix ?? "factory/";
   const worktreeBranch = `${branchPrefix}${runId}`;
   const worktreePath = config.runtime.worktreesDir
@@ -1383,6 +1435,7 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
     ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
     ...(resolved.pipelineId ? { pipelineId: resolved.pipelineId } : {}),
     specId: spec.metadata.id,
+    workflowVersion,
     executionNodes: spec.executionNodes,
     nodePolicyDigest: spec.executionNodes?.some(n => n.decisionGate) ? nodePolicyDigest(config) : undefined,
     operatorActions: [],
@@ -1505,8 +1558,9 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
       if (prior?.status !== "review") throw new Error("Missing node review");
       state.confirmations![id] = { ...prior, status: "confirmed", source: "human" };
     }
-    state.approved = approved && state.wait.reason !== "node_review";
-    if (state.approved && state.wait.reason === "decision_gate_escalation") {
+    // Only a yellow-gate approval authorizes that transition. Intake review and previews have narrower scope.
+    state.approved = approved && state.wait.reason === "yellow_gate_approval";
+    if (approved && state.wait.reason === "decision_gate_escalation") {
       upsertNodeState(state, { nodeId: "decision:intake", stage: "intake", kind: "decision", status: "passed" });
     }
     assertTimeLimits(spec, approved);
@@ -1516,6 +1570,15 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
     if (opts.reasoningEffort) state.reasoningEffortOverride = opts.reasoningEffort;
     const latestState = loadRunState(runDir);
     if (latestState.status !== state.status || latestState.updatedAt !== state.updatedAt) throw new Error("Run state changed");
+    if (approved) {
+      const receipt: RunReceipt = JSON.parse(fs.readFileSync(path.join(runDir, "receipt.json"), "utf8"));
+      const expectedReceiptDigest = digest(receipt);
+      if (!matchesWaitingReceipt(state, receipt) ||
+          (opts.expectedReceiptDigest !== undefined && opts.expectedReceiptDigest !== expectedReceiptDigest)) {
+        throw new Error("Stale waiting receipt");
+      }
+      recordApprovalDecision(state, "approve", { ...opts, expectedReceiptDigest });
+    }
     state.status = "running";
     state.error = null;
     saveRunState(runDir, state);

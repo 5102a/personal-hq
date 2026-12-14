@@ -370,6 +370,111 @@ function judgeFixture(t: TestContext) {
   return { ...f, calls, score: (p: number) => { probability = p; } };
 }
 
+test("legacy wait rejects a swapped approval receipt before direct resume", async t => {
+  const { opts } = fixture(t);
+  const first = await runWorkOrder(opts);
+  const other = await runWorkOrder(opts);
+  const dir = path.join(opts.homeDir, "runs", first.runId);
+  const statePath = path.join(dir, "state.json");
+  const receiptPath = path.join(dir, "receipt.json");
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  delete state.approvalHistory;
+  fs.writeFileSync(statePath, JSON.stringify(state));
+  fs.writeFileSync(receiptPath, JSON.stringify(other));
+  const resume = { ...opts, runId: first.runId, approve: true };
+  await assert.rejects(resumeRun(resume), /Stale waiting receipt/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(statePath, "utf8")), state);
+  assert.equal(fs.existsSync(first.workspace.worktreePath), false);
+  fs.writeFileSync(receiptPath, JSON.stringify(first));
+  assert.equal((await resumeRun(resume)).status, "passed");
+});
+
+test("active workflow rejects a relative project target resolving to a different work order repository", async t => {
+  const { kernel, opts, spec } = nodeFixture(t);
+  const repo = spec.target.repo;
+  fs.writeFileSync(path.join(repo, "SOP.md"), "- 单元测试\n- 构建");
+  fs.writeFileSync(path.join(repo, "Makefile"), "test:\n\tfixture\nbuild:\n\tfixture\n");
+  fs.writeFileSync(path.join(opts.homeDir, "projects", "sample.json"), JSON.stringify({
+    apiVersion: "software-factory/v1", kind: "ProjectConfig", metadata: { id: "sample", name: "Sample" },
+    target: { repo: "repo", baseBranch: "main" },
+  }));
+  const trace = (requirementId: string) => ({
+    requirementId, events: ["test", "build"].map(step => ({ step, status: "passed" as const, evidenceRef: "proof" })),
+  });
+  const options = { history: [trace("train")], replay: [trace("heldout")] };
+  const { tree } = await kernel.projects.onboard("sample", options, "demo");
+  const workflow = await kernel.workflows.save("sample", tree, options, "demo");
+  kernel.workflows.activate("sample", workflow.version, "demo");
+  const nested = path.join(opts.homeDir, "nested");
+  fs.mkdirSync(path.join(nested, "repo"), { recursive: true });
+  const specPath = path.join(nested, "order.json");
+  fs.writeFileSync(specPath, JSON.stringify({ ...spec, project: "sample", target: undefined }));
+  const run = { specPath, factoryId: "demo", runId: "relative-target" };
+  await assert.rejects(kernel.sessions.start(run), /repository mismatch/);
+  assert.equal(fs.existsSync(path.join(opts.homeDir, "runs", run.runId)), false);
+  fs.writeFileSync(specPath, JSON.stringify({ ...spec, project: "sample", target: { repo: "../repo" } }));
+  const paused = await kernel.sessions.start(run);
+  assert.equal(paused.receipt?.workflowVersion, workflow.version);
+  assert.equal(paused.receipt?.wait?.reason, "yellow_gate_approval");
+});
+
+test("expired node approval waits for renewal without repeating valid confirmations or planning", async t => {
+  const { kernel, init, order } = nodeFixture(t);
+  const first = await kernel.sessions.start(order("renew", [
+    { kind: "approval", id: "aa" }, { kind: "approval", id: "bb" },
+  ]));
+  const id = first.sessionId;
+  const approval = { decision: "approve" as const, approvalId: first.receipt!.wait!.approvalId };
+  const expires = Date.now() + 60_000;
+  const second = await kernel.sessions.approve(id, { ...approval, approvalExpiresAt: new Date(expires).toISOString() });
+  assert.equal(second.receipt?.wait?.nodeId, "bb");
+  const realNow = Date.now;
+  t.mock.method(Date, "now", () => realNow() + 61_000);
+  const renewed = await init().sessions.approve(id, { decision: "approve", approvalId: second.receipt!.wait!.approvalId });
+  assert.equal(renewed.receipt?.wait?.nodeId, "aa");
+  assert.equal(renewed.receipt?.confirmations?.aa?.status, "review");
+  assert.equal(renewed.receipt?.confirmations?.bb?.status, "confirmed");
+  assert.equal(fs.existsSync(renewed.receipt!.workspace.worktreePath), false);
+  await assert.rejects(init().sessions.approve(id, approval), /stale approval/);
+  const done = await init().sessions.approve(id, { decision: "approve", approvalId: renewed.receipt!.wait!.approvalId });
+  assert.equal(done.status, "passed", done.receipt?.nextAction);
+  const detail = await init().sessions.get(id);
+  assert.deepEqual(detail.state.approvalHistory?.map(row => row.nodeId), ["aa", "bb", "aa"]);
+  assert.equal(detail.nodeInstances?.find(n => n.nodeId === "plan")?.attempts, 1);
+  assert.equal(detail.nodeInstances?.find(n => n.nodeId === "build")?.attempts, 1);
+});
+
+test("intake approval cannot approve the yellow gate or replay after restart", async t => {
+  const { kernel, order, init, config, update, score, spec } = judgeFixture(t);
+  config.decisionGates.intake = { ...config.decisionGates.judge, onLowConfidence: "escalate_human" };
+  update();
+  score(0.55);
+  const intake = await kernel.sessions.start(order("intake-review", [], {
+    metadata: { ...spec.metadata, id: "intake-review" },
+  }));
+  const id = intake.sessionId;
+  assert.equal(intake.receipt?.wait?.reason, "decision_gate_escalation");
+  const first = { decision: "approve" as const, approvalId: intake.receipt?.wait?.approvalId };
+  assert.ok(first.approvalId);
+  const yellow = await init().sessions.approve(id, first);
+  assert.equal(yellow.receipt?.wait?.reason, "yellow_gate_approval");
+  assert.notEqual(yellow.receipt?.wait?.approvalId, first.approvalId);
+  assert.equal(fs.existsSync(yellow.receipt!.workspace.worktreePath), false);
+  await assert.rejects(init().sessions.approve(id, first), /stale approval/);
+  const waiting = await init().sessions.get(id);
+  assert.equal(waiting.nodeInstances?.find(n => n.nodeId === "decision:intake")?.status, "passed");
+  assert.equal(waiting.nodeInstances?.find(n => n.nodeId === "plan")?.attempts, 1);
+  assert.equal(waiting.progress?.interventionCount, 1);
+  const second = { decision: "approve" as const, approvalId: yellow.receipt!.wait!.approvalId };
+  const done = await init().sessions.approve(id, second);
+  assert.equal(done.status, "passed", done.receipt?.nextAction);
+  await assert.rejects(init().sessions.approve(id, second), /not 'paused_for_approval'/);
+  const final = await init().sessions.get(id);
+  assert.equal(final.progress?.interventionCount, 2);
+  assert.equal(final.nodeInstances?.find(n => n.nodeId === "build")?.attempts, 1);
+  assert.deepEqual(final.state.approvalHistory?.map(row => row.scope), ["resume:intake", "resume:yellow-gate"]);
+});
+
 test("factory decision gates confirm individual nodes without substituting for a human or yellow gate", async t => {
   const { order, kernel, init, opts, calls, spec, score } = judgeFixture(t);
   const shared = path.join(opts.homeDir, "pipelines");

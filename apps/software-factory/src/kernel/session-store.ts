@@ -106,6 +106,7 @@ export function readSessionLogSafe(runDir: string, logName: string, maxChars = 6
 }
 
 export async function loadSessionDetail(opts: {
+  skipExtras?: boolean;
   factoryId: string;
   config: FactoryConfig;
   runDir: string;
@@ -120,11 +121,11 @@ export async function loadSessionDetail(opts: {
   const receipt = fs.existsSync(receiptPath)
     ? (JSON.parse(fs.readFileSync(receiptPath, "utf8")) as RunReceipt)
     : null;
-  const events = readSessionEvents(opts.runDir, 0);
-  const logs = listSessionLogs(opts.runDir);
+  const events = opts.skipExtras ? [] : readSessionEvents(opts.runDir, 0);
+  const logs = opts.skipExtras ? [] : listSessionLogs(opts.runDir);
 
   let diffSnippet: string | null = null;
-  if (state.worktreeCreated !== false && state.worktreePath && fs.existsSync(state.worktreePath)) {
+  if (!opts.skipExtras && state.worktreeCreated !== false && state.worktreePath && fs.existsSync(state.worktreePath)) {
     try {
       const diff = await getWorktreeDiff(state.worktreePath, 16_000, {
         silentExecMode: opts.config.runtime.silentExecMode,

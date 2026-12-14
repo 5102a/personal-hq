@@ -395,6 +395,7 @@ export interface PipelineNodeState {
   roleId?: string;
   status: PipelineNodeStatus;
   attempts: PipelineNodeAttempt[];
+  invocationCount?: number;
   assignedProvider?: string;
   assignedModel?: string;
   assignedEffort?: ConcreteReasoningEffort;
@@ -932,7 +933,25 @@ export interface WorkItemExecution {
   operatorActions?: Array<"approve" | "reject" | "cancel">;
 }
 
+export interface NodeInstance {
+  runId: string;
+  nodeId: string;
+  kind: ExecutionNode["kind"] | PipelineNodeKind;
+  status: string;
+  executor?: string;
+  attempts: number;
+  waitReason?: string;
+  waitingFor?: string[];
+  durationMs?: number;
+  startedAt?: string;
+  finishedAt?: string;
+  evidenceRefs: string[];
+}
+
 export interface RunState extends WorkItemExecution {
+  workflowVersion?: string;
+  approvalHistory?: import("./delivery/approvals.js").ApprovalRequest[];
+  executionTimings?: Record<string, { startedAt: string; finishedAt: string }>;
   nodePolicyDigest?: string;
   waitingMs?: number;
   baseSha?: string;
@@ -980,6 +999,7 @@ export interface RunState extends WorkItemExecution {
 }
 
 export interface RunReceipt extends WorkItemExecution {
+  workflowVersion?: string;
   executionMs?: number;
   waitingMs?: number;
   evidence?: { local: "passed" | "failed" | "pending"; delivery: "unknown"; live: "unknown" };
@@ -1110,6 +1130,7 @@ export interface PipelineSummary {
 }
 
 export interface SpecSummary {
+  requirementId?: string;
   id: string;
   title: string;
   riskLevel: RiskLevel;
@@ -1215,12 +1236,17 @@ export interface RunProgress {
   }>;
   delivery: "unknown" | "pending" | "confirmed" | "failed" | "review";
   live: "unknown" | "confirmed" | "failed" | "rolled_back" | "review";
-  observations: Array<{ event: NodeObservation; confirmation?: NodeConfirmation }>;
+  observations: Array<{
+    event: NodeObservation; confirmation?: NodeConfirmation; startedAt?: string; finishedAt?: string;
+    reviewedAt?: string; reviewBasis?: string; reviewExpiresAt?: string;
+  }>;
   interventionCount: number;
   interventions: Intervention[];
 }
 
 export interface SessionDetail {
+  nodeInstances?: NodeInstance[];
+  evidenceStale?: boolean;
   progress?: RunProgress;
   staleChecks?: Array<Pick<CheckResult, "layer" | "name">>;
   summary: SessionSummary;

@@ -57,6 +57,7 @@
         <button id="tab-projects" class="tab active" data-tab="projects" role="tab" aria-selected="true" type="button">
           项目与流水线 <span id="tab-projects-count" class="count-badge">0</span>
         </button>
+        <button id="tab-delivery" class="tab" data-tab="delivery" role="tab" aria-controls="panel-delivery" aria-selected="false" type="button">需求交付</button>
         <button id="tab-config" class="tab" data-tab="config" role="tab" aria-selected="false" type="button">工厂配置与角色</button>
         <button id="tab-memory" class="tab" data-tab="memory" role="tab" aria-selected="false" type="button">
           五维记忆 &amp; ADR <span id="tab-adrs-count" class="count-badge">0</span>
@@ -69,6 +70,63 @@
         </button>
         <button id="tab-doctor" class="tab" data-tab="doctor" role="tab" aria-selected="false" type="button">运行环境 &amp; A2A</button>
       </nav>
+
+      <section id="panel-delivery" class="tab-panel" role="tabpanel" aria-labelledby="tab-delivery">
+        <div class="delivery-toolbar">
+          <div class="action-group">
+            <label for="delivery-project">项目</label>
+            <select id="delivery-project" class="select-sm"></select>
+            <button type="button" class="btn" id="delivery-refresh">刷新看板</button>
+          </div>
+          <div class="action-group" role="group" aria-label="交付视图">
+            <button type="button" class="btn" data-delivery="requirements" aria-pressed="true">需求</button>
+            <button type="button" class="btn" data-delivery="workflows" aria-pressed="false">流程版本</button>
+            <button type="button" class="btn" data-delivery="approvals" aria-pressed="false">审批待办</button>
+          </div>
+          <button type="button" id="delivery-new" class="btn btn-primary">+ 新建需求</button>
+        </div>
+        <div id="delivery-notice" class="meta-text" role="status"></div>
+        <div class="delivery-layout">
+          <section class="card" aria-labelledby="delivery-heading">
+            <div class="card-header">
+              <h3 id="delivery-heading">需求</h3>
+              <span class="count-badge" id="delivery-count">0</span>
+            </div>
+            <div class="card-body form-field">
+              <input type="search" id="delivery-search" aria-label="筛选列表" placeholder="输入名称或编号筛选">
+            </div>
+            <div id="delivery-list"></div>
+          </section>
+          <section id="delivery-detail" class="card card-body" aria-label="交付详情"></section>
+        </div>
+      </section>
+
+      <dialog id="delivery-dialog" aria-labelledby="delivery-title">
+        <form id="delivery-form" class="modal-box">
+          <div class="modal-header">
+            <h3 id="delivery-title">新建需求</h3>
+            <button class="icon-btn" type="button" data-close-dialog="delivery-dialog" aria-label="关闭弹窗">✕</button>
+          </div>
+          <p id="delivery-scope" class="meta-text"></p>
+          <div class="form-field">
+            <label for="delivery-id">需求 ID</label>
+            <input id="delivery-id" name="requirementId" required autocomplete="off" placeholder="例如 export-report">
+          </div>
+          <div class="form-field">
+            <label for="delivery-name">标题</label>
+            <input id="delivery-name" name="title" required>
+          </div>
+          <div class="form-field">
+            <label for="delivery-acceptance">验收条件（每行一项）</label>
+            <textarea id="delivery-acceptance" name="acceptance" rows="5" required></textarea>
+          </div>
+          <p id="delivery-error" class="error-text" role="alert"></p>
+          <div class="modal-footer">
+            <button type="button" class="btn" data-close-dialog="delivery-dialog">取消</button>
+            <button type="submit" class="btn btn-primary">保存需求</button>
+          </div>
+        </form>
+      </dialog>
 
       <!-- Tab 0: Projects, Pipelines & Shared Capabilities -->
       <section id="panel-projects" class="tab-panel active">
@@ -297,6 +355,7 @@
               </div>
 
               <ol id="sd-stages" class="stage-bar" aria-label="流水线阶段进度"></ol>
+              <div id="sd-nodes" class="detail-section hidden"></div>
               <div id="sd-external" class="detail-section hidden" aria-live="polite"></div>
 
               <div id="sd-alert" class="detail-section hidden"></div>
@@ -536,6 +595,10 @@
       <div class="form-field">
         <label for="spec-project">目标项目（自动继承仓库、测试与安全护栏）</label>
         <select id="spec-project" name="project"></select>
+      </div>
+      <div class="form-field">
+        <label for="spec-requirement">关联需求 ID（选填）</label>
+        <input id="spec-requirement" name="requirementId">
       </div>
       <div class="form-field">
         <label for="spec-pipeline">流水线</label>

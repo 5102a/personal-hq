@@ -88,6 +88,20 @@ export function dependencyRuns(
   return { runs, missing };
 }
 
+// Intake approval has already been consumed by planning. Only unconsumed build grants
+// need to survive subsequent node waits, resource contention and host restarts.
+export function expiredBuildGrant(state: RunState) {
+  const latest = new Map(state.approvalHistory?.filter(a => a.status === "approved")
+    .map(a => [a.scope, a]));
+  for (const grant of latest.values()) {
+    if (grant.expiresAt === undefined || Date.parse(grant.expiresAt) > Date.now()) continue;
+    if (grant.reason === "yellow_gate_approval" && state.approved) return grant;
+    if (grant.reason === "node_review" && grant.nodeId &&
+        state.confirmations?.[grant.nodeId]?.status === "confirmed") return grant;
+  }
+  return undefined;
+}
+
 export function matchingResources(config: FactoryConfig, capabilities: string[]) {
   return Object.entries(config.runtime.resources ?? {})
     .filter(([, r]) => r.enabled !== false && (!r.expiresAt || Date.parse(r.expiresAt) > Date.now()) &&

@@ -18,6 +18,8 @@
 - **零模型密钥配置**：通过单一传输轨道编排异构 Agent（默认 `aether-hub` 统一经由 [AetherDesk](https://github.com/5102a/aether-desk) A2A Hub 调度本机与跨设备 Agent；或切换 `local-only` 直连本机 `agy` / `codex` / `claude` CLI）。
 - **单包多界面（内核 SDK + CLI + MCP + HTTP/WS 服务 + 零构建 Web 控制台）**：支持 `@5102a/software-factory/sdk`、`/server`、`/mcp`、`/cli` 子路径导出、项目/流水线管理与原生 SVG A2A 拓扑可视化。
 
+在 v0.5.0 开发版中，可从一条需求查看关联工单、各次运行绑定的流程版本、节点证据和待审批事项。本地验证、投递与线上生效分别记录。升级前请核对默认的 `verify-only` 模式，并为缺少恢复快照的旧暂停单重新规划。
+
 详见 [apps/software-factory/README.md](apps/software-factory/README.md)。
 
 ## 快速开始

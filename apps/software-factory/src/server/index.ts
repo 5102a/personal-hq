@@ -1,3 +1,4 @@
+import type { ApprovalDecision } from "../delivery/approvals.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -356,6 +357,65 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
         if (factoryMatch) {
           const factoryId = decodeURIComponent(factoryMatch[1]!);
           const sub = factoryMatch[2] ?? "";
+          if (sub.startsWith("delivery/")) {
+            if (method !== "GET" && !checkWriteAuth(req, res)) return;
+            const query = (name: string) => {
+              const values = url.searchParams.getAll(name);
+              if (values.length !== 1 || !values[0]?.trim()) throw new Error("Invalid or missing " + name);
+              return values[0];
+            };
+            const projectId = query("projectId");
+            const resource = sub.slice("delivery/".length);
+            const item = resource.match(/^(requirements|workflows)\/([^/]+)$/);
+            const activate = resource.match(/^workflows\/([^/]+)\/activate$/);
+            if (method === "GET") {
+              if (resource === "requirements") {
+                sendJson(res, 200, { requirements: await kernel.requirements.list(projectId, factoryId) });
+              } else if (resource === "workflows") {
+                sendJson(res, 200, { workflows: kernel.workflows.list(projectId, factoryId) });
+              } else if (resource === "workflows/compare") {
+                sendJson(res, 200, kernel.workflows.compare(projectId, query("from"), query("to"), factoryId));
+              } else if (resource === "nodes") {
+                sendJson(res, 200, { nodes: await kernel.nodes.list(query("runId"), projectId, factoryId) });
+              } else if (resource === "approvals") {
+                sendJson(res, 200, { approvals: await kernel.approvals.list(projectId, factoryId) });
+              } else if (item) {
+                const id = decodeURIComponent(item[2]!);
+                sendJson(res, 200, item[1] === "requirements"
+                  ? await kernel.requirements.get(id, projectId, factoryId)
+                  : kernel.workflows.get(projectId, id, factoryId));
+              } else {
+                sendJson(res, 404, { error: "Delivery route not found" });
+              }
+              return;
+            }
+            if (method === "POST") {
+              const body = await readJsonBody(req);
+              if ((body.factoryId !== undefined && body.factoryId !== factoryId) ||
+                  (body.projectId !== undefined && body.projectId !== projectId)) {
+                throw new Error("Invalid delivery scope");
+              }
+              if (resource === "requirements") {
+                sendJson(res, 200, kernel.requirements.save({
+                  projectId, requirementId: body.requirementId as string, title: body.title as string,
+                  acceptance: body.acceptance as string[], specIds: body.specIds as string[] | undefined,
+                }, factoryId));
+              } else if (activate) {
+                sendJson(res, 200, kernel.workflows.activate(projectId, decodeURIComponent(activate[1]!), factoryId));
+              } else if (resource === "approvals/decide") {
+                if (body.factoryId !== factoryId || body.projectId !== projectId || typeof body.runId !== "string") {
+                  throw new Error("Invalid approval scope");
+                }
+                sendJson(res, 200, await kernel.approvals.decide(body as unknown as ApprovalDecision));
+              } else {
+                sendJson(res, 404, { error: "Delivery route not found" });
+              }
+              return;
+            }
+            sendJson(res, 405, { error: "Method not allowed" });
+            return;
+          }
+
 
           if (sub === "" && method === "GET") {
             sendJson(res, 200, kernel.factories.get(factoryId));
@@ -711,9 +771,14 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
         if (sessionMatch) {
           const sessionId = decodeURIComponent(sessionMatch[1]!);
           const sub = sessionMatch[2] ?? "";
+          function sessionFactory(value: unknown): string | undefined {
+            if (value === undefined) return undefined;
+            if (typeof value !== "string" || !value.trim()) throw new Error("Invalid factory id");
+            return value;
+          }
 
           if (sub === "" && method === "GET") {
-            sendJson(res, 200, await kernel.sessions.get(sessionId));
+            sendJson(res, 200, await kernel.sessions.get(sessionId, sessionFactory(url.searchParams.get("factoryId") ?? undefined)));
             return;
           }
           if (sub === "events" && method === "GET") {
@@ -760,6 +825,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
                 ? (body.reasoningEffort as ReasoningEffort)
                 : undefined;
             const result = await kernel.sessions.resume(sessionId, {
+              factoryId: sessionFactory(body.factoryId),
               approvalId: typeof body.approvalId === "string" ? body.approvalId : undefined,
               approve: body.approve === true,
               reasoningEffort: effortRaw,
@@ -777,6 +843,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
               return;
             }
             const result = await kernel.sessions.approve(sessionId, {
+              factoryId: sessionFactory(body.factoryId),
               approvalId: typeof body.approvalId === "string" ? body.approvalId : undefined,
               decision,
               comment: typeof body.comment === "string" ? body.comment : undefined,
@@ -787,7 +854,8 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           }
           if (sub === "cancel" && method === "POST") {
             if (!checkWriteAuth(req, res)) return;
-            sendJson(res, 200, await kernel.sessions.cancel(sessionId));
+            const body = await readJsonBody(req);
+            sendJson(res, 200, await kernel.sessions.cancel(sessionId, sessionFactory(body.factoryId)));
             return;
           }
           if (sub === "clean" && method === "POST") {
@@ -815,7 +883,9 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
       sendJson(res, 405, { error: `Method not allowed: ${method}` });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      const status = /not found/i.test(msg) ? 404 : /invalid|missing/i.test(msg) ? 400 : 500;
+      const status = /not found/i.test(msg) ? 404 :
+        /invalid|missing/i.test(msg) ? 400 :
+        pathname.includes("/delivery/") && /expired|stale|expected|workflow|locked/i.test(msg) ? 409 : 500;
       sendJson(res, status, { error: msg });
     }
   }
