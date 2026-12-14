@@ -80,6 +80,278 @@ const session = await kernel.sessions.start({
 });
 ```
 
+## 同一主目录中的项目发现
+
+Web 与 CLI 默认共用 `~/.software-factory`。自定义实例需给两个入口传递相同的 `SF_HOME`。每个工厂保留自己的传输模式、项目、流水线和运行目录。用 `sf factory list` 查看当前注册表，用 `sf project list --factory sample` 查看指定工厂的项目。
+
+Web 刷新时会检查当前主目录的 `factories/<id>/factory.yaml` 和同级 `projects/` 中的有效项目声明。尚未注册的工厂出现在“本机发现 · 待关联”，点击关联后才启用。发现不会改写已有注册记录、跟随目录软链或访问项目仓库。打开 `/?factory=sample` 可直接选中对应工厂，默认工厂保持不变。
+
+## 存量项目接入与历史回放
+
+用一条已有交付路径生成 `DeliveryTreeDraft`，再用未参与推断的需求检验节点、并行依赖、批准、版本、环境和交付证据。`onboard` 和 `replay` 只做分析。回放匹配后可用 `check` 生成独立的项目配置，逐节点核对执行条件。三个命令都不会注册项目、创建工单或触发发布。
+
+### 本地接入
+
+在独立工作目录保存报告，避免把导出数据写进目标仓库。准备两组脱敏历史记录，选择同一流程类型下的不同需求。旧项目的需求号可映射为 requirementId，平台作业和审批环节使用稳定且互不冲突的 step。
+
+```sh
+# 根据仓库和参考记录生成草案，用独立记录验证
+sf project onboard --repo ./legacy --history references.json --replay holdout.json > report.json
+
+# 需要语义映射时，显式选择宿主信任的本地 Agent
+sf project onboard --repo ./legacy --sop ./exports/release.md \
+  --config ./factory.yaml --agent local-codex \
+  --history references.json --replay holdout.json > agent-report.json
+
+# 冻结已有草案，回放另一批历史。不会重新扫描或调用 Agent
+sf project replay --tree agent-report.json --replay another-batch.json
+```
+
+未传 `--agent` 时使用本地规则，报告标注 `mapper: offline`。Agent 模式要求显式指定 `local-only` 工厂和 `local-cli` 的 codex、custom 或 `cli-agent` 提供方。映射器在临时目录接收 stdin，Codex 使用只读计划模式和专用 JSON schema。自定义程序须在 stdout 返回符合提示中 schema 的 JSON，避免输出进度文本。映射器失败会报告错误，不会静默改用规则。独立验证记录和隐藏检查内容不进入提示。Agent 能看到筛选后的 SOP 片段、历史步骤标签和配置项标识。只使用已获准处理这些数据的宿主和模型。启动本机 CLI 不能保证其模型后端离线。
+
+本地 SDK 提供相同能力。已登记的项目可通过 `kernel.projects.onboard(projectId, { history, replay, agent }, factoryId)` 引用项目必验项。隐藏检查只保留匿名序号。直接调用 `onboardProject` 无需初始化内核。
+
+```ts
+import { onboardProject, replayDelivery, localMappingAgent } from "@5102a/software-factory/sdk";
+
+const { tree, replay } = await onboardProject({
+  repo, history, replay: holdout,
+  agent: localMappingAgent(config, "local-codex"),
+});
+const next = replayDelivery(tree, anotherBatch);
+```
+
+### 证据范围
+
+- SOP 可通过 `--sop` 指定本地 Markdown 或文本导出。默认查找根目录和 docs 下的 SOP、delivery、release 说明，缺失时回退到 AGENTS.md、CONTRIBUTING.md 和 README.md。编号和箭头表示先后关系。条件、缺失或无法归类的步骤需要复核。
+- 仓库扫描限于根目录和 apps、packages、services 的直属子项目。识别 package.json 中常见检查脚本、npm / pnpm / Yarn 锁文件、Makefile 检查目标、GitHub Actions 作业与 needs、GitLab CI 作业、needs 及 stages。不展开模板或矩阵，不读取 .env，不跟随扫描到的符号链接。单个文本源上限 256 KiB，候选证据上限 500 条。按子项目和交付路径分批接入较大仓库。
+- 历史记录由宿主从权威来源导出为 JSON 数组，参考和回放文件结构一致。每个需求使用一个独立标识，每个步骤提供一个最终事件，按真实顺序排列。参考记录和回放记录的需求号不得重叠。重复、跳过、失败、拒绝或回滚会暴露差异。导入前先整理同一操作的通知重发和重试。真实审批、制品及凭证有效性仍由原平台核验。
+
+```json
+[
+  {
+    "requirementId": "sample-42",
+    "version": "build-42",
+    "events": [
+      { "step": "test", "status": "passed", "evidenceRef": "check-1" },
+      { "step": "build", "status": "passed", "version": "build-42", "evidenceRef": "artifact-1", "requires": ["test"] },
+      { "step": "approval", "status": "approved", "version": "build-42", "evidenceRef": "approval-1" },
+      { "step": "deploy", "status": "succeeded", "version": "build-42", "environment": "production", "evidenceRef": "deploy-1" },
+      { "step": "live", "status": "live", "version": "build-42", "environment": "production", "evidenceRef": "health-1" },
+      { "step": "delivery", "status": "delivered", "version": "build-42", "evidenceRef": "archive-1" }
+    ]
+  }
+]
+```
+
+标识符用字母或数字开头，允许点、连字符和下划线，最长 96 字符。可选的 `label` 是供映射器理解的原始步骤名称，`requires` 指直接前置节点，`kind` 可显式指定语义。事件状态支持 passed、succeeded、approved、delivered、live、failed、rejected、rolled_back、skipped、unknown。不同环境的部署使用不同步骤 ID，同一需求按一个制品版本核对。版本可以在需求之间变化。evidenceRef 只填非敏感引用，不填原始日志、URL 或凭据。
+
+### 读懂候选树和回放结果
+
+- `tree.nodes` 按拓扑排序，`requires` 表示实际依赖。节点包含执行者、确认方式、预期状态、失败处理、证据索引与候选命令名。通过 `tree.sources` 回查 SOP 行号、配置项或历史事件位置。通过 `tree.checks` 核对命令和工作目录。命令只供人工核对，启用前需验证依赖准备、权限及脚本副作用。
+- `binding` 区分 local-check 候选命令、project-policy 既有必验项、human 人工确认、host-adapter 外部适配及 unresolved 暂无入口。`tree.gaps` 记录未映射证据、条件和冲突。映射器不能创建任意 shell 动作或把明确审批降为普通完成。摘要用于发现内容变化，不提供签名认证。
+- `replay.cases` 按需求返回匹配节点数和差异。退出码 0 为 matched，2 为 mismatch，3 为 unverified，1 表示输入、图结构或调用错误。无独立回放或仍有映射缺口时不能得到 matched。历史一致性只说明样本符合候选图，不能证明工具已安装、平台已接入或生产已授权。
+
+### 从候选树生成项目配置
+
+在仓库外的私有目录执行。沿用映射时的仓库、参考记录和自定义 SOP，提供独立验证记录。无需再次调用映射 Agent。
+
+```sh
+# 默认只检查映射、依赖和主机工具。--out 可省略，指定时仅新建文件
+sf project check demo --tree report.json --repo ./legacy \
+  --history references.json --replay holdout.json --out demo.json > readiness.json
+
+# 审阅项目脚本及依赖后，显式试跑同一组本地检查
+sf project check demo --tree report.json --repo ./legacy \
+  --history references.json --replay holdout.json --run-checks > trial.json
+```
+
+- 有既有项目策略时，给 `onboard` 和 `check` 同时指定 `--base-project <project.yaml>`。原生项目使用 `--base-project ./legacy/.software-factory/project.yaml`。两次必须指向相同仓库。既有必验项、隐藏检查、默认值和外部输入声明随配置保留。隐藏检查只由原项目验证器执行。
+- 复核当前来源和独立回放后，仅将没有环境绑定、所有前置都能在本地执行的仓库检查按拓扑顺序追加到 `requiredGates.deterministic`。每个 `requires` 引用前面唯一的检查名。前置失败时独立分支继续，受阻检查的回执包含 `blockedBy` 和 `exitCode: -1`，表示未启动。旧配置不声明依赖时沿用原行为。
+- 输出为 v1 `ProjectConfig`。确认后可由宿主按已有方式加载到工厂的 `projects/<id>.json`，在 WorkOrder 中用 `project: demo` 引用。工单仍需声明意图、风险和允许范围。配置包含仓库绝对路径及可能的私有策略，仅限本地保存。回放有差异、映射缺口未消除或没有可独立运行的本地检查时不生成文件。缺工具或试跑失败时仍保留候选配置供排查。
+- `--run-checks` 会在临时副本上运行受信任的 Make 目标及包管理器命令，包括仓库自行定义的生命周期脚本。副本排除 Git 元数据、常见私有文件、现有依赖目录和构建产物，遇符号链接等特殊文件会停止。子进程使用独立主目录、精简环境和离线包管理设置，结束后删除副本。**这不提供操作系统级文件或网络隔离。** 不可信代码需由宿主在受控环境中验证。正式工单沿用原有工作树及验证环境。
+
+### 逐节点读报告
+
+| 字段 | 含义 |
+| --- | --- |
+| `localStatus` | `ready` 仅表示本地工具已找到，`passed` 表示本次已试跑通过。其余为 blocked、failed、unavailable 或 unverified。范围限于编译出的本地检查 |
+| `nodes[].capability` | automatic 可本地运行，missing_environment 缺环境或输入，missing_adapter 缺适配，manual 需人工，project_verifier 沿用项目验证器，host_ready 仅表示宿主探测可用，unknown 表示缺少可信探测结果 |
+| `compiled`、`execution` | 是否纳入本地试跑，以及本次实际状态 not_run、blocked、passed 或 failed |
+| `requires`、`blockedBy`、`missing`、`next` | 静态前置、本次未满足的直接前置、缺失工具或依赖、下一步 |
+| `results`、`evidenceRef` | 试跑命令名、退出码、耗时和超时标记，或宿主能力探测的证据引用。报告不收录命令原始输出 |
+
+`check` 退出 0 表示整棵树均可本地检查，是否实际通过看 `localStatus`。1 表示输入或调用错误，2 表示回放不符，3 表示尚未验证，4 表示有节点需要补齐条件，5 表示本地检查失败。比如构建已通过但还需生产审批时，`localStatus` 为 passed，整体退出 4。外部发布、线上生效与投递仍需按本次运行、版本和环境取得独立回执。
+
+```ts
+import { checkProject } from "@5102a/software-factory/sdk";
+
+const { project, report } = await checkProject(tree, {
+  repo, projectId: "demo", history, replay: holdout,
+  // 可选。仅查询宿主已有的能力清单，不在探测中执行外部动作
+  probe: async request => {
+    const match = await inventory.lookup(request);
+    if (!match) return undefined;
+    return { ...request, status: match.status, evidenceRef: match.evidenceRef };
+  },
+});
+```
+
+已登记项目使用 `kernel.projects.check(projectId, tree, { history, replay: holdout, runChecks: true }, factoryId)`。两种 SDK 入口均返回独立配置和报告。保密的 `project` 不应作为报告发送。宿主探测需绑定 projectId、treeDigest、id、kind 和 environment，返回 available、missing_environment、missing_adapter 或 manual。证据失配会标记 unknown。历史审批与宿主可用性均不会授予本次操作权限。
+
+## 等待、恢复和本地验证
+
+旧版 v1 配置仍可加载。升级时请先核对以下行为变化。
+
+- 工厂默认使用 `runtime.commitMode: verify-only`。本地验证通过后保留工作树，即使 `cleanupWorktreeOnPass: true` 也不会清理未提交的改动。宿主在工厂的 `factory.yaml` 显式配置 `runtime.commitMode: commit` 才允许引擎在隔离分支提交，使用 Git 当前身份和 hooks。该设置适用于整个工厂，请只给可信项目启用。工单批准不授予提交权限。外部 CLI、Agent 和检查命令自身的权限仍由宿主隔离。
+- `runtime.worktreesDir` 可指定工作树根目录。相对路径基于工厂配置目录，子目录名为 runId。缺省保留原来的 `runs/<runId>/worktree`。已有目录会阻止创建。
+- 可给不同工单设置相同的 `metadata.requirementId`，或在 `sf init` 时传入 `--requirement demo-1`。未指定时使用工单 ID。调用本地 SDK 的 `kernel.sessions.byRequirement("demo-1")` 按工厂、项目和工单查看各次运行。
+- 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者需要 `sf resume <runId> --approve`，后者补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，无后台轮询。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单缺少快照，须重新规划。
+- 恢复会核对当前工单、计划、有效角色、工厂配置、目标与 Git 基线。已绑定的输入版本变化时须重新规划。审批和执行时限分别使用 `governance.approvalExpiresAt` 和 `limits.deadlineAt`，均填写带时区的 ISO 时间，继承时取最早值。执行预算 `maxTotalMinutes` 排除等待，按阶段及检查边界核验，单次调用仍由自身超时控制。回执保留总耗时 `durationMs`、累计等待 `waitingMs` 和执行耗时 `executionMs`。
+- `aap-recipe` 在构建前探测 `aap recipe --help`。缺少明确的 run 子命令时进入 `waiting_inputs`，不触发修复。若宿主使用其他适配器，请在项目中声明受支持的 `type: command` 检查，变更契约后重新规划。
+
+### 项目检查和外部输入
+
+以下为合成的 ProjectConfig 片段。工单可以替换 `defaults.gates` 中的默认数组。项目顶层 `requiredGates` 始终参与执行，工单可追加检查，同名且定义不同会被拒绝。
+
+```yaml
+defaults:
+  gates:
+    deterministic:
+      - { name: unit, command: "node --test" }
+requiredGates:
+  deterministic:
+    - { name: toolchain, command: "node --version" }
+  holdout:
+    - name: contract
+      type: command
+      command: 'node "{{holdoutDir}}/verify.mjs" "{{worktree}}"'
+      inputs: [artifact, settings]
+externalInputs:
+  artifact: { owner: release, version: build-1 }
+  settings: { owner: release }
+```
+
+仅检查实际引用的输入。缺少版本或超过可选的 `expiresAt` 时按 owner 汇总到 `wait.gaps`。宿主负责提供可信且不含敏感信息的版本标识，并在检查中读取实际制品。为 settings 补齐 version 后恢复，黄灯会继续等待批准。每条检查的 `inputVersions` 记录当时的版本，`kernel.sessions.get(runId)` 的 `staleChecks` 或 SDK 的 `staleChecks(receipt.checks, project)` 可找出应重验的检查。历史回执保持原样。回执的 `evidence.local` 表示本地结果，交付和线上生效在没有外部证据时均为 `unknown`。
+
+### 外部写入协调
+
+本地 SDK 的 `coordinateAction(homeDir, action, adapter)` 只协调显式接入的动作。所有写入者需共享同一台机器的本地目录，并使用一致的环境和目标标识。动作包含稳定的 `id`、`action`、`target`、`environment`、`scope` 和 `version`。宿主提供以下回调。
+
+1. `query()` 从权威来源读回该动作的结果，返回 `applied`、`absent` 或 `unknown`。仅在明确确认没有生效时返回 `absent`。读回不确定时禁止写入。
+2. `authorize()` 核验当前授权，返回匹配全部字段且带有效 `expiresAt` 的授权，或返回 undefined 拒绝。历史 ADR 和运行回执不能授权。
+3. `execute()` 按稳定 ID 发起幂等写入。引擎在调用前落盘待核对标记，调用后再次查询。中断后使用原动作重试，确认结果前同一目标上的其他写入会被阻止。
+
+锁与确认记录只在本机有效。平台侧幂等、跨设备互斥和真实授权由适配器与宿主负责。工厂不会自动对任意 shell 命令或模型工具调用套用此接口。
+
+## 通用执行节点
+
+`PipelineConfig` 和 `WorkOrder` 顶层都可以声明 `executionNodes`。流水线节点在前，工单可追加节点，不能覆盖同名节点。没有该字段时沿用原有流程。旧引擎会忽略此字段，含节点的工单须使用支持它的引擎，回退前请隔离新版工单和运行目录。
+
+以下是同一需求下的下游工单片段，假设上游工单 `prepare` 也声明了 `requirementId: sample-1`。
+
+```yaml
+metadata: { id: verify, title: Verify, requirementId: sample-1, riskLevel: green }
+executionNodes:
+  - { id: ready, kind: work_order, specId: prepare }
+  - { id: environment, kind: resource, capabilities: [linux, browser] }
+  - { id: plan-review, kind: approval, decisionGate: assess }
+  - { id: report, kind: delivery, target: reports }
+  - { id: deploy, kind: pipeline, version: build-7, environment: demo }
+  - { id: verify-live, kind: pipeline, version: build-7, environment: demo, live: true }
+```
+
+在工厂配置中声明资源和可复用的裁判策略。下面的 judge 指向宿主已经配置的 `decisionUnits` 中的模型。可以使用 `decision-api` 概率裁判或 `openai-compatible` LLM。
+
+```yaml
+runtime:
+  resources:
+    worker-one: { capabilities: [linux, browser], enabled: true }
+decisionGates:
+  assess:
+    unit: judge
+    minConfidence: 0.9
+    questions:
+      - { id: ready, primitive: yes_no, proposition: "Does the plan cover all stated requirements?" }
+```
+
+| 节点 | 执行条件和证据 |
+| --- | --- |
+| `work_order` | 同工厂、项目、需求、仓库和基线的最新运行通过，工单快照、输入版本、上游依赖仍有效。记录 `dependencyRuns`，上游换版后重新规划。仅确认先后关系，不合并代码或复制产物。 |
+| `resource` | 每单最多一个，必须同时满足全部能力。排除禁用和超过 `expiresAt` 的资源，优先占用额外能力最少的空闲资源。共享本机 home 的执行者从构建到结束独占资源，验证命令可读 `SF_RESOURCE_ID`。实际设备接入由宿主负责。 |
+| `approval` | 默认人工确认。设置 `decisionGate` 后，按工厂策略判断计划和需求，只有明确、可信的正向判定可自动确认该节点。 |
+| `delivery` | 宿主须从目标读回对应运行的证据，所有声明目标均确认后投递才是 confirmed。 |
+| `pipeline` | 按声明顺序跟踪一个环境中的一个版本。节点使用同一发布序列的递增 revision。只有末节点可声明 live，且需明确读回 live。构建成功、部署成功或模型判定均不能单独证明线上生效。 |
+
+除资源外，节点都可引用工厂命名的 `decisionGate`。工单、投递和流水线节点先验证事实，再进行可选的语义复核。缺证据不会调用模型。模型返回否定、置信度不足、异常或规则变更时转人工。强制门禁 `downstream: gate` 不调用模型。自动确认只影响该节点，不能授权外部动作或跳过黄灯、红灯和必验项。模型输入可能含需求、计划摘要及非敏感的读回标识，宿主应按数据边界配置允许使用的模型。
+
+含执行节点的工单每次暂停审批都会生成独立的 `wait.approvalId`。使用回执中完整的 `nextAction`，或向 `sessions.approve` 传入该编号和 decision。重复使用上一轮编号会被拒绝。资源或依赖就绪后仍用 `sf resume <runId>`。
+
+### 宿主读回与人工干预
+
+本地 SDK 的 `sessions.observe` 只调用宿主提供的查询函数，不发起投递、审批或发布。宿主先用 `(await sessions.get(runId)).progress.receiptDigest` 对应的摘要关联投递物，并在目标侧读回该摘要。禁止用本地期望值补齐缺失的回执。以下为合成读回示例。
+
+```ts
+const detail = await kernel.sessions.get(runId);
+const proof = await kernel.sessions.observe(runId, async () => ({
+  kind: "delivery", nodeId: "report", target: "reports", status: "delivered",
+  runId, receiptDigest: detail.progress!.receiptDigest!, revision: 1,
+  eventId: "demo-receipt-1", evidenceRef: "receipt-1",
+}));
+```
+
+- 每条读回绑定 runId、receiptDigest、nodeId、revision、eventId 和 evidenceRef。后两个字段使用非敏感的字母数字、点、下划线或连字符标识，最长 128 字符。重复事件幂等，冲突事件或节点旧 revision 会被拒绝。
+- 投递状态可为 `unknown / failed / delivered`。发布节点还需提供 version 和 environment，状态可为 `unknown / running / failed / succeeded / live / rolled_back`。先到的下游记录不能越过前置节点。回滚或重新部署会让旧生效记录失效。
+- `(await sessions.get(runId)).progress` 返回当前投递、线上生效、节点观测和人工干预次数。使用 `sessions.reviewObservation(runId, eventId, "confirm" | "reject")` 复核待确认的最新观测。原始本地回执不改写，后续观测保存在运行目录的 `progress.json`。
+- 每次已受理的人工批准、拒绝、取消和观测复核各计一次。额外干预通过 `sessions.recordIntervention(runId, {id, kind: "unblock"})` 登记，kind 支持 clarification、unblock、retry、other。同一运行内按 id 去重。自动判定、自动修复、等待、普通恢复和重复通知不计。按工单查看 `sessions.byRequirement(id)` 中的 interventionCount。旧运行没有完整的干预记录，不追溯推算。
+
+## 本地事件与等待恢复
+
+宿主可在自己的进程中订阅一个工厂。订阅会先复核该工厂内等待输入的运行。上游完成、资源释放或登记项目更新后，按当前条件尝试恢复。敏感审批和计划预览不参与这类自动恢复。
+
+```ts
+import { watchReadySessions } from "@5102a/software-factory/sdk";
+
+const watcher = watchReadySessions(kernel, "sample", ({ runId, result, error }) => {
+  console.log(runId, result?.outcome ?? error);
+});
+await watcher.idle();  // 等待本轮复核结束
+// 宿主退出前停止订阅
+watcher.stop();
+```
+
+其他进程可以向 `sf signals --factory sample` 的标准输入逐行发送 JSON，就绪条件限于 `dependencies`、`resources`、`external_inputs` 和 `verifier_environment`。进程在输入结束后退出。每行应包含 factoryId、runId、eventId、receiptDigest 和 trigger。receiptDigest 来自对应等待回执的 `detail.progress.receiptDigest`。相同事件重发使用同一个 eventId，条件发生新变化时使用新 ID。已就绪的任务会执行已配置的角色，需在获准环境使用。
+
+在本地 SDK 中，宿主可额外提供 `readApproval` 或 `queryNode`。审批只接受当前工厂、项目、运行、等待原因、节点、审批标识和回执摘要匹配的有效批准。读回还需要明确的 `decision: "approved"`、带时区的 expiresAt 以及非敏感 evidenceRef。审批事件不能自带批准决定。宿主负责核实签发方、权限、目标和时效。
+
+```ts
+const detail = await kernel.sessions.get(runId, factoryId);
+const signal = {
+  factoryId, runId, eventId, receiptDigest: detail.progress!.receiptDigest!,
+  trigger: "observation" as const, nodeId,
+};
+const result = await kernel.sessions.signal(signal, host);
+// 进程异常中断后，重新关联同一宿主再重放未完成的通知
+await kernel.sessions.recoverSignals(runId, factoryId, host);
+```
+
+- 运行通过本地验证后，`queryNode` 按工单声明的 pipeline 顺序查询。宿主用项目脚本核对当前外部状态，返回匹配本次请求的 NodeObservation。状态未确认、目标不符、回滚或需要复核时停止推进。delivery 节点单独核对。Web 会话详情展示当前有效的节点及其证据引用。
+- 工厂生成观测的 eventId 和 revision，宿主必须回传这两个字段并验证外部证据的真实目标、版本、环境与时序。外部通知只有唤醒作用。不要注册来自事件负载的脚本或命令，也不要把进程退出 0 直接视为交付成功。
+- 运行目录的 `signals.json` 保存已受理通知和处理结果，`progress.json` 保留证据。并发占用时由宿主按原事件 ID 重投。已经启动但执行结果未知的任务须先核对实际副作用。此入口不会启动驻留进程，不提供公共 webhook，不自动发起平台写操作。
+
+## 后续规划：从工单运行到需求交付
+
+以下四项仍处于规划阶段。目标是让使用者从一条需求进入，看到各工单使用的流程版本、卡住的节点、等待谁处理，以及哪些结果有交付或线上证据。先复用六阶段引擎和现有回执，逐步在本地 SDK 和 Web 提供可独立查询的记录。
+
+| 顺序 | 计划实体 | 已有基础 | 首个可验收结果 |
+| --- | --- | --- | --- |
+| 1 | 需求 `Requirement` | `requirementId` 和 `sessions.byRequirement` | 同一项目下，一条需求可关联多个工单和每次运行。重跑保留历史，跨项目同名需求互不影响。需求详情分别显示本地验证、交付、线上生效和人工干预次数。 |
+| 2 | 流程定义 `WorkflowDefinition` | `DeliveryTree`、历史回放和 `PipelineConfig` | 可查看节点依赖和来源，比较流程版本及回放差异。启用新版本后，在途运行仍能定位原版本。未验证的映射保留缺口，不能自动启用。 |
+| 3 | 节点实例 `NodeInstance` | `ExecutionNode`、等待、观测和确认记录 | 从一次运行查看每个节点的执行者、尝试次数、等待原因、执行耗时和证据。重启后只恢复已就绪的节点，重复通知不增加尝试次数，上游换版后重新核验相关证据。 |
+| 4 | 审批单 `ApprovalRequest` | `wait.approvalId`、`ApprovalBinding` 和裁判策略 | 可集中查看待办和决定依据，区分人工决定、模型判断和宿主核验。决定绑定当前运行、节点、操作范围及期限，过期或错配时继续等待。模型不得代替强制人工审批或授予外部写权限。 |
+
+每一步都用合成项目验证旧配置读取、运行历史保留及重启恢复。平台脚本与业务判断继续由项目适配器提供。存储格式、迁移方式和新增接口在各步实施前单独评审。
+
 ## 许可证
 
 采用 [Apache License 2.0](LICENSE) 发布，依赖声明见 [NOTICE](NOTICE)。

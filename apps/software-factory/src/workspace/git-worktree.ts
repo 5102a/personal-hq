@@ -45,6 +45,12 @@ export async function inspectRepo(repoPath: string, ctx?: GitExecContext): Promi
   };
 }
 
+export async function resolveBase(repo: string, ref: string, ctx?: GitExecContext): Promise<string> {
+  const result = await runGit(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], repo, ctx);
+  if (result.exitCode !== 0) throw new Error("Cannot resolve Git base revision");
+  return result.stdout.trim();
+}
+
 export async function createWorktree(
   repoPath: string,
   baseBranch: string,
@@ -140,15 +146,14 @@ export async function commitWorktree(
 ): Promise<string | null> {
   const changed = await getChangedFiles(worktreePath, ctx);
   if (changed.length === 0) {
-    const head = await runGit(["rev-parse", "HEAD"], worktreePath, ctx);
-    return head.exitCode === 0 ? head.stdout.trim() : null;
+    return null;
   }
   const addRes = await runGit(["add", "-A"], worktreePath, ctx);
   if (addRes.exitCode !== 0) {
     throw new Error(`git add failed: ${addRes.stderr}`);
   }
   const commitRes = await runGit(
-    ["-c", "user.name=Software Factory", "-c", "user.email=factory@personal-hq.local", "commit", "-m", message],
+    ["commit", "-m", message],
     worktreePath,
     ctx
   );

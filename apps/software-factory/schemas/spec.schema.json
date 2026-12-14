@@ -13,9 +13,35 @@
       "properties": {
         "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-_]{1,63}$" },
         "title": { "type": "string", "minLength": 1 },
+        "requirementId": { "type": "string", "minLength": 1 },
         "riskLevel": { "enum": ["green", "yellow", "red"] },
         "owner": { "type": "string" },
         "tags": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "executionNodes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind"],
+        "unevaluatedProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-_]{1,63}$" },
+          "decisionGate": { "type": "string", "minLength": 1 },
+          "specId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-_]{1,63}$" },
+          "capabilities": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+          "target": { "type": "string", "minLength": 1 },
+          "version": { "type": "string", "minLength": 1 },
+          "environment": { "type": "string", "minLength": 1 },
+          "live": { "type": "boolean" }
+        },
+        "oneOf": [
+          { "properties": { "kind": { "const": "approval" } } },
+          { "properties": { "kind": { "const": "work_order" } }, "required": ["specId"] },
+          { "properties": { "kind": { "const": "resource" } }, "required": ["capabilities"], "not": { "required": ["decisionGate"] } },
+          { "properties": { "kind": { "const": "delivery" } }, "required": ["target"] },
+          { "properties": { "kind": { "const": "pipeline" } }, "required": ["version", "environment"] }
+        ]
       }
     },
     "target": {
@@ -118,6 +144,8 @@
             "required": ["name", "command"],
             "properties": {
               "name": { "type": "string" },
+              "requires": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+              "inputs": { "type": "array", "items": { "type": "string" } },
               "command": { "type": "string" },
               "cwd": { "type": "string" },
               "timeoutSec": { "type": "number", "minimum": 1 }
@@ -131,6 +159,7 @@
             "required": ["name", "type"],
             "properties": {
               "name": { "type": "string" },
+              "inputs": { "type": "array", "items": { "type": "string" } },
               "type": { "enum": ["command", "aap-recipe"] },
               "command": { "type": "string" },
               "recipeId": { "type": "string" },
@@ -155,12 +184,14 @@
         "maxRepairRounds": { "type": "integer", "minimum": 0, "maximum": 10 },
         "escalateAfterSameCause": { "type": "integer", "minimum": 1, "maximum": 5 },
         "stepTimeoutSec": { "type": "number", "minimum": 5 },
+        "deadlineAt": { "type": "string", "format": "date-time" },
         "maxTotalMinutes": { "type": "number", "minimum": 1 }
       }
     },
     "governance": {
       "type": "object",
       "properties": {
+        "approvalExpiresAt": { "type": "string", "format": "date-time" },
         "onYellow": { "enum": ["pause_for_approval", "proceed_with_approval"] },
         "onRed": { "enum": ["block"] },
         "autoMergeOnGreen": { "type": "boolean" }

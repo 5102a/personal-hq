@@ -158,7 +158,7 @@ test("greet trims and formats", () => {
           apiVersion: "software-factory/v1",
           kind: "FactoryConfig",
           metadata: { name: "test-factory" },
-          runtime: { runsDir: "./runs", ledgerPath, silentExecMode: "node-hidden" },
+          runtime: { runsDir: "./runs", ledgerPath, silentExecMode: "node-hidden", commitMode: "commit", worktreesDir: "./trees" },
           providers: {
             mock: { kind: "mock", scenarioPath },
           },
@@ -176,6 +176,10 @@ test("greet trims and formats", () => {
       assert.equal(receipt.status, "passed");
       assert.equal(receipt.repairRounds, 0);
       assert.ok(receipt.workspace.commitSha);
+      assert.equal(receipt.workspace.worktreePath, path.join(factoryDir, "trees", receipt.runId));
+      assert.equal(execFileSync("git", ["log", "-1", "--format=%an"], {
+        cwd: receipt.workspace.worktreePath, windowsHide: true, encoding: "utf8",
+      }).trim(), "Test User");
       assert.deepEqual(receipt.workspace.changedFiles, ["src/greet.mjs", "tests/greet.test.mjs"]);
       assert.equal(receipt.checks.every((c) => c.passed), true);
       assert.equal(receipt.review?.approved, true);
@@ -368,7 +372,8 @@ test("basic", () => { assert.equal(greet("Alice"), "Hello, Alice!"); });\n`,
     }
   });
 
-  it("enforces red-gate block and yellow-gate pause + resume --approve", async () => {
+  it("enforces the red gate and excludes 30 minutes of approval wait from a 25 minute budget", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
     const repoDir = createTempGitRepo();
     const factoryDir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-factory-gov-"));
     try {
@@ -402,7 +407,7 @@ test("basic", () => { assert.equal(greet("Alice"), "Hello, Alice!"); });\n`,
           apiVersion: "software-factory/v1",
           kind: "FactoryConfig",
           metadata: { name: "gov-factory" },
-          runtime: { runsDir: "./runs", silentExecMode: "node-hidden" },
+          runtime: { runsDir: "./runs", silentExecMode: "node-hidden", commitMode: "commit" },
           providers: { mock: { kind: "mock", scenarioPath } },
           roles: {
             planner: { primary: "mock" },
@@ -425,18 +430,44 @@ test("basic", () => { assert.equal(greet("Alice"), "Hello, Alice!"); });\n`,
       createHoldoutVerifier(factoryDir, "yellow-order");
       const yellowSpec = writeSpecFile(factoryDir, "yellow-order", repoDir, {
         metadata: { riskLevel: "yellow" },
+        limits: { maxTotalMinutes: 25 },
       });
       const paused = await runWorkOrder({ specPath: yellowSpec, configPath });
       assert.equal(paused.status, "paused_for_approval");
       assert.equal(fs.existsSync(paused.workspace.worktreePath), false);
 
+      const immediate = await runWorkOrder({ specPath: yellowSpec, configPath });
+      assert.equal((await resumeRun({ runId: immediate.runId, configPath, approve: true })).status, "passed");
+
+      t.mock.timers.tick(30 * 60_000);
       const resumed = await resumeRun({
         runId: paused.runId,
         configPath,
         approve: true,
       });
-      assert.equal(resumed.status, "passed");
+      assert.equal(resumed.status, "passed", resumed.nextAction);
       assert.ok(resumed.workspace.commitSha);
+      assert.equal(resumed.durationMs, 30 * 60_000);
+      assert.equal(resumed.waitingMs, 30 * 60_000);
+      assert.equal(resumed.executionMs, 0);
+
+      const slow = await runWorkOrder({
+        specPath: yellowSpec, configPath,
+        onEvent(type, event) {
+          if (type === "stage.changed" && event.stage === "plan") t.mock.timers.tick(15 * 60_000);
+        },
+      });
+      assert.equal(slow.status, "paused_for_approval");
+      t.mock.timers.tick(30 * 60_000);
+      const overrun = await resumeRun({
+        runId: slow.runId, configPath, approve: true,
+        onEvent(type, event) {
+          if (type === "stage.changed" && event.stage === "build") t.mock.timers.tick(11 * 60_000);
+        },
+      });
+      assert.equal(overrun.status, "failed_error");
+      assert.match(overrun.nextAction, /Exceeded maxTotalMinutes/);
+      assert.equal(overrun.workspace.commitSha, null);
     } finally {
       fs.rmSync(repoDir, { recursive: true, force: true });
       fs.rmSync(factoryDir, { recursive: true, force: true });

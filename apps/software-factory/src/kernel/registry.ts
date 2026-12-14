@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
-import { loadFactoryConfig } from "../config/loader.js";
+import { loadFactoryConfig, validateFactoryConfig, validateProjectConfig } from "../config/loader.js";
 import {
   DEFAULT_OFFICIAL_PRESET_ID,
   getBuiltinPreset,
@@ -16,6 +16,16 @@ import type {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FACTORY_ID_PATTERN = /^[a-z0-9][a-z0-9-_]{1,63}$/;
+
+function localMetadata(file: string): unknown {
+  try {
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 256 * 1024) return;
+    return parseYaml(fs.readFileSync(file, "utf8"), { maxAliasCount: 0 });
+  } catch {
+    return;
+  }
+}
 
 export function findPackageRoot(startDir = __dirname): string {
   let cur = startDir;
@@ -209,7 +219,7 @@ export class FactoryRegistryStore {
             enabled: true,
             registeredAt: new Date().toISOString(),
           });
-        } else {
+        } else if (!fs.existsSync(path.join(this.factoriesDir, DEFAULT_OFFICIAL_PRESET_ID))) {
           // Materialize an editable local copy of the official preset inside ~/.software-factory/factories/software-dev/
           // so global npm installations NEVER attempt to write runs/ inside node_modules.
           const entry = this.materializeManagedFactoryFiles({
@@ -249,6 +259,35 @@ export class FactoryRegistryStore {
     return this.ensureLoaded().factories;
   }
 
+  /** Only inspect direct children of this home. Do not load providers or follow project targets. */
+  discover(): Array<{ id: string; projects: string[] }> {
+    const registered = this.listEntries();
+    const root = this.factoriesDir;
+    if (!fs.lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return [];
+    const rows: Array<{ id: string; projects: string[] }> = [];
+    for (const dir of fs.readdirSync(root, { withFileTypes: true })) {
+      const id = dir.name;
+      if (!dir.isDirectory() || !FACTORY_ID_PATTERN.test(id)) continue;
+      const file = path.join(root, id, "factory.yaml");
+      if (registered.some(f => f.id === id || path.resolve(f.configPath) === file)) continue;
+      try {
+        if (!validateFactoryConfig(localMetadata(file)).valid) continue;
+        const projectsDir = path.join(root, id, "projects");
+        if (!fs.lstatSync(projectsDir, { throwIfNoEntry: false })?.isDirectory()) continue;
+        const projects = new Set<string>();
+        for (const entry of fs.readdirSync(projectsDir, { withFileTypes: true })) {
+          if (!entry.isFile() || !/\.(?:ya?ml|json)$/.test(entry.name)) continue;
+          const { project } = validateProjectConfig(localMetadata(path.join(projectsDir, entry.name)));
+          if (project?.metadata.id === path.parse(entry.name).name) projects.add(project.metadata.id);
+        }
+        if (projects.size) rows.push({ id, projects: [...projects].sort() });
+      } catch {
+        // A partially written local factory must not hide other candidates.
+      }
+    }
+    return rows.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
   getDefaultFactoryId(): string | undefined {
     const reg = this.ensureLoaded();
     if (reg.defaultFactoryId && reg.factories.some((f) => f.id === reg.defaultFactoryId)) {
@@ -285,7 +324,7 @@ export class FactoryRegistryStore {
       id,
       name: input.name?.trim() || cfg.metadata.name,
       description: input.description ?? cfg.metadata.description,
-      storageMode: prev?.storageMode ?? "external",
+      storageMode: prev?.storageMode ?? (absConfig === path.join(this.factoriesDir, id, "factory.yaml") ? "managed" : "external"),
       ...(prev?.preset ? { preset: prev.preset } : {}),
       rootDir,
       configPath: absConfig,

@@ -13,6 +13,7 @@ import type {
   DaemonDescriptor,
   DecisionGateConfig,
   FactoryEvent,
+  ExecutionNode,
   PersistenceScope,
   ReasoningEffort,
   RiskLevel,
@@ -291,10 +292,25 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
 
         // Factories collection
         if (pathname === "/api/v1/factories" && method === "GET") {
+          const discover = url.searchParams.get("discover") === "1";
+          if (discover && !checkWriteAuth(req, res)) return;
           sendJson(res, 200, {
             defaultFactoryId: kernel.factories.getDefaultId() ?? null,
             factories: kernel.factories.list(),
+            ...(discover ? { candidates: kernel.registry.discover() } : {}),
           });
+          return;
+        }
+        if (pathname === "/api/v1/factories/attach" && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const { id } = await readJsonBody(req);
+          const candidate = kernel.registry.discover().find(c => c.id === id);
+          if (!candidate) {
+            sendJson(res, 409, { error: "Local candidate is no longer available. Refresh the factory list." });
+            return;
+          }
+          const configPath = path.join(kernel.registry.factoriesDir, candidate.id, "factory.yaml");
+          sendJson(res, 201, kernel.factories.register({ id: candidate.id, configPath }));
           return;
         }
         if (pathname === "/api/v1/factories/create" && method === "POST") {
@@ -448,6 +464,8 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             const created = kernel.factories.createSpec(factoryId, {
               id: String(body.id ?? ""),
               title: typeof body.title === "string" ? body.title : undefined,
+              executionNodes: body.executionNodes as ExecutionNode[] | undefined,
+              requirementId: typeof body.requirementId === "string" ? body.requirementId : undefined,
               project: typeof body.project === "string" ? body.project : undefined,
               pipeline: typeof body.pipeline === "string" ? body.pipeline : undefined,
               reasoningEffort: effortRaw,
@@ -577,7 +595,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
               factoryId,
               specPath: String(body.specPath ?? ""),
               mode: body.mode === "plan" ? "plan" : "run",
-              approve: Boolean(body.approve),
+              approve: body.approve === true,
               reasoningEffort: effortRaw,
               wait: Boolean(body.wait ?? false),
             });
@@ -742,7 +760,8 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
                 ? (body.reasoningEffort as ReasoningEffort)
                 : undefined;
             const result = await kernel.sessions.resume(sessionId, {
-              approve: Boolean(body.approve),
+              approvalId: typeof body.approvalId === "string" ? body.approvalId : undefined,
+              approve: body.approve === true,
               reasoningEffort: effortRaw,
               wait: Boolean(body.wait ?? false),
             });
@@ -752,8 +771,13 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           if (sub === "approve" && method === "POST") {
             if (!checkWriteAuth(req, res)) return;
             const body = await readJsonBody(req);
-            const decision = body.decision === "reject" ? "reject" : "approve";
+            const decision = body.decision;
+            if (decision !== "approve" && decision !== "reject") {
+              sendJson(res, 400, { error: "Explicit decision required" });
+              return;
+            }
             const result = await kernel.sessions.approve(sessionId, {
+              approvalId: typeof body.approvalId === "string" ? body.approvalId : undefined,
               decision,
               comment: typeof body.comment === "string" ? body.comment : undefined,
               wait: Boolean(body.wait ?? false),

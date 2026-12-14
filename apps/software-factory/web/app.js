@@ -7,7 +7,7 @@ const state = {
   presets: [],
   factories: [],
   defaultFactoryId: null,
-  selectedFactoryId: null,
+  selectedFactoryId: new URLSearchParams(window.location.search).get("factory"),
   factoryConfig: null,
   projects: [],
   pipelines: [],
@@ -57,7 +57,7 @@ function showToast(msg) {
 async function api(method, pathname, body) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (method !== "GET" && DAEMON_TOKEN) {
+  if ((method !== "GET" || pathname === "/api/v1/factories?discover=1") && DAEMON_TOKEN) {
     headers.Authorization = `Bearer ${DAEMON_TOKEN}`;
   }
   const resp = await fetch(pathname, {
@@ -73,10 +73,10 @@ async function api(method, pathname, body) {
 }
 
 function statusPillClass(status) {
-  if (status === "passed") return "pill-ok";
+  if (["passed", "succeeded", "live", "delivered"].includes(status)) return "pill-ok";
   if (status === "running") return "pill-info";
-  if (status === "paused_for_approval") return "pill-warn";
-  if (status === "cancelled") return "pill-muted";
+  if (["paused_for_approval", "waiting_inputs", "review", "waiting"].includes(status)) return "pill-warn";
+  if (["cancelled", "blocked", "unknown"].includes(status)) return "pill-muted";
   return "pill-err";
 }
 
@@ -124,8 +124,9 @@ async function loadPresets() {
 }
 
 async function loadFactories() {
-  const data = await api("GET", "/api/v1/factories");
+  const data = await api("GET", DAEMON_TOKEN ? "/api/v1/factories?discover=1" : "/api/v1/factories");
   state.factories = data.factories || [];
+  state.localCandidates = data.candidates || [];
   state.defaultFactoryId = data.defaultFactoryId || null;
   document.getElementById("factory-count").textContent = String(state.factories.length);
   if (!state.selectedFactoryId || !state.factories.some((f) => f.id === state.selectedFactoryId)) {
@@ -139,7 +140,7 @@ async function loadFactories() {
 
 function renderFactoryList() {
   const list = document.getElementById("factory-list");
-  if (state.factories.length === 0) {
+  if (!state.factories.length && !state.localCandidates?.length) {
     list.innerHTML = `<div class="empty-state">暂无已注册工厂，请点击右上角「新建工厂」。</div>`;
     return;
   }
@@ -170,6 +171,24 @@ function renderFactoryList() {
     })
     .join("");
 
+  if (state.localCandidates?.length) {
+    list.insertAdjacentHTML("beforeend", `<div class="sidebar-header"><h2>本机发现 · 待关联</h2></div>` +
+      state.localCandidates.map(c => `<button class="factory-item" data-attach="${esc(c.id)}" type="button">
+        <div class="factory-item-top"><span class="factory-item-name">${esc(c.id)}</span><span class="tag">关联</span></div>
+        <div class="factory-item-meta">${esc(c.projects.join(" · "))}</div>
+      </button>`).join(""));
+    list.querySelectorAll("[data-attach]").forEach(btn => btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const attached = await api("POST", "/api/v1/factories/attach", { id: btn.dataset.attach });
+        state.selectedFactoryId = attached.id;
+        await loadFactories();
+      } catch (err) {
+        showToast(err.message);
+        btn.disabled = false;
+      }
+    }));
+  }
   list.querySelectorAll("[data-factory-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
       void selectFactory(btn.getAttribute("data-factory-id"));
@@ -921,12 +940,16 @@ function buildAgentSummaryItems(detail, outputEntries) {
   // 5. GATE / Final outcome
   if (summary.status !== "running") {
     const isOk = summary.status === "passed";
-    const isWarn = summary.status === "paused_for_approval";
+    const isWarn = summary.status === "paused_for_approval" || summary.status === "waiting_inputs";
     const gateText = isOk
-      ? `交付通过，已提交至分支 ${st.worktreeBranch}${st.commitSha ? ` (${st.commitSha.slice(0, 10)})` : ""}`
-      : isWarn
-        ? "黄灯门禁暂停：等待人工审阅计划后批准进入 BUILD 阶段"
-        : receipt?.nextAction || st.error || `会话结束（状态：${summary.status}）`;
+      ? st.commitSha
+        ? `本地验证通过，分支 ${st.worktreeBranch}，版本 ${st.commitSha.slice(0, 10)}`
+        : "本地验证通过，未提交，改动保留在工作树"
+      : summary.status === "waiting_inputs"
+        ? "等待外部输入或验证工具就绪"
+        : isWarn
+          ? "等待人工审批"
+          : receipt?.nextAction || st.error || `会话结束（状态：${summary.status}）`;
     const bodyParts = [`<div>${esc(receipt?.nextAction || gateText)}</div>`];
     if (st.commitSha) {
       bodyParts.push(`<div><strong>Commit：</strong><span class="mono">${esc(st.commitSha)}</span></div>`);
@@ -1133,21 +1156,26 @@ function renderSessionDetail(detail) {
     `${summary.projectId ? `Project: ${summary.projectId} · ` : ""}${summary.pipelineId ? `Pipeline: ${summary.pipelineId} · ` : ""}Spec: ${summary.specId} · 开始: ${fmtTime(summary.startedAt)} · 分支: ${st.worktreeBranch}${st.commitSha ? ` · Commit: ${st.commitSha.slice(0, 10)}` : ""}`;
 
   // Action buttons
+  if (detail.progress) {
+    const { interventionCount, delivery, live } = detail.progress;
+    document.getElementById("sd-meta").textContent +=
+      ` · 人工干预 ${interventionCount} 次 · 投递 ${delivery} · 生效 ${live}`;
+  }
   const actions = [];
   if (summary.status === "paused_for_approval") {
     actions.push(`<button class="btn btn-ok btn-sm" id="act-approve" type="button">批准继续</button>`);
     actions.push(`<button class="btn btn-danger btn-sm" id="act-reject" type="button">拒绝</button>`);
   }
-  if (summary.status === "running" || summary.status === "paused_for_approval") {
+  if (summary.status === "running" || summary.status === "paused_for_approval" || summary.status === "waiting_inputs") {
     actions.push(`<button class="btn btn-danger btn-sm" id="act-cancel" type="button">取消</button>`);
   }
-  if (summary.status === "failed_error" || summary.status === "failed_exhausted") {
+  if (summary.status === "waiting_inputs") {
     actions.push(`<button class="btn btn-primary btn-sm" id="act-resume" type="button">断点恢复</button>`);
   }
   const actBox = document.getElementById("sd-actions");
   actBox.innerHTML = actions.join("");
-  actBox.querySelector("#act-approve")?.addEventListener("click", () => handleSessionAction("approve", { decision: "approve", wait: false }));
-  actBox.querySelector("#act-reject")?.addEventListener("click", () => handleSessionAction("approve", { decision: "reject", wait: true }));
+  actBox.querySelector("#act-approve")?.addEventListener("click", () => handleSessionAction("approve", { approvalId: st.wait?.approvalId, decision: "approve", wait: false }));
+  actBox.querySelector("#act-reject")?.addEventListener("click", () => handleSessionAction("approve", { approvalId: st.wait?.approvalId, decision: "reject", wait: true }));
   actBox.querySelector("#act-cancel")?.addEventListener("click", () => handleSessionAction("cancel", {}));
   actBox.querySelector("#act-resume")?.addEventListener("click", () => handleSessionAction("resume", { wait: false }));
 
@@ -1159,6 +1187,16 @@ function renderSessionDetail(detail) {
     return `<li class="stage-step ${cls}">${esc(stage)}</li>`;
   }).join("");
 
+  const external = document.getElementById("sd-external");
+  if (external) {
+    const pipeline = detail.progress?.pipeline ?? [];
+    external.classList.toggle("hidden", !pipeline.length);
+    external.innerHTML = pipeline.length ? `<h4>外部节点</h4>` + pipeline.map(node =>
+      `<div class="item-box-row"><span class="mono">${esc(node.nodeId)}</span>
+        <span class="meta-text">${esc(node.evidenceRef || "")}</span>
+        <span class="pill ${statusPillClass(node.status)}">${esc(node.status)}</span></div>`).join("") : "";
+  }
+
   // Alerts: surface error & warnings prominently at top of Overview
   const alertEl = document.getElementById("sd-alert");
   const alertBlocks = [];
@@ -1167,7 +1205,11 @@ function renderSessionDetail(detail) {
       `<div class="alert-box alert-err"><strong>执行失败原因（阶段：${esc(st.currentStage)}）</strong><div class="mono">${esc(st.error)}</div></div>`
     );
   }
-  if (receipt?.nextAction && summary.status !== "passed") {
+  if (detail.staleChecks?.length) {
+    const names = detail.staleChecks.map(check => check.name).join("、");
+    alertBlocks.push(`<div class="alert-box alert-warn">外部输入已变化或不可用，需重新验证 ${esc(names)}</div>`);
+  }
+  if (receipt?.nextAction && summary.status !== "passed" && summary.status !== "running") {
     alertBlocks.push(
       `<div class="alert-box alert-warn"><strong>建议下一步</strong><div>${esc(receipt.nextAction)}</div></div>`
     );

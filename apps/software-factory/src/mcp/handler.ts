@@ -5,6 +5,7 @@ import type {
   AdrAutonomyRule,
   AdrScope,
   DecisionGateConfig,
+  ExecutionNode,
   PersistenceScope,
   ReasoningEffort,
   RiskLevel,
@@ -176,6 +177,8 @@ export const MCP_TOOLS = [
         factoryId: { type: "string" },
         id: { type: "string" },
         title: { type: "string" },
+        requirementId: { type: "string" },
+        executionNodes: { type: "array", items: { type: "object" } },
         project: { type: "string" },
         pipeline: { type: "string" },
         reasoningEffort: {
@@ -315,13 +318,14 @@ export const MCP_TOOLS = [
   },
   {
     name: "sf_resume_session",
-    description: "Resume a paused or failed session asynchronously.",
+    description: "Resume a waiting session after checking inputs and explicit approval.",
     inputSchema: {
       type: "object",
       required: ["sessionId"],
       properties: {
         sessionId: { type: "string" },
         factoryId: { type: "string" },
+        approvalId: { type: "string" },
         approve: { type: "boolean" },
         reasoningEffort: {
           type: "string",
@@ -712,6 +716,8 @@ async function callMcpTool(
         kernel.factories.createSpec(str("factoryId"), {
           id: String(args.id ?? ""),
           title: str("title"),
+          requirementId: str("requirementId"),
+          executionNodes: args.executionNodes as ExecutionNode[] | undefined,
           project: str("project"),
           pipeline: str("pipeline"),
           reasoningEffort: str("reasoningEffort") as ReasoningEffort | undefined,
@@ -779,6 +785,7 @@ async function callMcpTool(
     case "sf_resume_session":
       return textResult(
         await kernel.sessions.resume(String(args.sessionId ?? ""), {
+          approvalId: str("approvalId"),
           factoryId: str("factoryId"),
           approve: bool("approve"),
           reasoningEffort: str("reasoningEffort") as ReasoningEffort | undefined,

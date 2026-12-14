@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { stringify as stringifyYaml } from "yaml";
-import { runWorkOrder } from "../src/engine/orchestrator.js";
+import { resumeRun, runWorkOrder } from "../src/engine/orchestrator.js";
 import { execSilent, findPythonw } from "../src/exec/silent-exec.js";
 
 function createTempGitRepo(): string {
@@ -258,4 +258,55 @@ if (prompt.includes("You are the PLANNER")) {
       assert.match(shimRes.stdout.trim(), /^\d+\.\d+\.\d+/);
     }
   });
+});
+
+it("preflights AAP recipe support without sending environment failures to repair", async (t) => {
+  const repoDir = createTempGitRepo();
+  const factoryDir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-recipe-"));
+  const { default: childProcess } = await import("node:child_process");
+  const { syncBuiltinESMExports } = await import("node:module");
+  const spawn = childProcess.spawn;
+  const calls: string[][] = [];
+  let help = "Commands:\n  list\n  inspect\n  dry-run";
+  try {
+    t.mock.method(childProcess, "spawn", (command: string, args: string[], options: Parameters<typeof spawn>[2]) => {
+      if (command !== "aap") return spawn(command, args, options);
+      calls.push(args);
+      return spawn(process.execPath, ["-e", `console.log(${JSON.stringify(help)})`], options);
+    });
+    syncBuiltinESMExports();
+    const configPath = path.join(factoryDir, "factory.yaml");
+    const specPath = path.join(factoryDir, "order.yaml");
+    fs.mkdirSync(path.join(factoryDir, "holdout"));
+    fs.writeFileSync(configPath, stringifyYaml({
+      apiVersion: "software-factory/v1", kind: "FactoryConfig",
+      metadata: { name: "recipe-fixture" },
+      runtime: { silentExecMode: "node-hidden" },
+      providers: { mock: { kind: "mock" } },
+      roles: { planner: { primary: "mock" }, builder: { primary: "mock" }, reviewer: { primary: "mock" } },
+    }));
+    fs.writeFileSync(specPath, stringifyYaml({
+      apiVersion: "software-factory/v1", kind: "WorkOrder",
+      metadata: { id: "recipe-check", title: "Recipe", riskLevel: "green" },
+      target: { repo: repoDir }, intent: { goal: "Verify", requirements: ["Check recipe"] },
+      scope: { allowedPaths: ["src/**"] },
+      gates: { holdout: [{ name: "smoke", type: "aap-recipe", recipeId: "example", profile: "demo" }] },
+    }));
+    const blocked = await runWorkOrder({ specPath, configPath });
+    assert.equal(blocked.status, "waiting_inputs");
+    assert.match(blocked.nextAction, /verifier_environment/);
+    assert.equal(blocked.repairRounds, 0);
+    assert.equal(fs.existsSync(blocked.workspace.worktreePath), false);
+    assert.deepEqual(calls, [["recipe", "--help"]]);
+
+    help = "Commands:\n  run <id>  Execute a recipe";
+    const passed = await resumeRun({ runId: blocked.runId, configPath });
+    assert.equal(passed.status, "passed", passed.nextAction);
+    assert.deepEqual(calls.slice(1), [["recipe", "--help"], ["recipe", "run", "example", "--profile", "demo", "--json"]]);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(factoryDir, { recursive: true, force: true });
+  }
 });

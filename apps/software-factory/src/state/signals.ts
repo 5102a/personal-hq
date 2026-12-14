@@ -1,0 +1,184 @@
+import fs from "node:fs";
+import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { loadRunState, writeJsonAtomic } from "../engine/gate.js";
+import { StillWaiting } from "../engine/orchestrator.js";
+import type { ResumeSessionOptions, StartSessionResult } from "../kernel/kernel.js";
+import type { ExecutionNode, FactoryConfig, NodeObservation, RunReceipt, RunStatus } from "../types.js";
+import { claim, digest } from "./actions.js";
+import { runProgress, updateProgress } from "./progress.js";
+
+type Trigger = "external_inputs" | "dependencies" | "resources" | "verifier_environment" | "approval" | "observation";
+export interface SessionSignal {
+  factoryId: string;
+  runId: string;
+  receiptDigest: string;
+  eventId: string;
+  trigger: Trigger;
+  nodeId?: string;
+}
+
+export interface ApprovalBinding {
+  factoryId: string;
+  projectId?: string;
+  runId: string;
+  receiptDigest: string;
+  reason: string;
+  nodeId?: string;
+  approvalId?: string;
+}
+
+export interface NodeQuery {
+  factoryId: string;
+  projectId?: string;
+  runId: string;
+  receiptDigest: string;
+  node: Extract<ExecutionNode, { kind: "pipeline" | "delivery" }>;
+  eventId: string;
+  revision: number;
+}
+
+export interface SignalHost {
+  readApproval?: (request: ApprovalBinding) => Promise<(ApprovalBinding & {
+    decision: "approved"; expiresAt: string; evidenceRef: string;
+  }) | undefined>;
+  queryNode?: (request: NodeQuery) => Promise<NodeObservation | undefined>;
+}
+
+export interface SignalResult {
+  outcome: "resumed" | "waiting" | "advanced" | "duplicate" | "superseded";
+  status: RunStatus;
+  nodeId?: string;
+  evidenceRef?: string;
+}
+interface Entry { signal: SessionSignal; result?: SignalResult }
+const opaque = (s: unknown) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(s);
+
+function inbox(dir: string): Entry[] {
+  const file = path.join(dir, "signals.json");
+  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : [];
+}
+
+export function pendingSignals(dir: string) {
+  return inbox(dir).filter(row => !row.result).map(row => row.signal);
+}
+
+function validateSignal(signal: SessionSignal) {
+  if (!opaque(signal.eventId) || !opaque(signal.factoryId) || typeof signal.receiptDigest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(signal.receiptDigest) ||
+      !["external_inputs", "dependencies", "resources", "verifier_environment", "approval", "observation"].includes(signal.trigger) ||
+      (signal.trigger === "observation" ? !opaque(signal.nodeId) : signal.nodeId !== undefined) ||
+      Object.keys(signal).some(k => !["factoryId", "runId", "receiptDigest", "eventId", "trigger", "nodeId"].includes(k))) {
+    throw new Error("Invalid session signal");
+  }
+}
+
+async function advanceNodes(dir: string, config: FactoryConfig, signal: SessionSignal, receipt: RunReceipt,
+  query: SignalHost["queryNode"]): Promise<SignalResult> {
+  const state = loadRunState(dir);
+  const { runId, receiptDigest, factoryId } = signal;
+  const nodes = receipt.executionNodes ?? [];
+  const target = nodes.find(n => n.id === signal.nodeId);
+  if (!target || (target.kind !== "pipeline" && target.kind !== "delivery")) throw new Error("Invalid signal node");
+  const chain = target.kind === "delivery" ? [target] : nodes.filter(n => n.kind === "pipeline");
+  let priorRevision = 0;
+  let refresh = false;
+  for (const node of chain) {
+    const rows = runProgress(dir, state, receipt).observations.filter(o => o.event.receiptDigest === receiptDigest);
+    const prior = rows.findLast(o => o.event.nodeId === node.id);
+    // A newer upstream observation invalidates all older descendants.
+    refresh ||= node.id === target.id || prior?.confirmation?.status !== "confirmed" || prior.event.revision <= priorRevision;
+    if (!refresh && prior) { priorRevision = prior.event.revision; continue; }
+    const held = { outcome: "waiting", status: state.status, nodeId: node.id } as const;
+    if (!query) return held;
+    const revision = rows.reduce((max, o) => Math.max(max, o.event.revision), 0) + 1;
+    const eventId = digest([signal.eventId, node.id, receiptDigest]);
+    const recorded = rows.find(o => o.event.eventId === eventId);
+    if (!recorded) {
+      const observed = await query({ runId, factoryId, projectId: state.projectId, receiptDigest,
+        node: structuredClone(node), revision, eventId });
+      if (!observed) return held;
+      if (observed.nodeId !== node.id || observed.eventId !== eventId || observed.revision !== revision ||
+          observed.runId !== runId || observed.receiptDigest !== receiptDigest) throw new Error("Invalid adapter binding");
+      if (prior && prior.event.revision > priorRevision &&
+          isDeepStrictEqual(prior.event, { ...observed, revision: prior.event.revision, eventId: prior.event.eventId })) {
+        if (prior.confirmation?.status !== "confirmed" ||
+            (node.kind === "pipeline" && node.live && prior.event.status !== "live")) return held;
+        priorRevision = prior.event.revision;
+        continue;
+      }
+      await updateProgress(dir, config, { observation: observed });
+    }
+    const latest = runProgress(dir, state, receipt).observations.findLast(o => o.event.nodeId === node.id);
+    if (latest?.event.eventId !== eventId || latest.confirmation?.status !== "confirmed" ||
+        (node.kind === "pipeline" && node.live && latest.event.status !== "live")) return held;
+    priorRevision = latest.event.revision;
+  }
+  return { outcome: "advanced", status: state.status };
+}
+
+// Accept signals only from a trusted local host. Payloads never carry decisions or commands.
+export async function dispatchSignal(dir: string, config: FactoryConfig, signal: SessionSignal, host: SignalHost,
+  resume: (opts: ResumeSessionOptions) => Promise<StartSessionResult>): Promise<SignalResult> {
+  validateSignal(signal);
+  const { eventId, factoryId, runId, receiptDigest, trigger } = signal;
+  const release = claim(path.join(dir, "signals.lock"));
+  try {
+    const state = loadRunState(dir);
+    if (state.runId !== runId || state.factoryId !== factoryId) throw new Error("Wrong signal scope");
+    const rows = inbox(dir);
+    const prior = rows.find(r => r.signal.eventId === eventId);
+    if (prior && !isDeepStrictEqual(prior.signal, signal)) throw new Error("Conflicting signal");
+    if (prior?.result) return { outcome: "duplicate", status: state.status };
+    const receipt: RunReceipt = JSON.parse(fs.readFileSync(path.join(dir, "receipt.json"), "utf8"));
+    const persist = () => writeJsonAtomic(path.join(dir, "signals.json"), rows);
+    const entry: Entry = prior ?? { signal };
+    const finish = (result: SignalResult) => {
+      entry.result = result;
+      persist();
+      return result;
+    };
+    if (receipt.runId !== runId || receipt.factoryId !== factoryId || digest(receipt) !== receiptDigest ||
+        receipt.status !== state.status) {
+      if (prior) return finish({ outcome: "superseded", status: state.status });
+      throw new Error("Stale signal receipt");
+    }
+    if (trigger === "observation") {
+      if (state.status !== "passed") throw new Error("Local verification not complete");
+      if (!receipt.executionNodes?.some(n => n.id === signal.nodeId && (n.kind === "pipeline" || n.kind === "delivery"))) {
+        throw new Error("Invalid signal node");
+      }
+    } else if (trigger === "approval" ? state.status !== "paused_for_approval" || !state.wait ||
+        state.wait.reason === "dry_run_plan_only" : state.status !== "waiting_inputs" || state.wait?.reason !== trigger) {
+      throw new Error("Signal does not match current wait");
+    }
+    if (!prior) { rows.push(entry); persist(); }
+    if (trigger === "observation") return finish(await advanceNodes(dir, config, signal, receipt, host.queryNode));
+    const opts: ResumeSessionOptions = { factoryId, expectedReceiptDigest: receiptDigest };
+    let evidenceRef: string | undefined;
+    if (trigger === "approval") {
+      const { reason, nodeId, approvalId } = state.wait!;
+      const request: ApprovalBinding = { factoryId, runId, receiptDigest, projectId: state.projectId, reason, nodeId, approvalId };
+      const proof = await host.readApproval?.({ ...request });
+      if (!proof) return finish({ outcome: "waiting", status: state.status });
+      if (proof.decision !== "approved" || !opaque(proof.evidenceRef) ||
+          !Object.keys(request).every(k => proof[k as keyof ApprovalBinding] === request[k as keyof ApprovalBinding]) ||
+          typeof proof.expiresAt !== "string" || !/T.*(Z|[+-]\d\d:\d\d)$/.test(proof.expiresAt) ||
+          !(Date.parse(proof.expiresAt) > Date.now())) {
+        finish({ outcome: "waiting", status: state.status });
+        throw new Error("Invalid approval binding");
+      }
+      Object.assign(opts, { approve: true, approvalId, approvalExpiresAt: proof.expiresAt });
+      evidenceRef = proof.evidenceRef;
+    }
+    try {
+      const result = await resume(opts);
+      return finish({ outcome: "resumed", status: result.status, evidenceRef });
+    } catch (error) {
+      if (error instanceof StillWaiting) return finish({ outcome: "waiting", status: state.status });
+      throw error;
+    }
+  } finally {
+    release();
+  }
+}

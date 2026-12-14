@@ -94,13 +94,13 @@ function extractExtraConcreteDirs(dirs: string[], worktreePath: string): string[
   return Array.from(new Set(extras));
 }
 
-function writeStageSchema(stage: CompiledStage, artifactsDir: string): string | undefined {
+function writeStageSchema(stage: CompiledStage, artifactsDir: string, planSchema?: object): string | undefined {
   if (stage === "build") return undefined;
   fs.mkdirSync(artifactsDir, { recursive: true });
   const schemaPath = path.join(artifactsDir, `${stage}-output.schema.json`);
   const schema =
     stage === "plan"
-      ? {
+      ? planSchema ?? {
           type: "object",
           required: ["summary", "steps", "plannedFiles", "risks"],
           additionalProperties: false,
@@ -147,6 +147,7 @@ export function compileRoleForLocalCli(opts: {
   stage: CompiledStage;
   worktreePath: string;
   artifactsDir: string;
+  planSchema?: object;
   execution?: ExecutionTargetConfig;
 }): CompiledCliInvocation {
   const { provider, role, stage, worktreePath, artifactsDir, execution } = opts;
@@ -160,7 +161,7 @@ export function compileRoleForLocalCli(opts: {
   const generatedArtifacts: string[] = [];
   const appliedMappings: string[] = [];
   const isReadOnlyStage = stage === "plan" || stage === "review";
-  const schemaPath = writeStageSchema(stage, artifactsDir);
+  const schemaPath = writeStageSchema(stage, artifactsDir, opts.planSchema);
   if (schemaPath) generatedArtifacts.push(schemaPath);
 
   const extraDirs = extractExtraConcreteDirs(

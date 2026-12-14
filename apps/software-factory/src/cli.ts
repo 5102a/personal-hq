@@ -1,11 +1,20 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { AetherHubClient } from "./aether/hub-client.js";
-import { loadFactoryConfig, loadWorkOrder, VALID_REASONING_EFFORTS } from "./config/loader.js";
-import { resumeRun, runWorkOrder } from "./engine/orchestrator.js";
+import {
+  loadFactoryConfig, loadProjectConfig, loadWorkOrder, parseStructuredFile, validateProjectConfig, VALID_REASONING_EFFORTS,
+} from "./config/loader.js";
+import { checkRunId, resumeRun, runWorkOrder } from "./engine/orchestrator.js";
 import { createFactoryKernel, type SoftwareFactoryKernel } from "./kernel/kernel.js";
+import { localMappingAgent } from "./onboarding/agent.js";
+import { checkProject } from "./onboarding/check.js";
+import { inside } from "./onboarding/trial.js";
+import { onboardProject } from "./onboarding/map.js";
+import { replayDelivery } from "./onboarding/replay.js";
+import type { DeliveryTrace, DeliveryTree } from "./onboarding/model.js";
 import { startMcpStdioServer } from "./mcp/index.js";
 import type { CompiledStage } from "./profiles/compiler.js";
 import { startFactoryServer } from "./server/index.js";
@@ -106,6 +115,9 @@ Usage:
     sf factory inspect [id]
 
   Project & Pipeline Management:
+    sf project onboard --repo <dir> [--sop <file.md>] [--history <references.json>] [--replay <holdout.json>] [--base-project <project.yaml>] [--agent <local-provider-id> --config <factory.yaml>]
+    sf project replay --tree <onboarding-report.json> --replay <holdout.json>
+    sf project check <project-id> --tree <report.json> --repo <dir> [--sop <file.md>] [--history <references.json>] --replay <holdout.json> [--base-project <project.yaml>] [--out <project.json>] [--run-checks]
     sf project list [--factory <id>]
     sf project show <project-id> [--factory <id>]
     sf project add <project-id> --repo <path> [--name <name>] [--branch main] [--pipeline feature-dev] [--risk green|yellow|red] [--test <cmd>] [--allowed <globs>] [--repo-url <url>] [--agents-guide AGENTS.md] [--tags a,b] [--factory <id>]
@@ -125,14 +137,15 @@ Usage:
     sf artifact list [--factory <id>] [--run <run-id>] [--project <id>] [--role <role>] [--limit <n>]
 
   WorkOrder Dispatch & Execution (pass --factory <id> to target any factory):
-    sf init <spec-id> [--factory <id>] [--project <project-id>] [--pipeline <pipeline-id>] [--effort auto|low|medium|high|xhigh|max] [--repo <path>] [--title <title>] [--goal <goal>] [--risk green|yellow|red] [--test <cmd>] [--holdout]
+    sf init <spec-id> [--requirement <id>] [--factory <id>] [--project <project-id>] [--pipeline <pipeline-id>] [--effort auto|low|medium|high|xhigh|max] [--repo <path>] [--title <title>] [--goal <goal>] [--risk green|yellow|red] [--test <cmd>] [--holdout]
     sf validate <spec-path-or-id> [--factory <id> | --config <factory.yaml>]
     sf agents [--factory <id> | --config <factory.yaml>]
     sf discover [--factory <id> | --config <factory.yaml>]
     sf compile-role <role-name> [--target agy|codex|claude|aether-a2a] [--stage plan|build|review] [--model <model>] [--effort <level>] [--factory <id> | --config <factory.yaml>]
     sf plan <spec-path-or-id> [--effort <level>] [--factory <id> | --config <factory.yaml>]
     sf run <spec-path-or-id> [--effort <level>] [--factory <id> | --config <factory.yaml>] [--approve] [--dry-run]
-    sf resume <run-id> [--effort <level>] [--factory <id> | --config <factory.yaml>] [--approve]
+    sf resume <run-id> [--approval-id <id>] [--effort <level>] [--factory <id> | --config <factory.yaml>] [--approve]
+    sf signals --factory <id>  (foreground, one input-readiness event per JSON line on stdin)
     sf status [run-id] [--factory <id> | --config <factory.yaml>]
     sf clean <run-id> [--factory <id> | --config <factory.yaml>] [--delete-branch]
     sf doctor [--factory <id> | --config <factory.yaml>] [--live]
@@ -141,7 +154,7 @@ Usage:
     sf session list [--factory <id>] [--project <project-id>] [--status <status>] [--limit <n>]
     sf session show <session-id> [--factory <id>]
     sf session events <session-id> [--after <seq>]
-    sf session approve <session-id> [--reject] [--comment <text>]
+    sf session approve <session-id> [--approval-id <id>] [--reject] [--comment <text>]
     sf session cancel <session-id>
 
   Service & Protocol Interfaces:
@@ -176,6 +189,7 @@ function cmdInit(
   const factoryId = getStringFlag(flags, "factory");
   const created = kernel.factories.createSpec(factoryId, {
     id: specId,
+    requirementId: getStringFlag(flags, "requirement"),
     project: getStringFlag(flags, "project"),
     pipeline: getStringFlag(flags, "pipeline"),
     reasoningEffort: parseEffortFlag(flags),
@@ -570,6 +584,7 @@ async function handleSessionCommand(
       if (!sid) throw new Error("Missing <session-id>");
       const res = await kernel.sessions.approve(sid, {
         factoryId,
+        approvalId: getStringFlag(parsed.flags, "approval-id"),
         decision: parsed.flags.reject ? "reject" : "approve",
         comment: getStringFlag(parsed.flags, "comment"),
         wait: true,
@@ -840,9 +855,88 @@ async function handleServeCommand(
   });
 }
 
+async function runOnboarding(parsed: ParsedArgs) {
+  const flag = (name: string) => {
+    const value = getStringFlag(parsed.flags, name);
+    if (!value) throw new Error(`Missing --${name}`);
+    return value;
+  };
+  const json = (key: string) => {
+    const file = flag(key);
+    const info = fs.lstatSync(file);
+    if (!info.isFile() || info.size > 8 * 1024 * 1024) throw new Error(`Expected a regular JSON file under 8 MiB for --${key}`);
+    try {
+      return JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      throw new Error(`Invalid JSON for --${key}`);
+    }
+  };
+  const onlyReplay = parsed.positionals[0] === "replay";
+  const replay: DeliveryTrace[] = onlyReplay || parsed.flags.replay ? json("replay") : [];
+  if (onlyReplay) {
+    const input = json("tree");
+    const tree: DeliveryTree = input.tree ?? input;
+    const result = replayDelivery(tree, replay);
+    console.log(JSON.stringify({ digest: tree.digest, replay: result }, null, 2));
+    if (result.status !== "matched") process.exitCode = result.status === "mismatch" ? 2 : 3;
+    return;
+  }
+  const repo = fs.realpathSync(flag("repo"));
+  const sop = parsed.flags.sop ? flag("sop") : undefined;
+  const history: DeliveryTrace[] = parsed.flags.history ? json("history") : [];
+  const readProject = (file: string) => {
+    const native = fs.realpathSync(file) === path.join(repo, ".software-factory", "project.yaml");
+    const { project } = validateProjectConfig(parseStructuredFile(file));
+    if (!project) throw new Error("Invalid base ProjectConfig");
+    if (native && project.target.repo === ".") project.target.repo = repo;
+    if (fs.realpathSync(project.target.repo) !== repo) throw new Error("Base project targets another repository");
+    return native ? project : loadProjectConfig(file);
+  };
+  const project = parsed.flags["base-project"] !== undefined ? readProject(flag("base-project")) : undefined;
+  if (parsed.positionals[0] === "check") {
+    const projectId = parsed.positionals[1];
+    if (!projectId || parsed.positionals.length !== 2) throw new Error("Expected one project id");
+    if (parsed.flags.agent !== undefined) throw new Error("Use project onboard to change the mapping agent");
+    if (parsed.flags["run-checks"] !== undefined && parsed.flags["run-checks"] !== true) {
+      throw new Error("--run-checks is a switch and takes no value");
+    }
+    const out = parsed.flags.out === undefined ? undefined : flag("out");
+    if (out && (!out.endsWith(".json") || inside(repo, fs.realpathSync(path.dirname(out))) || fs.lstatSync(out, { throwIfNoEntry: false }))) {
+      throw new Error("Choose a new .json file outside the project for --out");
+    }
+    const input = json("tree");
+    const result = await checkProject(input.tree ?? input, {
+      repo, sop, projectId, project, history, replay, runChecks: parsed.flags["run-checks"] === true,
+    });
+    if (out && result.project) {
+      fs.writeFileSync(out, JSON.stringify(result.project, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    }
+    const { report } = result;
+    console.log(JSON.stringify(report, null, 2));
+    if (report.replay.status !== "matched") process.exitCode = report.replay.status === "mismatch" ? 2 : 3;
+    else if (report.localStatus === "failed") process.exitCode = 5;
+    else if (report.nodes.some(n => !n.compiled || n.capability !== "automatic")) process.exitCode = 4;
+    return;
+  }
+  const agent = parsed.flags.agent
+    ? localMappingAgent(loadFactoryConfig(flag("config"), { homeDir: getStringFlag(parsed.flags, "home") }), flag("agent"))
+    : undefined;
+  const report = await onboardProject({
+    repo, sop, history, replay, agent, requiredGates: project?.requiredGates,
+  });
+  console.log(JSON.stringify(report, null, 2));
+  if (report.replay.status !== "matched") process.exitCode = report.replay.status === "mismatch" ? 2 : 3;
+}
+
 async function main(): Promise<void> {
   const parsed = parseCliArgs(process.argv.slice(2));
   const homeDir = getStringFlag(parsed.flags, "home");
+
+  // Offline onboarding must not initialize a registry or seed a factory.
+  if (parsed.command === "project" && ["onboard", "replay", "check"].includes(parsed.positionals[0] ?? "")) {
+    await runOnboarding(parsed);
+    return;
+  }
 
   if (parsed.command === "mcp") {
     const kernel = createFactoryKernel({ homeDir });
@@ -856,6 +950,27 @@ async function main(): Promise<void> {
   }
 
   const kernel = createFactoryKernel({ homeDir });
+
+  if (parsed.command === "signals") {
+    const factoryId = getStringFlag(parsed.flags, "factory");
+    if (!factoryId) throw new Error("Missing --factory");
+    for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+      if (!line.trim()) continue;
+      try {
+        if (line.length > 4096) throw new Error("Oversized signal");
+        const signal = JSON.parse(line);
+        if (signal.factoryId !== factoryId || !["dependencies", "resources", "external_inputs", "verifier_environment"].includes(signal.trigger)) {
+          throw new Error("Unexpected signal source or trigger");
+        }
+        const result = await kernel.sessions.signal(signal);
+        console.log(JSON.stringify({ eventId: signal.eventId, ...result }));
+      } catch {
+        console.log(JSON.stringify({ outcome: "rejected" }));
+        process.exitCode = 1;
+      }
+    }
+    return;
+  }
 
   if (parsed.command === "init") {
     const specId = parsed.positionals[0];
@@ -1030,7 +1145,7 @@ async function main(): Promise<void> {
           factoryId: target.factoryId,
           specPath,
           mode: parsed.flags["dry-run"] ? "plan" : "run",
-          approve: Boolean(parsed.flags.approve),
+          approve: parsed.flags.approve === true || parsed.flags.approve === "true",
           reasoningEffort: effort,
           wait: true,
         });
@@ -1040,13 +1155,13 @@ async function main(): Promise<void> {
           specPath,
           configPath: target.configPath ?? DEFAULT_CONFIG,
           homeDir: kernel.homeDir,
-          approve: Boolean(parsed.flags.approve),
+          approve: parsed.flags.approve === true || parsed.flags.approve === "true",
           reasoningEffort: effort,
           dryRunPlanOnly: Boolean(parsed.flags["dry-run"]),
         });
       }
       printReceiptSummary(receipt);
-      if (receipt.status !== "passed" && receipt.status !== "paused_for_approval") {
+      if (receipt.status !== "passed" && receipt.status !== "paused_for_approval" && receipt.status !== "waiting_inputs") {
         process.exitCode = 1;
       }
       return;
@@ -1059,7 +1174,8 @@ async function main(): Promise<void> {
       if (target.factoryId && !parsed.flags.config) {
         const res = await kernel.sessions.resume(runId, {
           factoryId: target.factoryId,
-          approve: Boolean(parsed.flags.approve),
+          approvalId: getStringFlag(parsed.flags, "approval-id"),
+          approve: parsed.flags.approve === true || parsed.flags.approve === "true",
           reasoningEffort: effort,
           wait: true,
         });
@@ -1069,12 +1185,13 @@ async function main(): Promise<void> {
           runId,
           configPath: target.configPath ?? DEFAULT_CONFIG,
           homeDir: kernel.homeDir,
-          approve: Boolean(parsed.flags.approve),
+          approvalId: getStringFlag(parsed.flags, "approval-id"),
+          approve: parsed.flags.approve === true || parsed.flags.approve === "true",
           reasoningEffort: effort,
         });
       }
       printReceiptSummary(receipt);
-      if (receipt.status !== "passed" && receipt.status !== "paused_for_approval") {
+      if (receipt.status !== "passed" && receipt.status !== "paused_for_approval" && receipt.status !== "waiting_inputs") {
         process.exitCode = 1;
       }
       return;
@@ -1094,6 +1211,7 @@ async function main(): Promise<void> {
     case "clean": {
       const runId = parsed.positionals[0];
       if (!runId) throw new Error("Missing <run-id>");
+      checkRunId(runId);
       const deleteBranch = Boolean(parsed.flags["delete-branch"]);
       if (parsed.flags.config) {
         const absConfig = path.resolve(String(parsed.flags.config));
@@ -1104,6 +1222,7 @@ async function main(): Promise<void> {
         const stateFile = path.join(runsDir, runId, "state.json");
         if (!fs.existsSync(stateFile)) throw new Error(`Run state not found: ${stateFile}`);
         const st = JSON.parse(fs.readFileSync(stateFile, "utf8")) as RunState;
+        if (st.worktreeCreated === false) throw new Error("Run does not own a worktree");
         await removeWorktree(st.targetRepo, st.worktreePath, st.worktreeBranch, deleteBranch, {
           silentExecMode: config.runtime.silentExecMode,
           pythonwPath: config.runtime.pythonwPath,

@@ -12,6 +12,9 @@ import {
   resolveRoleDefinition,
 } from "../config/loader.js";
 import { executeDecisionGate } from "../decision/engine.js";
+import { claim, digest } from "../state/actions.js";
+import { confirmExecutionNode, dependencyRuns, matchingResources, nodePolicyDigest, reserveResource } from "./execution-nodes.js";
+import { resolveInputs } from "./inputs.js";
 import { recallAdrs } from "../state/adr-store.js";
 import {
   appendScopeLedger,
@@ -41,10 +44,11 @@ import type {
   ReviewOutcome,
   RunReceipt,
   RunState,
+  RunWait,
   StageName,
   WorkOrder,
 } from "../types.js";
-import { runVerificationSuite } from "../verifier/verifier.js";
+import { hasVerifierCapabilities, runVerificationSuite } from "../verifier/verifier.js";
 import {
   commitWorktree,
   createWorktree,
@@ -53,6 +57,7 @@ import {
   getWorktreeDiff,
   inspectRepo,
   removeWorktree,
+  resolveBase,
 } from "../workspace/git-worktree.js";
 import { loadRunState, saveRunState, writeJsonAtomic, writeRunReceipt } from "./gate.js";
 
@@ -78,6 +83,9 @@ export interface RunWorkOrderOptions {
 }
 
 export interface ResumeRunOptions {
+  expectedReceiptDigest?: string;
+  approvalExpiresAt?: string;
+  approvalId?: string;
   runId: string;
   configPath: string;
   homeDir?: string;
@@ -340,6 +348,60 @@ function writeRoleAttemptArtifacts(
   return dir;
 }
 
+function effectiveRoles(state: RunState, spec: WorkOrder, config: FactoryConfig) {
+  const resolve = (stage: "planner" | "builder" | "reviewer") => {
+    const role = spec.pipeline?.roles?.[stage] ?? stage;
+    return resolveRoleDefinition(
+      config, role, spec.pipeline?.roleOverrides?.[role] ?? spec.pipeline?.roleOverrides?.[stage],
+      path.dirname(state.configPath),
+      { pipelineEffort: spec.pipeline?.reasoningEffort, runtimeEffortOverride: state.reasoningEffortOverride }
+    );
+  };
+  return { plannerDef: resolve("planner"), builderDef: resolve("builder"), reviewerDef: resolve("reviewer") };
+}
+
+function runSnapshot(state: RunState, spec: WorkOrder, config: FactoryConfig, pipeline?: PipelineConfig) {
+  // Host inventory can change while a run waits. Role and policy changes still invalidate the plan.
+  const { resources, ...runtime } = config.runtime;
+  return digest({
+    spec, config: { ...config, runtime }, pipeline, runId: state.runId, factory: state.factoryId, specPath: state.specPath,
+    repo: fs.realpathSync(state.targetRepo), baseBranch: state.baseBranch, baseSha: state.baseSha,
+    branch: state.worktreeBranch, path: state.worktreePath, plan: state.plan,
+    roles: effectiveRoles(state, spec, config),
+    context: loadContextSnippets(state.targetRepo, spec.intent.contextFiles),
+  });
+}
+
+function checkDependencies(
+  runDir: string, state: RunState, config: FactoryConfig, projectsDir?: string, pipelinesDir?: string
+) {
+  return dependencyRuns(runDir, state, upstream => {
+    try {
+      const { spec, project, pipeline } = resolveEffectiveWorkOrder(upstream.specPath, config, { projectsDir, pipelinesDir });
+      const { versions, gaps } = resolveInputs(spec, project);
+      const receipt = JSON.parse(fs.readFileSync(path.join(path.dirname(runDir), upstream.runId, "receipt.json"), "utf8"));
+      return receipt.runId === upstream.runId && receipt.status === "passed" &&
+        !gaps.length && digest(versions) === digest(upstream.inputVersions) &&
+        runSnapshot(upstream, spec, config, pipeline) === upstream.inputDigest;
+    } catch {
+      return false;
+    }
+  });
+}
+
+function assertTimeLimits(spec: WorkOrder, approved: boolean) {
+  if (spec.limits?.deadlineAt && Date.now() >= Date.parse(spec.limits.deadlineAt)) {
+    throw new Error("Work order deadline expired");
+  }
+  if (approved && spec.governance?.approvalExpiresAt && Date.now() >= Date.parse(spec.governance.approvalExpiresAt)) {
+    throw new Error("Approval expired");
+  }
+}
+
+export function checkRunId(id: string) {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(id)) throw new Error("Invalid run id");
+}
+
 async function executePipeline(
   state: RunState,
   spec: WorkOrder,
@@ -353,6 +415,9 @@ async function executePipeline(
     homeDir?: string;
     project?: ProjectConfig;
     pipeline?: PipelineConfig;
+    projectsDir: string;
+    pipelinesDir: string;
+    verifierReady?: boolean;
   }
 ): Promise<RunReceipt> {
   const effectiveHomeDir = inferHomeDir(configDir, runtimeMeta?.homeDir);
@@ -377,11 +442,34 @@ async function executePipeline(
       // Never allow observer errors to break pipeline execution
     }
   };
-  const checkCancelled = () => {
+  const resource = spec.executionNodes?.find(n => n.kind === "resource");
+  let lease: ReturnType<typeof reserveResource>;
+  const assertFresh = (inputDigest: string, versions: Record<string, string>) => {
+    const freshConfig = loadFactoryConfig(state.configPath, { homeDir: runtimeMeta?.homeDir });
+    const fresh = resolveEffectiveWorkOrder(state.specPath, freshConfig, {
+      projectsDir: runtimeMeta?.projectsDir, pipelinesDir: runtimeMeta?.pipelinesDir,
+    });
+    const latest = resolveInputs(fresh.spec, fresh.project);
+    checkDependencies(runDir, state, freshConfig, runtimeMeta?.projectsDir, runtimeMeta?.pipelinesDir);
+    if (resource && !matchingResources(freshConfig, resource.capabilities).includes(state.resourceId!)) {
+      throw new Error("Assigned resource is no longer available");
+    }
+    if (runSnapshot(state, fresh.spec, freshConfig, fresh.pipeline) !== inputDigest ||
+        latest.gaps.length || digest(versions) !== digest(latest.versions)) {
+      throw new Error("Inputs changed during execution. Review stale evidence before retrying.");
+    }
+  };
+  const maxMinutes = spec.limits?.maxTotalMinutes ?? config.defaults.maxTotalMinutes;
+  const checkExecution = () => {
     if (signal?.aborted) {
       const err = new Error("Session cancelled by operator");
       err.name = "AbortError";
       throw err;
+    }
+    assertTimeLimits(spec, state.approved || Boolean(state.operatorActions?.includes("approve")));
+    const elapsed = Date.now() - Date.parse(state.startedAt) - (state.waitingMs ?? 0);
+    if (!Number.isFinite(elapsed) || elapsed >= maxMinutes * 60_000) {
+      throw new Error(`Exceeded maxTotalMinutes budget (${maxMinutes}m)`);
     }
   };
   const logsDir = path.join(runDir, "logs");
@@ -399,38 +487,28 @@ async function executePipeline(
   const escalateAfterSameCause =
     spec.limits?.escalateAfterSameCause ?? config.defaults.escalateAfterSameCause;
   const stepTimeoutSec = spec.limits?.stepTimeoutSec ?? config.defaults.stepTimeoutSec;
-  const maxTotalMs = (spec.limits?.maxTotalMinutes ?? config.defaults.maxTotalMinutes) * 60_000;
+
+  const pause = (reason: RunWait["reason"], gaps: RunWait["gaps"] = [], nodeId?: string) => {
+    checkExecution();
+    state.status = gaps.length ? "waiting_inputs" : "paused_for_approval";
+    state.approved = false;
+    state.wait = { reason, nodeId, gaps, since: new Date().toISOString() };
+    if (state.status === "paused_for_approval" && state.executionNodes?.length) {
+      state.wait.approvalId = crypto.randomUUID();
+    }
+    state.inputDigest = runSnapshot(state, spec, config, runtimeMeta?.pipeline);
+    state.inputVersions = resolveInputs(spec, runtimeMeta?.project).versions;
+    saveRunState(runDir, state);
+    const receipt = writeRunReceipt(runDir, state, spec, [], [], ledgerPath);
+    emit("session.paused", { reason, nodeId, approvalId: state.wait.approvalId, nextStage: state.currentStage, gaps });
+    return receipt;
+  };
 
   const plannerRole = spec.pipeline?.roles?.planner ?? "planner";
   const builderRole = spec.pipeline?.roles?.builder ?? "builder";
   const reviewerRole = spec.pipeline?.roles?.reviewer ?? "reviewer";
 
-  const roleResolveOpts = {
-    pipelineEffort: spec.pipeline?.reasoningEffort,
-    runtimeEffortOverride: state.reasoningEffortOverride,
-  };
-
-  const plannerDef = resolveRoleDefinition(
-    config,
-    plannerRole,
-    spec.pipeline?.roleOverrides?.[plannerRole] ?? spec.pipeline?.roleOverrides?.planner,
-    configDir,
-    roleResolveOpts
-  );
-  const builderDef = resolveRoleDefinition(
-    config,
-    builderRole,
-    spec.pipeline?.roleOverrides?.[builderRole] ?? spec.pipeline?.roleOverrides?.builder,
-    configDir,
-    roleResolveOpts
-  );
-  const reviewerDef = resolveRoleDefinition(
-    config,
-    reviewerRole,
-    spec.pipeline?.roleOverrides?.[reviewerRole] ?? spec.pipeline?.roleOverrides?.reviewer,
-    configDir,
-    roleResolveOpts
-  );
+  const { plannerDef, builderDef, reviewerDef } = effectiveRoles(state, spec, config);
 
   const plannerTargets = plannerDef.targets;
   const builderTargets = builderDef.targets;
@@ -443,7 +521,7 @@ async function executePipeline(
   try {
     // Stage 1: INTAKE
     if (state.currentStage === "intake") {
-      checkCancelled();
+      checkExecution();
       upsertNodeState(state, { nodeId: "intake", stage: "intake", kind: "shell", status: "running" });
       emit("stage.changed", { stage: "intake", status: state.status });
       const inspection = await inspectRepo(state.targetRepo, gitCtx);
@@ -471,6 +549,7 @@ async function executePipeline(
       }
       upsertNodeState(state, { nodeId: "intake", stage: "intake", kind: "shell", status: "passed" });
 
+      state.baseSha = await resolveBase(state.targetRepo, state.baseBranch, gitCtx);
       // Optional Fast DecisionGate at intake (stateless semantic routing / triage without launching any heavy Agent)
       const intakeGate =
         runtimeMeta?.pipeline?.decisionGates?.intake ?? config.decisionGates?.intake;
@@ -536,12 +615,8 @@ async function executePipeline(
           intakeGate.onLowConfidence === "escalate_human" &&
           !state.approved
         ) {
-          state.status = "paused_for_approval";
           state.currentStage = "plan";
-          saveRunState(runDir, state);
-          const receipt = writeRunReceipt(runDir, state, spec, [], [], ledgerPath);
-          emit("session.paused", { reason: "decision_gate_escalation", nextStage: "plan" });
-          return receipt;
+          return pause("decision_gate_escalation");
         }
       }
 
@@ -549,9 +624,15 @@ async function executePipeline(
       saveRunState(runDir, state);
     }
 
+    if (!dryRunPlanOnly) {
+      const deps = checkDependencies(runDir, state, config, runtimeMeta?.projectsDir, runtimeMeta?.pipelinesDir);
+      if (deps.missing.length) return pause("dependencies", [{ owner: "work_order", inputs: deps.missing }]);
+      state.dependencyRuns = deps.runs;
+    }
+
     // Stage 2: PLAN
     if (state.currentStage === "plan") {
-      checkCancelled();
+      checkExecution();
       upsertNodeState(state, { nodeId: "plan", stage: "plan", kind: "agent", roleId: plannerRole, status: "running" });
       emit("stage.changed", { stage: "plan", status: state.status });
       const runtimeCtx: AdapterRuntimeContext = {
@@ -676,40 +757,56 @@ async function executePipeline(
         plannedFilesCount: planned.result.plannedFiles.length,
       });
 
-      if (dryRunPlanOnly) {
-        state.status = "paused_for_approval";
-        state.currentStage = "build";
-        saveRunState(runDir, state);
-        const receipt = writeRunReceipt(runDir, state, spec, [], [], ledgerPath);
-        emit("session.paused", { reason: "dry_run_plan_only", nextStage: "build" });
-        return receipt;
-      }
-
-      // Yellow Gate: pause for human approval after PLAN unless --approve passed
-      const onYellow = spec.governance?.onYellow ?? "pause_for_approval";
-      if (spec.metadata.riskLevel === "yellow" && onYellow === "pause_for_approval" && !state.approved) {
-        state.status = "paused_for_approval";
-        state.currentStage = "build";
-        saveRunState(runDir, state);
-        const receipt = writeRunReceipt(runDir, state, spec, [], [], ledgerPath);
-        emit("session.paused", { reason: "yellow_gate_approval", nextStage: "build" });
-        return receipt;
-      }
-
       state.currentStage = "build";
-      saveRunState(runDir, state);
+      if (dryRunPlanOnly) return pause("dry_run_plan_only");
     }
 
-    // Ensure isolated git worktree exists before BUILD/VERIFY/REPAIR
-    if (!fs.existsSync(state.worktreePath)) {
-      await createWorktree(
-        state.targetRepo,
-        state.baseBranch,
-        state.worktreeBranch,
-        state.worktreePath,
-        gitCtx
-      );
+    checkExecution();
+    const { versions, gaps } = resolveInputs(spec, runtimeMeta?.project);
+    if (gaps.length) return pause("external_inputs", gaps);
+    if (!runtimeMeta?.verifierReady && !await hasVerifierCapabilities(spec, holdoutBaseDir, gitCtx)) {
+      return pause("verifier_environment", [{ owner: "environment", inputs: ["aap recipe run"] }]);
     }
+    const resourceGap = () => pause("resources", [{ owner: "host", inputs: resource!.capabilities }], resource!.id);
+    if (resource && !matchingResources(config, resource.capabilities).length) return resourceGap();
+    for (const node of spec.executionNodes ?? []) {
+      if (node.kind !== "approval" && node.kind !== "work_order") continue;
+      state.confirmations ??= {};
+      if (state.confirmations[node.id]?.status === "confirmed") continue;
+      const confirmation = await confirmExecutionNode(node, config, {
+        runId: state.runId, specId: state.specId, risk: spec.metadata.riskLevel,
+        goal: spec.intent.goal, plan: state.plan?.summary, requirements: spec.intent.requirements,
+        plannedFiles: state.plan?.plannedFiles, risks: state.plan?.risks,
+        ...(node.kind === "work_order" ? { upstream: node.specId, upstreamRun: state.dependencyRuns?.[node.specId] } : {}),
+      });
+      state.confirmations[node.id] = confirmation;
+      checkExecution();
+      if (confirmation.status !== "confirmed") return pause("node_review", [], node.id);
+    }
+    if (spec.metadata.riskLevel === "yellow" && !state.approved) return pause("yellow_gate_approval");
+    if (resource) {
+      lease = reserveResource(effectiveHomeDir, matchingResources(config, resource.capabilities));
+      if (!lease) return resourceGap();
+      state.resourceId = lease.id;
+      (state.confirmations ??= {})[resource.id] = { status: "confirmed", source: "evidence" };
+    }
+    if (spec.metadata.riskLevel === "yellow" && state.approved && !state.operatorActions?.length) {
+      state.operatorActions = ["approve"];
+    }
+    checkExecution();
+    if (fs.existsSync(state.worktreePath)) throw new Error("Worktree path already exists");
+    if (await resolveBase(state.targetRepo, state.baseBranch, gitCtx) !== state.baseSha) {
+      throw new Error("Git base changed before build. Replan as a new run.");
+    }
+    state.inputVersions = versions;
+    state.inputDigest = runSnapshot(state, spec, config, runtimeMeta?.pipeline);
+    assertFresh(state.inputDigest, versions);
+    saveRunState(runDir, state);
+    await createWorktree(
+      state.targetRepo, state.baseSha!, state.worktreeBranch, state.worktreePath, gitCtx
+    );
+    state.worktreeCreated = true;
+    saveRunState(runDir, state);
     upsertWorkspaceRecord(configDir, {
       workspaceId,
       factoryId,
@@ -750,11 +847,9 @@ async function executePipeline(
 
     // Stages 3-5: BUILD -> VERIFY -> REPAIR loop
     while (true) {
-      checkCancelled();
-      if (Date.now() - Date.parse(state.startedAt) > maxTotalMs) {
-        throw new Error(`Exceeded maxTotalMinutes budget (${spec.limits?.maxTotalMinutes ?? config.defaults.maxTotalMinutes}m)`);
-      }
+      checkExecution();
 
+      if (state.repairRound) assertFresh(state.inputDigest, versions);
       const roundNumber = state.repairRound + 1;
       const buildNodeId = state.repairRound === 0 ? "build" : `repair-${roundNumber}`;
       state.currentStage = state.repairRound === 0 ? "build" : "repair";
@@ -900,11 +995,12 @@ async function executePipeline(
         round: roundNumber,
         durationMs: built.result.durationMs,
       });
-      checkCancelled();
+      checkExecution();
       state.currentStage = "verify";
       saveRunState(runDir, state);
       emit("stage.changed", { stage: "verify", round: roundNumber });
 
+      if (resource) assertFresh(state.inputDigest, versions);
       const verification = await runVerificationSuite({
         spec,
         runId: state.runId,
@@ -912,6 +1008,9 @@ async function executePipeline(
         holdoutBaseDir,
         logsDir,
         defaultTimeoutSec: stepTimeoutSec,
+        inputVersions: versions,
+        resourceId: state.resourceId,
+        checkExecution,
         silentExecMode: config.runtime.silentExecMode,
         pythonwPath: config.runtime.pythonwPath,
         roleWriteDirs: builderDef.roleContext.capabilities.writeDirs,
@@ -939,6 +1038,7 @@ async function executePipeline(
         return receipt;
       }
 
+      checkExecution();
       let reviewApproved = true;
       let reviewFeedback = "";
 
@@ -947,7 +1047,6 @@ async function executePipeline(
       const requireApprove = spec.gates.review?.requireApprove !== false;
 
       if (verification.allPassed && reviewEnabled) {
-        checkCancelled();
         const reviewNodeId = `review-r${roundNumber}`;
         upsertNodeState(state, {
           nodeId: reviewNodeId,
@@ -1082,20 +1181,21 @@ async function executePipeline(
 
       if (verification.allPassed && reviewApproved) {
         // Stage 6: GATE & COMMIT
-        checkCancelled();
+        checkExecution();
         emit("stage.changed", { stage: "gate", round: roundNumber });
-        state.commitSha = await commitWorktree(
-          state.worktreePath,
-          `factory(${spec.metadata.id}): ${spec.metadata.title} [run:${state.runId}]`,
-          gitCtx
-        );
-        const committedFiles = await getCommittedChangedFiles(
-          state.worktreePath,
-          state.baseBranch,
-          gitCtx
-        );
-        if (committedFiles.length > 0) {
-          changedFiles = committedFiles;
+        if (await resolveBase(state.worktreePath, "HEAD", gitCtx) !== state.baseSha) {
+          throw new Error("Unexpected Git commit in worktree");
+        }
+        assertFresh(state.inputDigest, versions);
+        checkExecution();
+        if (config.runtime.commitMode === "commit") {
+          state.commitSha = await commitWorktree(
+            state.worktreePath,
+            `factory(${spec.metadata.id}): ${spec.metadata.title} [run:${state.runId}]`,
+            gitCtx
+          );
+          const committedFiles = await getCommittedChangedFiles(state.worktreePath, state.baseSha!, gitCtx);
+          if (committedFiles.length > 0) changedFiles = committedFiles;
         }
         state.status = "passed";
         state.currentStage = "gate";
@@ -1108,7 +1208,7 @@ async function executePipeline(
         });
         saveRunState(runDir, state);
 
-        if (config.defaults.cleanupWorktreeOnPass) {
+        if (state.commitSha && config.defaults.cleanupWorktreeOnPass) {
           await removeWorktree(state.targetRepo, state.worktreePath, state.worktreeBranch, false, gitCtx);
           updateWorkspaceStatus(configDir, workspaceId, {
             status: "pruned",
@@ -1118,7 +1218,7 @@ async function executePipeline(
           });
         } else {
           updateWorkspaceStatus(configDir, workspaceId, {
-            status: "awaiting_merge",
+            status: state.commitSha ? "awaiting_merge" : "active",
             commitSha: state.commitSha,
             changedFilesCount: changedFiles.length,
           });
@@ -1131,7 +1231,9 @@ async function executePipeline(
           nodeId: "gate",
           kind: "code_diff",
           path: state.worktreePath,
-          summary: `Committed ${changedFiles.length} file(s) at ${state.commitSha ?? "HEAD"} on ${state.worktreeBranch}`,
+          summary: state.commitSha
+            ? `Verified ${changedFiles.length} file(s) at ${state.commitSha} on ${state.worktreeBranch}`
+            : `Verified ${changedFiles.length} file(s) without committing`,
           metadata: { commitSha: state.commitSha, changedFiles },
         });
         // Persist Project / Pipeline / Factory durable state & ledgers
@@ -1225,9 +1327,10 @@ async function executePipeline(
     outputForwarder.flush();
     const isCancelled = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
     state.status = isCancelled ? "cancelled" : "failed_error";
+    if (isCancelled && signal?.aborted) (state.operatorActions ??= []).push("cancel");
     state.error = err instanceof Error ? err.message : String(err);
     saveRunState(runDir, state);
-    if (fs.existsSync(state.worktreePath)) {
+    if (state.worktreeCreated && fs.existsSync(state.worktreePath)) {
       try {
         changedFiles = await getChangedFiles(state.worktreePath, gitCtx);
       } catch {
@@ -1240,6 +1343,8 @@ async function executePipeline(
       error: state.error,
     });
     return receipt;
+  } finally {
+    lease?.release();
   }
 }
 
@@ -1257,13 +1362,17 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
 
   const runId = opts.runId ?? generateRunId(spec.metadata.id);
   const runsDir = opts.runsDir ? path.resolve(opts.runsDir) : resolveRunsDir(config, configDir);
+  checkRunId(runId);
   const runDir = path.join(runsDir, runId);
-  fs.mkdirSync(runDir, { recursive: true });
+  fs.mkdirSync(runsDir, { recursive: true });
+  fs.mkdirSync(runDir);
 
   const targetRepo = resolveTargetRepo(spec, specDir);
   const branchPrefix = spec.target.branchPrefix ?? "factory/";
   const worktreeBranch = `${branchPrefix}${runId}`;
-  const worktreePath = path.join(runDir, "worktree");
+  const worktreePath = config.runtime.worktreesDir
+    ? path.resolve(configDir, config.runtime.worktreesDir, runId)
+    : path.join(runDir, "worktree");
 
   const now = new Date().toISOString();
   const state: RunState = {
@@ -1274,17 +1383,22 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
     ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
     ...(resolved.pipelineId ? { pipelineId: resolved.pipelineId } : {}),
     specId: spec.metadata.id,
+    executionNodes: spec.executionNodes,
+    nodePolicyDigest: spec.executionNodes?.some(n => n.decisionGate) ? nodePolicyDigest(config) : undefined,
+    operatorActions: [],
+    requirementId: spec.metadata.requirementId ?? spec.metadata.id,
     specPath: absSpecPath,
     configPath: absConfigPath,
     status: "running",
     currentStage: "intake",
-    approved: Boolean(opts.approve),
+    approved: opts.approve === true,
     startedAt: now,
     updatedAt: now,
     targetRepo,
     baseBranch: spec.target.baseBranch ?? "",
     worktreeBranch,
     worktreePath,
+    worktreeCreated: false,
     plan: null,
     repairRound: 0,
     consecutiveSameCauseFailures: 0,
@@ -1319,46 +1433,108 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
     opts.signal,
     {
       homeDir: opts.homeDir,
+      projectsDir, pipelinesDir,
       project: resolved.project,
       pipeline: resolved.pipeline,
     }
   );
 }
 
-export async function resumeRun(opts: ResumeRunOptions): Promise<RunReceipt> {
+export class StillWaiting extends Error {}
+
+export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promise<RunReceipt>> {
+  checkRunId(opts.runId);
   const absConfigPath = path.resolve(opts.configPath);
   const configDir = path.dirname(absConfigPath);
   const config = loadFactoryConfig(absConfigPath, { homeDir: opts.homeDir });
   const runsDir = opts.runsDir ? path.resolve(opts.runsDir) : resolveRunsDir(config, configDir);
   const runDir = path.join(runsDir, opts.runId);
-  const state = loadRunState(runDir);
-  const projectsDir = opts.projectsDir ?? path.join(configDir, "projects");
-  const pipelinesDir = opts.pipelinesDir ?? path.join(configDir, "pipelines");
-  const resolved = resolveEffectiveWorkOrder(state.specPath, config, { projectsDir, pipelinesDir });
-  const spec = resolved.spec;
+  if (!fs.existsSync(runDir)) throw new Error("Unknown run");
+  const release = claim(path.join(runDir, "resume.lock"));
+  try {
+    const state = loadRunState(runDir);
+    if (opts.expectedReceiptDigest !== undefined &&
+        digest(JSON.parse(fs.readFileSync(path.join(runDir, "receipt.json"), "utf8"))) !== opts.expectedReceiptDigest) {
+      throw new Error("Stale waiting receipt");
+    }
+    if (state.status !== "paused_for_approval" && state.status !== "waiting_inputs") {
+      throw new Error(`Run is not waiting (${state.status}). Inspect any side effects before starting a new run.`);
+    }
+    if (!state.wait || !state.inputDigest || !state.inputVersions || !state.baseSha ||
+        !Number.isFinite(Date.parse(state.wait.since)) || !["plan", "build"].includes(state.currentStage)) {
+      throw new Error("Missing resume snapshot. Replan as a new run.");
+    }
+    if (state.wait.approvalId !== opts.approvalId) throw new Error("Missing or stale approval id");
+    if (state.status === "paused_for_approval" && opts.approve !== true) throw new Error("Explicit approval required");
+    if (state.runId !== opts.runId || state.configPath !== absConfigPath ||
+        (opts.factoryId && state.factoryId !== opts.factoryId)) throw new Error("Run identity changed");
+    const projectsDir = opts.projectsDir ?? path.join(configDir, "projects");
+    const pipelinesDir = opts.pipelinesDir ?? path.join(configDir, "pipelines");
+    const { spec, project, pipeline } = resolveEffectiveWorkOrder(state.specPath, config, { projectsDir, pipelinesDir });
+    const base = await resolveBase(state.targetRepo, state.baseBranch, config.runtime);
+    if (base !== state.baseSha || spec.metadata.riskLevel === "red" ||
+        resolveTargetRepo(spec, path.dirname(state.specPath)) !== state.targetRepo ||
+        runSnapshot(state, spec, config, pipeline) !== state.inputDigest) {
+      throw new Error("Run inputs, permissions or Git base changed. Replan as a new run.");
+    }
+    const deps = checkDependencies(runDir, state, config, projectsDir, pipelinesDir);
+    if (deps.missing.length) throw new StillWaiting("Upstream work orders are not ready");
+    const resource = spec.executionNodes?.find(n => n.kind === "resource");
+    if (resource && state.wait.reason === "resources" && !matchingResources(config, resource.capabilities).length) {
+      throw new StillWaiting("No matching resource");
+    }
+    const { versions, gaps } = resolveInputs(spec, project);
+    if (Object.entries(state.inputVersions ?? {}).some(([id, version]) => versions[id] !== version)) {
+      throw new Error("External input version changed. Replan as a new run.");
+    }
+    if (state.wait.reason === "external_inputs" && gaps.length) throw new StillWaiting("External inputs still missing");
+    const verifierReady = state.wait.reason === "verifier_environment";
+    if (verifierReady &&
+        !await hasVerifierCapabilities(spec, path.join(configDir, "holdout"), config.runtime)) {
+      throw new StillWaiting("Verifier environment still unavailable");
+    }
+    if (state.plan && digest(JSON.parse(fs.readFileSync(path.join(runDir, "plan.json"), "utf8"))) !== digest(state.plan)) {
+      throw new Error("Plan changed. Replan as a new run.");
+    }
+    const { approvalId, nodeId } = state.wait;
+    const approved = opts.approve === true && state.status === "paused_for_approval";
+    if (approved) (state.operatorActions ??= []).push("approve");
+    if (approved && state.wait.reason === "node_review") {
+      const id = state.wait.nodeId!;
+      const prior = state.confirmations?.[id];
+      if (prior?.status !== "review") throw new Error("Missing node review");
+      state.confirmations![id] = { ...prior, status: "confirmed", source: "human" };
+    }
+    state.approved = approved && state.wait.reason !== "node_review";
+    if (state.approved && state.wait.reason === "decision_gate_escalation") {
+      upsertNodeState(state, { nodeId: "decision:intake", stage: "intake", kind: "decision", status: "passed" });
+    }
+    assertTimeLimits(spec, approved);
+    if (opts.approvalExpiresAt !== undefined && !(Date.parse(opts.approvalExpiresAt) > Date.now())) {
+      throw new Error("Host approval expired");
+    }
+    if (opts.reasoningEffort) state.reasoningEffortOverride = opts.reasoningEffort;
+    const latestState = loadRunState(runDir);
+    if (latestState.status !== state.status || latestState.updatedAt !== state.updatedAt) throw new Error("Run state changed");
+    state.status = "running";
+    state.error = null;
+    saveRunState(runDir, state);
+    if (approved) {
+      try {
+        opts.onEvent?.("session.approved", { stage: state.currentStage, approvalId, nodeId });
+      } catch {
+        // Observers cannot interrupt a claimed run.
+      }
+    }
+    return () => executePipeline(state, spec, config, configDir, runDir, false, opts.onEvent, opts.signal, {
+      homeDir: opts.homeDir, projectsDir, pipelinesDir, project, pipeline, verifierReady,
+    });
+  } finally {
+    release();
+  }
+}
 
-  if (opts.factoryId && !state.factoryId) {
-    state.factoryId = opts.factoryId;
-  }
-  if (resolved.projectId && !state.projectId) {
-    state.projectId = resolved.projectId;
-  }
-  if (resolved.pipelineId && !state.pipelineId) {
-    state.pipelineId = resolved.pipelineId;
-  }
-  if (opts.approve) {
-    state.approved = true;
-  }
-  if (opts.reasoningEffort) {
-    state.reasoningEffortOverride = opts.reasoningEffort;
-  }
-  state.status = "running";
-  state.error = null;
-  saveRunState(runDir, state);
-
-  return executePipeline(state, spec, config, configDir, runDir, false, opts.onEvent, opts.signal, {
-    homeDir: opts.homeDir,
-    project: resolved.project,
-    pipeline: resolved.pipeline,
-  });
+export async function resumeRun(opts: ResumeRunOptions): Promise<RunReceipt> {
+  const execute = await prepareResume(opts);
+  return execute();
 }

@@ -28,6 +28,8 @@
       "enum": [
         "passed",
         "paused_for_approval",
+        "waiting_inputs",
+        "cancelled",
         "blocked_red_gate",
         "failed_scope_violation",
         "failed_exhausted",
@@ -38,6 +40,34 @@
     "startedAt": { "type": "string" },
     "finishedAt": { "type": "string" },
     "durationMs": { "type": "number" },
+    "requirementId": { "type": "string" },
+    "executionMs": { "type": "number", "minimum": 0 },
+    "waitingMs": { "type": "number", "minimum": 0 },
+    "executionNodes": { "type": "array", "items": { "type": "object" } },
+    "dependencyRuns": { "type": "object", "additionalProperties": { "type": "string" } },
+    "resourceId": { "type": "string" },
+    "confirmations": { "type": "object", "additionalProperties": { "type": "object" } },
+    "operatorActions": { "type": "array", "items": { "enum": ["approve", "reject", "cancel"] } },
+    "wait": {
+      "type": "object",
+      "required": ["reason", "since", "gaps"],
+      "properties": {
+        "reason": { "type": "string" },
+        "approvalId": { "type": "string" },
+        "nodeId": { "type": "string" },
+        "since": { "type": "string", "format": "date-time" },
+        "gaps": { "type": "array" }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "required": ["local", "delivery", "live"],
+      "properties": {
+        "local": { "enum": ["passed", "failed", "pending"] },
+        "delivery": { "const": "unknown" },
+        "live": { "const": "unknown" }
+      }
+    },
     "workspace": {
       "type": "object",
       "properties": {
@@ -45,7 +75,7 @@
         "baseBranch": { "type": "string" },
         "worktreeBranch": { "type": "string" },
         "worktreePath": { "type": "string" },
-        "commitSha": { "type": "string" },
+        "commitSha": { "type": ["string", "null"] },
         "changedFiles": { "type": "array", "items": { "type": "string" } },
         "scopeViolations": { "type": "array", "items": { "type": "string" } }
       }

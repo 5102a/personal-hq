@@ -6,6 +6,7 @@ export type RunStatus =
   | "running"
   | "passed"
   | "paused_for_approval"
+  | "waiting_inputs"
   | "blocked_red_gate"
   | "cancelled"
   | "failed_scope_violation"
@@ -605,6 +606,9 @@ export interface FactoryConfig {
   };
   runtime: {
     runsDir: string;
+    worktreesDir?: string;
+    resources?: Record<string, { capabilities: string[]; enabled?: boolean; expiresAt?: string }>;
+    commitMode?: "verify-only" | "commit";
     ledgerPath?: string;
     /** Enforces a single unified execution track so local agents are never duplicated across direct CLI + AetherDesk Hub. */
     transportMode?: TransportMode;
@@ -629,7 +633,23 @@ export interface FactoryConfig {
   defaults: FactoryDefaults;
 }
 
+export interface ExternalInput {
+  owner: string;
+  version?: string;
+  expiresAt?: string;
+}
+
+export interface RunWait {
+  approvalId?: string;
+  reason: "yellow_gate_approval" | "decision_gate_escalation" | "dry_run_plan_only" | "external_inputs" | "verifier_environment" | "dependencies" | "resources" | "node_review";
+  nodeId?: string;
+  since: string;
+  gaps: Array<{ owner: string; inputs: string[] }>;
+}
+
 export interface ProjectConfig {
+  requiredGates?: Pick<WorkOrder["gates"], "deterministic" | "holdout">;
+  externalInputs?: Record<string, ExternalInput>;
   apiVersion: "software-factory/v1";
   kind: "ProjectConfig";
   metadata: {
@@ -668,8 +688,10 @@ export interface ProjectConfig {
       escalateAfterSameCause?: number;
       stepTimeoutSec?: number;
       maxTotalMinutes?: number;
+      deadlineAt?: string;
     };
     governance?: {
+      approvalExpiresAt?: string;
       onYellow?: "pause_for_approval" | "proceed_with_approval";
       onRed?: "block";
       autoMergeOnGreen?: boolean;
@@ -682,7 +704,22 @@ export interface ProjectConfig {
   };
 }
 
+export type ExecutionNode = { id: string; decisionGate?: string } & (
+  | { kind: "approval" }
+  | { kind: "work_order"; specId: string }
+  | { kind: "resource"; capabilities: string[] }
+  | { kind: "delivery"; target: string }
+  | { kind: "pipeline"; version: string; environment: string; live?: boolean }
+);
+
+export interface NodeConfirmation {
+  status: "confirmed" | "review" | "rejected";
+  source: "evidence" | "model" | "human";
+  decision?: Pick<DecisionExecutionResult, "unitId" | "status" | "confidence" | "callsUsed">;
+}
+
 export interface PipelineConfig {
+  executionNodes?: ExecutionNode[];
   apiVersion: "software-factory/v1";
   kind: "PipelineConfig";
   metadata: {
@@ -707,8 +744,10 @@ export interface PipelineConfig {
     escalateAfterSameCause?: number;
     stepTimeoutSec?: number;
     maxTotalMinutes?: number;
+    deadlineAt?: string;
   };
   governance?: {
+    approvalExpiresAt?: string;
     onYellow?: "pause_for_approval" | "proceed_with_approval";
     onRed?: "block";
     autoMergeOnGreen?: boolean;
@@ -725,6 +764,9 @@ export interface FactoryPresetSummary {
 }
 
 export interface DeterministicCheck {
+  /** Earlier deterministic checks that must pass before this command can run. */
+  requires?: string[];
+  inputs?: string[];
   name: string;
   command: string;
   cwd?: string;
@@ -732,6 +774,7 @@ export interface DeterministicCheck {
 }
 
 export interface HoldoutCheck {
+  inputs?: string[];
   name: string;
   type: "command" | "aap-recipe";
   command?: string;
@@ -758,11 +801,13 @@ export interface WorkOrderPipelineInline {
 }
 
 export interface WorkOrder {
+  executionNodes?: ExecutionNode[];
   apiVersion: "software-factory/v1";
   kind: "WorkOrder";
   metadata: {
     id: string;
     title: string;
+    requirementId?: string;
     riskLevel: RiskLevel;
     owner?: string;
     tags?: string[];
@@ -798,8 +843,10 @@ export interface WorkOrder {
     escalateAfterSameCause?: number;
     stepTimeoutSec?: number;
     maxTotalMinutes?: number;
+    deadlineAt?: string;
   };
   governance?: {
+    approvalExpiresAt?: string;
     onYellow?: "pause_for_approval" | "proceed_with_approval";
     onRed?: "block";
     autoMergeOnGreen?: boolean;
@@ -853,6 +900,9 @@ export interface BuildOutcome {
 }
 
 export interface CheckResult {
+  /** An unmet prerequisite prevented launch. In this case exitCode is -1. */
+  blockedBy?: string[];
+  inputVersions?: Record<string, string>;
   layer: "scope" | "deterministic" | "holdout";
   name: string;
   passed: boolean;
@@ -874,7 +924,23 @@ export interface ReviewOutcome {
   durationMs: number;
 }
 
-export interface RunState {
+export interface WorkItemExecution {
+  dependencyRuns?: Record<string, string>;
+  resourceId?: string;
+  executionNodes?: ExecutionNode[];
+  confirmations?: Record<string, NodeConfirmation>;
+  operatorActions?: Array<"approve" | "reject" | "cancel">;
+}
+
+export interface RunState extends WorkItemExecution {
+  nodePolicyDigest?: string;
+  waitingMs?: number;
+  baseSha?: string;
+  worktreeCreated?: boolean;
+  inputDigest?: string;
+  inputVersions?: Record<string, string>;
+  requirementId?: string;
+  wait?: RunWait;
   apiVersion: "software-factory/v1";
   kind: "RunState";
   runId: string;
@@ -913,7 +979,12 @@ export interface RunState {
   workspaceId?: string;
 }
 
-export interface RunReceipt {
+export interface RunReceipt extends WorkItemExecution {
+  executionMs?: number;
+  waitingMs?: number;
+  evidence?: { local: "passed" | "failed" | "pending"; delivery: "unknown"; live: "unknown" };
+  requirementId?: string;
+  wait?: RunWait;
   apiVersion: "software-factory/v1";
   kind: "RunReceipt";
   runId: string;
@@ -1065,6 +1136,7 @@ export type FactoryEventType =
   | "review.completed"
   | "session.paused"
   | "session.approved"
+  | "session.signal"
   | "session.rejected"
   | "session.cancelled"
   | "session.completed"
@@ -1092,6 +1164,9 @@ export interface FactoryEvent {
 }
 
 export interface SessionSummary {
+  interventionCount?: number;
+  requirementId?: string;
+  wait?: RunWait;
   sessionId: string;
   factoryId: string;
   projectId?: string;
@@ -1116,7 +1191,38 @@ export interface SessionLogFile {
   updatedAt: string;
 }
 
+export type NodeObservation = {
+  eventId: string;
+  runId: string;
+  nodeId: string;
+  receiptDigest: string;
+  revision: number;
+  evidenceRef: string;
+} & (
+  | { kind: "delivery"; target: string; status: "unknown" | "failed" | "delivered" }
+  | { kind: "pipeline"; version: string; environment: string;
+      status: "unknown" | "running" | "failed" | "succeeded" | "live" | "rolled_back" }
+);
+
+export type Intervention = { id: string; kind: "clarification" | "unblock" | "retry" | "other" };
+
+export interface RunProgress {
+  receiptDigest?: string;
+  pipeline?: Array<{
+    nodeId: string;
+    status: NodeObservation["status"] | "waiting" | "blocked" | "review" | "rejected";
+    evidenceRef?: string;
+  }>;
+  delivery: "unknown" | "pending" | "confirmed" | "failed" | "review";
+  live: "unknown" | "confirmed" | "failed" | "rolled_back" | "review";
+  observations: Array<{ event: NodeObservation; confirmation?: NodeConfirmation }>;
+  interventionCount: number;
+  interventions: Intervention[];
+}
+
 export interface SessionDetail {
+  progress?: RunProgress;
+  staleChecks?: Array<Pick<CheckResult, "layer" | "name">>;
   summary: SessionSummary;
   state: RunState;
   receipt: RunReceipt | null;

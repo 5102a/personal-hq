@@ -11,6 +11,10 @@ export function writeJsonAtomic(filePath: string, data: unknown): void {
 
 export function saveRunState(runDir: string, state: RunState): void {
   state.updatedAt = new Date().toISOString();
+  if (state.wait && state.status !== "paused_for_approval" && state.status !== "waiting_inputs") {
+    state.waitingMs = (state.waitingMs ?? 0) + Math.max(0, Date.now() - Date.parse(state.wait.since));
+    delete state.wait;
+  }
   writeJsonAtomic(path.join(runDir, "state.json"), state);
 }
 
@@ -25,11 +29,14 @@ export function loadRunState(runDir: string): RunState {
 export function computeNextAction(state: RunState, spec: WorkOrder): string {
   switch (state.status) {
     case "passed":
+      if (!state.commitSha) return "Local verification passed. Inspect the uncommitted worktree. Delivery and live status are unknown.";
       return spec.governance?.autoMergeOnGreen && spec.metadata.riskLevel === "green"
         ? `All gates passed on branch '${state.worktreeBranch}' (${state.commitSha ?? "uncommitted"}). Ready for green-light merge.`
         : `All gates passed on branch '${state.worktreeBranch}' (${state.commitSha ?? "uncommitted"}). Inspect receipt & diff, then merge or open PR.`;
     case "paused_for_approval":
-      return `Yellow-gate approval required before BUILD. Review plan at runs/${state.runId}/plan.json and run: sf resume ${state.runId} --approve`;
+      return `Review ${state.wait?.nodeId ?? state.wait?.reason ?? "approval"} before ${state.currentStage}. Run sf resume ${state.runId} --approve${state.wait?.approvalId ? " --approval-id " + state.wait.approvalId : ""}`;
+    case "waiting_inputs":
+      return `Resolve ${state.wait?.reason}: ${state.wait?.gaps.map(g => g.owner + " (" + g.inputs.join(", ") + ")").join(", ")}. Run sf resume ${state.runId}`;
     case "blocked_red_gate":
       return `Blocked by red-gate governance policy (riskLevel=red). Explicit human execution/sign-off required.`;
     case "cancelled":
@@ -59,6 +66,19 @@ export function writeRunReceipt(
   const receipt: RunReceipt = {
     apiVersion: "software-factory/v1",
     kind: "RunReceipt",
+    requirementId: state.requirementId,
+    dependencyRuns: state.dependencyRuns,
+    resourceId: state.resourceId,
+    executionNodes: state.executionNodes,
+    confirmations: state.confirmations,
+    operatorActions: state.operatorActions,
+    waitingMs: state.waitingMs ?? 0,
+    executionMs: Math.max(0, durationMs - (state.waitingMs ?? 0)),
+    wait: state.wait,
+    evidence: {
+      local: state.status === "passed" ? "passed" : state.wait ? "pending" : "failed",
+      delivery: "unknown", live: "unknown",
+    },
     runId: state.runId,
     ...(state.factoryId ? { factoryId: state.factoryId } : {}),
     ...(state.projectId ? { projectId: state.projectId } : {}),
@@ -97,6 +117,10 @@ export function writeRunReceipt(
       ...(receipt.projectId ? { projectId: receipt.projectId } : {}),
       ...(receipt.pipelineId ? { pipelineId: receipt.pipelineId } : {}),
       specId: receipt.specId,
+      requirementId: receipt.requirementId,
+      wait: receipt.wait,
+      executionMs: receipt.executionMs,
+      waitingMs: receipt.waitingMs,
       status: receipt.status,
       riskLevel: receipt.riskLevel,
       durationMs: receipt.durationMs,

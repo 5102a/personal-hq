@@ -172,7 +172,7 @@ export function buildBuildPrompt(req: BuildRequest, structuredPatchProtocol: boo
   } else {
     sections.push(
       "",
-      "Edit files directly in the current working directory (isolated git worktree). Do not run git push or modify files outside allowedPaths."
+      "Edit files directly in the current working directory (isolated git worktree). Do not commit, push, or modify files outside allowedPaths."
     );
   }
 

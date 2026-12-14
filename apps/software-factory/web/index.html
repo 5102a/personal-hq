@@ -269,6 +269,7 @@
                   <option value="">全部状态</option>
                   <option value="running">运行中</option>
                   <option value="paused_for_approval">待审批</option>
+                  <option value="waiting_inputs">待输入</option>
                   <option value="passed">已通过</option>
                   <option value="failed_error">失败</option>
                   <option value="failed_exhausted">重试耗尽</option>
@@ -296,6 +297,7 @@
               </div>
 
               <ol id="sd-stages" class="stage-bar" aria-label="流水线阶段进度"></ol>
+              <div id="sd-external" class="detail-section hidden" aria-live="polite"></div>
 
               <div id="sd-alert" class="detail-section hidden"></div>
 
