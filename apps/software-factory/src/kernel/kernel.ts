@@ -25,6 +25,7 @@ import {
 import { createDeliveryApi } from "../delivery/api.js";
 import { decorateNodes } from "../delivery/nodes.js";
 import { createParallelApi } from "../parallel/service.js";
+import { createOptimizationApi } from "../optimization/service.js";
 import { createTraceApi } from "../trace/api.js";
 import { freezeLegacyBeforeMutation } from "../trace/store.js";
 import { closeTraceWait, traceReceipt, waitSpanId } from "../trace/runtime.js";
@@ -2122,6 +2123,7 @@ export class SoftwareFactoryKernel {
   readonly nodes = this.delivery.nodes;
   readonly approvals = this.delivery.approvals;
   readonly parallel = createParallelApi(this);
+  readonly optimization = createOptimizationApi(this);
 
   private buildScopeContext(factoryId?: string, projectId?: string): ScopePathContext {
     if (!factoryId) {

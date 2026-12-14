@@ -29,8 +29,13 @@ import { checkRunId, resumeRun, runWorkOrder } from "./engine/orchestrator.js";
 import {
   createFactoryKernel,
   resolveKernelException,
+  type ExperienceKind,
+  type ExperienceStatus,
+  type ExperienceTargetType,
+  type OptimizationPolicy,
   type ParallelFailurePolicy,
   type ParallelTaskInput,
+  type PolicyLifecycleMode,
   type ScopeOverlapPolicy,
   type SoftwareFactoryKernel,
 } from "./kernel/index.js";
@@ -214,6 +219,15 @@ Usage:
     sf parallel run <plan-id> [--factory <id>] [--step] [--max-concurrency <n>] [--approve] [--integrate]
     sf parallel integrate <plan-id> [--factory <id>] [--branch-prefix <prefix>] [--checks <json>]
     sf parallel rollback <plan-id> --task <task-id> [--factory <id>] [--no-preserve-worktrees]
+
+  Self-Learning & Optimization (v0.9):
+    sf opt readiness [--factory <id>] [--project <id>] [--min-samples <n>] [--min-total <n>]
+    sf opt profiles [--factory <id>] [--project <id>] [--cached] [--exclude-synthetic] [--exclude-incomplete]
+    sf opt evaluate <policy-id> [--factory <id>] [--project <id>] [--min-confidence <n>] [--max-repair-rounds <n>] [--skip-nodes a,b]
+    sf opt policy list|register <id>|mode <id> <disabled|shadow|active|rolled_back>|activate <id>|shadow <id>|disable <id>|rollback [<id>] [--confirm] [--factory <id>] [--project <id>]
+    sf opt experience list|extract|approve <id>|reject <id>|rollback <id> [--factory <id>] [--project <id>] [--status <status>] [--target memory|adr] [--scope <scope>] [--reason <text>]
+    sf opt calibrate [--factory <id>] [--project <id>] [--min-confidence <n>]
+    sf opt workflow-advice [--factory <id>] [--project <id>] [--pipeline <id>] [--top <n>]
 `);
 }
 
@@ -1358,6 +1372,225 @@ async function handleParallelCommand(
   }
 }
 
+async function handleOptCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "readiness";
+  const factoryId = getStringFlag(parsed.flags, "factory");
+  const projectId = getStringFlag(parsed.flags, "project");
+  const limitStr = getStringFlag(parsed.flags, "limit");
+  const limit = limitStr ? Number(limitStr) : undefined;
+
+  switch (sub) {
+    case "readiness": {
+      const minSamples = getStringFlag(parsed.flags, "min-samples");
+      const minTotal = getStringFlag(parsed.flags, "min-total");
+      const minCov = getStringFlag(parsed.flags, "min-coverage");
+      const report = kernel.optimization.readiness({
+        factoryId,
+        projectId,
+        limit,
+        minSamplesPerBucket: minSamples ? Number(minSamples) : undefined,
+        minTotalValidSamples: minTotal ? Number(minTotal) : undefined,
+        minCoverageRate: minCov ? Number(minCov) : undefined,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    case "profiles": {
+      const opts = {
+        factoryId,
+        projectId,
+        limit,
+        excludeSynthetic: Boolean(parsed.flags["exclude-synthetic"]),
+        excludeIncomplete: Boolean(parsed.flags["exclude-incomplete"]),
+      };
+      const snap = parsed.flags.cached
+        ? kernel.optimization.getProfiles(opts)
+        : kernel.optimization.profiles({ ...opts, persist: true });
+      console.log(JSON.stringify(snap, null, 2));
+      return;
+    }
+    case "evaluate": {
+      const policyId = parsed.positionals[1] ?? getStringFlag(parsed.flags, "policy-id") ?? "candidate";
+      const candidateRaw = getStringFlag(parsed.flags, "candidate");
+      const baselineRaw = getStringFlag(parsed.flags, "baseline");
+      const minConfRaw = getStringFlag(parsed.flags, "min-confidence");
+      const maxRepairRaw = getStringFlag(parsed.flags, "max-repair-rounds");
+      const skipNodes = splitCsv(getStringFlag(parsed.flags, "skip-nodes"));
+
+      let candidatePolicy: OptimizationPolicy | undefined;
+      if (candidateRaw) {
+        candidatePolicy = JSON.parse(candidateRaw) as OptimizationPolicy;
+      } else if (minConfRaw || maxRepairRaw || skipNodes) {
+        candidatePolicy = {
+          id: policyId,
+          ...(minConfRaw ? { minConfidence: Number(minConfRaw) } : {}),
+          ...(maxRepairRaw ? { maxRepairRounds: Number(maxRepairRaw) } : {}),
+          ...(skipNodes ? { skipNodes } : {}),
+        };
+      }
+      const baselinePolicy = baselineRaw
+        ? (JSON.parse(baselineRaw) as OptimizationPolicy)
+        : undefined;
+      const report = await kernel.optimization.evaluatePolicy({
+        policyId,
+        candidatePolicy,
+        baselinePolicy,
+        factoryId,
+        projectId,
+        limit,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    case "policy": {
+      const action = parsed.positionals[1] ?? "list";
+      if (action === "list") {
+        const state = kernel.optimization.policyState();
+        console.log(
+          JSON.stringify(
+            {
+              activePolicyId: state.activePolicyId,
+              updatedAt: state.updatedAt,
+              policies: kernel.optimization.policies(),
+            },
+            null,
+            2
+          )
+        );
+        return;
+      }
+      if (action === "register") {
+        const id = parsed.positionals[2];
+        if (!id) throw new Error("Missing <policy-id>");
+        const policyJson = getStringFlag(parsed.flags, "policy");
+        const parsedPolicy = policyJson
+          ? ({ ...(JSON.parse(policyJson) as OptimizationPolicy), id })
+          : ({ id, name: getStringFlag(parsed.flags, "name") } as OptimizationPolicy);
+        console.log(JSON.stringify(kernel.optimization.registerPolicy(parsedPolicy), null, 2));
+        return;
+      }
+      if (action === "rollback") {
+        const id = parsed.positionals[2];
+        console.log(JSON.stringify(kernel.optimization.rollbackPolicy(id), null, 2));
+        return;
+      }
+      let policyId = parsed.positionals[2];
+      let mode: PolicyLifecycleMode | undefined;
+      if (action === "mode") {
+        mode = parsed.positionals[3] as PolicyLifecycleMode | undefined;
+      } else if (action === "activate") {
+        mode = "active";
+      } else if (action === "shadow") {
+        mode = "shadow";
+      } else if (action === "disable") {
+        mode = "disabled";
+      } else {
+        throw new Error(
+          `Unknown opt policy action '${action}'. Use list|register|mode|activate|shadow|disable|rollback.`
+        );
+      }
+      if (!policyId) throw new Error("Missing <policy-id>");
+      if (!mode || !["disabled", "shadow", "active", "rolled_back"].includes(mode)) {
+        throw new Error("Invalid policy mode. Expected disabled|shadow|active|rolled_back.");
+      }
+      const policyJson = getStringFlag(parsed.flags, "policy");
+      const policy = policyJson ? (JSON.parse(policyJson) as OptimizationPolicy) : undefined;
+      const updated = kernel.optimization.setPolicyMode(policyId, mode, {
+        confirm: Boolean(parsed.flags.confirm),
+        factoryId,
+        projectId,
+        policy,
+      });
+      console.log(JSON.stringify(updated, null, 2));
+      return;
+    }
+    case "experience": {
+      const action = parsed.positionals[1] ?? "list";
+      if (action === "list") {
+        const items = kernel.optimization.experiences({
+          status: getStringFlag(parsed.flags, "status") as ExperienceStatus | undefined,
+          kind: getStringFlag(parsed.flags, "kind") as ExperienceKind | undefined,
+          factoryId,
+          projectId,
+          roleId: getStringFlag(parsed.flags, "role"),
+        });
+        console.log(JSON.stringify({ count: items.length, experiences: items }, null, 2));
+        return;
+      }
+      if (action === "extract") {
+        const minRep = getStringFlag(parsed.flags, "min-repeats");
+        const added = kernel.optimization.extractExperiences({
+          factoryId,
+          projectId,
+          limit,
+          minSuccessRepeats: minRep ? Number(minRep) : undefined,
+        });
+        console.log(JSON.stringify({ count: added.length, added }, null, 2));
+        return;
+      }
+      const expId = parsed.positionals[2];
+      if (!expId) throw new Error("Missing <experience-id>");
+      if (action === "approve") {
+        const approved = kernel.optimization.approveExperience(expId, {
+          targetType: getStringFlag(parsed.flags, "target") as ExperienceTargetType | undefined,
+          scope: getStringFlag(parsed.flags, "scope") as PersistenceScope | undefined,
+          scopeId: getStringFlag(parsed.flags, "scope-id"),
+          adrTitle: getStringFlag(parsed.flags, "title"),
+          category: getStringFlag(parsed.flags, "category"),
+          factoryId,
+          projectId,
+        });
+        console.log(JSON.stringify(approved, null, 2));
+        return;
+      }
+      if (action === "reject") {
+        const rejected = kernel.optimization.rejectExperience(
+          expId,
+          getStringFlag(parsed.flags, "reason")
+        );
+        console.log(JSON.stringify(rejected, null, 2));
+        return;
+      }
+      if (action === "rollback") {
+        console.log(JSON.stringify(kernel.optimization.rollbackExperience(expId), null, 2));
+        return;
+      }
+      throw new Error(
+        `Unknown opt experience action '${action}'. Use list|extract|approve|reject|rollback.`
+      );
+    }
+    case "calibrate": {
+      const minConf = getStringFlag(parsed.flags, "min-confidence");
+      const report = await kernel.optimization.calibrate({
+        factoryId,
+        projectId,
+        limit,
+        currentMinConfidence: minConf ? Number(minConf) : undefined,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    case "workflow-advice": {
+      const topRaw = getStringFlag(parsed.flags, "top");
+      const report = await kernel.optimization.workflowAdvice({
+        factoryId,
+        projectId,
+        pipelineId: getStringFlag(parsed.flags, "pipeline"),
+        topN: topRaw ? Number(topRaw) : undefined,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    default:
+      throw new Error(
+        `Unknown opt subcommand '${sub}'. Use readiness|profiles|evaluate|policy|experience|calibrate|workflow-advice.`
+      );
+  }
+}
+
 async function handleServeCommand(
   kernel: SoftwareFactoryKernel,
   parsed: ParsedArgs
@@ -1759,6 +1992,11 @@ async function main(): Promise<void> {
 
   if (parsed.command === "parallel") {
     await handleParallelCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "opt") {
+    await handleOptCommand(kernel, parsed);
     return;
   }
 

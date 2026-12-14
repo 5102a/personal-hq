@@ -23,6 +23,14 @@ import {
   resolveKernelException,
   type SoftwareFactoryKernel,
 } from "../kernel/kernel.js";
+import { OptimizationGateError } from "../optimization/service.js";
+import type {
+  ExperienceKind,
+  ExperienceStatus,
+  ExperienceTargetType,
+  OptimizationPolicy,
+  PolicyLifecycleMode,
+} from "../kernel/index.js";
 import {
   type ExceptionCategory,
   type ExceptionSeverity,
@@ -1457,6 +1465,238 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           return;
         }
 
+        // Optimization & Self-Learning Center (v0.9)
+        if (pathname === "/api/v1/optimization/readiness" && method === "GET") {
+          const factoryId = url.searchParams.get("factoryId") || undefined;
+          const projectId = url.searchParams.get("projectId") || undefined;
+          const limitRaw = url.searchParams.get("limit");
+          const minSamplesRaw = url.searchParams.get("minSamplesPerBucket");
+          const minTotalRaw = url.searchParams.get("minTotalValidSamples");
+          const minCovRaw = url.searchParams.get("minCoverageRate");
+          sendJson(
+            res,
+            200,
+            kernel.optimization.readiness({
+              factoryId,
+              projectId,
+              limit: limitRaw ? Number(limitRaw) : undefined,
+              minSamplesPerBucket: minSamplesRaw ? Number(minSamplesRaw) : undefined,
+              minTotalValidSamples: minTotalRaw ? Number(minTotalRaw) : undefined,
+              minCoverageRate: minCovRaw ? Number(minCovRaw) : undefined,
+            })
+          );
+          return;
+        }
+        if (pathname === "/api/v1/optimization/profiles" && method === "GET") {
+          const factoryId = url.searchParams.get("factoryId") || undefined;
+          const projectId = url.searchParams.get("projectId") || undefined;
+          const limitRaw = url.searchParams.get("limit");
+          sendJson(
+            res,
+            200,
+            kernel.optimization.getProfiles({
+              factoryId,
+              projectId,
+              limit: limitRaw ? Number(limitRaw) : undefined,
+              excludeSynthetic: url.searchParams.get("excludeSynthetic") === "1",
+              excludeIncomplete: url.searchParams.get("excludeIncomplete") === "1",
+            })
+          );
+          return;
+        }
+        if (pathname === "/api/v1/optimization/profiles/refresh" && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const body = await readJsonBody(req);
+          const snap = kernel.optimization.profiles({
+            factoryId: typeof body.factoryId === "string" ? body.factoryId : undefined,
+            projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+            limit: typeof body.limit === "number" ? body.limit : undefined,
+            excludeSynthetic: typeof body.excludeSynthetic === "boolean" ? body.excludeSynthetic : undefined,
+            excludeIncomplete: typeof body.excludeIncomplete === "boolean" ? body.excludeIncomplete : undefined,
+            persist: true,
+          });
+          sendJson(res, 200, snap);
+          return;
+        }
+        if (pathname === "/api/v1/optimization/policies" && method === "GET") {
+          const storeState = kernel.optimization.policyState();
+          sendJson(res, 200, {
+            activePolicyId: storeState.activePolicyId,
+            updatedAt: storeState.updatedAt,
+            policies: kernel.optimization.policies(),
+          });
+          return;
+        }
+        if (pathname === "/api/v1/optimization/policies" && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const body = await readJsonBody(req);
+          const policy = (body.policy ?? body) as OptimizationPolicy;
+          const rec = kernel.optimization.registerPolicy(policy);
+          sendJson(res, 201, rec);
+          return;
+        }
+        const optPolicyEvalMatch = pathname.match(/^\/api\/v1\/optimization\/policies\/([^/]+)\/evaluate$/);
+        if (optPolicyEvalMatch && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const policyId = decodeURIComponent(optPolicyEvalMatch[1]!);
+          const body = await readJsonBody(req);
+          const report = await kernel.optimization.evaluatePolicy({
+            policyId,
+            candidatePolicy:
+              body.candidatePolicy && typeof body.candidatePolicy === "object"
+                ? (body.candidatePolicy as OptimizationPolicy)
+                : undefined,
+            baselinePolicy:
+              body.baselinePolicy && typeof body.baselinePolicy === "object"
+                ? (body.baselinePolicy as OptimizationPolicy)
+                : undefined,
+            factoryId: typeof body.factoryId === "string" ? body.factoryId : undefined,
+            projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+            limit: typeof body.limit === "number" ? body.limit : undefined,
+          });
+          sendJson(res, 200, report);
+          return;
+        }
+        const optPolicyModeMatch = pathname.match(/^\/api\/v1\/optimization\/policies\/([^/]+)\/mode$/);
+        if (optPolicyModeMatch && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const policyId = decodeURIComponent(optPolicyModeMatch[1]!);
+          const body = await readJsonBody(req);
+          const mode = body.mode;
+          if (mode !== "disabled" && mode !== "shadow" && mode !== "active" && mode !== "rolled_back") {
+            sendJson(res, 400, {
+              error: "Invalid policy mode. Expected 'disabled' | 'shadow' | 'active' | 'rolled_back'.",
+            });
+            return;
+          }
+          const updated = kernel.optimization.setPolicyMode(policyId, mode as PolicyLifecycleMode, {
+            confirm: body.confirm === true,
+            factoryId: typeof body.factoryId === "string" ? body.factoryId : undefined,
+            projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+            policy:
+              body.policy && typeof body.policy === "object"
+                ? (body.policy as OptimizationPolicy)
+                : undefined,
+          });
+          sendJson(res, 200, updated);
+          return;
+        }
+        const optPolicyRollbackMatch = pathname.match(/^\/api\/v1\/optimization\/policies\/([^/]+)\/rollback$/);
+        if (optPolicyRollbackMatch && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const policyId = decodeURIComponent(optPolicyRollbackMatch[1]!);
+          await readJsonBody(req);
+          const updated = kernel.optimization.rollbackPolicy(policyId);
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (pathname === "/api/v1/optimization/experiences" && method === "GET") {
+          const status = (url.searchParams.get("status") || undefined) as ExperienceStatus | undefined;
+          const kind = (url.searchParams.get("kind") || undefined) as ExperienceKind | undefined;
+          const factoryId = url.searchParams.get("factoryId") || undefined;
+          const projectId = url.searchParams.get("projectId") || undefined;
+          const roleId = url.searchParams.get("roleId") || undefined;
+          const experiences = kernel.optimization.experiences({
+            status,
+            kind,
+            factoryId,
+            projectId,
+            roleId,
+          });
+          sendJson(res, 200, { count: experiences.length, experiences });
+          return;
+        }
+        if (pathname === "/api/v1/optimization/experiences/extract" && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const body = await readJsonBody(req);
+          const added = kernel.optimization.extractExperiences({
+            factoryId: typeof body.factoryId === "string" ? body.factoryId : undefined,
+            projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+            limit: typeof body.limit === "number" ? body.limit : undefined,
+            minSuccessRepeats:
+              typeof body.minSuccessRepeats === "number" ? body.minSuccessRepeats : undefined,
+          });
+          sendJson(res, 200, {
+            count: added.length,
+            added,
+            total: kernel.optimization.experiences().length,
+          });
+          return;
+        }
+        const optExpActionMatch = pathname.match(
+          /^\/api\/v1\/optimization\/experiences\/([^/]+)\/(approve|reject|rollback)$/
+        );
+        if (optExpActionMatch && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const expId = decodeURIComponent(optExpActionMatch[1]!);
+          const action = optExpActionMatch[2]!;
+          const body = await readJsonBody(req);
+          if (action === "approve") {
+            const approved = kernel.optimization.approveExperience(expId, {
+              targetType:
+                body.targetType === "memory" || body.targetType === "adr"
+                  ? (body.targetType as ExperienceTargetType)
+                  : undefined,
+              scope:
+                typeof body.scope === "string" ? (body.scope as PersistenceScope) : undefined,
+              scopeId: typeof body.scopeId === "string" ? body.scopeId : undefined,
+              adrTitle: typeof body.adrTitle === "string" ? body.adrTitle : undefined,
+              category: typeof body.category === "string" ? body.category : undefined,
+              autonomyRule:
+                typeof body.autonomyRule === "string"
+                  ? (body.autonomyRule as AdrAutonomyRule)
+                  : undefined,
+              factoryId: typeof body.factoryId === "string" ? body.factoryId : undefined,
+              projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+            });
+            sendJson(res, 200, approved);
+            return;
+          }
+          if (action === "reject") {
+            const rejected = kernel.optimization.rejectExperience(
+              expId,
+              typeof body.reason === "string" ? body.reason : undefined
+            );
+            sendJson(res, 200, rejected);
+            return;
+          }
+          const rolledBack = kernel.optimization.rollbackExperience(expId);
+          sendJson(res, 200, rolledBack);
+          return;
+        }
+        if (pathname === "/api/v1/optimization/calibration" && method === "GET") {
+          const factoryId = url.searchParams.get("factoryId") || undefined;
+          const projectId = url.searchParams.get("projectId") || undefined;
+          const limitRaw = url.searchParams.get("limit");
+          const minConfRaw = url.searchParams.get("currentMinConfidence");
+          const report = await kernel.optimization.calibrate({
+            factoryId,
+            projectId,
+            limit: limitRaw ? Number(limitRaw) : undefined,
+            currentMinConfidence: minConfRaw ? Number(minConfRaw) : undefined,
+          });
+          sendJson(res, 200, report);
+          return;
+        }
+        if (pathname === "/api/v1/optimization/workflow-advice" && method === "GET") {
+          const factoryId = url.searchParams.get("factoryId") || undefined;
+          const projectId = url.searchParams.get("projectId") || undefined;
+          const pipelineId = url.searchParams.get("pipelineId") || undefined;
+          const bottleneckRaw = url.searchParams.get("bottleneckShareThreshold");
+          const reworkRaw = url.searchParams.get("reworkAttemptThreshold");
+          const topNRaw = url.searchParams.get("topN");
+          const report = await kernel.optimization.workflowAdvice({
+            factoryId,
+            projectId,
+            pipelineId,
+            bottleneckShareThreshold: bottleneckRaw ? Number(bottleneckRaw) : undefined,
+            reworkAttemptThreshold: reworkRaw ? Number(reworkRaw) : undefined,
+            topN: topNRaw ? Number(topNRaw) : undefined,
+          });
+          sendJson(res, 200, report);
+          return;
+        }
+
         // Sessions collection
         if (pathname === "/api/v1/sessions" && method === "GET") {
           const factoryId = url.searchParams.get("factoryId") || undefined;
@@ -1593,9 +1833,14 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
 
       sendJson(res, 405, { error: `Method not allowed: ${method}` });
     } catch (err) {
+      if (err instanceof OptimizationGateError) {
+        sendJson(res, err.statusCode, { error: err.message });
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      const status = /not found/i.test(msg) ? 404 :
-        /invalid|missing/i.test(msg) ? 400 :
+      const status = /not found|not registered/i.test(msg) ? 404 :
+        /invalid|missing|explicit.*confirm/i.test(msg) ? 400 :
+        /cold-start|readiness gate|cannot be approved|cannot be rejected|cannot be rolled back/i.test(msg) ? 409 :
         pathname.includes("/delivery/") && /expired|stale|expected|workflow|locked/i.test(msg) ? 409 : 500;
       sendJson(res, status, { error: msg });
     }

@@ -6,8 +6,13 @@ import {
   type SoftwareFactoryKernel,
 } from "../kernel/kernel.js";
 import type {
+  ExperienceKind,
+  ExperienceStatus,
+  ExperienceTargetType,
+  OptimizationPolicy,
   ParallelFailurePolicy,
   ParallelTaskInput,
+  PolicyLifecycleMode,
   ScopeOverlapPolicy,
 } from "../kernel/index.js";
 import { getPackageVersion } from "../kernel/registry.js";
@@ -807,6 +812,137 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "sf_opt_readiness",
+    description: "Evaluate Cold-Start Data Readiness Gate across verified non-synthetic historical traces.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        limit: { type: "number" },
+        minSamplesPerBucket: { type: "number" },
+        minTotalValidSamples: { type: "number" },
+        minCoverageRate: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_profiles",
+    description: "Read or refresh per-(provider, model, role, taskType) capability profiles with P50/P95 latency and honest cost accounting.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        limit: { type: "number" },
+        refresh: { type: "boolean" },
+        excludeSynthetic: { type: "boolean" },
+        excludeIncomplete: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_evaluate",
+    description: "Run offline policy replay simulation comparing candidate policy against static baseline.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        policyId: { type: "string" },
+        candidatePolicy: { type: "object" },
+        baselinePolicy: { type: "object" },
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        limit: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_policy_mode",
+    description: "Switch an optimization policy lifecycle mode (disabled, shadow, active, rolled_back). Enforces data readiness and explicit confirm=true for active.",
+    inputSchema: {
+      type: "object",
+      required: ["policyId", "mode"],
+      additionalProperties: false,
+      properties: {
+        policyId: { type: "string" },
+        mode: { type: "string", enum: ["disabled", "shadow", "active", "rolled_back"] },
+        confirm: { type: "boolean" },
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        policy: { type: "object" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_experience_list",
+    description: "List governed ExperienceStore candidates (or extract new pending_review candidates from verified traces).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        status: { type: "string", enum: ["pending_review", "approved", "rejected", "rolled_back"] },
+        kind: { type: "string", enum: ["lesson", "anti_pattern"] },
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        roleId: { type: "string" },
+        extract: { type: "boolean" },
+        minSuccessRepeats: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_experience_decide",
+    description: "Approve, reject, or roll back a governed ExperienceStore candidate.",
+    inputSchema: {
+      type: "object",
+      required: ["id", "decision"],
+      additionalProperties: false,
+      properties: {
+        id: { type: "string" },
+        decision: { type: "string", enum: ["approve", "reject", "rollback"] },
+        reason: { type: "string" },
+        targetType: { type: "string", enum: ["memory", "adr"] },
+        scope: { type: "string", enum: ["global", "factory", "project", "pipeline", "role"] },
+        scopeId: { type: "string" },
+        adrTitle: { type: "string" },
+        category: { type: "string" },
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_calibrate",
+    description: "Compute System One decision gate calibration metrics (FPR, FNR, confidence buckets, recommended minConfidence).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        limit: { type: "number" },
+        currentMinConfidence: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_workflow_advice",
+    description: "Analyze Trace critical paths and rework metrics to produce workflow optimization advice (never auto-activates workflows).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        pipelineId: { type: "string" },
+        topN: { type: "number" },
+      },
+    },
+  },
 ] as const;
 
 function textResult(data: unknown) {
@@ -1429,6 +1565,134 @@ async function callMcpTool(
             preserveWorktrees: bool("preserveWorktrees") ?? true,
           }
         )
+      );
+    case "sf_opt_readiness":
+      return textResult(
+        kernel.optimization.readiness({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          limit: num("limit"),
+          minSamplesPerBucket: num("minSamplesPerBucket"),
+          minTotalValidSamples: num("minTotalValidSamples"),
+          minCoverageRate: num("minCoverageRate"),
+        })
+      );
+    case "sf_opt_profiles": {
+      const opts = {
+        factoryId: str("factoryId"),
+        projectId: str("projectId"),
+        limit: num("limit"),
+        excludeSynthetic: bool("excludeSynthetic"),
+        excludeIncomplete: bool("excludeIncomplete"),
+      };
+      return textResult(
+        bool("refresh")
+          ? kernel.optimization.profiles({ ...opts, persist: true })
+          : kernel.optimization.getProfiles(opts)
+      );
+    }
+    case "sf_opt_evaluate":
+      return textResult(
+        await kernel.optimization.evaluatePolicy({
+          policyId: str("policyId"),
+          candidatePolicy:
+            args.candidatePolicy && typeof args.candidatePolicy === "object"
+              ? (args.candidatePolicy as OptimizationPolicy)
+              : undefined,
+          baselinePolicy:
+            args.baselinePolicy && typeof args.baselinePolicy === "object"
+              ? (args.baselinePolicy as OptimizationPolicy)
+              : undefined,
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          limit: num("limit"),
+        })
+      );
+    case "sf_opt_policy_mode":
+      return textResult(
+        kernel.optimization.setPolicyMode(
+          String(args.policyId ?? ""),
+          String(args.mode ?? "disabled") as PolicyLifecycleMode,
+          {
+            confirm: bool("confirm"),
+            factoryId: str("factoryId"),
+            projectId: str("projectId"),
+            policy:
+              args.policy && typeof args.policy === "object"
+                ? (args.policy as OptimizationPolicy)
+                : undefined,
+          }
+        )
+      );
+    case "sf_opt_experience_list": {
+      if (bool("extract")) {
+        const added = kernel.optimization.extractExperiences({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          minSuccessRepeats: num("minSuccessRepeats"),
+        });
+        return textResult({
+          extractedCount: added.length,
+          added,
+          experiences: kernel.optimization.experiences({
+            status: str("status") as ExperienceStatus | undefined,
+            kind: str("kind") as ExperienceKind | undefined,
+            factoryId: str("factoryId"),
+            projectId: str("projectId"),
+            roleId: str("roleId"),
+          }),
+        });
+      }
+      const experiences = kernel.optimization.experiences({
+        status: str("status") as ExperienceStatus | undefined,
+        kind: str("kind") as ExperienceKind | undefined,
+        factoryId: str("factoryId"),
+        projectId: str("projectId"),
+        roleId: str("roleId"),
+      });
+      return textResult({ count: experiences.length, experiences });
+    }
+    case "sf_opt_experience_decide": {
+      const id = String(args.id ?? "");
+      const decision = String(args.decision ?? "");
+      if (decision === "approve") {
+        return textResult(
+          kernel.optimization.approveExperience(id, {
+            targetType: str("targetType") as ExperienceTargetType | undefined,
+            scope: str("scope") as PersistenceScope | undefined,
+            scopeId: str("scopeId"),
+            adrTitle: str("adrTitle"),
+            category: str("category"),
+            factoryId: str("factoryId"),
+            projectId: str("projectId"),
+          })
+        );
+      }
+      if (decision === "reject") {
+        return textResult(kernel.optimization.rejectExperience(id, str("reason")));
+      }
+      if (decision === "rollback") {
+        return textResult(kernel.optimization.rollbackExperience(id));
+      }
+      throw new Error(`Invalid experience decision '${decision}'. Expected approve|reject|rollback.`);
+    }
+    case "sf_opt_calibrate":
+      return textResult(
+        await kernel.optimization.calibrate({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          limit: num("limit"),
+          currentMinConfidence: num("currentMinConfidence"),
+        })
+      );
+    case "sf_opt_workflow_advice":
+      return textResult(
+        await kernel.optimization.workflowAdvice({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          pipelineId: str("pipelineId"),
+          topN: num("topN"),
+        })
       );
     default:
       throw new Error(`Unknown MCP tool: ${name}`);

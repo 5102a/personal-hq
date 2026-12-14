@@ -30,6 +30,7 @@ import {
   type ScopePathContext,
 } from "../state/scoped-store.js";
 import { GlobalPoolRuntime, providerModelKey } from "../runtime/pool-runtime.js";
+import { resolveEngineDynamicRouting } from "../optimization/service.js";
 import { writeRunHeartbeat } from "../runtime/watchdog.js";
 import {
   recordSideEffect,
@@ -676,6 +677,81 @@ async function executePipeline(
     const reviewerTargets = reviewerDef.targets;
     const specView = toSanitizedSpecView(spec);
 
+    const selectDynamicTargets = (opts: {
+      roleId: string;
+      stage: "plan" | "build" | "repair" | "review";
+      nodeId: string;
+      targets: ResolvedRoleTarget[];
+    }): ResolvedRoleTarget[] => {
+      const routed = resolveEngineDynamicRouting({
+        homeDir: effectiveHomeDir,
+        runsDir: path.dirname(runDir),
+        currentRunId: state.runId,
+        roleId: opts.roleId,
+        taskType: state.pipelineId ?? "default",
+        targets: opts.targets,
+        poolSnapshot: pool.getSnapshot(),
+        config,
+      });
+      if (!routed.result || !routed.policyId || !routed.policyMode) {
+        return routed.effectiveTargets;
+      }
+      const eventType =
+        routed.policyMode === "shadow" || routed.result.readinessBlocked
+          ? "routing.shadow"
+          : "routing.active";
+      const reason = routed.result.readinessBlocked
+        ? "cold_start_blocked"
+        : routed.policyMode === "shadow"
+          ? (routed.result.shadowDiff.wouldChange ? "shadow_would_change" : "shadow_unchanged")
+          : (routed.result.changed ? "active_reordered" : "active_unchanged");
+      const routingPayload = {
+        policyId: routed.policyId,
+        mode: routed.policyMode,
+        role: opts.roleId,
+        stage: opts.stage,
+        nodeId: opts.nodeId,
+        taskType: routed.result.taskType,
+        changed: routed.result.changed,
+        readinessBlocked: routed.result.readinessBlocked,
+        fallbackReason: routed.result.fallbackReason,
+        shadowDiff: routed.result.shadowDiff,
+        scores: routed.result.scores,
+        excluded: routed.result.excluded.map((e) => ({ key: e.key, reason: e.reason })),
+        recordedAt: new Date().toISOString(),
+      };
+      writeJsonAtomic(path.join(runDir, "decisions", `routing-${opts.nodeId}.json`), routingPayload);
+      trace.emit({
+        kind: "decision",
+        type: eventType,
+        spanId: `decision:routing:${opts.nodeId}`,
+        parentSpanId: `stage:${opts.nodeId}`,
+        stage: opts.stage,
+        nodeId: opts.nodeId,
+        role: opts.roleId,
+        status: "confirmed",
+        reason,
+        outputDigest: digest(routed.result.shadowDiff),
+        evidenceRefs: [
+          `policy:${routed.policyId}`,
+          `recommended:${routed.result.shadowDiff.recommendedOrder.join(",")}`,
+        ],
+      });
+      emit(eventType, {
+        stage: opts.stage,
+        nodeId: opts.nodeId,
+        role: opts.roleId,
+        policyId: routed.policyId,
+        mode: routed.policyMode,
+        changed: routed.result.changed,
+        readinessBlocked: routed.result.readinessBlocked,
+        wouldChange: routed.result.shadowDiff.wouldChange,
+        originalOrder: routed.result.shadowDiff.originalOrder,
+        recommendedOrder: routed.result.shadowDiff.recommendedOrder,
+      });
+      return routed.effectiveTargets;
+    };
+
     // Stage 1: INTAKE
     if (state.currentStage === "intake") {
       trace.startStage("intake", "intake");
@@ -848,8 +924,14 @@ async function executePipeline(
       }
       const planAttemptNum = ++roleAttemptCounter;
       const planStarted = Date.now();
+      const activePlannerTargets = selectDynamicTargets({
+        roleId: plannerRole,
+        stage: "plan",
+        nodeId: "plan",
+        targets: plannerTargets,
+      });
       const planned = await runWithProviderFallback<ExecutionPlan>(
-        plannerTargets,
+        activePlannerTargets,
         0,
         config,
         configDir,
@@ -1066,6 +1148,8 @@ async function executePipeline(
 
     let repairFeedback: string | undefined;
     let repairRoute: Route | undefined;
+    let activeBuilderTargets = builderTargets;
+    let builderTargetsResolved = false;
 
     // Stages 3-5: BUILD -> VERIFY -> REPAIR loop
     while (true) {
@@ -1110,10 +1194,19 @@ async function executePipeline(
           content: buildBundle.renderedPromptPrefix,
         });
       }
-      const startBuilderIdx = Math.min(state.builderRouteIndex, builderTargets.length - 1);
+      if (!builderTargetsResolved) {
+        activeBuilderTargets = selectDynamicTargets({
+          roleId: builderRole,
+          stage: state.currentStage as "build" | "repair",
+          nodeId: buildNodeId,
+          targets: builderTargets,
+        });
+        builderTargetsResolved = true;
+      }
+      const startBuilderIdx = Math.min(state.builderRouteIndex, activeBuilderTargets.length - 1);
       const buildAttemptNum = ++roleAttemptCounter;
       const built = await runWithProviderFallback<BuildOutcome>(
-        builderTargets,
+        activeBuilderTargets,
         startBuilderIdx,
         config,
         configDir,
@@ -1326,8 +1419,14 @@ async function executePipeline(
           queryText: `${spec.metadata.title} ${changedFiles.join(" ")}`,
         });
         const reviewAttemptNum = ++roleAttemptCounter;
+        const activeReviewerTargets = selectDynamicTargets({
+          roleId: reviewerRole,
+          stage: "review",
+          nodeId: reviewNodeId,
+          targets: reviewerTargets,
+        });
         const reviewed = await runWithProviderFallback<ReviewOutcome>(
-          reviewerTargets,
+          activeReviewerTargets,
           0,
           config,
           configDir,
@@ -1575,11 +1674,11 @@ async function executePipeline(
 
       if (
         state.consecutiveSameCauseFailures >= escalateAfterSameCause &&
-        state.builderRouteIndex + 1 < builderTargets.length
+        state.builderRouteIndex + 1 < activeBuilderTargets.length
       ) {
         state.builderRouteIndex += 1;
         state.consecutiveSameCauseFailures = 0;
-        const nextTarget = builderTargets[state.builderRouteIndex]!;
+        const nextTarget = activeBuilderTargets[state.builderRouteIndex]!;
         const nextLabel = nextTarget.model
           ? `${nextTarget.provider} (${nextTarget.model})`
           : nextTarget.provider;

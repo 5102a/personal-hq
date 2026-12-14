@@ -24,6 +24,14 @@ export function createGlobalConsole({
   let requirements = [];
   let parallelPlans = [];
   let selectedParallelPlanId = null;
+  let optState = {
+    readiness: null,
+    profiles: null,
+    policies: { activePolicyId: null, policies: [] },
+    experiences: [],
+    calibration: null,
+    workflowAdvice: null,
+  };
   let sessions = [];
   let attentionFilter = "all";
   let countdownTimer = null;
@@ -985,11 +993,18 @@ export function createGlobalConsole({
     if (refreshPending) return refreshPending;
     refreshPending = (async () => {
       try {
-        const [ovRes, ccRes, sessRes] = await Promise.allSettled([
-          api("GET", "/api/v1/global/overview?peers=0"),
-          api("GET", "/api/v1/global/cost-coverage"),
-          api("GET", "/api/v1/sessions?limit=200"),
-        ]);
+        const [ovRes, ccRes, sessRes, optReadRes, optProfRes, optPolRes, optExpRes, optCalRes, optAdvRes] =
+          await Promise.allSettled([
+            api("GET", "/api/v1/global/overview?peers=0"),
+            api("GET", "/api/v1/global/cost-coverage"),
+            api("GET", "/api/v1/sessions?limit=200"),
+            api("GET", "/api/v1/optimization/readiness"),
+            api("GET", "/api/v1/optimization/profiles"),
+            api("GET", "/api/v1/optimization/policies"),
+            api("GET", "/api/v1/optimization/experiences"),
+            api("GET", "/api/v1/optimization/calibration"),
+            api("GET", "/api/v1/optimization/workflow-advice"),
+          ]);
         if (ovRes.status === "fulfilled") {
           overview = ovRes.value;
         }
@@ -999,6 +1014,12 @@ export function createGlobalConsole({
         if (sessRes.status === "fulfilled") {
           sessions = sessRes.value.sessions || [];
         }
+        if (optReadRes.status === "fulfilled") optState.readiness = optReadRes.value;
+        if (optProfRes.status === "fulfilled") optState.profiles = optProfRes.value;
+        if (optPolRes.status === "fulfilled") optState.policies = optPolRes.value;
+        if (optExpRes.status === "fulfilled") optState.experiences = optExpRes.value.experiences || [];
+        if (optCalRes.status === "fulfilled") optState.calibration = optCalRes.value;
+        if (optAdvRes.status === "fulfilled") optState.workflowAdvice = optAdvRes.value;
         if (overview?.factories) {
           requirements = await loadAllRequirements(overview.factories);
         }
@@ -1011,6 +1032,7 @@ export function createGlobalConsole({
         renderRequirements(requirements);
         renderAttention(overview);
         renderParallelPlans(parallelPlans);
+        renderOptimizationCenter(optState);
         renderFooter(overview, costCoverage, sessions);
       } catch {
         // Non-fatal UI refresh guard
@@ -1019,6 +1041,323 @@ export function createGlobalConsole({
       }
     })();
     return refreshPending;
+  }
+
+  function renderOptimizationCenter(opt) {
+    const body = document.getElementById("global-optimization-body");
+    const badge = document.getElementById("global-opt-readiness-badge");
+    const readiness = opt?.readiness;
+    if (badge) {
+      if (!readiness) {
+        badge.textContent = "未检测";
+        badge.className = "pill pill-muted";
+      } else if (readiness.ready) {
+        badge.textContent = `ready (${readiness.validRunsCount} valid)`;
+        badge.className = "pill pill-ok";
+      } else {
+        badge.textContent = `insufficient (${readiness.validRunsCount}/${readiness.minTotalValidSamples})`;
+        badge.className = "pill pill-warn";
+      }
+    }
+    if (!body) return;
+
+    // 1. Data Readiness Gauge
+    const validRuns = readiness?.validRunsCount ?? 0;
+    const minTotal = readiness?.minTotalValidSamples ?? 10;
+    const pctReady = minTotal > 0 ? Math.min(100, Math.round((validRuns / minTotal) * 100)) : 0;
+    const eligibleTags = (readiness?.eligibleBuckets || []).map(
+      (b) => `<span class="pill pill-ok mono">${esc(b.bucket)} (${b.validCount})</span>`
+    );
+    const insuffTags = (readiness?.insufficientBuckets || []).map(
+      (b) => `<span class="pill pill-warn mono">${esc(b.bucket)} (${b.validCount}/${b.requiredCount})</span>`
+    );
+    const gaugeHtml = `
+      <div class="opt-subcard" id="opt-readiness-card">
+        <div class="opt-subcard-header">
+          <h4>冷启动数据门禁 (Data Readiness Gauge)</h4>
+          <span class="pill ${readiness?.ready ? "pill-ok" : "pill-warn"}">${readiness?.ready ? "ready" : "insufficient"}</span>
+        </div>
+        <div class="pool-bar-track" aria-label="数据就绪度 ${pctReady}%">
+          <div class="pool-bar-fill ${readiness?.ready ? "" : "full"}" style="width: ${pctReady}%"></div>
+        </div>
+        <div class="opt-gauge-meta meta-text num">
+          <span>有效样本: ${validRuns}/${minTotal} · 扫描: ${readiness?.totalRunsScanned ?? 0}</span>
+          <span>过滤合成: ${readiness?.filteredSyntheticCount ?? 0} · 不完整: ${readiness?.filteredIncompleteCount ?? 0}</span>
+        </div>
+        <div class="meta-text">${esc(readiness?.reason || "尚未评估历史运行数据")}</div>
+        ${eligibleTags.length || insuffTags.length ? `<div class="opt-bucket-list">${eligibleTags.join("")}${insuffTags.join("")}</div>` : ""}
+      </div>
+    `;
+
+    // 2. System One Calibration & Workflow Advice Summary
+    const cal = opt?.calibration;
+    const adv = opt?.workflowAdvice;
+    const calCostText =
+      cal && cal.totalEvaluated > 0 && cal.unreportedCount < cal.totalEvaluated
+        ? `$${Number(cal.totalKnownCostUsd || 0).toFixed(4)}`
+        : "成本未上报";
+    const calHtml = `
+      <div class="opt-subcard" id="opt-calibration-card">
+        <div class="opt-subcard-header">
+          <h4>System One 门禁校准 &amp; 流程优化建议</h4>
+          <span class="pill pill-info num">建议阈值 ${cal ? Number(cal.recommendedMinConfidence).toFixed(2) : "0.80"}</span>
+        </div>
+        <div class="opt-gauge-meta meta-text num">
+          <span>已评估决策: ${cal?.totalEvaluated ?? 0} · 未评估: ${cal?.unevaluatedCount ?? 0}</span>
+          <span>FPR: ${cal ? (cal.falsePositiveRate * 100).toFixed(1) : "0.0"}% · FNR: ${cal ? (cal.falseNegativeRate * 100).toFixed(1) : "0.0"}%</span>
+          <span>已知成本: ${esc(calCostText)}</span>
+        </div>
+        ${(cal?.thresholdHints || []).slice(0, 2).map((h) => `<div class="meta-text">• ${esc(h)}</div>`).join("")}
+        <div class="meta-text">流程瓶颈建议 (${adv?.recommendations?.length ?? 0} 项 · 只读草案不自动激活): ${(adv?.recommendations || []).slice(0, 2).map((r) => esc(r.summary)).join("；") || "暂无瓶颈或高返工节点"}</div>
+      </div>
+    `;
+
+    // 3. Capability Profiles Table
+    const profileList = opt?.profiles?.profiles || [];
+    const profilesHtml = `
+      <div class="opt-subcard" id="opt-profiles-card">
+        <div class="opt-subcard-header">
+          <h4>执行体能力画像 (Capability Profiles · P50/P95 &amp; 诚实成本)</h4>
+          <span class="meta-text num">样本总数: ${opt?.profiles?.totalSamples ?? 0} · 画像数: ${profileList.length}</span>
+        </div>
+        ${
+          profileList.length === 0
+            ? `<div class="empty-state">暂无能力画像，点击上方「刷新能力画像」从历史 Trace 聚合生成。</div>`
+            : `<div class="opt-table-wrap"><table class="opt-table">
+              <thead><tr><th>Provider / Model</th><th>Role</th><th>Task</th><th>Samples</th><th>Success</th><th>FirstPass</th><th>P50 / P95</th><th>Avg Cost</th></tr></thead>
+              <tbody>${profileList
+                .slice(0, 12)
+                .map((p) => {
+                  const costStr =
+                    p.avgKnownCostUsd === null || p.avgKnownCostUsd === undefined
+                      ? `未上报 (${p.unreportedCostCount || p.sampleCount})`
+                      : `$${Number(p.avgKnownCostUsd).toFixed(4)}`;
+                  return `<tr>
+                    <td class="mono">${esc(p.providerId)}${p.model ? `/${esc(p.model)}` : ""}</td>
+                    <td>${esc(p.role)}</td>
+                    <td>${esc(p.taskType)}</td>
+                    <td class="num">${p.sampleCount}</td>
+                    <td class="num">${(p.successRate * 100).toFixed(0)}%</td>
+                    <td class="num">${(p.firstPassRate * 100).toFixed(0)}%</td>
+                    <td class="num">${p.p50DurationMs}ms / ${p.p95DurationMs}ms</td>
+                    <td class="num">${esc(costStr)}</td>
+                  </tr>`;
+                })
+                .join("")}</tbody>
+            </table></div>`
+        }
+      </div>
+    `;
+
+    // 4. Shadow vs Active Policy Controls
+    const policyList = opt?.policies?.policies || [];
+    const activePolicyId = opt?.policies?.activePolicyId || null;
+    const policiesHtml = `
+      <div class="opt-subcard" id="opt-policies-card">
+        <div class="opt-subcard-header">
+          <h4>策略灰度与切换 (Shadow vs Active Policy)</h4>
+          <div class="action-group">
+            <span class="meta-text mono">Active: ${esc(activePolicyId || "none (static)")}</span>
+            <button type="button" class="btn btn-sm" id="btn-opt-register-default">+ 评估候选策略</button>
+          </div>
+        </div>
+        ${
+          policyList.length === 0
+            ? `<div class="empty-state">暂无已注册优化策略。点击「评估候选策略」创建并离线回放评估候选路由策略。</div>`
+            : policyList
+                .map((rec) => {
+                  const p = rec.policy;
+                  const modeCls =
+                    rec.mode === "active"
+                      ? "pill-ok"
+                      : rec.mode === "shadow"
+                        ? "pill-info"
+                        : rec.mode === "rolled_back"
+                          ? "pill-err"
+                          : "pill-muted";
+                  const ev = rec.lastEvaluation;
+                  const evalMeta = ev
+                    ? `样本 ${ev.validSampleCount}/${ev.sampleCount} · 成功率变化 ${(ev.successRateDelta * 100).toFixed(1)}% · 延迟变化 ${ev.avgLatencyDeltaMs}ms · 成本变化 ${ev.knownCostDeltaUsd === null ? "未上报" : "$" + Number(ev.knownCostDeltaUsd).toFixed(4)}`
+                    : "尚未离线评估";
+                  const canActivate = Boolean(readiness?.ready);
+                  return `
+                  <div class="item-box" data-policy-id="${esc(p.id)}">
+                    <div class="item-box-row">
+                      <div class="action-group">
+                        <strong class="mono">${esc(p.id)}</strong>
+                        <span class="pill ${modeCls}">${esc(rec.mode)}</span>
+                      </div>
+                      <div class="action-group">
+                        <button type="button" class="btn btn-sm" data-opt-eval="${esc(p.id)}">Evaluate</button>
+                        <button type="button" class="btn btn-sm" data-opt-mode="${esc(p.id)}" data-mode="shadow">Shadow</button>
+                        <button type="button" class="btn btn-ok btn-sm" data-opt-mode="${esc(p.id)}" data-mode="active" ${canActivate ? "" : "title=\"冷启动数据不足，激活将被拦截 (409)\""}>Activate</button>
+                        <button type="button" class="btn btn-danger btn-sm" data-opt-rollback="${esc(p.id)}">Rollback</button>
+                      </div>
+                    </div>
+                    <div class="meta-text num">${esc(evalMeta)}</div>
+                  </div>`;
+                })
+                .join("")
+        }
+      </div>
+    `;
+
+    // 5. Candidate Experiences
+    const expList = opt?.experiences || [];
+    const expHtml = `
+      <div class="opt-subcard" id="opt-experiences-card">
+        <div class="opt-subcard-header">
+          <h4>受控经验候选池 (Candidate Experiences)</h4>
+          <span class="meta-text num">共 ${expList.length} 条 · 待审 ${expList.filter((e) => e.status === "pending_review").length} 条</span>
+        </div>
+        ${
+          expList.length === 0
+            ? `<div class="empty-state">暂无经验候选。点击「提取经验候选」从完整 Trace 提取（仅进入 pending_review，不自动写入 memory.md/ADR）。</div>`
+            : expList
+                .slice(0, 10)
+                .map((c) => {
+                  const stCls =
+                    c.status === "approved"
+                      ? "pill-ok"
+                      : c.status === "pending_review"
+                        ? "pill-warn"
+                        : c.status === "rolled_back"
+                          ? "pill-err"
+                          : "pill-muted";
+                  const actions = [];
+                  if (c.status === "pending_review") {
+                    actions.push(`<button type="button" class="btn btn-ok btn-sm" data-opt-exp-approve="${esc(c.id)}">Approve</button>`);
+                    actions.push(`<button type="button" class="btn btn-danger btn-sm" data-opt-exp-reject="${esc(c.id)}">Reject</button>`);
+                  } else if (c.status === "approved") {
+                    actions.push(`<button type="button" class="btn btn-danger btn-sm" data-opt-exp-rollback="${esc(c.id)}">Rollback</button>`);
+                  }
+                  return `
+                  <div class="item-box" data-exp-id="${esc(c.id)}">
+                    <div class="item-box-row">
+                      <div class="action-group">
+                        <span class="tag">${esc(c.kind)} → ${esc(c.targetType)}</span>
+                        <span class="pill ${stCls}">${esc(c.status)}</span>
+                        <strong>${esc(c.summary)}</strong>
+                      </div>
+                      <div class="action-group">${actions.join("")}</div>
+                    </div>
+                    <div class="meta-text">${esc(c.ruleText)}</div>
+                  </div>`;
+                })
+                .join("")
+        }
+      </div>
+    `;
+
+    body.innerHTML = `
+      <div class="opt-grid">
+        ${gaugeHtml}
+        ${calHtml}
+      </div>
+      ${profilesHtml}
+      <div class="opt-grid">
+        ${policiesHtml}
+        ${expHtml}
+      </div>
+    `;
+
+    document.getElementById("btn-opt-register-default")?.addEventListener("click", async () => {
+      try {
+        await api("POST", "/api/v1/optimization/policies/adaptive-default/evaluate", {
+          candidatePolicy: {
+            id: "adaptive-default",
+            name: "Adaptive Multi-Objective Router",
+            minConfidence: cal?.recommendedMinConfidence ?? 0.8,
+          },
+        });
+        showToast("已完成候选策略离线回放评估");
+        await refresh();
+      } catch (err) {
+        showToast(`评估失败: ${err.message}`);
+      }
+    });
+
+    body.querySelectorAll("[data-opt-eval]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const pid = btn.getAttribute("data-opt-eval");
+        try {
+          await api("POST", `/api/v1/optimization/policies/${encodeURIComponent(pid)}/evaluate`, {});
+          showToast(`策略 ${pid} 离线评估完成`);
+          await refresh();
+        } catch (err) {
+          showToast(`评估失败: ${err.message}`);
+        }
+      });
+    });
+
+    body.querySelectorAll("[data-opt-mode]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const pid = btn.getAttribute("data-opt-mode");
+        const mode = btn.getAttribute("data-mode");
+        try {
+          const payload = mode === "active" ? { mode, confirm: true } : { mode };
+          await api("POST", `/api/v1/optimization/policies/${encodeURIComponent(pid)}/mode`, payload);
+          showToast(`策略 ${pid} 已切换为 ${mode}`);
+          await refresh();
+        } catch (err) {
+          showToast(`切换失败: ${err.message}`);
+        }
+      });
+    });
+
+    body.querySelectorAll("[data-opt-rollback]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const pid = btn.getAttribute("data-opt-rollback");
+        try {
+          await api("POST", `/api/v1/optimization/policies/${encodeURIComponent(pid)}/rollback`, {});
+          showToast(`策略 ${pid} 已回滚`);
+          await refresh();
+        } catch (err) {
+          showToast(`回滚失败: ${err.message}`);
+        }
+      });
+    });
+
+    body.querySelectorAll("[data-opt-exp-approve]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-opt-exp-approve");
+        try {
+          await api("POST", `/api/v1/optimization/experiences/${encodeURIComponent(id)}/approve`, {});
+          showToast(`已批准经验 ${id}`);
+          await refresh();
+        } catch (err) {
+          showToast(`批准失败: ${err.message}`);
+        }
+      });
+    });
+
+    body.querySelectorAll("[data-opt-exp-reject]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-opt-exp-reject");
+        try {
+          await api("POST", `/api/v1/optimization/experiences/${encodeURIComponent(id)}/reject`, {
+            reason: "Rejected in Self-Learning UI",
+          });
+          showToast(`已拒绝经验 ${id}`);
+          await refresh();
+        } catch (err) {
+          showToast(`拒绝失败: ${err.message}`);
+        }
+      });
+    });
+
+    body.querySelectorAll("[data-opt-exp-rollback]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-opt-exp-rollback");
+        try {
+          await api("POST", `/api/v1/optimization/experiences/${encodeURIComponent(id)}/rollback`, {});
+          showToast(`已回滚经验 ${id}`);
+          await refresh();
+        } catch (err) {
+          showToast(`回滚失败: ${err.message}`);
+        }
+      });
+    });
   }
 
   async function openVersionModal() {
@@ -1124,6 +1463,24 @@ export function createGlobalConsole({
     });
     document.getElementById("btn-global-refresh")?.addEventListener("click", () => {
       void refresh();
+    });
+    document.getElementById("btn-opt-refresh-profiles")?.addEventListener("click", async () => {
+      try {
+        await api("POST", "/api/v1/optimization/profiles/refresh", {});
+        showToast("已刷新能力画像快照");
+        await refresh();
+      } catch (err) {
+        showToast(`刷新画像失败: ${err.message}`);
+      }
+    });
+    document.getElementById("btn-opt-extract-experiences")?.addEventListener("click", async () => {
+      try {
+        const res = await api("POST", "/api/v1/optimization/experiences/extract", {});
+        showToast(`已提取 ${res.count ?? 0} 条待审经验候选`);
+        await refresh();
+      } catch (err) {
+        showToast(`提取经验失败: ${err.message}`);
+      }
     });
     document.querySelectorAll("[data-attention-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {

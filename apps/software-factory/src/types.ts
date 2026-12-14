@@ -1179,7 +1179,12 @@ export type FactoryEventType =
   | "parallel.task_updated"
   | "parallel.integrated"
   | "parallel.conflict_escalated"
-  | "parallel.rolled_back";
+  | "parallel.rolled_back"
+  | "routing.shadow"
+  | "routing.active"
+  | "optimization.policy_changed"
+  | "optimization.experience_extracted"
+  | "optimization.experience_decided";
 
 export interface FactoryEvent {
   seq: number;
