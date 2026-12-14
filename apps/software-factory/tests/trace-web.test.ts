@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-const { TraceHistory, consumeTraceStream, traceLanes, abnormal, retryIndex, followSpan, applyLiveHealth } =
+const { TraceHistory, consumeTraceStream, traceLanes, abnormal, retryIndex, followSpan, applyLiveHealth, handleTraceKey } =
   await import(new URL("../../web/trace-stream.js", import.meta.url).href);
 
 const scope = { factoryId: "demo", projectId: "sample", runId: "run", traceId: "trace" };
@@ -114,4 +114,26 @@ test("Trace Web treats a mismatched receipt as unknown without rewriting replay 
   assert.deepEqual(applyLiveHealth(projection, { issues: [], liveness: "unconfirmed" }, true),
     { ...projection, status: "unknown" });
   assert.equal(projection.live, "confirmed");
+});
+
+test("Trace Web range keyboard navigation steps once, clamps and respects modified keys", () => {
+  const steps: number[] = [];
+  const press = (key: string, cursor: number, extra: Record<string, boolean> = {}) => {
+    const event = { key, defaultPrevented: false, ...extra, preventDefault() { this.defaultPrevented = true; } };
+    handleTraceKey(event, cursor, 93, (index: number) => steps.push(index));
+    return event.defaultPrevented;
+  };
+  assert.equal(press("ArrowRight", 9), true);
+  assert.equal(press("ArrowRight", 10, { repeat: true }), true);
+  assert.equal(press("ArrowLeft", 10), true);
+  assert.equal(press("ArrowUp", 22), true);
+  assert.equal(press("ArrowDown", 23), true);
+  assert.equal(press("End", 46), true);
+  assert.equal(press("Home", 92), true);
+  assert.equal(press("ArrowLeft", 0), true);
+  assert.equal(press("ArrowRight", 92), true);
+  assert.equal(press("Tab", 0), false);
+  assert.equal(press("ArrowRight", 4, { altKey: true }), false);
+  assert.equal(press("ArrowRight", 4, { defaultPrevented: true }), true);
+  assert.deepEqual(steps, [10, 9, 23, 22, 92, 0, 0, 92]);
 });

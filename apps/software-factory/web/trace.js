@@ -1,5 +1,5 @@
 import { renderTraceGraph } from "./trace-graph.js";
-import { TraceHistory, consumeTraceStream, traceLanes, abnormal, retryIndex, followSpan, applyLiveHealth } from "./trace-stream.js";
+import { TraceHistory, consumeTraceStream, traceLanes, abnormal, retryIndex, followSpan, applyLiveHealth, handleTraceKey } from "./trace-stream.js";
 
 const statuses = new Map(Object.entries({
   queued: "排队", running: "执行中", waiting: "等待", passed: "通过", failed: "失败", cancelled: "已取消",
@@ -560,6 +560,16 @@ export function createTraceBoard({ token, esc }) {
       <strong>${esc(actor(e))}</strong><span>${esc(e.type)}${e.previousSpanId ? " · 改派" : ""}${e.reason ? ` · ${esc(e.previousSpanId && e.reason === "provider_failed" ? "前次执行失败" : reasonText(e.reason))}` : ""}</span>${badge(e.status)}</button>`).join("")
       || `<div class="empty-state">当前范围没有匹配的事件。</div>`;
     pager("event-pages", eventPage, (eventPage + 1) * pageSize < rows.length);
+    if (focus) {
+      const row = $("rows").querySelector('[aria-pressed="true"]');
+      if (row) {
+        const viewport = $("stream");
+        const bounds = viewport.getBoundingClientRect();
+        const item = row.getBoundingClientRect();
+        if (item.top < bounds.top) viewport.scrollTop += item.top - bounds.top;
+        else if (item.bottom > bounds.bottom) viewport.scrollTop += item.bottom - bounds.bottom;
+      }
+    }
   }
 
   function player() {
@@ -575,7 +585,7 @@ export function createTraceBoard({ token, esc }) {
     $("seek").value = String(Math.max(0, cursor));
     $("seek").disabled = !e;
     $("seek").setAttribute("aria-valuetext", e ? `#${e.seq} ${stamp(e.ts)}` : "暂无事件");
-    $("current").innerHTML = e ? `<strong>截至 #${e.seq}</strong> ${esc(stamp(e.ts))} · ${esc(e.type)} ${badge(e.status)}` : "尚无记录";
+    $("current").innerHTML = e ? `<strong>截至 #${e.seq}</strong> <span class="trace-moment" title="${esc(e.ts)} · ${esc(e.type)}">${esc(stamp(e.ts))} · ${esc(e.type)}</span> ${badge(e.status)}` : "尚无记录";
     $("play").textContent = playTimer ? "暂停" : cursor === snapshot.length - 1 ? "从头回放" : "播放";
     $("play").disabled = snapshot.length < 2;
     $("prev").disabled = $("start").disabled = cursor <= 0;
@@ -635,7 +645,17 @@ export function createTraceBoard({ token, esc }) {
     eventPage = 0;
     paint();
   });
-  $("seek").addEventListener("input", e => seek(Number(e.target.value)));
+  $("seek").addEventListener("keydown", event => {
+    const slider = event.currentTarget;
+    handleTraceKey(event, cursor, snapshot.length, index => {
+      seek(index);
+      if (document.activeElement !== slider) slider.focus({ preventScroll: true });
+    });
+  });
+  $("seek").addEventListener("input", e => {
+    const index = Number(e.target.value);
+    if (index !== cursor) seek(index);
+  });
   $("play").addEventListener("click", play);
   for (const name of ["rate", "skip"]) {
     $(name).addEventListener("change", () => {

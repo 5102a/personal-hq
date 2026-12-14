@@ -134,3 +134,20 @@ export function applyLiveHealth(projection, coverage, follow) {
     ...(unconfirmed ? { status: "unknown" } : {}),
   };
 }
+
+// Handle range keys once. Let modified shortcuts and unrelated controls use browser defaults.
+export function handleTraceKey(event, cursor, length, seek) {
+  if (!length || event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  let index;
+  switch (event.key) {
+    case "ArrowLeft":
+    case "ArrowDown": index = cursor - 1; break;
+    case "ArrowRight":
+    case "ArrowUp": index = cursor + 1; break;
+    case "Home": index = 0; break;
+    case "End": index = length - 1; break;
+    default: return;
+  }
+  event.preventDefault();
+  if (!event.repeat) seek(Math.max(0, Math.min(length - 1, index)));
+}

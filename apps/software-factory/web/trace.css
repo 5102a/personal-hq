@@ -72,6 +72,7 @@
 #trace-gap { padding: 8px 16px; background: color-mix(in srgb,var(--warn) 8%,var(--surface)); }
 #trace-gap, .trace-warn { color: var(--warn); }
 .trace-stage {
+  --trace-height: clamp(260px, 45dvh, 525px);
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(265px, 28%);
   min-width: 0;
@@ -113,7 +114,17 @@
 }
 .trace-text:hover { text-decoration: underline; }
 #trace-map, #trace-stream { min-width: 0; }
-#trace-stream { max-height: 525px; overflow: auto; }
+/* Keep the timeline in place when the last event page has fewer rows. */
+#trace-stream {
+  height: var(--trace-height);
+  overflow: auto;
+  overflow-anchor: none;
+  scrollbar-gutter: stable;
+}
+#trace-stream:not([hidden]) + #trace-inspector { max-height: var(--trace-height); }
+#trace-current { min-width: 0; flex: 1 1 300px; flex-wrap: nowrap; }
+#trace-current strong { white-space: nowrap; }
+.trace-moment { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #trace-stream .trace-bar { padding: 10px 12px; }
 #trace-lanes {
   background: var(--surface-subtle);
@@ -188,7 +199,8 @@
 #trace-seek { display: block; width: 100%; margin: 10px 0; accent-color: var(--accent); cursor: pointer; }
 @container (max-width: 850px) {
   .trace-record { grid-template-columns: 1fr 1fr; }
-  .trace-stage { grid-template-columns: minmax(0,1fr); }
+  .trace-stage { grid-template-columns: minmax(0,1fr); --trace-height: clamp(220px, 33dvh, 360px); }
+  #trace-stream:not([hidden]) + #trace-inspector { height: clamp(165px, 23dvh, 250px); }
   #trace-inspector { border-left: none; border-top: 1px solid var(--border); max-height: 330px; }
 }
 @container (max-width: 510px) {
