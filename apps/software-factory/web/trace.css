@@ -214,3 +214,38 @@
 .trace-tech[open] summary { margin-bottom: 6px; }
 .trace-relations:empty { display: none; }
 #trace-inspector > * { flex-shrink: 0; }
+
+/* Trace Analytics Panels (Run Diff, Critical Path, Auto Diagnosis) */
+.trace-analytics-panel {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12px;
+}
+.trace-analytics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+.trace-analytics-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.trace-timing-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.trace-timing-active { background: var(--accent); }
+.trace-timing-wait { background: var(--warn); }

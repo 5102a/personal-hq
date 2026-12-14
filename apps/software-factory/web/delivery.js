@@ -470,5 +470,12 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
   detail.addEventListener("change", event => {
     if (event.target.id === "delivery-from") void compare();
   });
-  return { load, reset, setProjects, sessionNodes };
+  function openProject(nextProjectId, requirementId = "") {
+    if (nextProjectId && [...project.options].some((o) => o.value === nextProjectId)) {
+      project.value = nextProjectId;
+      projectId = nextProjectId;
+    }
+    switchView("requirements", requirementId);
+  }
+  return { load, reset, setProjects, sessionNodes, openProject };
 }

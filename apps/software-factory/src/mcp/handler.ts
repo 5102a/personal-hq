@@ -314,6 +314,68 @@ export const MCP_TOOLS = [
     },
   })),
   {
+    name: "sf_trace_compare",
+    description: "Compare two runs across aligned spans, route/model deltas, first divergence, check diffs, and honest timing/cost deltas.",
+    inputSchema: {
+      type: "object",
+      required: ["factoryId", "runIdA", "runIdB"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        runIdA: { type: "string" },
+        runIdB: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_trace_diagnose",
+    description: "Run automated fault diagnosis on a trace: first failure span, retry/fallback chain, blast radius, failure mode, and remediation hints.",
+    inputSchema: {
+      type: "object",
+      required: ["factoryId", "runId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        runId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_trace_critical_path",
+    description: "Analyze active execution vs waiting time, critical path spans, bottleneck spans, and slowest nodes/stages for a run.",
+    inputSchema: {
+      type: "object",
+      required: ["factoryId", "runId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        runId: { type: "string" },
+        topN: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
+    name: "sf_trace_cost_coverage",
+    description: "Summarize known token/cost accounting (explicitly tracking unreported runs) and adapter tool-span coverage.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        requirementId: { type: "string" },
+        q: { type: "string" },
+        status: { type: "string" },
+        from: { type: "string" },
+        to: { type: "string" },
+        limit: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
     name: "sf_list_sessions",
     description: "List historical and active sessions across all factories or filtered by factoryId / projectId / status.",
     inputSchema: {
@@ -958,6 +1020,66 @@ async function callMcpTool(
           return textResult({ traces: kernel.traces.list(query) });
         }
         return textResult(kernel.traces[op](traceIdParam(runId), query));
+      } catch (err) {
+        throw new Error(traceError(err));
+      }
+    }
+    case "sf_trace_compare": {
+      try {
+        const factoryId = traceIdParam(args.factoryId);
+        const runIdA = traceIdParam(args.runIdA ?? args.runA);
+        const runIdB = traceIdParam(args.runIdB ?? args.runB);
+        const projectId = args.projectId !== undefined ? traceIdParam(args.projectId) : undefined;
+        return textResult(kernel.traces.compare(runIdA, runIdB, { factoryId, projectId }));
+      } catch (err) {
+        throw new Error(traceError(err));
+      }
+    }
+    case "sf_trace_diagnose": {
+      try {
+        const factoryId = traceIdParam(args.factoryId);
+        const runId = traceIdParam(args.runId);
+        const projectId = args.projectId !== undefined ? traceIdParam(args.projectId) : undefined;
+        return textResult(kernel.traces.diagnose(runId, { factoryId, projectId }));
+      } catch (err) {
+        throw new Error(traceError(err));
+      }
+    }
+    case "sf_trace_critical_path": {
+      try {
+        const factoryId = traceIdParam(args.factoryId);
+        const runId = traceIdParam(args.runId);
+        const projectId = args.projectId !== undefined ? traceIdParam(args.projectId) : undefined;
+        const topN = num("topN");
+        if (args.topN !== undefined && (topN === undefined || !Number.isSafeInteger(topN) || topN < 1)) {
+          throw new Error("Invalid trace topN");
+        }
+        return textResult(kernel.traces.criticalPath(runId, { factoryId, projectId, topN }));
+      } catch (err) {
+        throw new Error(traceError(err));
+      }
+    }
+    case "sf_trace_cost_coverage": {
+      try {
+        const factoryId = args.factoryId !== undefined ? traceIdParam(args.factoryId) : undefined;
+        const projectId = args.projectId !== undefined ? traceIdParam(args.projectId) : undefined;
+        const requirementId = args.requirementId !== undefined ? traceIdParam(args.requirementId) : undefined;
+        const limit = num("limit");
+        if (args.limit !== undefined && (limit === undefined || !Number.isSafeInteger(limit) || limit < 1)) {
+          throw new Error("Invalid trace limit");
+        }
+        return textResult(
+          kernel.traces.costCoverage({
+            factoryId,
+            projectId,
+            requirementId,
+            q: str("q"),
+            status: str("status"),
+            from: str("from"),
+            to: str("to"),
+            limit,
+          })
+        );
       } catch (err) {
         throw new Error(traceError(err));
       }

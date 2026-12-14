@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/trace.css">
   <link rel="stylesheet" href="/trace-graph.css">
+  <link rel="stylesheet" href="/global.css">
 </head>
 <body>
   <header class="topbar">
@@ -19,6 +20,9 @@
       </div>
     </div>
     <div class="topbar-status">
+      <div id="topbar-peers" class="topbar-peers" aria-label="节点状态"></div>
+      <button id="version-coherence-badge" class="pill pill-muted btn-pill" type="button" title="点击查看多端版本一致性">版本检查</button>
+      <button id="btn-notifications-bell" class="btn btn-sm notification-bell" type="button" aria-label="通知中心">🔔 <span id="notifications-unread-count" class="count-badge">0</span></button>
       <span id="ws-badge" class="pill pill-muted">WS 连接中</span>
       <span id="health-summary" class="meta-text num">加载中...</span>
       <button id="btn-refresh-all" class="btn" type="button">刷新</button>
@@ -56,7 +60,10 @@
       </section>
 
       <nav class="tabs" role="tablist" aria-label="工厂视图切换">
-        <button id="tab-projects" class="tab active" data-tab="projects" role="tab" aria-selected="true" type="button">
+        <button id="tab-global" class="tab active" data-tab="global" role="tab" aria-controls="panel-global" aria-selected="true" type="button">
+          全局调度中心 <span id="tab-global-badge" class="count-badge">0</span>
+        </button>
+        <button id="tab-projects" class="tab" data-tab="projects" role="tab" aria-selected="false" type="button">
           项目与流水线 <span id="tab-projects-count" class="count-badge">0</span>
         </button>
         <button id="tab-delivery" class="tab" data-tab="delivery" role="tab" aria-controls="panel-delivery" aria-selected="false" type="button">需求交付</button>
@@ -83,6 +90,9 @@
               <button type="button" class="btn" data-trace-view="archive" aria-pressed="true">历史回捞</button>
             </div>
             <div class="action-group">
+              <button type="button" class="btn btn-sm" id="trace-btn-compare" hidden>跨运行对比</button>
+              <button type="button" class="btn btn-sm" id="trace-btn-critical" hidden>关键路径耗时</button>
+              <button type="button" class="btn btn-sm" id="trace-btn-diagnose" hidden>自动故障诊断</button>
               <span id="trace-link" role="status" class="meta-text"></span>
               <button type="button" class="btn btn-sm" id="trace-reconnect" hidden>重新连接</button>
               <button type="button" class="btn btn-sm" id="trace-range" aria-expanded="false" aria-controls="trace-coverage" hidden>记录范围</button>
@@ -120,6 +130,7 @@
             </div>
             <div id="trace-gap" role="status" hidden></div>
             <div id="trace-coverage" hidden></div>
+            <section id="trace-analytics-panel" class="trace-analytics-panel" aria-live="polite" hidden></section>
             <div class="trace-stage">
               <div id="trace-map" aria-label="本次运行的实际派单与调用关系"></div>
               <div id="trace-stream" hidden>
@@ -228,8 +239,74 @@
         </form>
       </dialog>
 
+      <!-- Tab -1: Global Scheduling Center (default active landing tab) -->
+      <section id="panel-global" class="tab-panel active" role="tabpanel" aria-labelledby="tab-global">
+        <div class="global-drill-bar">
+          <div id="global-drill-breadcrumb" class="drill-crumbs" aria-label="8层下钻导航">
+            <button type="button" class="drill-crumb current" data-drill-level="global">Global</button>
+          </div>
+          <div class="action-group">
+            <button id="btn-global-refresh" class="btn btn-sm" type="button">刷新调度中心</button>
+          </div>
+        </div>
+
+        <div id="global-kpis" class="global-kpi-grid" aria-label="全局关键指标"></div>
+
+        <section id="global-topology-section" class="card">
+          <div class="card-header">
+            <h3>全局实时调度拓扑（SF → 工厂 → Agent 池 → 运行任务）</h3>
+            <span class="meta-text">点击节点下钻查看详情</span>
+          </div>
+          <div class="card-body">
+            <div id="global-topology-canvas" class="global-topo-canvas">
+              <div class="empty-state">加载全局调度拓扑中...</div>
+            </div>
+          </div>
+        </section>
+
+        <div class="section-grid">
+          <section id="global-pool-section" class="card">
+            <div class="card-header">
+              <h3>Agent 资源池与熔断器</h3>
+              <span class="meta-text">容量租约 · 冷却倒计时 · 手动重置</span>
+            </div>
+            <div id="global-pool-body" class="card-body stack"></div>
+          </section>
+
+          <section id="global-requirements-section" class="card">
+            <div class="card-header">
+              <div class="banner-title-row">
+                <h3>需求交付进度</h3>
+                <span id="global-requirements-count" class="count-badge">0</span>
+              </div>
+              <span class="meta-text">点击下钻 Factory → Project → Requirement</span>
+            </div>
+            <div id="global-requirements-body" class="card-body stack"></div>
+          </section>
+        </div>
+
+        <section id="global-attention-section" class="card">
+          <div class="card-header">
+            <div class="banner-title-row">
+              <h3>需要我处理（异常与审批中心）</h3>
+              <span id="global-attention-count" class="count-badge">0</span>
+            </div>
+            <div class="action-group" role="group" aria-label="异常筛选">
+              <button type="button" class="btn btn-sm" data-attention-filter="all" aria-pressed="true">全部</button>
+              <button type="button" class="btn btn-sm" data-attention-filter="approval_required" aria-pressed="false">待审批</button>
+              <button type="button" class="btn btn-sm" data-attention-filter="needs_reconciliation" aria-pressed="false">待对账</button>
+              <button type="button" class="btn btn-sm" data-attention-filter="circuit_open" aria-pressed="false">熔断</button>
+              <button type="button" class="btn btn-sm" data-attention-filter="run_failed" aria-pressed="false">失败</button>
+            </div>
+          </div>
+          <div id="global-attention-body" class="card-body stack"></div>
+        </section>
+
+        <footer id="global-footer-summary" class="global-footer-bar" aria-label="全局成本与交付汇总"></footer>
+      </section>
+
       <!-- Tab 0: Projects, Pipelines & Shared Capabilities -->
-      <section id="panel-projects" class="tab-panel active">
+      <section id="panel-projects" class="tab-panel">
         <div class="card">
           <div class="card-header">
             <div class="banner-title-row">
@@ -849,6 +926,58 @@
         <button class="btn btn-secondary" type="button" data-close-dialog="dialog-compile">关闭</button>
       </div>
     </div>
+  </dialog>
+
+  <!-- Version Coherence Modal -->
+  <dialog id="dialog-version-coherence" closedby="any" aria-labelledby="dialog-version-title">
+    <div class="modal-box modal-wide">
+      <div class="modal-header">
+        <h3 id="dialog-version-title">多端版本一致性检查</h3>
+        <button class="icon-btn" type="button" data-close-dialog="dialog-version-coherence" aria-label="关闭弹窗">✕</button>
+      </div>
+      <div id="version-coherence-body" class="stack"></div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" type="button" data-close-dialog="dialog-version-coherence">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Quiet Notifications Modal -->
+  <dialog id="dialog-notifications" closedby="any" aria-labelledby="dialog-notifications-title">
+    <div class="modal-box modal-wide">
+      <div class="modal-header">
+        <h3 id="dialog-notifications-title">静默通知中心（QuietNotifier）</h3>
+        <div class="action-group">
+          <button id="btn-notifications-read-all" class="btn btn-sm" type="button">全部标为已读</button>
+          <button class="icon-btn" type="button" data-close-dialog="dialog-notifications" aria-label="关闭弹窗">✕</button>
+        </div>
+      </div>
+      <div id="notifications-modal-body" class="stack" style="max-height: 60vh; overflow: auto;"></div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" type="button" data-close-dialog="dialog-notifications">关闭</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Approval Decision Modal (from Global Attention Center) -->
+  <dialog id="dialog-approval-action" closedby="any" aria-labelledby="dialog-approval-action-title">
+    <form id="form-approval-action" class="modal-box" method="POST">
+      <div class="modal-header">
+        <h3 id="dialog-approval-action-title">人工审批决定</h3>
+        <button class="icon-btn" type="button" data-close-dialog="dialog-approval-action" aria-label="关闭弹窗">✕</button>
+      </div>
+      <p id="approval-action-meta" class="meta-text mono"></p>
+      <div class="form-field">
+        <label for="approval-action-comment">人工审批依据（必填）</label>
+        <textarea id="approval-action-comment" rows="3" required placeholder="说明批准或拒绝的明确依据..."></textarea>
+      </div>
+      <p id="approval-action-error" class="error-text hidden" role="alert"></p>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" type="button" data-close-dialog="dialog-approval-action">取消</button>
+        <button class="btn btn-danger" type="submit" value="reject">拒绝</button>
+        <button class="btn btn-ok" type="submit" value="approve">批准继续</button>
+      </div>
+    </form>
   </dialog>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>

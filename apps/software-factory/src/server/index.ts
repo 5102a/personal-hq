@@ -494,6 +494,41 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           return;
         }
 
+        // Global Cost & Tool-Span Coverage (honest accounting: missing costs/tokens explicitly tracked as unreported)
+        if (pathname === "/api/v1/global/cost-coverage" && method === "GET") {
+          try {
+            const filters = Object.fromEntries(url.searchParams);
+            if (Object.keys(filters).length !== url.searchParams.size) {
+              throw new Error("Invalid repeated filter");
+            }
+            const allowed = new Set(["factoryId", "projectId", "requirementId", "q", "status", "from", "to", "limit"]);
+            for (const k of Object.keys(filters)) {
+              if (!allowed.has(k)) throw new Error("Invalid trace query parameter");
+            }
+            let limit: number | undefined;
+            if (filters.limit !== undefined) {
+              if (!/^\d+$/.test(filters.limit)) throw new Error("Invalid trace limit");
+              limit = Number(filters.limit);
+              if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid trace limit");
+            }
+            const summary = kernel.traces.costCoverage({
+              factoryId: filters.factoryId !== undefined ? traceIdParam(filters.factoryId) : undefined,
+              projectId: filters.projectId !== undefined ? traceIdParam(filters.projectId) : undefined,
+              requirementId: filters.requirementId !== undefined ? traceIdParam(filters.requirementId) : undefined,
+              q: filters.q,
+              status: filters.status,
+              from: filters.from,
+              to: filters.to,
+              limit,
+            });
+            sendJson(res, 200, summary);
+          } catch (err) {
+            const error = traceError(err);
+            sendJson(res, error === "Trace not found" ? 404 : error === "Invalid trace request" ? 400 : 503, { error });
+          }
+          return;
+        }
+
         // Global Pool Runtime & Circuit Breakers
         if (pathname === "/api/v1/pool/runtime" && method === "GET") {
           sendJson(res, 200, kernel.pool.status());
@@ -710,7 +745,128 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           const sub = factoryMatch[2] ?? "";
           if (sub === "traces" || sub.startsWith("traces/")) {
             if (!checkWriteAuth(req, res)) return;
+            const sandboxMatch = sub.match(/^traces\/([^/]+)\/sandbox-replay$/);
+            if (sandboxMatch && method === "POST") {
+              const body = await readJsonBody(req);
+              if (!Object.hasOwn(body, "authorized") || typeof body.authorized !== "boolean") {
+                sendJson(res, 400, {
+                  error: "Explicit { authorized: true } boolean is required; default replay is read-only.",
+                });
+                return;
+              }
+              if (body.authorized !== true) {
+                sendJson(res, 403, {
+                  error: "Unauthorized sandbox replay: explicit { authorized: true } is required; default replay is read-only.",
+                });
+                return;
+              }
+              try {
+                const filters = Object.fromEntries(url.searchParams);
+                if (Object.keys(filters).length !== url.searchParams.size) {
+                  throw new Error("Invalid repeated filter");
+                }
+                for (const k of Object.keys(filters)) {
+                  if (k !== "projectId") throw new Error("Invalid trace query parameter");
+                }
+                const queryProject = filters.projectId !== undefined ? traceIdParam(filters.projectId) : undefined;
+                const bodyProject = body.projectId !== undefined ? traceIdParam(body.projectId) : undefined;
+                if (queryProject && bodyProject && queryProject !== bodyProject) {
+                  throw new Error("Invalid trace scope");
+                }
+                const projectId = queryProject ?? bodyProject;
+                const runId = traceIdParam(decodeURIComponent(sandboxMatch[1]!));
+                const handle = await kernel.traces.sandboxReplay(runId, {
+                  factoryId: traceIdParam(factoryId),
+                  projectId,
+                  authorized: true,
+                  targetRepo: typeof body.targetRepo === "string" ? body.targetRepo : undefined,
+                  baseSha: typeof body.baseSha === "string" ? body.baseSha : undefined,
+                  tempRootDir: typeof body.tempRootDir === "string" ? body.tempRootDir : undefined,
+                });
+                sendJson(res, 200, {
+                  sandbox: handle.sandbox,
+                  authorized: handle.authorized,
+                  sandboxDir: handle.sandboxDir,
+                  runId: handle.runId,
+                  baseSha: handle.baseSha,
+                  targetRepo: handle.targetRepo,
+                  commitMode: handle.commitMode,
+                  externalSideEffectsBlocked: handle.externalSideEffectsBlocked,
+                  blockedOperations: handle.blockedOperations,
+                  createdAt: handle.createdAt,
+                  cleanupNote:
+                    "Verify-only sandbox worktree created. Remove via cleanupSandboxReplay or git worktree remove when finished.",
+                });
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                if (/unauthorized/i.test(msg)) {
+                  sendJson(res, 403, { error: msg });
+                } else {
+                  const error = traceError(err);
+                  sendJson(res, error === "Trace not found" ? 404 : error === "Invalid trace request" ? 400 : 503, { error });
+                }
+              }
+              return;
+            }
             if (method !== "GET") return sendJson(res, 405, { error: "Trace is read-only" });
+            if (sub === "traces/compare") {
+              try {
+                const filters = Object.fromEntries(url.searchParams);
+                if (Object.keys(filters).length !== url.searchParams.size) {
+                  throw new Error("Invalid repeated filter");
+                }
+                for (const k of Object.keys(filters)) {
+                  if (k !== "runA" && k !== "runB" && k !== "projectId") {
+                    throw new Error("Invalid trace query parameter");
+                  }
+                }
+                const runA = traceIdParam(filters.runA);
+                const runB = traceIdParam(filters.runB);
+                const projectId = filters.projectId !== undefined ? traceIdParam(filters.projectId) : undefined;
+                sendJson(
+                  res,
+                  200,
+                  kernel.traces.compare(runA, runB, { factoryId: traceIdParam(factoryId), projectId })
+                );
+              } catch (err) {
+                const error = traceError(err);
+                sendJson(res, error === "Trace not found" ? 404 : error === "Invalid trace request" ? 400 : 503, { error });
+              }
+              return;
+            }
+            const analyticsMatch = sub.match(/^traces\/([^/]+)\/(diagnose|critical-path)$/);
+            if (analyticsMatch) {
+              try {
+                const filters = Object.fromEntries(url.searchParams);
+                if (Object.keys(filters).length !== url.searchParams.size) {
+                  throw new Error("Invalid repeated filter");
+                }
+                const action = analyticsMatch[2]!;
+                for (const k of Object.keys(filters)) {
+                  if (k !== "projectId" && !(action === "critical-path" && k === "topN")) {
+                    throw new Error("Invalid trace query parameter");
+                  }
+                }
+                const runId = traceIdParam(decodeURIComponent(analyticsMatch[1]!));
+                const projectId = filters.projectId !== undefined ? traceIdParam(filters.projectId) : undefined;
+                const scope = { factoryId: traceIdParam(factoryId), projectId };
+                if (action === "diagnose") {
+                  sendJson(res, 200, kernel.traces.diagnose(runId, scope));
+                } else {
+                  let topN: number | undefined;
+                  if (filters.topN !== undefined) {
+                    if (!/^\d+$/.test(filters.topN)) throw new Error("Invalid trace topN");
+                    topN = Number(filters.topN);
+                    if (!Number.isSafeInteger(topN) || topN < 1) throw new Error("Invalid trace topN");
+                  }
+                  sendJson(res, 200, kernel.traces.criticalPath(runId, { ...scope, topN }));
+                }
+              } catch (err) {
+                const error = traceError(err);
+                sendJson(res, error === "Trace not found" ? 404 : error === "Invalid trace request" ? 400 : 503, { error });
+              }
+              return;
+            }
             const match = sub.match(/^traces(?:\/([^/]+)(?:\/(replay|stream))?)?$/);
             if (!match) return sendJson(res, 404, { error: "Trace not found" });
             try {

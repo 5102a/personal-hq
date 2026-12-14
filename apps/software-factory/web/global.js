@@ -1,0 +1,1077 @@
+/**
+ * Global Scheduling Center (v0.7-M3) — zero-build vanilla ES module.
+ * Discovers nodes/peers dynamically from /api/v1/global/overview, never hardcodes hostnames,
+ * and enforces honest cost accounting (missing costs explicitly shown as unreported).
+ */
+export function createGlobalConsole({
+  api,
+  esc,
+  fmtTime,
+  showToast,
+  switchMainTab,
+  selectFactory,
+  openProjectDelivery,
+  openRequirementDelivery,
+  openSession,
+  openTrace,
+  filterSessions,
+  getSelectedFactoryId,
+  refreshFactories,
+}) {
+  let overview = null;
+  let costCoverage = null;
+  let requirements = [];
+  let sessions = [];
+  let attentionFilter = "all";
+  let countdownTimer = null;
+  let refreshPending = null;
+  const diagnosisCache = new Map();
+
+  // 8-level drill-down context: Global -> Factory -> Project -> Requirement -> WorkOrder -> Run -> Trace -> Tool Call
+  const drill = {
+    factoryId: null,
+    projectId: null,
+    requirementId: null,
+    specId: null,
+    runId: null,
+    traceId: null,
+    spanId: null,
+  };
+
+  function setDrill(patch) {
+    Object.assign(drill, patch);
+    renderBreadcrumb();
+  }
+
+  function clearDrillBelow(level) {
+    const order = ["global", "factory", "project", "requirement", "workorder", "run", "trace", "tool"];
+    const idx = order.indexOf(level);
+    if (idx <= 0) drill.factoryId = null;
+    if (idx <= 1) drill.projectId = null;
+    if (idx <= 2) drill.requirementId = null;
+    if (idx <= 3) drill.specId = null;
+    if (idx <= 4) drill.runId = null;
+    if (idx <= 5) drill.traceId = null;
+    if (idx <= 6) drill.spanId = null;
+    renderBreadcrumb();
+  }
+
+  function renderBreadcrumb() {
+    const el = document.getElementById("global-drill-breadcrumb");
+    if (!el) return;
+    const levels = [
+      { key: "global", label: "Global", active: true },
+      ...(drill.factoryId ? [{ key: "factory", label: `Factory: ${drill.factoryId}` }] : []),
+      ...(drill.projectId ? [{ key: "project", label: `Project: ${drill.projectId}` }] : []),
+      ...(drill.requirementId ? [{ key: "requirement", label: `Requirement: ${drill.requirementId}` }] : []),
+      ...(drill.specId ? [{ key: "workorder", label: `WorkOrder: ${drill.specId}` }] : []),
+      ...(drill.runId ? [{ key: "run", label: `Run: ${drill.runId.slice(0, 18)}` }] : []),
+      ...(drill.traceId ? [{ key: "trace", label: `Trace: ${drill.traceId.slice(0, 14)}` }] : []),
+      ...(drill.spanId ? [{ key: "tool", label: `Tool Call: ${drill.spanId}` }] : []),
+    ];
+
+    el.innerHTML = levels
+      .map((item, idx) => {
+        const isLast = idx === levels.length - 1;
+        const sep = idx > 0 ? `<span class="drill-crumb-sep" aria-hidden="true">›</span>` : "";
+        return `${sep}<button type="button" class="drill-crumb ${isLast ? "current" : ""}" data-drill-level="${esc(item.key)}">${esc(item.label)}</button>`;
+      })
+      .join("");
+
+    el.querySelectorAll("[data-drill-level]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const level = btn.getAttribute("data-drill-level");
+        void navigateDrillLevel(level);
+      });
+    });
+  }
+
+  async function navigateDrillLevel(level) {
+    if (level === "global") {
+      clearDrillBelow("global");
+      switchMainTab("global");
+      return;
+    }
+    if (level === "factory" && drill.factoryId) {
+      clearDrillBelow("factory");
+      await selectFactory(drill.factoryId);
+      switchMainTab("projects");
+      return;
+    }
+    if (level === "project" && drill.factoryId && drill.projectId) {
+      clearDrillBelow("project");
+      await selectFactory(drill.factoryId);
+      openProjectDelivery(drill.projectId);
+      return;
+    }
+    if (level === "requirement" && drill.factoryId && drill.projectId && drill.requirementId) {
+      clearDrillBelow("requirement");
+      await selectFactory(drill.factoryId);
+      openRequirementDelivery(drill.projectId, drill.requirementId);
+      return;
+    }
+    if (level === "workorder" && drill.factoryId) {
+      clearDrillBelow("workorder");
+      await selectFactory(drill.factoryId);
+      switchMainTab("config");
+      return;
+    }
+    if (level === "run" && drill.factoryId && drill.runId) {
+      clearDrillBelow("run");
+      await selectFactory(drill.factoryId);
+      openSession(drill.runId, drill.projectId || undefined);
+      return;
+    }
+    if ((level === "trace" || level === "tool") && drill.factoryId && drill.runId) {
+      await selectFactory(drill.factoryId);
+      openTrace(drill.runId, drill.projectId || undefined);
+    }
+  }
+
+  function renderTopbar(ov) {
+    // 1. Dynamic Nodes / Peers status pills (no hardcoded machine names)
+    const peersEl = document.getElementById("topbar-peers");
+    if (peersEl) {
+      const peersInfo = ov?.peers || { configured: false, online: false, peers: [] };
+      const remotePeers = Array.isArray(peersInfo.peers) ? peersInfo.peers : [];
+      const pills = [
+        `<span class="pill pill-ok" title="本机控制面节点"><i class="dot dot-ok"></i> 本机节点</span>`,
+      ];
+      if (remotePeers.length > 0) {
+        for (const p of remotePeers.slice(0, 4)) {
+          const label = p.peer_label || p.label || p.id || "peer";
+          const online = Boolean(p.online);
+          pills.push(
+            `<span class="pill ${online ? "pill-info" : "pill-muted"}" title="远端 Peer: ${esc(label)}"><i class="dot ${online ? "dot-ok" : "dot-muted"}"></i> ${esc(label)}</span>`
+          );
+        }
+        if (remotePeers.length > 4) {
+          pills.push(`<span class="pill pill-muted">+${remotePeers.length - 4} Peers</span>`);
+        }
+      } else if (peersInfo.configured) {
+        pills.push(
+          `<span class="pill ${peersInfo.online ? "pill-info" : "pill-warn"}" title="${esc(peersInfo.reason || "")}">Hub ${peersInfo.online ? "在线" : "离线"}</span>`
+        );
+      } else {
+        pills.push(`<span class="pill pill-muted">单机/未连 Hub</span>`);
+      }
+      peersEl.innerHTML = pills.join("");
+    }
+
+    // 2. Version Coherence badge
+    const verBtn = document.getElementById("version-coherence-badge");
+    if (verBtn) {
+      const vc = ov?.versionCoherence;
+      if (!vc) {
+        verBtn.textContent = "版本检查";
+        verBtn.className = "pill pill-muted btn-pill";
+      } else if (vc.coherent) {
+        verBtn.textContent = `版本一致 v${vc.localVersion}`;
+        verBtn.className = "pill pill-ok btn-pill";
+      } else {
+        verBtn.textContent = `版本差异 (${vc.mismatchesCount || vc.mismatches?.length || 1})`;
+        verBtn.className = "pill pill-err btn-pill";
+      }
+    }
+
+    // 3. Notification bell badge
+    const bellCnt = document.getElementById("notifications-unread-count");
+    if (bellCnt) {
+      const unread = ov?.notifications?.unreadCount ?? 0;
+      bellCnt.textContent = String(unread);
+      const bellBtn = document.getElementById("btn-notifications-bell");
+      if (bellBtn) {
+        bellBtn.classList.toggle("pill-warn", unread > 0);
+      }
+    }
+
+    // 4. Global tab badge
+    const tabBadge = document.getElementById("tab-global-badge");
+    if (tabBadge) {
+      const attentionCount = (ov?.exceptions?.openCount ?? 0) + (ov?.sessions?.active ?? 0);
+      tabBadge.textContent = String(attentionCount);
+    }
+  }
+
+  function renderKpis(ov) {
+    const el = document.getElementById("global-kpis");
+    if (!el) return;
+    const sess = ov?.sessions || {};
+    const bySt = sess.byStatus || {};
+    const running = sess.active ?? 0;
+    const queued = (bySt.queued ?? 0) + (ov?.scheduler?.deferredCount ?? 0);
+    const blocked = (sess.waitingInputs ?? 0) + (bySt.blocked_red_gate ?? 0);
+    const approval = sess.pausedForApproval ?? 0;
+    const exceptions = ov?.exceptions?.openCount ?? 0;
+    const critical = ov?.exceptions?.criticalCount ?? 0;
+
+    const cards = [
+      { key: "running", label: "运行中", value: running, sub: `总会话 ${sess.total ?? 0}`, cls: running > 0 ? "kpi-info" : "" },
+      { key: "queued", label: "排队中", value: queued, sub: `调度器 ${ov?.scheduler?.running ? "运行" : "待机"}`, cls: "" },
+      { key: "blocked", label: "阻塞", value: blocked, sub: `waiting_inputs / red_gate`, cls: blocked > 0 ? "kpi-warn" : "" },
+      { key: "approval", label: "待审批", value: approval, sub: "人工拍板不可绕过", cls: approval > 0 ? "kpi-warn" : "" },
+      { key: "exceptions", label: "异常", value: exceptions, sub: critical > 0 ? `严重 ${critical} 项` : "异常与告警中心", cls: exceptions > 0 ? "kpi-err" : "kpi-ok" },
+    ];
+
+    el.innerHTML = cards
+      .map(
+        (c) => `
+      <button type="button" class="kpi-card ${c.cls}" data-kpi="${esc(c.key)}">
+        <span class="kpi-label"><span>${esc(c.label)}</span></span>
+        <strong class="kpi-value">${esc(c.value)}</strong>
+        <span class="kpi-sub">${esc(c.sub)}</span>
+      </button>`
+      )
+      .join("");
+
+    el.querySelectorAll("[data-kpi]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const k = btn.getAttribute("data-kpi");
+        if (k === "running") {
+          filterSessions("running");
+        } else if (k === "blocked") {
+          filterSessions("waiting_inputs");
+        } else if (k === "approval") {
+          attentionFilter = "approval_required";
+          renderAttention(overview);
+          document.getElementById("global-attention-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        } else if (k === "exceptions") {
+          attentionFilter = "all";
+          renderAttention(overview);
+          document.getElementById("global-attention-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        } else if (k === "queued") {
+          document.getElementById("global-topology-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      });
+    });
+  }
+
+  function renderGlobalTopology(ov, activeSessions) {
+    const canvas = document.getElementById("global-topology-canvas");
+    if (!canvas) return;
+
+    const factories = (ov?.factories || []).filter((f) => f.enabled !== false);
+    const circuits = Object.values(ov?.pool?.circuits || {});
+    const leases = ov?.pool?.activeLeases || [];
+    const liveRuns = (activeSessions || [])
+      .filter((s) => ["running", "paused_for_approval", "waiting_inputs", "queued"].includes(s.status) || s.live)
+      .slice(0, 6);
+
+    const nodes = [];
+    const edges = [];
+    const colX = [18, 226, 444, 662];
+    const nodeW = 180;
+    const nodeH = 52;
+    const gapY = 14;
+    const topPad = 36;
+
+    // Col 0: SF Control Plane
+    nodes.push({
+      id: "sf-core",
+      col: 0,
+      title: "SF 全局调度中枢",
+      sub: `${ov?.scheduler?.running ? "自动调度运行中" : "手动/待机"} · ${factories.length} 工厂`,
+      status: "info",
+    });
+
+    // Col 1: Factories
+    const shownFactories = factories.slice(0, 6);
+    if (shownFactories.length === 0) {
+      nodes.push({
+        id: "factory:none",
+        col: 1,
+        title: "暂无已注册工厂",
+        sub: "点击右上角新建或注册",
+        status: "muted",
+      });
+      edges.push({ from: "sf-core", to: "factory:none", status: "muted" });
+    } else {
+      for (const f of shownFactories) {
+        const nid = `factory:${f.id}`;
+        const st = !f.valid ? "err" : f.activeSessions > 0 ? "info" : "ok";
+        nodes.push({
+          id: nid,
+          col: 1,
+          title: f.name || f.id,
+          sub: `${f.projectCount ?? 0} 项目 · ${f.activeSessions ?? 0} 运行中`,
+          status: st,
+          factoryId: f.id,
+        });
+        edges.push({ from: "sf-core", to: nid, status: st });
+      }
+    }
+
+    // Col 2: Agent Pool / Circuits
+    const poolKeys = new Set(circuits.map((c) => c.key));
+    for (const l of leases) poolKeys.add(l.key);
+    const shownKeys = [...poolKeys].slice(0, 6);
+    if (shownKeys.length === 0) {
+      nodes.push({
+        id: "pool:idle",
+        col: 2,
+        title: "全局 Agent 池就绪",
+        sub: `${leases.length} 活跃租约 · 0 熔断`,
+        status: "ok",
+      });
+      for (const f of shownFactories.slice(0, 3)) {
+        edges.push({ from: `factory:${f.id}`, to: "pool:idle", status: "ok" });
+      }
+    } else {
+      for (const key of shownKeys) {
+        const c = circuits.find((x) => x.key === key);
+        const leaseCnt = leases.filter((l) => l.key === key).length;
+        const st = c?.state === "open" ? "err" : c?.state === "half_open" ? "warn" : leaseCnt > 0 ? "info" : "ok";
+        const nid = `pool:${key}`;
+        nodes.push({
+          id: nid,
+          col: 2,
+          title: key,
+          sub: `${c?.state || "closed"} · ${leaseCnt} 租约`,
+          status: st,
+        });
+        for (const f of shownFactories.slice(0, 2)) {
+          edges.push({ from: `factory:${f.id}`, to: nid, status: st });
+        }
+      }
+    }
+
+    // Col 3: Active / Waiting Runs
+    if (liveRuns.length === 0) {
+      nodes.push({
+        id: "run:idle",
+        col: 3,
+        title: "当前无在途运行",
+        sub: `历史总会话 ${ov?.sessions?.total ?? 0}`,
+        status: "muted",
+      });
+      const firstPool = shownKeys[0] ? `pool:${shownKeys[0]}` : "pool:idle";
+      edges.push({ from: firstPool, to: "run:idle", status: "muted" });
+    } else {
+      for (const s of liveRuns) {
+        const nid = `run:${s.sessionId}`;
+        const st = s.status === "running" || s.live ? "info" : s.status === "paused_for_approval" || s.status === "waiting_inputs" ? "warn" : "muted";
+        nodes.push({
+          id: nid,
+          col: 3,
+          title: s.specId || s.sessionId,
+          sub: `${s.status} · ${s.currentStage}`,
+          status: st,
+          factoryId: s.factoryId,
+          projectId: s.projectId,
+          runId: s.sessionId,
+        });
+        const srcPool = s.providersUsed?.[0] && shownKeys.includes(s.providersUsed[0])
+          ? `pool:${s.providersUsed[0]}`
+          : (shownKeys[0] ? `pool:${shownKeys[0]}` : "pool:idle");
+        edges.push({ from: srcPool, to: nid, status: st });
+      }
+    }
+
+    const byCol = [[], [], [], []];
+    for (const n of nodes) byCol[n.col].push(n);
+    const maxRows = Math.max(1, ...byCol.map((arr) => arr.length));
+    const svgH = Math.max(220, topPad + maxRows * (nodeH + gapY) + 18);
+    const svgW = 860;
+
+    const pos = new Map();
+    byCol.forEach((arr, c) => {
+      const totalH = arr.length * nodeH + Math.max(0, arr.length - 1) * gapY;
+      const startY = topPad + Math.max(0, (svgH - topPad - 16 - totalH) / 2);
+      arr.forEach((n, idx) => pos.set(n.id, { x: colX[c], y: startY + idx * (nodeH + gapY) }));
+    });
+
+    const headers = ["1. SF 调度中枢", "2. 活跃工厂", "3. Agent 资源池", "4. 在途 / 等待运行"];
+    const headerSvg = headers
+      .map((label, c) => `<text class="topo-col-label" x="${colX[c]}" y="20">${esc(label)}</text>`)
+      .join("");
+
+    const edgeSvg = edges
+      .map((e) => {
+        const a = pos.get(e.from);
+        const b = pos.get(e.to);
+        if (!a || !b) return "";
+        const x1 = a.x + nodeW;
+        const y1 = a.y + nodeH / 2;
+        const x2 = b.x;
+        const y2 = b.y + nodeH / 2;
+        const dx = Math.max(28, (x2 - x1) * 0.5);
+        return `<path class="topo-edge edge-${esc(e.status)}" d="M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}" />`;
+      })
+      .join("");
+
+    const nodeSvg = nodes
+      .map((n) => {
+        const p = pos.get(n.id);
+        const dotColor =
+          n.status === "ok"
+            ? "var(--ok)"
+            : n.status === "err"
+              ? "var(--err)"
+              : n.status === "warn"
+                ? "var(--warn)"
+                : n.status === "info"
+                  ? "var(--accent)"
+                  : "var(--muted)";
+        const t = n.title.length > 20 ? n.title.slice(0, 19) + "…" : n.title;
+        const s = n.sub.length > 25 ? n.sub.slice(0, 24) + "…" : n.sub;
+        return `
+        <g class="topo-node status-${esc(n.status)}" data-gtopo-id="${esc(n.id)}" ${n.factoryId ? `data-gtopo-factory="${esc(n.factoryId)}"` : ""} ${n.projectId ? `data-gtopo-project="${esc(n.projectId)}"` : ""} ${n.runId ? `data-gtopo-run="${esc(n.runId)}"` : ""} transform="translate(${p.x}, ${p.y})">
+          <rect width="${nodeW}" height="${nodeH}" rx="8" ry="8" />
+          <circle cx="13" cy="19" r="4" fill="${dotColor}" />
+          <text class="topo-node-title" x="24" y="23">${esc(t)}</text>
+          <text class="topo-node-sub" x="13" y="40">${esc(s)}</text>
+        </g>`;
+      })
+      .join("");
+
+    canvas.innerHTML = `<svg viewBox="0 0 ${svgW} ${svgH}" role="img" aria-label="全局实时调度拓扑">${headerSvg}${edgeSvg}${nodeSvg}</svg>`;
+
+    canvas.querySelectorAll("[data-gtopo-id]").forEach((nodeEl) => {
+      nodeEl.addEventListener("click", async () => {
+        const fid = nodeEl.getAttribute("data-gtopo-factory");
+        const pid = nodeEl.getAttribute("data-gtopo-project");
+        const rid = nodeEl.getAttribute("data-gtopo-run");
+        if (rid && fid) {
+          setDrill({ factoryId: fid, projectId: pid || null, runId: rid });
+          await selectFactory(fid);
+          openTrace(rid, pid || undefined);
+        } else if (fid) {
+          setDrill({ factoryId: fid, projectId: null, requirementId: null, specId: null, runId: null });
+          await selectFactory(fid);
+          switchMainTab("projects");
+        }
+      });
+    });
+  }
+
+  function formatRemainingMs(untilIso) {
+    if (!untilIso) return "";
+    const diff = Date.parse(untilIso) - Date.now();
+    if (!Number.isFinite(diff) || diff <= 0) return "冷却已到期，等待探测";
+    const sec = Math.ceil(diff / 1000);
+    return `冷却剩余 ${sec}s`;
+  }
+
+  function updateBreakerCountdowns() {
+    document.querySelectorAll("[data-cooldown-until]").forEach((el) => {
+      const iso = el.getAttribute("data-cooldown-until");
+      el.textContent = formatRemainingMs(iso);
+    });
+  }
+
+  function renderPool(ov) {
+    const body = document.getElementById("global-pool-body");
+    if (!body) return;
+    const pool = ov?.pool || {};
+    const circuits = Object.values(pool.circuits || {});
+    const leases = pool.activeLeases || [];
+    const sched = ov?.scheduler || {};
+
+    const schedHtml = `
+      <div class="item-box">
+        <div class="item-box-row">
+          <div class="action-group">
+            <strong>调度器状态</strong>
+            <span class="pill ${sched.running ? "pill-ok" : "pill-muted"}">${sched.running ? "自动调度中" : "待机"}</span>
+          </div>
+          <button id="btn-global-scheduler-tick" class="btn btn-sm" type="button">立即调度 Tick</button>
+        </div>
+        <div class="meta-text num">Ticks: ${sched.ticks ?? 0} · 已派发: ${sched.dispatchedCount ?? 0} · 已延后: ${sched.deferredCount ?? 0}${sched.lastTickAt ? ` · 上次: ${fmtTime(sched.lastTickAt)}` : ""}</div>
+      </div>
+    `;
+
+    const allKeys = new Set(circuits.map((c) => c.key));
+    for (const l of leases) allKeys.add(l.key);
+
+    if (allKeys.size === 0) {
+      body.innerHTML =
+        schedHtml +
+        `<div class="empty-state">当前所有 Provider / Model 熔断器均处于闭合健康状态，活跃租约 0。</div>`;
+    } else {
+      const itemsHtml = [...allKeys]
+        .sort()
+        .map((key) => {
+          const c = circuits.find((x) => x.key === key) || {
+            key,
+            state: "closed",
+            consecutiveFailures: 0,
+            failureThreshold: 3,
+            cooldownUntil: null,
+            lastError: null,
+          };
+          const activeCount = leases.filter((l) => l.key === key).length;
+          const cap = 4;
+          const pct = Math.min(100, Math.round((activeCount / cap) * 100));
+          const pillCls = c.state === "open" ? "pill-err" : c.state === "half_open" ? "pill-warn" : "pill-ok";
+          const fillCls = c.state === "open" ? "open" : activeCount >= cap ? "full" : "";
+          const showReset = c.state !== "closed" || c.consecutiveFailures > 0;
+          return `
+          <div class="pool-item">
+            <div class="item-box-row">
+              <strong class="mono">${esc(key)}</strong>
+              <div class="action-group">
+                <span class="pill ${pillCls}">${esc(c.state)}</span>
+                ${showReset ? `<button class="btn btn-sm" data-reset-breaker="${esc(key)}" type="button">重置熔断</button>` : ""}
+              </div>
+            </div>
+            <div class="pool-bar-track" aria-label="并发容量 ${activeCount}/${cap}">
+              <div class="pool-bar-fill ${fillCls}" style="width: ${c.state === "open" ? 100 : pct}%"></div>
+            </div>
+            <div class="item-box-row meta-text num">
+              <span>并发租约: ${activeCount}/${cap} · 连续失败: ${c.consecutiveFailures ?? 0}/${c.failureThreshold ?? 3}</span>
+              ${c.cooldownUntil ? `<span data-cooldown-until="${esc(c.cooldownUntil)}">${esc(formatRemainingMs(c.cooldownUntil))}</span>` : ""}
+            </div>
+            ${c.lastError ? `<div class="meta-text clamp-1 error-text">${esc(c.lastError)}</div>` : ""}
+          </div>`;
+        })
+        .join("");
+      body.innerHTML = schedHtml + itemsHtml;
+    }
+
+    document.getElementById("btn-global-scheduler-tick")?.addEventListener("click", async () => {
+      try {
+        const res = await api("POST", "/api/v1/scheduler/tick", { waitForInFlight: false });
+        showToast(`调度 Tick 完成：派发 ${res.dispatchedCount ?? 0} 项`);
+        await refresh();
+      } catch (err) {
+        showToast(`调度 Tick 失败: ${err.message}`);
+      }
+    });
+
+    body.querySelectorAll("[data-reset-breaker]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const key = btn.getAttribute("data-reset-breaker");
+        if (!key) return;
+        try {
+          await api("POST", `/api/v1/pool/breakers/${encodeURIComponent(key)}/reset`, {});
+          showToast(`已重置熔断器: ${key}`);
+          await refresh();
+        } catch (err) {
+          showToast(`重置失败: ${err.message}`);
+        }
+      });
+    });
+
+    clearInterval(countdownTimer);
+    if (circuits.some((c) => c.cooldownUntil)) {
+      countdownTimer = setInterval(updateBreakerCountdowns, 1000);
+    }
+  }
+
+  function renderRequirements(reqs) {
+    const body = document.getElementById("global-requirements-body");
+    const cnt = document.getElementById("global-requirements-count");
+    if (cnt) cnt.textContent = String(reqs.length);
+    if (!body) return;
+    if (!reqs.length) {
+      body.innerHTML = `<div class="empty-state">暂无需求交付记录。在「需求交付」视图创建需求或关联工单后将在此汇总显示。</div>`;
+      return;
+    }
+    body.innerHTML = reqs
+      .slice(0, 12)
+      .map((r) => {
+        const orders = r.workOrders || [];
+        const totalOrders = Math.max(1, orders.length);
+        const passedOrders = orders.filter((w) => (w.runs || []).some((run) => run.status === "passed")).length;
+        const pct = Math.round((passedOrders / totalOrders) * 100);
+        const localCls = r.local === "passed" ? "pill-ok" : r.local === "failed" ? "pill-err" : "pill-warn";
+        const costText = r.costUsd == null ? "成本未上报" : `$${Number(r.costUsd).toFixed(2)}`;
+        return `
+        <button type="button" class="req-progress-row" data-drill-req="${esc(r.requirementId)}" data-drill-factory="${esc(r.factoryId)}" data-drill-project="${esc(r.projectId)}">
+          <div class="item-box-row">
+            <strong>${esc(r.title || r.requirementId)}</strong>
+            <div class="action-group">
+              <span class="tag">${esc(r.factoryId)} / ${esc(r.projectId)}</span>
+              <span class="pill ${localCls}">${esc(r.local || "unknown")}</span>
+            </div>
+          </div>
+          <div class="pool-bar-track"><div class="pool-bar-fill" style="width:${pct}%"></div></div>
+          <div class="item-box-row meta-text num">
+            <span>工单通过 ${passedOrders}/${orders.length} (${pct}%) · 人工干预 ${r.interventionCount ?? 0} 次</span>
+            <span>${esc(costText)}</span>
+          </div>
+        </button>`;
+      })
+      .join("");
+
+    body.querySelectorAll("[data-drill-req]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const fid = btn.getAttribute("data-drill-factory");
+        const pid = btn.getAttribute("data-drill-project");
+        const rid = btn.getAttribute("data-drill-req");
+        if (!fid || !pid || !rid) return;
+        setDrill({ factoryId: fid, projectId: pid, requirementId: rid, specId: null, runId: null, traceId: null, spanId: null });
+        await selectFactory(fid);
+        openRequirementDelivery(pid, rid);
+      });
+    });
+  }
+
+  async function enrichDiagnosisHints(items) {
+    const candidates = items.filter(
+      (it) =>
+        it.runId &&
+        it.factoryId &&
+        it.factoryId !== "_global" &&
+        ["run_failed", "watchdog_stall", "needs_reconciliation", "blocked_wait"].includes(it.category) &&
+        !diagnosisCache.has(`${it.factoryId}:${it.runId}`)
+    );
+    await Promise.allSettled(
+      candidates.slice(0, 6).map(async (it) => {
+        const key = `${it.factoryId}:${it.runId}`;
+        try {
+          const diag = await api(
+            "GET",
+            `/api/v1/factories/${encodeURIComponent(it.factoryId)}/traces/${encodeURIComponent(it.runId)}/diagnose`,
+            undefined,
+            { sendAuthOnGet: true }
+          );
+          diagnosisCache.set(key, diag);
+        } catch {
+          diagnosisCache.set(key, null);
+        }
+      })
+    );
+    if (candidates.length > 0) {
+      renderAttention(overview, false);
+    }
+  }
+
+  function renderAttention(ov, triggerEnrich = true) {
+    const body = document.getElementById("global-attention-body");
+    const cnt = document.getElementById("global-attention-count");
+    if (!body) return;
+    const allItems = ov?.exceptions?.items || [];
+    if (cnt) cnt.textContent = String(allItems.length);
+
+    document.querySelectorAll("[data-attention-filter]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.getAttribute("data-attention-filter") === attentionFilter));
+    });
+
+    const filtered = attentionFilter === "all" ? allItems : allItems.filter((it) => it.category === attentionFilter);
+    if (!filtered.length) {
+      body.innerHTML = `<div class="empty-state">当前无需人工处理的异常或审批事项。</div>`;
+      return;
+    }
+
+    body.innerHTML = filtered
+      .map((item) => {
+        const sevCls = item.severity === "critical" ? "pill-err" : item.severity === "warning" ? "pill-warn" : "pill-info";
+        const diag = item.runId && item.factoryId ? diagnosisCache.get(`${item.factoryId}:${item.runId}`) : null;
+        const diagHint = diag && !diag.healthy
+          ? `自动诊断 [${diag.failureMode || "unknown"}]: ${diag.firstFailureSpan ? `${diag.firstFailureSpan.spanId} (${diag.firstFailureSpan.reason || diag.firstFailureSpan.status})` : ""} ${diag.remediationHints?.[0] ? "· " + diag.remediationHints[0] : ""}`
+          : "";
+        const actions = [];
+        if (item.category === "approval_required" && item.runId) {
+          actions.push(`<button type="button" class="btn btn-ok btn-sm" data-exc-approve="${esc(item.id)}" data-exc-run="${esc(item.runId)}" data-exc-factory="${esc(item.factoryId)}">审批决定</button>`);
+        }
+        if (item.category === "circuit_open" && item.metadata?.circuitKey) {
+          actions.push(`<button type="button" class="btn btn-primary btn-sm" data-exc-reset-breaker="${esc(item.metadata.circuitKey)}">重置熔断</button>`);
+        }
+        if (item.category === "needs_reconciliation") {
+          actions.push(`<button type="button" class="btn btn-danger btn-sm" data-exc-resolve="${esc(item.id)}" data-exc-action="discard_reconciliation">丢弃并标为已处理</button>`);
+        }
+        if (item.runId && item.factoryId && item.factoryId !== "_global") {
+          actions.push(`<button type="button" class="btn btn-sm" data-exc-trace="${esc(item.runId)}" data-exc-factory="${esc(item.factoryId)}" data-exc-project="${esc(item.projectId || "")}">查看 Trace 诊断</button>`);
+        }
+        if (!item.acknowledged) {
+          actions.push(`<button type="button" class="btn btn-sm" data-exc-ack="${esc(item.id)}">确认 (Ack)</button>`);
+        }
+        if (item.category !== "approval_required" && item.category !== "needs_reconciliation") {
+          actions.push(`<button type="button" class="btn btn-sm" data-exc-resolve="${esc(item.id)}" data-exc-action="acknowledge">关闭</button>`);
+        }
+
+        return `
+        <article class="attention-item severity-${esc(item.severity)}">
+          <div class="item-box-row">
+            <div class="action-group">
+              <span class="pill ${sevCls}">${esc(item.severity)}</span>
+              <span class="tag">${esc(item.category)}</span>
+              <strong>${esc(item.summary)}</strong>
+            </div>
+            <span class="meta-text mono">${esc(item.factoryId)}${item.projectId ? ` / ${esc(item.projectId)}` : ""} · ${fmtTime(item.createdAt)}</span>
+          </div>
+          <div class="diagnosis-hint">
+            <div><strong>根因提示：</strong>${esc(item.rootCauseHint)}</div>
+            ${diagHint ? `<div class="meta-text" style="margin-top:3px;">${esc(diagHint)}</div>` : ""}
+          </div>
+          <div class="item-box-row">
+            <span class="meta-text">${item.acknowledged ? "已确认" : "未确认"}${item.runId ? ` · Run: ${esc(item.runId)}` : ""}</span>
+            <div class="action-group">${actions.join("")}</div>
+          </div>
+        </article>`;
+      })
+      .join("");
+
+    body.querySelectorAll("[data-exc-ack]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-exc-ack");
+        try {
+          await api("POST", `/api/v1/exceptions/${encodeURIComponent(id)}/ack`, {});
+          showToast("已确认异常项");
+          await refresh();
+        } catch (err) {
+          showToast(`确认失败: ${err.message}`);
+        }
+      });
+    });
+
+    body.querySelectorAll("[data-exc-resolve]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.getAttribute("data-exc-resolve");
+        const action = btn.getAttribute("data-exc-action");
+        try {
+          await api("POST", `/api/v1/exceptions/${encodeURIComponent(id)}/resolve`, { action });
+          showToast(`已处理异常项 (${action})`);
+          await refresh();
+        } catch (err) {
+          showToast(`处理失败: ${err.message}`);
+        }
+      });
+    });
+
+    body.querySelectorAll("[data-exc-reset-breaker]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const key = btn.getAttribute("data-exc-reset-breaker");
+        try {
+          await api("POST", `/api/v1/pool/breakers/${encodeURIComponent(key)}/reset`, {});
+          showToast(`已重置熔断器 ${key}`);
+          await refresh();
+        } catch (err) {
+          showToast(`重置失败: ${err.message}`);
+        }
+      });
+    });
+
+    body.querySelectorAll("[data-exc-trace]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const runId = btn.getAttribute("data-exc-trace");
+        const fid = btn.getAttribute("data-exc-factory");
+        const pid = btn.getAttribute("data-exc-project") || undefined;
+        setDrill({ factoryId: fid, projectId: pid || null, runId, traceId: runId });
+        await selectFactory(fid);
+        openTrace(runId, pid);
+      });
+    });
+
+    body.querySelectorAll("[data-exc-approve]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const runId = btn.getAttribute("data-exc-run");
+        const fid = btn.getAttribute("data-exc-factory");
+        void openApprovalDialog(fid, runId);
+      });
+    });
+
+    if (triggerEnrich) {
+      void enrichDiagnosisHints(filtered);
+    }
+  }
+
+  async function openApprovalDialog(factoryId, runId) {
+    const dialog = document.getElementById("dialog-approval-action");
+    if (!dialog) return;
+    try {
+      const detail = await api(
+        "GET",
+        `/api/v1/sessions/${encodeURIComponent(runId)}?factoryId=${encodeURIComponent(factoryId)}`
+      );
+      const wait = detail.state?.wait;
+      document.getElementById("approval-action-meta").textContent =
+        `工厂: ${factoryId} · 会话: ${runId} · 阶段: ${detail.state?.currentStage || "--"} · 审批ID: ${wait?.approvalId || "无"}`;
+      const form = document.getElementById("form-approval-action");
+      form.dataset.factoryId = factoryId;
+      form.dataset.runId = runId;
+      form.dataset.approvalId = wait?.approvalId || "";
+      document.getElementById("approval-action-error").classList.add("hidden");
+      dialog.showModal();
+    } catch (err) {
+      showToast(`读取审批上下文失败: ${err.message}`);
+    }
+  }
+
+  function renderFooter(ov, cc, allSessions) {
+    const el = document.getElementById("global-footer-summary");
+    if (!el) return;
+    const todayKey = new Date().toISOString().slice(0, 10);
+    const deliveredToday = (allSessions || []).filter(
+      (s) => s.status === "passed" && typeof s.updatedAt === "string" && s.updatedAt.slice(0, 10) === todayKey
+    ).length;
+    const autoRecovered = ov?.scheduler?.dispatchedCount ?? 0;
+    const manualInterventions = (allSessions || []).reduce((acc, s) => acc + (s.interventionCount ?? 0), 0);
+
+    const cov = cc || ov?.costCoverage;
+    let costValue = "未上报";
+    let costSub = "暂无运行数据";
+    if (cov) {
+      if (cov.totalRuns === 0) {
+        costValue = "暂无运行";
+        costSub = "0 笔运行";
+      } else if (cov.reportedRuns === 0) {
+        costValue = "未上报";
+        costSub = `${cov.unreportedRuns} 笔未上报`;
+      } else {
+        costValue = `$${Number(cov.totalKnownCostUsd || 0).toFixed(2)}`;
+        costSub =
+          cov.unreportedRuns > 0
+            ? `已上报 ${cov.reportedRuns} 笔 · ${cov.unreportedRuns} 笔未上报`
+            : `全部 ${cov.reportedRuns} 笔已上报`;
+      }
+    }
+
+    el.innerHTML = `
+      <div class="footer-metric">
+        <span class="footer-metric-label">今日交付</span>
+        <strong class="footer-metric-value">${deliveredToday}</strong>
+        <span class="footer-metric-sub">今日已通过 Run</span>
+      </div>
+      <div class="footer-metric">
+        <span class="footer-metric-label">自动恢复 / 派单</span>
+        <strong class="footer-metric-value">${autoRecovered}</strong>
+        <span class="footer-metric-sub">调度器累计自动恢复与派单</span>
+      </div>
+      <div class="footer-metric">
+        <span class="footer-metric-label">人工干预</span>
+        <strong class="footer-metric-value">${manualInterventions}</strong>
+        <span class="footer-metric-sub">跨工厂累计人工干预次数</span>
+      </div>
+      <div class="footer-metric">
+        <span class="footer-metric-label">已知成本</span>
+        <strong class="footer-metric-value">${esc(costValue)}</strong>
+        <span class="footer-metric-sub">${esc(costSub)}</span>
+      </div>
+    `;
+  }
+
+  async function loadAllRequirements(factories) {
+    const tasks = [];
+    for (const f of factories) {
+      if (!f.valid || f.enabled === false) continue;
+      tasks.push(
+        (async () => {
+          const pData = await api("GET", `/api/v1/factories/${encodeURIComponent(f.id)}/projects`);
+          const projs = pData.projects || [];
+          const reqs = await Promise.allSettled(
+            projs.map((p) =>
+              api(
+                "GET",
+                `/api/v1/factories/${encodeURIComponent(f.id)}/delivery/requirements?projectId=${encodeURIComponent(p.id)}`
+              )
+            )
+          );
+          const collected = [];
+          for (const res of reqs) {
+            if (res.status === "fulfilled" && Array.isArray(res.value.requirements)) {
+              collected.push(...res.value.requirements);
+            }
+          }
+          return collected;
+        })()
+      );
+    }
+    const settled = await Promise.allSettled(tasks);
+    const out = [];
+    for (const s of settled) {
+      if (s.status === "fulfilled") out.push(...s.value);
+    }
+    return out;
+  }
+
+  async function refresh() {
+    if (refreshPending) return refreshPending;
+    refreshPending = (async () => {
+      try {
+        const [ovRes, ccRes, sessRes] = await Promise.allSettled([
+          api("GET", "/api/v1/global/overview?peers=0"),
+          api("GET", "/api/v1/global/cost-coverage"),
+          api("GET", "/api/v1/sessions?limit=200"),
+        ]);
+        if (ovRes.status === "fulfilled") {
+          overview = ovRes.value;
+        }
+        if (ccRes.status === "fulfilled") {
+          costCoverage = ccRes.value;
+        }
+        if (sessRes.status === "fulfilled") {
+          sessions = sessRes.value.sessions || [];
+        }
+        if (overview?.factories) {
+          requirements = await loadAllRequirements(overview.factories);
+        }
+        renderTopbar(overview);
+        renderBreadcrumb();
+        renderKpis(overview);
+        renderGlobalTopology(overview, sessions);
+        renderPool(overview);
+        renderRequirements(requirements);
+        renderAttention(overview);
+        renderFooter(overview, costCoverage, sessions);
+      } catch {
+        // Non-fatal UI refresh guard
+      } finally {
+        refreshPending = null;
+      }
+    })();
+    return refreshPending;
+  }
+
+  async function openVersionModal() {
+    const dialog = document.getElementById("dialog-version-coherence");
+    const body = document.getElementById("version-coherence-body");
+    if (!dialog || !body) return;
+    body.innerHTML = `<div class="meta-text">正在检测多端版本一致性…</div>`;
+    dialog.showModal();
+    try {
+      const report = await api("GET", "/api/v1/version/check?peers=1");
+      const targetsHtml = (report.targets || [])
+        .map((t) => {
+          const cls =
+            t.status === "coherent"
+              ? "pill-ok"
+              : t.status === "mismatch"
+                ? "pill-err"
+                : t.status === "offline"
+                  ? "pill-muted"
+                  : "pill-warn";
+          return `
+          <div class="item-box">
+            <div class="item-box-row">
+              <strong>${esc(t.label)}</strong>
+              <span class="pill ${cls}">${esc(t.status)}</span>
+            </div>
+            <div class="meta-text mono">version: ${esc(t.version || "unknown")}${t.buildHash ? ` · hash: ${esc(String(t.buildHash).slice(0, 12))}` : ""}</div>
+            ${t.detail ? `<div class="meta-text">${esc(t.detail)}</div>` : ""}
+          </div>`;
+        })
+        .join("");
+      const mismatchesHtml = (report.mismatches || []).length
+        ? `<div class="alert-box alert-err"><strong>检测到 ${report.mismatches.length} 项版本差异</strong>${report.mismatches.map((m) => `<div>• ${esc(m.reason)}</div>`).join("")}</div>`
+        : `<div class="alert-box" style="border-color:color-mix(in srgb,var(--ok) 35%,transparent);">全部可达端版本一致（${esc(report.localVersion)}）。</div>`;
+      body.innerHTML = mismatchesHtml + `<div class="stack">${targetsHtml}</div>`;
+    } catch (err) {
+      body.innerHTML = `<div class="error-text">检查失败: ${esc(err.message)}</div>`;
+    }
+  }
+
+  async function openNotificationsModal() {
+    const dialog = document.getElementById("dialog-notifications");
+    const body = document.getElementById("notifications-modal-body");
+    if (!dialog || !body) return;
+    body.innerHTML = `<div class="meta-text">加载通知中…</div>`;
+    dialog.showModal();
+    try {
+      const data = await api("GET", "/api/v1/notifications?limit=50");
+      const items = data.notifications || [];
+      if (!items.length) {
+        body.innerHTML = `<div class="empty-state">暂无静默通知（QuietNotifier 仅上报人工干预、关键失败与完成事件）。</div>`;
+        return;
+      }
+      body.innerHTML = items
+        .map((n) => {
+          const cls = n.severity === "critical" ? "pill-err" : n.severity === "warning" ? "pill-warn" : "pill-ok";
+          return `
+          <div class="item-box" style="${n.read ? "opacity:0.72;" : ""}">
+            <div class="item-box-row">
+              <div class="action-group">
+                <span class="pill ${cls}">${esc(n.category)}</span>
+                <strong>${esc(n.title)}</strong>
+              </div>
+              <div class="action-group">
+                <span class="meta-text num">${fmtTime(n.createdAt)}</span>
+                ${!n.read ? `<button type="button" class="btn btn-sm" data-mark-notif-read="${esc(n.id)}">标为已读</button>` : `<span class="tag">已读</span>`}
+              </div>
+            </div>
+            <div class="meta-text">${esc(n.message)}</div>
+          </div>`;
+        })
+        .join("");
+
+      body.querySelectorAll("[data-mark-notif-read]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const id = btn.getAttribute("data-mark-notif-read");
+          await api("POST", `/api/v1/notifications/${encodeURIComponent(id)}/read`, {});
+          await openNotificationsModal();
+          await refresh();
+        });
+      });
+    } catch (err) {
+      body.innerHTML = `<div class="error-text">加载失败: ${esc(err.message)}</div>`;
+    }
+  }
+
+  function bindEvents() {
+    document.getElementById("version-coherence-badge")?.addEventListener("click", () => {
+      void openVersionModal();
+    });
+    document.getElementById("btn-notifications-bell")?.addEventListener("click", () => {
+      void openNotificationsModal();
+    });
+    document.getElementById("btn-notifications-read-all")?.addEventListener("click", async () => {
+      try {
+        await api("POST", "/api/v1/notifications/read-all", {});
+        showToast("已全部标为已读");
+        await openNotificationsModal();
+        await refresh();
+      } catch (err) {
+        showToast(`操作失败: ${err.message}`);
+      }
+    });
+    document.getElementById("btn-global-refresh")?.addEventListener("click", () => {
+      void refresh();
+    });
+    document.querySelectorAll("[data-attention-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        attentionFilter = btn.getAttribute("data-attention-filter") || "all";
+        renderAttention(overview, false);
+      });
+    });
+    document.getElementById("form-approval-action")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const form = e.currentTarget;
+      const errEl = document.getElementById("approval-action-error");
+      errEl?.classList.add("hidden");
+      const decision = e.submitter?.value;
+      if (decision !== "approve" && decision !== "reject") return;
+      const comment = document.getElementById("approval-action-comment")?.value.trim() || "";
+      if (!comment) {
+        if (errEl) {
+          errEl.textContent = "请填写人工审批依据。";
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
+      try {
+        await api("POST", `/api/v1/sessions/${encodeURIComponent(form.dataset.runId)}/approve`, {
+          factoryId: form.dataset.factoryId,
+          approvalId: form.dataset.approvalId,
+          decision,
+          comment,
+          wait: false,
+        });
+        document.getElementById("dialog-approval-action")?.close();
+        form.reset();
+        showToast(`已提交审批决定: ${decision}`);
+        await refreshFactories();
+        await refresh();
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.classList.remove("hidden");
+        }
+      }
+    });
+  }
+
+  bindEvents();
+
+  return {
+    refresh,
+    setDrill,
+    clearDrillBelow,
+    onWsEvent(evt) {
+      if (!evt) return;
+      if (evt.type !== "agent.output") {
+        void refresh();
+      }
+    },
+  };
+}

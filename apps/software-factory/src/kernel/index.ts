@@ -1,8 +1,51 @@
 export * from "../types.js";
 export type { TraceInput, TraceEvent, TraceStatus, TraceKind, TraceCoverage, TraceJournal } from "../trace/model.js";
 export { projectTrace, type TraceProjection, type TraceSpan } from "../trace/project.js";
-export { configuredTraces, type TraceScope, type TraceQuery, type TraceSummary,
-  type TraceDetail, type HostToolSpan } from "../trace/api.js";
+export {
+  configuredTraces,
+  type TraceScope,
+  type TraceQuery,
+  type TraceSummary,
+  type TraceDetail,
+  type HostToolSpan,
+  type TraceCostCoverageFilter,
+  type TraceSandboxReplayOptions,
+} from "../trace/api.js";
+export {
+  analyzeCriticalPath,
+  compareRuns,
+  diagnoseTrace,
+  summarizeCostAndCoverage,
+  type AdapterToolCoverage,
+  type CheckDiff,
+  type CheckDiffOutcome,
+  type CostAndCoverageSummary,
+  type CostBucket,
+  type CriticalPathAnalysis,
+  type CriticalPathSpan,
+  type FailureMode,
+  type FieldDelta,
+  type NodeTimingSummary,
+  type RequirementCostBucket,
+  type RetryChainStep,
+  type RouteDelta,
+  type RunComparison,
+  type SpanDiff,
+  type StageTimingSummary,
+  type TraceDiagnosis,
+} from "../trace/analytics.js";
+export {
+  PersistentTraceIndex,
+  type TraceIndexEntry,
+  type TraceIndexFilter,
+  type TraceIndexQueryStats,
+} from "../trace/index-store.js";
+export {
+  cleanupSandboxReplay,
+  prepareSandboxReplay,
+  type SandboxReplayHandle,
+  type SandboxReplayOptions,
+} from "../trace/sandbox.js";
 export {
   VALID_REASONING_EFFORTS,
   findStructuredFileById,
@@ -60,6 +103,7 @@ export {
 } from "./registry.js";
 export {
   SoftwareFactoryKernel,
+  buildGlobalOverview,
   createFactoryKernel,
   resolveKernelException,
   type ApproveSessionOptions,

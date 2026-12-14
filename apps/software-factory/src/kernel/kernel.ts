@@ -2596,6 +2596,7 @@ export async function buildGlobalOverview(
   kernel: SoftwareFactoryKernel,
   opts?: {
     probeRemotePeers?: boolean;
+    probeVersionCli?: boolean;
     autonomyEnabled?: boolean;
     watchdogStatus?: unknown;
   }
@@ -2622,6 +2623,43 @@ export async function buildGlobalOverview(
   const watchdogAlerts = kernel.getWatchdogAlerts();
   const openExceptions = kernel.exceptions.list();
   const unreadNotifications = kernel.notifications.list({ unreadOnly: true });
+
+  let versionCoherence: {
+    coherent: boolean;
+    checkedAt: string;
+    localVersion: string;
+    localBuildHash: string;
+    mismatchesCount: number;
+    mismatches: unknown[];
+    targets: unknown[];
+  } | null = null;
+  try {
+    const coherence = await inspectVersionCoherence({
+      homeDir: kernel.homeDir,
+      probeRemotePeers: false,
+      probeGlobalCli: opts?.probeVersionCli
+        ? undefined
+        : async () => ({ found: false, detail: "skipped in overview" }),
+    });
+    versionCoherence = {
+      coherent: coherence.coherent,
+      checkedAt: coherence.checkedAt,
+      localVersion: coherence.localVersion,
+      localBuildHash: coherence.localBuildHash,
+      mismatchesCount: coherence.mismatches.length,
+      mismatches: coherence.mismatches,
+      targets: coherence.targets,
+    };
+  } catch {
+    versionCoherence = null;
+  }
+
+  let costCoverage: ReturnType<typeof kernel.traces.costCoverage> | null = null;
+  try {
+    costCoverage = kernel.traces.costCoverage();
+  } catch {
+    costCoverage = null;
+  }
 
   let peersInfo: {
     configured: boolean;
@@ -2719,6 +2757,8 @@ export async function buildGlobalOverview(
       recent: unreadNotifications.slice(0, 10),
     },
     peers: peersInfo,
+    ...(versionCoherence ? { versionCoherence } : {}),
+    ...(costCoverage ? { costCoverage } : {}),
   };
 }
 

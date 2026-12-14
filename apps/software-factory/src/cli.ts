@@ -181,6 +181,11 @@ Usage:
     sf trace list (--factory <id> | --config <file>) [--project <id>] [--q <text>] [--status <status>] [--from <iso>] [--to <iso>] [--offset <n>] [--limit <n>]
     sf trace get <run-id> (--factory <id> | --config <file>) [--project <id>] [--after-seq <n>] [--limit <n>]
     sf trace replay <run-id> (--factory <id> | --config <file>) [--project <id>] [--at-seq <n>] [--after-seq <n>] [--limit <n>]
+    sf trace compare <run-a> <run-b> (--factory <id> | --config <file>) [--project <id>]
+    sf trace diagnose <run-id> (--factory <id> | --config <file>) [--project <id>]
+    sf trace critical-path <run-id> (--factory <id> | --config <file>) [--project <id>] [--top <n>]
+    sf trace cost-coverage [--factory <id> | --config <file>] [--project <id>] [--requirement <id>] [--q <text>] [--status <status>] [--from <iso>] [--to <iso>] [--limit <n>]
+    sf trace sandbox-replay <run-id> (--factory <id> | --config <file>) [--project <id>] --authorized [--target-repo <dir>] [--base-sha <sha>] [--temp-root <dir>]
     sf session list [--factory <id>] [--project <project-id>] [--status <status>] [--limit <n>]
     sf session show <session-id> [--factory <id>]
     sf session events <session-id> [--after <seq>]
@@ -587,33 +592,212 @@ async function handlePipelineCommand(
   }
 }
 
-function handleTraceCommand(parsed: ParsedArgs, homeDir?: string): void {
-  const [op, id] = parsed.positionals;
-  if ((op !== "list" && op !== "get" && op !== "replay") || parsed.positionals.length !== (op === "list" ? 1 : 2)) {
-    throw new Error("Use sf trace list|get <run-id>|replay <run-id>");
-  }
+async function handleTraceCommand(parsed: ParsedArgs, homeDir?: string): Promise<void> {
+  const [op, id, id2] = parsed.positionals;
   const { config, factory, home, ...flags } = parsed.flags;
-  if ((config === undefined) === (factory === undefined)) throw new Error("Specify either --factory or --config");
   if (home !== undefined && !homeDir) throw new Error("Missing --home value");
-  const names = new Map([["project", "projectId"], ["after-seq", "afterSeq"], ["at-seq", "atSeq"]]);
-  const filters = Object.fromEntries(Object.entries(flags).map(([key, value]) => [names.get(key) ?? key, value]));
-  if (Object.keys(filters).length !== Object.keys(flags).length) throw new Error("Repeated trace filter");
-  const query = traceFilters(op, filters);
-  try {
-    if (config !== undefined) {
-      if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
-      const api = configuredTraces(path.resolve(config));
-      const result = op === "list" ? { traces: api.list(query) } : api[op](traceIdParam(id), query);
-      console.log(JSON.stringify(result, null, 2));
-      return;
-    }
-    const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
-    const options = { ...query, factoryId: traceIdParam(factory) };
-    const result = op === "list" ? { traces: kernel.traces.list(options) } : kernel.traces[op](traceIdParam(id), options);
-    console.log(JSON.stringify(result, null, 2));
-  } catch (err) {
-    throw new Error(traceError(err));
+  if (op !== "cost-coverage" && (config === undefined) === (factory === undefined)) {
+    throw new Error("Specify either --factory or --config");
   }
+  if (op === "cost-coverage" && config !== undefined && factory !== undefined) {
+    throw new Error("Specify either --factory or --config");
+  }
+
+  if (op === "list" || op === "get" || op === "replay") {
+    if (parsed.positionals.length !== (op === "list" ? 1 : 2)) {
+      throw new Error("Use sf trace list|get <run-id>|replay <run-id>");
+    }
+    const names = new Map([["project", "projectId"], ["after-seq", "afterSeq"], ["at-seq", "atSeq"]]);
+    const filters = Object.fromEntries(Object.entries(flags).map(([key, value]) => [names.get(key) ?? key, value]));
+    if (Object.keys(filters).length !== Object.keys(flags).length) throw new Error("Repeated trace filter");
+    const query = traceFilters(op, filters);
+    try {
+      if (config !== undefined) {
+        if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
+        const api = configuredTraces(path.resolve(config));
+        const result = op === "list" ? { traces: api.list(query) } : api[op](traceIdParam(id), query);
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
+      const options = { ...query, factoryId: traceIdParam(factory) };
+      const result = op === "list" ? { traces: kernel.traces.list(options) } : kernel.traces[op](traceIdParam(id), options);
+      console.log(JSON.stringify(result, null, 2));
+    } catch (err) {
+      throw new Error(traceError(err));
+    }
+    return;
+  }
+
+  if (op === "compare") {
+    if (parsed.positionals.length !== 3 || !id || !id2) {
+      throw new Error("Use sf trace compare <run-a> <run-b> (--factory <id> | --config <file>)");
+    }
+    const projectRaw = flags.project ?? flags.projectId;
+    const projectId = projectRaw !== undefined ? traceIdParam(projectRaw) : undefined;
+    try {
+      const runA = traceIdParam(id);
+      const runB = traceIdParam(id2);
+      if (config !== undefined) {
+        if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
+        const api = configuredTraces(path.resolve(config));
+        console.log(JSON.stringify(api.compare(runA, runB, { projectId }), null, 2));
+        return;
+      }
+      const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
+      console.log(JSON.stringify(kernel.traces.compare(runA, runB, { factoryId: traceIdParam(factory), projectId }), null, 2));
+    } catch (err) {
+      throw new Error(traceError(err));
+    }
+    return;
+  }
+
+  if (op === "diagnose" || op === "critical-path") {
+    if (parsed.positionals.length !== 2 || !id) {
+      throw new Error(`Use sf trace ${op} <run-id> (--factory <id> | --config <file>)`);
+    }
+    const projectRaw = flags.project ?? flags.projectId;
+    const projectId = projectRaw !== undefined ? traceIdParam(projectRaw) : undefined;
+    const topRaw = flags.top ?? flags.topN;
+    let topN: number | undefined;
+    if (op === "critical-path" && topRaw !== undefined) {
+      const n = typeof topRaw === "string" && /^\d+$/.test(topRaw) ? Number(topRaw) : NaN;
+      if (!Number.isSafeInteger(n) || n < 1) throw new Error("Invalid trace topN");
+      topN = n;
+    }
+    try {
+      const runId = traceIdParam(id);
+      if (config !== undefined) {
+        if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
+        const api = configuredTraces(path.resolve(config));
+        const res = op === "diagnose"
+          ? api.diagnose(runId, { projectId })
+          : api.criticalPath(runId, { projectId, topN });
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
+      const scope = { factoryId: traceIdParam(factory), projectId };
+      const res = op === "diagnose"
+        ? kernel.traces.diagnose(runId, scope)
+        : kernel.traces.criticalPath(runId, { ...scope, topN });
+      console.log(JSON.stringify(res, null, 2));
+    } catch (err) {
+      throw new Error(traceError(err));
+    }
+    return;
+  }
+
+  if (op === "cost-coverage") {
+    if (parsed.positionals.length !== 1) {
+      throw new Error("Use sf trace cost-coverage [--factory <id> | --config <file>]");
+    }
+    const projectRaw = flags.project ?? flags.projectId;
+    const reqRaw = flags.requirement ?? flags.requirementId;
+    const limitRaw = flags.limit;
+    let limit: number | undefined;
+    if (limitRaw !== undefined) {
+      const n = typeof limitRaw === "string" && /^\d+$/.test(limitRaw) ? Number(limitRaw) : NaN;
+      if (!Number.isSafeInteger(n) || n < 1) throw new Error("Invalid trace limit");
+      limit = n;
+    }
+    try {
+      const filter = {
+        projectId: projectRaw !== undefined ? traceIdParam(projectRaw) : undefined,
+        requirementId: reqRaw !== undefined ? traceIdParam(reqRaw) : undefined,
+        q: typeof flags.q === "string" ? flags.q : undefined,
+        status: typeof flags.status === "string" ? flags.status : undefined,
+        from: typeof flags.from === "string" ? flags.from : undefined,
+        to: typeof flags.to === "string" ? flags.to : undefined,
+        limit,
+      };
+      if (config !== undefined) {
+        if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
+        const api = configuredTraces(path.resolve(config));
+        console.log(JSON.stringify(api.costCoverage(filter), null, 2));
+        return;
+      }
+      const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
+      console.log(
+        JSON.stringify(
+          kernel.traces.costCoverage({
+            ...(factory !== undefined ? { factoryId: traceIdParam(factory) } : {}),
+            ...filter,
+          }),
+          null,
+          2,
+        ),
+      );
+    } catch (err) {
+      throw new Error(traceError(err));
+    }
+    return;
+  }
+
+  if (op === "sandbox-replay") {
+    if (parsed.positionals.length !== 2 || !id) {
+      throw new Error("Use sf trace sandbox-replay <run-id> (--factory <id> | --config <file>) --authorized");
+    }
+    const authorized = flags.authorized === true;
+    if (!authorized) {
+      throw new Error(
+        "Unauthorized sandbox replay: pass --authorized to create an isolated verify-only worktree; default replay is read-only.",
+      );
+    }
+    const projectRaw = flags.project ?? flags.projectId;
+    const projectId = projectRaw !== undefined ? traceIdParam(projectRaw) : undefined;
+    const targetRepo = getStringFlag(flags, "target-repo");
+    const baseSha = getStringFlag(flags, "base-sha");
+    const tempRootDir = getStringFlag(flags, "temp-root");
+    try {
+      const runId = traceIdParam(id);
+      const handle = config !== undefined
+        ? await (() => {
+            if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
+            return configuredTraces(path.resolve(config)).sandboxReplay(runId, {
+              projectId,
+              authorized: true,
+              targetRepo,
+              baseSha,
+              tempRootDir,
+            });
+          })()
+        : await createFactoryKernel({ homeDir, autoSeedDefaultFactory: false }).traces.sandboxReplay(runId, {
+            factoryId: traceIdParam(factory),
+            projectId,
+            authorized: true,
+            targetRepo,
+            baseSha,
+            tempRootDir,
+          });
+      console.log(
+        JSON.stringify(
+          {
+            sandbox: handle.sandbox,
+            authorized: handle.authorized,
+            sandboxDir: handle.sandboxDir,
+            runId: handle.runId,
+            baseSha: handle.baseSha,
+            targetRepo: handle.targetRepo,
+            commitMode: handle.commitMode,
+            externalSideEffectsBlocked: handle.externalSideEffectsBlocked,
+            blockedOperations: handle.blockedOperations,
+            createdAt: handle.createdAt,
+            cleanupNote: `Isolated verify-only worktree created. Clean up when finished: git -C "${handle.targetRepo}" worktree remove --force "${handle.sandboxDir}"`,
+          },
+          null,
+          2,
+        ),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/unauthorized/i.test(msg)) throw new Error(msg);
+      throw new Error(traceError(err));
+    }
+    return;
+  }
+
+  throw new Error("Use sf trace list|get <run-id>|replay <run-id>|compare <run-a> <run-b>|diagnose <run-id>|critical-path <run-id>|cost-coverage|sandbox-replay <run-id>");
 }
 
 async function handleSessionCommand(
@@ -1309,7 +1493,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (parsed.command === "trace") return handleTraceCommand(parsed, homeDir);
+  if (parsed.command === "trace") {
+    await handleTraceCommand(parsed, homeDir);
+    return;
+  }
 
   // Offline onboarding must not initialize a registry or seed a factory.
   if (parsed.command === "project" && ["onboard", "replay", "check"].includes(parsed.positionals[0] ?? "")) {
