@@ -49,6 +49,7 @@ export {
   FactoryRegistryStore,
   defaultFactoryHomeDir,
   findPackageRoot,
+  getPackageVersion,
   slugifyFactoryId,
   type CreateManagedFactoryInput,
   type RegisterFactoryInput,

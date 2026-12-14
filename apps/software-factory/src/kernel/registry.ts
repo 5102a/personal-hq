@@ -28,6 +28,23 @@ export function findPackageRoot(startDir = __dirname): string {
   return path.resolve(startDir, "..", "..");
 }
 
+let cachedPackageVersion: string | undefined;
+
+export function getPackageVersion(): string {
+  if (cachedPackageVersion) return cachedPackageVersion;
+  try {
+    const pkgPath = path.join(findPackageRoot(), "package.json");
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: unknown };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      cachedPackageVersion = parsed.version.trim();
+      return cachedPackageVersion;
+    }
+  } catch {
+    // ignore
+  }
+  return "0.0.0";
+}
+
 export function defaultFactoryHomeDir(): string {
   const envHome = process.env.SF_HOME?.trim();
   if (envHome) return path.resolve(envHome);
