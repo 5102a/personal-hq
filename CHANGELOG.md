@@ -8,6 +8,13 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-14
+
+### Fixed
+
+- **Thinking-Model Compatibility in `openai-compatible` DecisionUnits**: Stop injecting `temperature: 0` by default when `reasoningEffort` is enabled (preventing HTTP 400 errors on Anthropic/Claude thinking models such as `claude-haiku-5.5` at `high` effort), and strip `temperature` cleanly on HTTP 400 compatibility retry.
+- **Dynamic Runtime Version Reporting**: Read package version dynamically from `package.json` via `getPackageVersion()` in HTTP `/api/v1/health` and MCP `initialize` `serverInfo.version`.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added

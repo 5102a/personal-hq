@@ -4,7 +4,7 @@ import http from "node:http";
 import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import { createFactoryKernel, type SoftwareFactoryKernel } from "../kernel/kernel.js";
-import { findPackageRoot } from "../kernel/registry.js";
+import { findPackageRoot, getPackageVersion } from "../kernel/registry.js";
 import { handleMcpJsonRpc, type JsonRpcRequest } from "../mcp/handler.js";
 import type { CompiledStage } from "../profiles/compiler.js";
 import type {
@@ -257,7 +257,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           sendJson(res, 200, {
             ok: true,
             service: "software-factory",
-            version: "0.3.0",
+            version: getPackageVersion(),
             pid: process.pid,
             host,
             port: actualPort,

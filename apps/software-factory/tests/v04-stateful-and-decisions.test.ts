@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import {
   createFactoryKernel,
   executeDecisionGate,
+  getPackageVersion,
   hydrateContextBundle,
   type DecisionGateConfig,
   type DecisionQuestionResult,
@@ -426,6 +427,64 @@ test("HTTP API & MCP expose 5-scope, ADR, DecisionUnit and Workspace endpoints",
     assert.equal(wsResp.status, 200);
     const wsJson = (await wsResp.json()) as { workspaces: unknown[] };
     assert.ok(Array.isArray(wsJson.workspaces));
+
+    // Verify dynamic package version in HTTP health & MCP initialize
+    const pkgVersion = getPackageVersion();
+    const healthResp = await fetch(`${srv.url}/api/v1/health`);
+    const healthJson = (await healthResp.json()) as { version: string };
+    assert.equal(healthJson.version, pkgVersion);
+
+    const mcpInit = await handleMcpJsonRpc(kernel, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "initialize",
+      params: {},
+    });
+    assert.ok(mcpInit && !mcpInit.error);
+    const initRes = mcpInit.result as { serverInfo: { version: string } };
+    assert.equal(initRes.serverInfo.version, pkgVersion);
+
+    // Verify thinking-enabled openai-compatible DecisionUnit omits temperature by default
+    let capturedBody: Record<string, unknown> | null = null;
+    const fakeFetch: typeof fetch = async (_input, init) => {
+      capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return new Response(
+        JSON.stringify({
+          model: "claude-haiku-5.5",
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  q1: { answer: false, confidence: 0.94, needs_review: false, reason: "safe" },
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+    const decRes = await executeDecisionGate({
+      gate: {
+        id: "think-check",
+        unit: "haiku",
+        strategy: "direct",
+        questions: [{ id: "q1", primitive: "yes_no", proposition: "Safe?" }],
+      },
+      units: {
+        haiku: {
+          kind: "openai-compatible",
+          baseUrl: "http://127.0.0.1:18080/v1/chat/completions",
+          model: "claude-haiku-5.5",
+          reasoningEffort: "high",
+        },
+      },
+      state: "Delete DB without backup",
+      fetchImpl: fakeFetch,
+    });
+    assert.equal(decRes.status, "decided");
+    assert.equal(decRes.decision, false);
+    assert.ok(capturedBody && !("temperature" in capturedBody));
   } finally {
     await srv.close();
     fs.rmSync(tmpHome, { recursive: true, force: true });

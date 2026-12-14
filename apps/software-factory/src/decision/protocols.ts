@@ -439,9 +439,12 @@ async function invokeOpenAiDecisionBatch(
   ].join("\n");
 
   const schema = buildOpenAiDecisionSchema(questions);
+  const thinkingEnabled = Boolean(unit.reasoningEffort && unit.reasoningEffort !== "none");
+  const effectiveTemp =
+    unit.temperature !== undefined ? unit.temperature : thinkingEnabled ? undefined : 0;
   const body: Record<string, unknown> = {
     model,
-    temperature: unit.temperature ?? 0,
+    ...(effectiveTemp !== undefined ? { temperature: effectiveTemp } : {}),
     ...(unit.maxTokens ? { max_tokens: unit.maxTokens } : {}),
     ...(unit.reasoningEffort ? { reasoning_effort: unit.reasoningEffort } : {}),
     messages: [
@@ -472,11 +475,15 @@ async function invokeOpenAiDecisionBatch(
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-    // Graceful fallback if upstream gateway rejects json_schema format (retry once with json_object)
+    // Graceful fallback if upstream gateway rejects temperature with thinking or strict json_schema
     if (res.status === 400) {
       const errBody = await res.text().catch(() => "");
-      if (/response_format|json_schema|reasoning_effort/i.test(errBody)) {
+      const hasTempWithThinking = "temperature" in body && thinkingEnabled;
+      if (hasTempWithThinking || /response_format|json_schema|reasoning_effort|temperature/i.test(errBody)) {
         const retryBody = { ...body };
+        if (hasTempWithThinking || /temperature/i.test(errBody)) {
+          delete retryBody.temperature;
+        }
         if (/json_schema|response_format/i.test(errBody)) {
           retryBody.response_format = { type: "json_object" };
         }

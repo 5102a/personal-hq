@@ -1,4 +1,5 @@
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
+import { getPackageVersion } from "../kernel/registry.js";
 import type { CompiledStage } from "../profiles/compiler.js";
 import type {
   AdrAutonomyRule,
@@ -512,7 +513,7 @@ export async function handleMcpJsonRpc(
             },
             serverInfo: {
               name: "software-factory",
-              version: "0.3.0",
+              version: getPackageVersion(),
             },
           },
         };
