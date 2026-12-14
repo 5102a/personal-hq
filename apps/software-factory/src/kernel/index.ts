@@ -143,3 +143,42 @@ export type { Requirement, RequirementInput, RequirementRun } from "../delivery/
 export type { WorkflowDefinition, WorkflowDiff } from "../delivery/workflows.js";
 export type { SaveWorkflowOptions } from "../delivery/api.js";
 export type { ApprovalRequest, ApprovalDecision } from "../delivery/approvals.js";
+export {
+  DaemonLockError,
+  acquireDaemonLock,
+  inspectDaemonLock,
+  isPidAlive,
+  readDaemonLock,
+  resolveDaemonLockPath,
+  type DaemonLockHandle,
+  type DaemonLockInspection,
+  type DaemonLockRecord,
+} from "../daemon/lock.js";
+export {
+  computeBuildFingerprint,
+  computeWebVersion,
+  defaultProbeGlobalCli,
+  inspectVersionCoherence,
+  planUpgradeOrRollback,
+  readVersionHistory,
+  recordVersionSnapshot,
+  resolveVersionHistoryPath,
+  rollbackVersion,
+  type BuildFingerprint,
+  type GlobalCliProbeResult,
+  type InspectVersionCoherenceOptions,
+  type VersionHistoryFile,
+  type VersionSnapshot,
+  type VersionTransitionPlan,
+} from "../daemon/version.js";
+export {
+  getDaemonStatus,
+  readDaemonDescriptor,
+  resolveDaemonDescriptorPath,
+  restartDaemon,
+  startDaemonDetached,
+  stopDaemon,
+  type RestartDaemonOptions,
+  type StartDaemonDetachedOptions,
+  type StopDaemonResult,
+} from "../daemon/lifecycle.js";

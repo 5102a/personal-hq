@@ -5,8 +5,17 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
+import { acquireDaemonLock, type DaemonLockHandle } from "../daemon/lock.js";
+import {
+  computeBuildFingerprint,
+  inspectVersionCoherence,
+  planUpgradeOrRollback,
+  recordVersionSnapshot,
+  rollbackVersion,
+} from "../daemon/version.js";
+import { writeJsonAtomic } from "../engine/gate.js";
 import { createFactoryKernel, type SoftwareFactoryKernel } from "../kernel/kernel.js";
-import { findPackageRoot, getPackageVersion } from "../kernel/registry.js";
+import { findPackageRoot } from "../kernel/registry.js";
 import { handleMcpJsonRpc, type JsonRpcRequest } from "../mcp/handler.js";
 import type { CompiledStage } from "../profiles/compiler.js";
 import type {
@@ -35,6 +44,7 @@ export interface FactoryServerOptions {
   token?: string;
   webDir?: string;
   writeDescriptor?: boolean;
+  onShutdown?: () => void;
 }
 
 export interface RunningFactoryServer {
@@ -127,6 +137,19 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
   const token = opts?.token ?? crypto.randomBytes(24).toString("hex");
   const webDir = path.resolve(opts?.webDir ?? path.join(findPackageRoot(), "web"));
   const writeDescriptor = opts?.writeDescriptor !== false;
+  const packageRoot = findPackageRoot();
+  const buildFingerprint = computeBuildFingerprint(packageRoot, webDir);
+  const entryPath = fs.existsSync(buildFingerprint.cliEntryPath)
+    ? buildFingerprint.cliEntryPath
+    : path.resolve(process.argv[1] ?? buildFingerprint.cliEntryPath);
+
+  let lockHandle: DaemonLockHandle | null = null;
+  if (writeDescriptor) {
+    lockHandle = acquireDaemonLock(kernel.homeDir, {
+      version: buildFingerprint.version,
+      startedAt: new Date().toISOString(),
+    });
+  }
 
   let actualPort = requestedPort;
   const startedAt = new Date().toISOString();
@@ -261,7 +284,10 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           sendJson(res, 200, {
             ok: true,
             service: "software-factory",
-            version: getPackageVersion(),
+            version: buildFingerprint.version,
+            buildHash: buildFingerprint.buildHash,
+            packageRoot: buildFingerprint.packageRoot,
+            webVersion: buildFingerprint.webVersion,
             pid: process.pid,
             host,
             port: actualPort,
@@ -270,6 +296,112 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             factoryCount: factories.length,
             sessionCount: sessions.length,
             activeSessions: sessions.filter((s) => s.live || s.status === "running").length,
+          });
+          return;
+        }
+
+        // Daemon shutdown (authenticated)
+        if (pathname === "/api/v1/daemon/shutdown" && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          await readJsonBody(req);
+          sendJson(res, 202, {
+            ok: true,
+            shuttingDown: true,
+            pid: process.pid,
+          });
+          setImmediate(() => {
+            void close();
+          });
+          return;
+        }
+
+        // Version coherence check (read-only)
+        if (pathname === "/api/v1/version/check" && method === "GET") {
+          const probePeers = url.searchParams.get("peers") !== "0";
+          const report = await inspectVersionCoherence({
+            homeDir: kernel.homeDir,
+            packageRoot: buildFingerprint.packageRoot,
+            webDir,
+            probeRemotePeers: probePeers,
+          });
+          sendJson(res, 200, report);
+          return;
+        }
+
+        // Version upgrade / rollback planner (explicitly guarded)
+        if (pathname === "/api/v1/version/upgrade" && method === "POST") {
+          if (!checkWriteAuth(req, res)) return;
+          const body = await readJsonBody(req);
+          const action =
+            body.action === "rollback"
+              ? "rollback"
+              : body.action === "record"
+                ? "record"
+                : "plan";
+          const confirm = body.confirm === true;
+          const dryRun = body.dryRun === true || !confirm;
+          const targetVersion =
+            typeof body.targetVersion === "string" ? body.targetVersion : undefined;
+          const targetId = typeof body.targetId === "string" ? body.targetId : undefined;
+
+          if ((action === "record" || action === "rollback") && !confirm && body.dryRun !== true) {
+            sendJson(res, 400, {
+              error: `Explicit confirm: true is required for '${action}' mutation (or pass dryRun: true to preview).`,
+            });
+            return;
+          }
+
+          if (action === "record") {
+            const recorded = recordVersionSnapshot({
+              homeDir: kernel.homeDir,
+              packageRoot: buildFingerprint.packageRoot,
+              note: typeof body.note === "string" ? body.note : undefined,
+              source: "upgrade_plan",
+            });
+            sendJson(res, 200, {
+              action,
+              mutated: true,
+              ...recorded,
+            });
+            return;
+          }
+
+          if (action === "rollback") {
+            const rb = rollbackVersion({
+              homeDir: kernel.homeDir,
+              packageRoot: buildFingerprint.packageRoot,
+              targetId,
+              targetVersion,
+              dryRun,
+            });
+            sendJson(res, 200, {
+              action,
+              mutated: !rb.dryRun,
+              ...rb,
+            });
+            return;
+          }
+
+          const coherence = await inspectVersionCoherence({
+            homeDir: kernel.homeDir,
+            packageRoot: buildFingerprint.packageRoot,
+            webDir,
+            probeRemotePeers: false,
+          });
+          const plan = planUpgradeOrRollback({
+            homeDir: kernel.homeDir,
+            packageRoot: buildFingerprint.packageRoot,
+            action: targetId ? "rollback" : "upgrade",
+            targetVersion,
+            targetId,
+            coherence,
+            daemonRunning: true,
+          });
+          sendJson(res, 200, {
+            action: "plan",
+            mutated: false,
+            coherence,
+            plan,
           });
           return;
         }
@@ -955,17 +1087,22 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
     fs.createReadStream(resolved).pipe(res);
   }
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(requestedPort, host, () => {
-      server.removeListener("error", reject);
-      const addr = server.address();
-      if (addr && typeof addr === "object") {
-        actualPort = addr.port;
-      }
-      resolve();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(requestedPort, host, () => {
+        server.removeListener("error", reject);
+        const addr = server.address();
+        if (addr && typeof addr === "object") {
+          actualPort = addr.port;
+        }
+        resolve();
+      });
     });
-  });
+  } catch (err) {
+    lockHandle?.release();
+    throw err;
+  }
 
   const urlStr = `http://${host}:${actualPort}`;
   const wsUrlStr = `ws://${host}:${actualPort}/api/v1/ws`;
@@ -983,38 +1120,49 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
       token,
       startedAt,
       homeDir: kernel.homeDir,
+      version: buildFingerprint.version,
+      buildHash: buildFingerprint.buildHash,
+      packageRoot: buildFingerprint.packageRoot,
+      entryPath,
     };
-    fs.writeFileSync(descriptorPath, JSON.stringify(desc, null, 2) + "\n", "utf8");
+    writeJsonAtomic(descriptorPath, desc);
   }
 
   const recovery = writeDescriptor ? watchTraceRecovery(kernel) : undefined;
+  let closingPromise: Promise<void> | null = null;
   const close = async (): Promise<void> => {
-    clearInterval(recovery);
-    traceStreams.close();
-    for (const [ws, st] of wsClients.entries()) {
-      st.unsubscribe();
-      try {
-        ws.terminate();
-      } catch {
-        // ignore
-      }
-    }
-    wsClients.clear();
-    await new Promise<void>((resolve) => {
-      wss.close(() => {
-        server.close(() => resolve());
-      });
-    });
-    if (descriptorPath && fs.existsSync(descriptorPath)) {
-      try {
-        const cur = JSON.parse(fs.readFileSync(descriptorPath, "utf8")) as Partial<DaemonDescriptor>;
-        if (cur.pid === process.pid) {
-          fs.unlinkSync(descriptorPath);
+    if (closingPromise) return closingPromise;
+    closingPromise = (async () => {
+      clearInterval(recovery);
+      traceStreams.close();
+      for (const [ws, st] of wsClients.entries()) {
+        st.unsubscribe();
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
         }
-      } catch {
-        // ignore
       }
-    }
+      wsClients.clear();
+      await new Promise<void>((resolve) => {
+        wss.close(() => {
+          server.close(() => resolve());
+        });
+      });
+      if (descriptorPath && fs.existsSync(descriptorPath)) {
+        try {
+          const cur = JSON.parse(fs.readFileSync(descriptorPath, "utf8")) as Partial<DaemonDescriptor>;
+          if (cur.pid === process.pid) {
+            fs.unlinkSync(descriptorPath);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      lockHandle?.release();
+      opts?.onShutdown?.();
+    })();
+    return closingPromise;
   };
 
   return {

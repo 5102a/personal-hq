@@ -506,6 +506,29 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "sf_daemon_status",
+    description: "Read-only inspection of the local Software Factory daemon status (PID, lock state, health endpoint, and version coherence).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        includeCoherence: { type: "boolean", description: "Include multi-end version coherence inspection (default true)." },
+        probeRemotePeers: { type: "boolean", description: "Probe remote AetherDesk peers (default false)." },
+      },
+    },
+  },
+  {
+    name: "sf_version_check",
+    description: "Read-only multi-end version coherence check across local package, running daemon, web static assets, global sf CLI, and remote AetherDesk peers.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        probeRemotePeers: { type: "boolean", description: "Probe remote AetherDesk peers via AetherHubClient (default true)." },
+      },
+    },
+  },
 ] as const;
 
 function textResult(data: unknown) {
@@ -935,6 +958,19 @@ async function callMcpTool(
           limit: num("limit"),
         }),
       });
+    case "sf_daemon_status":
+      return textResult(
+        await kernel.daemon.status({
+          includeCoherence: bool("includeCoherence") ?? true,
+          probeRemotePeers: bool("probeRemotePeers") ?? false,
+        })
+      );
+    case "sf_version_check":
+      return textResult(
+        await kernel.version.check({
+          probeRemotePeers: bool("probeRemotePeers") ?? true,
+        })
+      );
     default:
       throw new Error(`Unknown MCP tool: ${name}`);
   }

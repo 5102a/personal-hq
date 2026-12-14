@@ -1,3 +1,23 @@
+import {
+  getDaemonStatus,
+  readDaemonDescriptor,
+  restartDaemon,
+  startDaemonDetached,
+  stopDaemon,
+  type RestartDaemonOptions,
+  type StartDaemonDetachedOptions,
+} from "../daemon/lifecycle.js";
+import { inspectDaemonLock } from "../daemon/lock.js";
+import {
+  computeBuildFingerprint,
+  inspectVersionCoherence,
+  planUpgradeOrRollback,
+  readVersionHistory,
+  recordVersionSnapshot,
+  rollbackVersion,
+  type InspectVersionCoherenceOptions,
+  type VersionSnapshot,
+} from "../daemon/version.js";
 import { createDeliveryApi } from "../delivery/api.js";
 import { decorateNodes } from "../delivery/nodes.js";
 import { createTraceApi } from "../trace/api.js";
@@ -2312,6 +2332,46 @@ export class SoftwareFactoryKernel {
       const dirs = this.getFactoryDirs(entry);
       return listArtifacts(dirs.rootDir, opts);
     },
+  };
+
+  readonly daemon = {
+    descriptor: () => readDaemonDescriptor(this.homeDir),
+    lock: () => inspectDaemonLock(this.homeDir),
+    status: (opts?: {
+      includeCoherence?: boolean;
+      timeoutMs?: number;
+      probeRemotePeers?: boolean;
+      packageRoot?: string;
+    }) => getDaemonStatus(this.homeDir, opts),
+    start: (opts?: Omit<StartDaemonDetachedOptions, "homeDir">) =>
+      startDaemonDetached({ ...opts, homeDir: this.homeDir }),
+    stop: (opts?: { timeoutMs?: number; forceKillOnTimeout?: boolean }) =>
+      stopDaemon(this.homeDir, opts),
+    restart: (opts?: Omit<RestartDaemonOptions, "homeDir">) =>
+      restartDaemon({ ...opts, homeDir: this.homeDir }),
+  };
+
+  readonly version = {
+    fingerprint: (packageRoot?: string, webDirOverride?: string) =>
+      computeBuildFingerprint(packageRoot, webDirOverride),
+    check: (opts?: Omit<InspectVersionCoherenceOptions, "homeDir">) =>
+      inspectVersionCoherence({ ...opts, homeDir: this.homeDir }),
+    history: () => readVersionHistory(this.homeDir),
+    record: (opts?: { packageRoot?: string; note?: string; source?: VersionSnapshot["source"] }) =>
+      recordVersionSnapshot({ ...opts, homeDir: this.homeDir }),
+    plan: (opts?: {
+      packageRoot?: string;
+      action?: "upgrade" | "rollback";
+      targetVersion?: string;
+      targetId?: string;
+      daemonRunning?: boolean;
+    }) => planUpgradeOrRollback({ ...opts, homeDir: this.homeDir }),
+    rollback: (opts?: {
+      packageRoot?: string;
+      targetId?: string;
+      targetVersion?: string;
+      dryRun?: boolean;
+    }) => rollbackVersion({ ...opts, homeDir: this.homeDir }),
   };
 
   readonly events = {

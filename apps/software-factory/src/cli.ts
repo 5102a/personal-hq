@@ -9,6 +9,20 @@ import { AetherHubClient } from "./aether/hub-client.js";
 import {
   loadFactoryConfig, loadProjectConfig, loadWorkOrder, parseStructuredFile, validateProjectConfig, VALID_REASONING_EFFORTS,
 } from "./config/loader.js";
+import {
+  getDaemonStatus,
+  restartDaemon,
+  startDaemonDetached,
+  stopDaemon,
+} from "./daemon/lifecycle.js";
+import {
+  computeBuildFingerprint,
+  inspectVersionCoherence,
+  planUpgradeOrRollback,
+  readVersionHistory,
+  recordVersionSnapshot,
+  rollbackVersion,
+} from "./daemon/version.js";
 import { checkRunId, resumeRun, runWorkOrder } from "./engine/orchestrator.js";
 import { createFactoryKernel, type SoftwareFactoryKernel } from "./kernel/kernel.js";
 import { localMappingAgent } from "./onboarding/agent.js";
@@ -167,7 +181,10 @@ Usage:
 
   Service & Protocol Interfaces:
     sf serve [--host 127.0.0.1] [--port 18920] [--home <dir>]
+    sf daemon status|start|stop|restart [--host 127.0.0.1] [--port 18920] [--home <dir>] [--json]
+    sf version check|history|rollback [--id <snapshot-id>] [--version <ver>] [--dry-run] [--home <dir>] [--json]
     sf mcp [--home <dir>]
+    sf --version [--json]
 `);
 }
 
@@ -861,10 +878,16 @@ async function handleServeCommand(
     throw new Error(`Invalid port: ${String(parsed.flags.port)}`);
   }
 
+  let resolveWait!: () => void;
+  const waitUntilClosed = new Promise<void>((resolve) => {
+    resolveWait = resolve;
+  });
+
   const running = await startFactoryServer({
     kernel,
     host,
     port,
+    onShutdown: resolveWait,
   });
 
   console.log(
@@ -883,13 +906,123 @@ async function handleServeCommand(
     )
   );
 
-  await new Promise<void>((resolve) => {
-    const shutdown = () => {
-      void running.close().finally(() => resolve());
-    };
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
-  });
+  const shutdown = () => {
+    void running.close().finally(() => resolveWait());
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+  await waitUntilClosed;
+}
+
+async function handleDaemonCommand(parsed: ParsedArgs, homeDir?: string): Promise<void> {
+  const sub = parsed.positionals[0] ?? "status";
+  switch (sub) {
+    case "status": {
+      const status = await getDaemonStatus(homeDir, {
+        includeCoherence: parsed.flags["no-coherence"] !== true,
+        probeRemotePeers: Boolean(parsed.flags.peers),
+      });
+      console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+    case "start": {
+      const host = getStringFlag(parsed.flags, "host", "127.0.0.1")!;
+      const port = Number(getStringFlag(parsed.flags, "port", "18920"));
+      if (!Number.isInteger(port) || port < 0 || port > 65535) {
+        throw new Error(`Invalid port: ${String(parsed.flags.port)}`);
+      }
+      const waitReadyMs = parsed.flags["wait-ms"] ? Number(parsed.flags["wait-ms"]) : undefined;
+      const status = await startDaemonDetached({
+        homeDir,
+        host,
+        port,
+        waitReadyMs,
+      });
+      console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+    case "stop": {
+      const timeoutMs = parsed.flags.timeout ? Number(parsed.flags.timeout) : undefined;
+      const res = await stopDaemon(homeDir, { timeoutMs });
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.stopped) process.exitCode = 1;
+      return;
+    }
+    case "restart": {
+      const host = getStringFlag(parsed.flags, "host");
+      const portFlag = getStringFlag(parsed.flags, "port");
+      const port = portFlag !== undefined ? Number(portFlag) : undefined;
+      if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
+        throw new Error(`Invalid port: ${String(parsed.flags.port)}`);
+      }
+      const stopTimeoutMs = parsed.flags.timeout ? Number(parsed.flags.timeout) : undefined;
+      const res = await restartDaemon({
+        homeDir,
+        host,
+        port,
+        stopTimeoutMs,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    default:
+      throw new Error(`Unknown daemon subcommand '${sub}'. Use status|start|stop|restart.`);
+  }
+}
+
+async function handleVersionCommand(parsed: ParsedArgs, homeDir?: string): Promise<void> {
+  const sub = parsed.positionals[0] ?? "check";
+  switch (sub) {
+    case "check": {
+      const report = await inspectVersionCoherence({
+        homeDir,
+        probeRemotePeers: parsed.flags["no-peers"] !== true,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    case "history": {
+      if (parsed.flags.record) {
+        const recorded = recordVersionSnapshot({
+          homeDir,
+          note: getStringFlag(parsed.flags, "note"),
+          source: "manual",
+        });
+        console.log(JSON.stringify(recorded, null, 2));
+        return;
+      }
+      console.log(JSON.stringify(readVersionHistory(homeDir), null, 2));
+      return;
+    }
+    case "plan": {
+      const action = getStringFlag(parsed.flags, "action") === "rollback" ? "rollback" : "upgrade";
+      const coherence = await inspectVersionCoherence({
+        homeDir,
+        probeRemotePeers: false,
+      });
+      const plan = planUpgradeOrRollback({
+        homeDir,
+        action,
+        targetVersion: getStringFlag(parsed.flags, "version"),
+        targetId: getStringFlag(parsed.flags, "id"),
+        coherence,
+      });
+      console.log(JSON.stringify({ coherence, plan }, null, 2));
+      return;
+    }
+    case "rollback": {
+      const res = rollbackVersion({
+        homeDir,
+        targetId: getStringFlag(parsed.flags, "id"),
+        targetVersion: getStringFlag(parsed.flags, "version"),
+        dryRun: Boolean(parsed.flags["dry-run"]),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    default:
+      throw new Error(`Unknown version subcommand '${sub}'. Use check|history|rollback.`);
+  }
 }
 
 async function runOnboarding(parsed: ParsedArgs) {
@@ -968,6 +1101,26 @@ async function runOnboarding(parsed: ParsedArgs) {
 async function main(): Promise<void> {
   const parsed = parseCliArgs(process.argv.slice(2));
   const homeDir = getStringFlag(parsed.flags, "home");
+
+  if (parsed.command === "--version" || parsed.command === "-v") {
+    const fp = computeBuildFingerprint(APP_ROOT);
+    if (parsed.flags.json) {
+      console.log(JSON.stringify({ version: fp.version, buildHash: fp.buildHash, webVersion: fp.webVersion }, null, 2));
+    } else {
+      console.log(fp.version);
+    }
+    return;
+  }
+
+  if (parsed.command === "daemon") {
+    await handleDaemonCommand(parsed, homeDir);
+    return;
+  }
+
+  if (parsed.command === "version") {
+    await handleVersionCommand(parsed, homeDir);
+    return;
+  }
 
   if (parsed.command === "trace") return handleTraceCommand(parsed, homeDir);
 
