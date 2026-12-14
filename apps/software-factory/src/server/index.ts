@@ -1,4 +1,5 @@
 import type { ApprovalDecision } from "../delivery/approvals.js";
+import { createTraceStreams, traceError, traceIdParam, traceQuery, watchTraceRecovery } from "../trace/http.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -148,6 +149,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
     void handleHttpRequest(req, res);
   });
 
+  const traceStreams = createTraceStreams(kernel);
   const wss = new WebSocketServer({ noServer: true });
   const wsClients = new Map<
     WebSocket,
@@ -357,6 +359,30 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
         if (factoryMatch) {
           const factoryId = decodeURIComponent(factoryMatch[1]!);
           const sub = factoryMatch[2] ?? "";
+          if (sub === "traces" || sub.startsWith("traces/")) {
+            if (!checkWriteAuth(req, res)) return;
+            if (method !== "GET") return sendJson(res, 405, { error: "Trace is read-only" });
+            const match = sub.match(/^traces(?:\/([^/]+)(?:\/(replay|stream))?)?$/);
+            if (!match) return sendJson(res, 404, { error: "Trace not found" });
+            try {
+              const filters = Object.fromEntries(url.searchParams);
+              if (Object.keys(filters).length !== url.searchParams.size) throw new Error("Invalid repeated filter");
+              const op = match[2] === "stream" ? "stream" : match[2] === "replay" ? "replay" : match[1] ? "get" : "list";
+              const query = traceQuery(op, factoryId, filters);
+              if (op === "list") return sendJson(res, 200, { traces: kernel.traces.list(query) });
+              const runId = traceIdParam(decodeURIComponent(match[1]!));
+              if (op === "stream") {
+                const lastId = req.headers["last-event-id"];
+                if (Array.isArray(lastId)) throw new Error("Invalid trace cursor");
+                return traceStreams.open(runId, query, lastId, res);
+              }
+              sendJson(res, 200, kernel.traces[op](runId, query));
+            } catch (err) {
+              const error = traceError(err);
+              sendJson(res, error === "Trace not found" ? 404 : error === "Invalid trace request" ? 400 : 503, { error });
+            }
+            return;
+          }
           if (sub.startsWith("delivery/")) {
             if (method !== "GET" && !checkWriteAuth(req, res)) return;
             const query = (name: string) => {
@@ -653,6 +679,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
                 : undefined;
             const result = await kernel.sessions.start({
               factoryId,
+              previousRunId: body.previousRunId === undefined ? undefined : traceIdParam(body.previousRunId),
               specPath: String(body.specPath ?? ""),
               mode: body.mode === "plan" ? "plan" : "run",
               approve: body.approve === true,
@@ -874,6 +901,13 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
         return;
       }
 
+      if (pathname === "/trace-project.js" && method === "GET") {
+        const script = fs.readFileSync(new URL("../trace/project.js", import.meta.url));
+        res.writeHead(200, { "Content-Type": MIME_TYPES[".js"]!, "Cache-Control": "no-store" });
+        res.end(script);
+        return;
+      }
+
       // Static Web Control Panel hosting
       if (method === "GET") {
         serveWebStatic(pathname, res);
@@ -953,7 +987,10 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
     fs.writeFileSync(descriptorPath, JSON.stringify(desc, null, 2) + "\n", "utf8");
   }
 
+  const recovery = writeDescriptor ? watchTraceRecovery(kernel) : undefined;
   const close = async (): Promise<void> => {
+    clearInterval(recovery);
+    traceStreams.close();
     for (const [ws, st] of wsClients.entries()) {
       st.unsubscribe();
       try {

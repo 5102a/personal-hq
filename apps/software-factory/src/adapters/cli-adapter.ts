@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execSilent } from "../exec/silent-exec.js";
+import { tracedExec } from "./trace.js";
 import type {
   BuildOutcome,
   CliAgentProviderConfig,
@@ -43,7 +43,7 @@ export class CliAgentAdapter implements AgentAdapter {
     const stdin = this.config.stdinPrompt || !usesPlaceholder ? prompt : undefined;
 
     let streamedAny = false;
-    const result = await execSilent({
+    const { result, call } = await tracedExec({ runtime, stage, providerId: this.providerId }, "cli-agent", prompt, {
       command: this.config.command,
       args: resolvedArgs,
       cwd,
@@ -73,38 +73,43 @@ export class CliAgentAdapter implements AgentAdapter {
         });
       },
     });
-    if (!streamedAny && result.stdout.trim()) {
-      runtime.onOutput?.({
-        stage,
-        providerId: this.providerId,
-        stream: "text",
-        text: result.stdout,
-        final: true,
-      });
-    }
+    try {
+      if (!streamedAny && result.stdout.trim()) {
+        runtime.onOutput?.({
+          stage,
+          providerId: this.providerId,
+          stream: "text",
+          text: result.stdout,
+          final: true,
+        });
+      }
 
-    const combinedLog = [
-      `command: ${this.config.command}`,
-      `exitCode: ${result.exitCode}`,
-      `timedOut: ${result.timedOut}`,
-      `modeUsed: ${result.modeUsed}`,
-      `durationMs: ${result.durationMs}`,
-      "--- STDOUT ---",
-      result.stdout,
-      "--- STDERR ---",
-      result.stderr,
-    ].join("\n");
-    fs.writeFileSync(logFile, combinedLog, "utf8");
+      const combinedLog = [
+        `command: ${this.config.command}`,
+        `exitCode: ${result.exitCode}`,
+        `timedOut: ${result.timedOut}`,
+        `modeUsed: ${result.modeUsed}`,
+        `durationMs: ${result.durationMs}`,
+        "--- STDOUT ---",
+        result.stdout,
+        "--- STDERR ---",
+        result.stderr,
+      ].join("\n");
+      fs.writeFileSync(logFile, combinedLog, "utf8");
 
-    if (result.timedOut) {
-      throw new Error(`CLI provider '${this.providerId}' timed out after ${this.config.timeoutSec ?? 300}s`);
+      if (result.timedOut) {
+        throw new Error(`CLI provider '${this.providerId}' timed out after ${this.config.timeoutSec ?? 300}s`);
+      }
+      if (result.exitCode !== 0) {
+        throw new Error(
+          `CLI provider '${this.providerId}' exited with code ${result.exitCode}: ${(result.stderr || result.stdout).slice(0, 400)}`
+        );
+      }
+      call.done(result.stdout);
+      return result;
+    } catch (error) {
+      throw call.fail(error, result.timedOut ? "provider_timeout" : "provider_failed");
     }
-    if (result.exitCode !== 0) {
-      throw new Error(
-        `CLI provider '${this.providerId}' exited with code ${result.exitCode}: ${(result.stderr || result.stdout).slice(0, 400)}`
-      );
-    }
-    return result;
   }
 
   async plan(req: PlanRequest): Promise<ExecutionPlan> {

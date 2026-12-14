@@ -949,6 +949,7 @@ export interface NodeInstance {
 }
 
 export interface RunState extends WorkItemExecution {
+  previousRunId?: string;
   workflowVersion?: string;
   approvalHistory?: import("./delivery/approvals.js").ApprovalRequest[];
   executionTimings?: Record<string, { startedAt: string; finishedAt: string }>;

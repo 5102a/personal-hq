@@ -1,3 +1,4 @@
+import { traceError, traceIdParam, traceQuery } from "../trace/http.js";
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
 import { getPackageVersion } from "../kernel/registry.js";
 import type { CompiledStage } from "../profiles/compiler.js";
@@ -267,6 +268,7 @@ export const MCP_TOOLS = [
       required: ["specPath"],
       properties: {
         factoryId: { type: "string" },
+        previousRunId: { type: "string" },
         specPath: { type: "string" },
         mode: { type: "string", enum: ["run", "plan"] },
         approve: { type: "boolean" },
@@ -278,6 +280,32 @@ export const MCP_TOOLS = [
       },
     },
   },
+  {
+    name: "sf_list_traces",
+    description: "List sanitized run traces in one factory, optionally filtered by project.",
+    inputSchema: {
+      type: "object", required: ["factoryId"], additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" }, projectId: { type: "string" },
+        q: { type: "string" }, status: { type: "string" }, from: { type: "string" }, to: { type: "string" },
+        offset: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  ...(["sf_get_trace", "sf_replay_trace"] as const).map(name => ({
+    name,
+    description: name === "sf_get_trace"
+      ? "Read sanitized trace events, coverage and current projection."
+      : "Inspect a historical trace prefix without executing tools or approvals.",
+    inputSchema: {
+      type: "object", required: ["factoryId", "runId"], additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" }, projectId: { type: "string" }, runId: { type: "string" },
+        afterSeq: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1 },
+        ...(name === "sf_replay_trace" && { atSeq: { type: "integer", minimum: 0 } }),
+      },
+    },
+  })),
   {
     name: "sf_list_sessions",
     description: "List historical and active sessions across all factories or filtered by factoryId / projectId / status.",
@@ -757,6 +785,7 @@ async function callMcpTool(
       return textResult(
         await kernel.sessions.start({
           factoryId: str("factoryId"),
+          previousRunId: args.previousRunId === undefined ? undefined : traceIdParam(args.previousRunId),
           specPath: String(args.specPath ?? ""),
           mode: str("mode") as "run" | "plan" | undefined,
           approve: bool("approve"),
@@ -764,6 +793,22 @@ async function callMcpTool(
           wait: bool("wait") ?? false,
         })
       );
+    case "sf_list_traces":
+    case "sf_get_trace":
+    case "sf_replay_trace": {
+      const { factoryId, runId, ...filters } = args;
+      const op = name === "sf_list_traces" ? "list" : name === "sf_get_trace" ? "get" : "replay";
+      try {
+        const query = traceQuery(op, factoryId, filters, false);
+        if (op === "list") {
+          if (runId !== undefined) throw new Error("Invalid trace filter");
+          return textResult({ traces: kernel.traces.list(query) });
+        }
+        return textResult(kernel.traces[op](traceIdParam(runId), query));
+      } catch (err) {
+        throw new Error(traceError(err));
+      }
+    }
     case "sf_list_sessions":
       return textResult({
         sessions: kernel.sessions.list({

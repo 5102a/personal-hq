@@ -1,4 +1,4 @@
-export function createDeliveryBoard({ api, esc, fmtTime, openSession, openCreateSpecModal, showToast }) {
+export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace, openCreateSpecModal, showToast }) {
   const el = id => document.getElementById(`delivery-${id}`);
   const project = el("project");
   const list = el("list");
@@ -216,6 +216,7 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openCreate
       ${metrics(run)}
       ${meta(`下一步 · ${label(run.nextAction)}`)}
       <div class="action-group">
+        <button class="btn btn-sm" type="button" data-trace="${esc(run.runId)}">执行追踪</button>
         <button class="btn btn-sm" type="button" data-session="${esc(run.runId)}">查看会话</button>
         ${run.workflowVersion ? `<button class="btn btn-sm" type="button" data-version="${esc(run.workflowVersion)}" title="${esc(run.workflowVersion)}">流程 ${esc(run.workflowVersion.slice(0, 12))}</button>` : meta("流程版本未记录")}
         ${wait?.approvalId ? `<button class="btn btn-sm" type="button" data-inbox="${esc(run.runId)}">审批待办</button>` : ""}
@@ -381,6 +382,7 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openCreate
     if (!button) return;
     const data = button.dataset;
     const r = current();
+    if (data.trace) openTrace(data.trace, projectId);
     if (data.session) openSession(data.session, projectId);
     if (data.version) switchView("workflows", data.version);
     if (data.inbox) {
@@ -399,9 +401,10 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openCreate
       const warning = active.length
         ? `还有 ${active.length} 次运行未结束，最近一次为${label(active[0].status)}（${active[0].runId}）。\n如需处理原任务，请取消并展开该次运行，选择「查看会话」。\n\n`
         : "";
-      const action = order.runs.length ? "将新建独立运行，不会继续原任务。确认重新运行" : "确认启动";
+      const previousRunId = order.runs[0]?.runId;
+      const action = previousRunId ? `来源运行 ${previousRunId}。将新建独立运行，不会继续原任务。确认重新运行` : "确认启动";
       if (!confirm(`${warning}${action}工单 ${spec.id}？\n${factoryId} / ${projectId} · 需求 ${r.requirementId}\n${spec.title}\n风险等级 ${spec.riskLevel}。实际执行可能产生费用。`)) return;
-      void submit(`${factoryPath()}/sessions`, { specPath: spec.specPath, mode: "run", wait: false }, "已启动运行");
+      void submit(`${factoryPath()}/sessions`, { specPath: spec.specPath, mode: "run", wait: false, previousRunId }, "已启动运行");
     }
   });
 

@@ -1,4 +1,8 @@
 export * from "../types.js";
+export type { TraceInput, TraceEvent, TraceStatus, TraceKind, TraceCoverage, TraceJournal } from "../trace/model.js";
+export { projectTrace, type TraceProjection, type TraceSpan } from "../trace/project.js";
+export { configuredTraces, type TraceScope, type TraceQuery, type TraceSummary,
+  type TraceDetail, type HostToolSpan } from "../trace/api.js";
 export {
   VALID_REASONING_EFFORTS,
   findStructuredFileById,

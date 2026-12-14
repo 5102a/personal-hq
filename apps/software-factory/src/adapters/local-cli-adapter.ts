@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { execSilent } from "../exec/silent-exec.js";
+import { tracedExec } from "./trace.js";
 import { compileRoleForLocalCli, type CompiledStage } from "../profiles/compiler.js";
 import type {
   BuildOutcome,
@@ -103,7 +103,10 @@ export class LocalCliAdapter implements AgentAdapter {
 
     const outStage = stage === "review" ? "verify" : stage;
     let streamedAny = false;
-    const result = await execSilent({
+    const { result, call } = await tracedExec({
+      runtime, stage: outStage, providerId: this.providerId, role: role.roleName,
+      model: this.config.preset === "custom" ? undefined : execution?.model?.trim() || this.config.model,
+    }, "local-cli", prompt, {
       command: compiled.command,
       args,
       cwd: runtime.worktreePath,
@@ -139,66 +142,69 @@ export class LocalCliAdapter implements AgentAdapter {
         });
       },
     });
+    try {
+      let extracted = result.stdout;
+      if (compiled.outputFilePath && fs.existsSync(compiled.outputFilePath)) {
+        const fileText = fs.readFileSync(compiled.outputFilePath, "utf8").trim();
+        if (fileText) extracted = fileText;
+      }
 
-    let extracted = result.stdout;
-    if (compiled.outputFilePath && fs.existsSync(compiled.outputFilePath)) {
-      const fileText = fs.readFileSync(compiled.outputFilePath, "utf8").trim();
-      if (fileText) extracted = fileText;
-    }
+      const unwrapped = unwrapCliTextOutput(extracted);
+      if (!streamedAny && unwrapped.trim()) {
+        runtime.onOutput?.({
+          stage: outStage,
+          role: role.roleName,
+          providerId: this.providerId,
+          ...(execution?.model ? { model: execution.model } : {}),
+          ...(execution?.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
+          stream: "text",
+          text: unwrapped,
+          final: true,
+        });
+      }
 
-    const unwrapped = unwrapCliTextOutput(extracted);
-    if (!streamedAny && unwrapped.trim()) {
-      runtime.onOutput?.({
-        stage: outStage,
-        role: role.roleName,
-        providerId: this.providerId,
-        ...(execution?.model ? { model: execution.model } : {}),
-        ...(execution?.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
-        stream: "text",
+      const logFile = path.join(runtime.logsDir, logName);
+      fs.writeFileSync(
+        logFile,
+        [
+          `preset: ${this.config.preset}`,
+          `command: ${compiled.command}`,
+          `args: ${JSON.stringify(args)}`,
+          `mappings: ${compiled.appliedMappings.join(", ")}`,
+          `exitCode: ${result.exitCode}`,
+          `timedOut: ${result.timedOut}`,
+          `modeUsed: ${result.modeUsed}`,
+          `durationMs: ${result.durationMs}`,
+          "--- EXTRACTED ---",
+          extracted,
+          "--- STDOUT ---",
+          result.stdout,
+          "--- STDERR ---",
+          result.stderr,
+        ].join("\n"),
+        "utf8"
+      );
+
+      if (result.timedOut) {
+        throw new Error(
+          `Local CLI provider '${this.providerId}' (${this.config.preset}) timed out after ${this.config.timeoutSec ?? 300}s`
+        );
+      }
+      if (result.exitCode !== 0) {
+        throw new Error(
+          `Local CLI provider '${this.providerId}' (${this.config.preset}) exited ${result.exitCode}: ${(result.stderr || result.stdout).slice(0, 400)}`
+        );
+      }
+      call.done(unwrapped);
+      return {
         text: unwrapped,
-        final: true,
-      });
+        durationMs: result.durationMs,
+        logFile,
+        mappings: compiled.appliedMappings,
+      };
+    } catch (error) {
+      throw call.fail(error, result.timedOut ? "provider_timeout" : "provider_failed");
     }
-
-    const logFile = path.join(runtime.logsDir, logName);
-    fs.writeFileSync(
-      logFile,
-      [
-        `preset: ${this.config.preset}`,
-        `command: ${compiled.command}`,
-        `args: ${JSON.stringify(args)}`,
-        `mappings: ${compiled.appliedMappings.join(", ")}`,
-        `exitCode: ${result.exitCode}`,
-        `timedOut: ${result.timedOut}`,
-        `modeUsed: ${result.modeUsed}`,
-        `durationMs: ${result.durationMs}`,
-        "--- EXTRACTED ---",
-        extracted,
-        "--- STDOUT ---",
-        result.stdout,
-        "--- STDERR ---",
-        result.stderr,
-      ].join("\n"),
-      "utf8"
-    );
-
-    if (result.timedOut) {
-      throw new Error(
-        `Local CLI provider '${this.providerId}' (${this.config.preset}) timed out after ${this.config.timeoutSec ?? 300}s`
-      );
-    }
-    if (result.exitCode !== 0) {
-      throw new Error(
-        `Local CLI provider '${this.providerId}' (${this.config.preset}) exited ${result.exitCode}: ${(result.stderr || result.stdout).slice(0, 400)}`
-      );
-    }
-
-    return {
-      text: unwrapped,
-      durationMs: result.durationMs,
-      logFile,
-      mappings: compiled.appliedMappings,
-    };
   }
 
   async plan(req: PlanRequest): Promise<ExecutionPlan> {

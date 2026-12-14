@@ -27,7 +27,7 @@ Personal HQ 多应用架构下的独立开源应用：**零模型 API Key 配置
 
 5. **单包多界面（SDK · CLI · MCP · HTTP/WS · 原生 Web 控制台）**
    - **内核 SDK**：`@5102a/software-factory/sdk`（官方预设、托管多工厂、项目/流水线/工单管理、会话生命周期、实时事件流）
-   - **CLI (`sf`)**：`preset`、`factory`、`project`、`pipeline`、`init/validate/run/resume`、`session`、`serve`、`mcp`
+   - **CLI (`sf`)**：`preset`、`factory`、`project`、`pipeline`、`init/validate/run/resume`、`session`、`trace`、`serve`、`mcp`
    - **MCP Server**：Stdio JSON-RPC 2.0（`sf mcp`）与 Streamable HTTP（`POST /mcp`），支持 Personal HQ 个人总管按项目一键建单派活
    - **HTTP REST + WebSocket/SSE 服务 & 零构建 Web 控制面板**：默认绑定 `127.0.0.1:18920`，写操作强制校验动态 Bearer Token（`~/.software-factory/daemon.json`）与同源保护，内置项目/流水线/共享能力管理、按项目筛选会话与可交互 SVG A2A 拓扑图。
 
@@ -79,6 +79,98 @@ const session = await kernel.sessions.start({
   wait: false,
 });
 ```
+
+## 运行追踪与历史回放
+
+一次运行对应一条 Trace。恢复暂停的运行会沿用它。重新运行会执行新的任务并生成独立记录，可用 `sf run` 的 `--previous-run <run-id>` 或 SDK 启动参数 `previousRunId` 显式关联同一配置、工厂、项目、需求和工单下的上次运行。这里的回放按事件序号重建某次运行当时可见的状态，不调用模型、执行工具、重新审批或重发外部操作。要验证候选流程能否解释一组历史案例，见[存量项目接入与历史回放](#存量项目接入与历史回放)。
+
+### 从改派查到门禁
+
+1. 在「执行追踪」的「历史回捞」中按项目、需求号、执行者、结果或开始时间查找运行。也可从会话详情或「需求交付」中展开的运行进入。先核对工厂、项目、工单与运行 ID，避免把同名需求的不同尝试混在一起。
+2. 选择「查看」跟随现场。「调度拓扑」展示本次运行上报的派单、调用和依赖，A2A 拓扑用于查看工厂配置。选中一次尝试后，切换到「Trace 明细」查看时间、执行者、失败类别、证据引用和前次尝试。工具内部细节以适配器能提供的记录为限。
+3. 选择「回放」。若有改派记录，点「定位改派」并退到前一事件，检查原尝试和门禁当时等待的条件，再逐步前进。首个尝试失败与后续尝试成功分别保留。分别核对本地验证、投递与线上生效，后续回滚不会改写回滚前的画面。
+4. 可逐事件播放，也可按实际间隔播放并跳过长等待。改变播放速度不改动原始耗时。检查结束后选择「回到现场」查看最新记录。
+
+### 判断是否可以继续
+
+- **改派**。派单前失败可以尝试备用执行者。派单后，只有适配器明确确认可安全重试，才可继续改派。超时本身不能证明任务已停止。若副作用不明，调度器停止改派，先由宿主核对原任务和目标系统，再决定是否另行重跑。
+- **进程状态**。现场的 `coverage.liveness` 为 `owner_present` 仅表示记录中的进程存在，不能证明任务仍在推进。显示 `unconfirmed` 时，按待核对处理。SSE 心跳只表示连接仍在，历史回放也无法证明进程当前存活。
+- **取消**。正在执行的任务须由持有控制器的内核发出中止请求。其他进程调用 `kernel.sessions.cancel` 时会返回 `cancelled: false` 和 `reason: "owner_unconfirmed"`。等待中的任务会在锁内复核等待回执。即使取消请求已受理，仍须核对最终结果与外部副作用。
+
+### 只读查询
+
+以下用 `sample` 工厂中已存在的合成项目 `demo` 举例。使用同一版本的 CLI，从列表选取运行 ID，再从明细选取实际存在的序号。示例中的 `RUN_ID` 和 `12` 都需替换。列表可加 `--q` 检索标识，或用 `--status timeout` 查找含超时的运行、`--status gap` 查找记录不完整的运行。
+
+```bash
+sf trace list --factory sample --project demo --limit 10
+sf trace get RUN_ID --factory sample --project demo
+sf trace replay RUN_ID --factory sample --project demo --at-seq 12
+sf trace get RUN_ID --factory sample --project demo --after-seq 12
+```
+
+显式配置的工厂可用 `--config ./factory.yaml` 替换 `--factory sample`。MCP 读取工具为 `sf_list_traces`、`sf_get_trace` 和 `sf_replay_trace`。传入 `factoryId`，读取单次运行时提供 `runId`，按需传入 `projectId`、`afterSeq` 或 `atSeq`。
+
+```ts
+import { createFactoryKernel } from "@5102a/software-factory/sdk";
+
+const kernel = createFactoryKernel();
+const scope = { factoryId: "sample", projectId: "demo" };
+const [row] = await kernel.traces.list({ ...scope, limit: 10 });
+if (row) {
+  const detail = await kernel.traces.get(row.runId, scope);
+  console.log(detail.coverage);
+  const failure = detail.events.find(event => event.status === "failed");
+  if (failure) {
+    const past = await kernel.traces.replay(row.runId, { ...scope, atSeq: failure.seq });
+    console.log(past.projection.status, past.projection.spans);
+  }
+}
+```
+
+显式配置也可使用 SDK 的 `configuredTraces("./factory.yaml")`，直接调用返回对象的 `list`、`get` 和 `replay`。读取单次运行会返回 `summary`、`events`、`coverage` 和 `projection`。只想查看历史时应使用 `atSeq`，不能用限制事件条数的 `limit` 代替。
+
+### 接入实时流和断线补读
+
+沿用工厂守护进程。以下 GET 路径均相对于 `/api/v1/factories/:factoryId/traces`。通过请求头 `Authorization: Bearer …` 或 `X-SF-Token` 提供守护进程令牌，不要把令牌放入 URL、日志或示例数据。在工厂范围内，传入 `projectId` 才会按项目精确筛选。不同项目的同名需求须分别查询。省略该参数时，列表可能包含多个项目和未绑定项目的运行。
+
+| 查询 | 路径后缀 | 结果 |
+| --- | --- | --- |
+| 历史回捞 | 无 | `{ traces: [...] }`，可用 `q`、`status`、`from`、`to`、`offset` 和 `limit` 筛选或分页 |
+| 明细或增量 | `/:runId` | `afterSeq=N` 只返回序号大于 N 的事件，当前投影仍可包含更新的结果 |
+| 历史回放 | `/:runId/replay` | `atSeq=N` 查看截至 N 的事件和投影 |
+| 实时流 | `/:runId/stream` | SSE 的 `trace` 携带事件，`coverage` 携带覆盖信息 |
+
+按运行保存最后连续收到的序号。断线后用 `afterSeq` 或 `Last-Event-ID` 续读，二者同时提供时采用较大值。按事件 ID 去重。按 `seq` 还原接收顺序，`occurredAt` 表示发生时间，`ts` 表示入库时间。查看 `parentSpanId`、`previousSpanId`、`links` 区分父调用、前次尝试和额外依赖，时间相邻不足以证明因果关系。
+
+### 缺口与数据边界
+
+- 每次运行单独追加到运行目录下的 `trace/events.jsonl`，保留原有 `events.jsonl`。旧运行优先读取可识别的历史事件，缺少事件时只能依据可用快照展示有限状态。恢复等操作变更旧运行前，系统会尝试固定当时能验证的历史记录。带 `coverage.legacy` 的记录仍不完整，不补造调用关系。
+- 检查 `gaps`、`pending`、`issues` 和 `lastSeq`。发现缺号时从缺口之前补读，仍缺失的区间按未知处理。`complete` 仅表示追踪记录连续，不能保证采集了执行者内部的每次操作。
+- 仅提供脱敏的标识、类别、摘要及证据引用。不要将提示词、内部思考、原始命令、路径、日志、错误正文、凭据或用户数据写入追踪字段。缺失的费用、调用细节和未核实的外部结果都保留未知。完整的执行者内部调用、远端任务健康检查和隔离环境重执行需要另行接入，无法由回放推断或触发。查看 Trace 不授予读取原始制品、恢复任务或重试外部写入的权限。
+
+### 宿主上报与恢复
+
+受信任的本地宿主可调用 `kernel.traces.recordTool(runId, scope, input)` 写入实际发生的工具调用。提供精确的工厂和项目范围。用已记录的 `agent` 或 `dispatch` 的 `spanId` 作为 `parentSpanId`，给出调用标识 `spanId`、工具标识 `tool`、状态 `status` 和来源事件标识 `sourceEventId`。一次调用从开始到结束沿用同一调用标识，每次状态变化使用新的事件标识，重送同一事件时复用原标识。该接口不能写入审批或门禁结论。
+
+查询、回放和订阅不清空待写队列。`sf serve` 在启动时和运行期间定期分批检查已登记工厂，尝试把暂存事件和已有业务回执补入 Trace。内嵌服务设置 `writeDescriptor: false` 时不开启该定时任务。获准维护本地数据的宿主也可用 `kernel.traces.recover(runId, scope)` 处理指定运行。两种方式都只补录追踪数据，不恢复工单、重试工具或代替审批。
+
+`coverage.issues` 出现 `business_pending` 时，业务回执尚未同步，现场投递与线上生效结果暂按 `unknown` 处理。补录后重新查询 `coverage.pending`、`issues` 和实际证据。若出现 `receipt_mismatch`，当前回执与追踪记录不一致，运行状态及三项结果均按未知处理。补录追加新事件，不覆盖先前的历史。指定 `atSeq` 回放时只看截至该序号的证据，不把当前进程状态或待同步提示套到过去。
+
+### 合成验收
+
+从源码的 `apps/software-factory` 目录运行。测试在临时仓库中使用合成工单和本地服务，避免连接真实执行者或发布平台。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm run build
+node --test dist/tests/trace-journey.test.js
+```
+
+核对三类场景。
+
+1. 从 CLI 显式配置恢复运行，首次尝试失败，改派时断开再续读 SSE。回放到首次失败时，不应出现后续尝试及其工具调用。
+2. 模拟投递、线上生效与回滚。检查早期投影不变、重跑另存记录、同名需求跨项目隔离。
+3. 暂时阻断追踪写入并记录一次人工干预。恢复写入条件后重启守护进程，确认只补入该条干预记录，工单仍在等待审批。
 
 ## 同一主目录中的项目发现
 
@@ -206,7 +298,7 @@ const { project, report } = await checkProject(tree, {
 - 工厂默认使用 `runtime.commitMode: verify-only`。本地验证通过后保留工作树，即使 `cleanupWorktreeOnPass: true` 也不会清理未提交的改动。宿主在工厂的 `factory.yaml` 显式配置 `runtime.commitMode: commit` 才允许引擎在隔离分支提交，使用 Git 当前身份和 hooks。该设置适用于整个工厂，请只给可信项目启用。工单批准不授予提交权限。外部 CLI、Agent 和检查命令自身的权限仍由宿主隔离。
 - `runtime.worktreesDir` 可指定工作树根目录。相对路径基于工厂配置目录，子目录名为 runId。缺省保留原来的 `runs/<runId>/worktree`。已有目录会阻止创建。
 - 可给不同工单设置相同的 `metadata.requirementId`，或在 `sf init` 时传入 `--requirement demo-1`。未指定时使用工单 ID。调用本地 SDK 的 `kernel.sessions.byRequirement("demo-1")` 按工厂、项目和工单查看各次运行。
-- 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者需要 `sf resume <runId> --approve`，若回执含 `wait.approvalId` 还需加 `--approval-id <id>`，后者补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，无后台轮询。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单若缺少快照，须重新规划。
+- 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者需要 `sf resume <runId> --approve`，若回执含 `wait.approvalId` 还需加 `--approval-id <id>`，后者补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，追踪补录不会自动恢复这些任务。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单若缺少快照，须重新规划。
 - 恢复会核对当前工单、计划、有效角色、工厂配置、目标与 Git 基线。已绑定的输入版本变化时须重新规划。审批和执行时限分别使用 `governance.approvalExpiresAt` 和 `limits.deadlineAt`，均填写带时区的 ISO 时间，继承时取最早值。执行预算 `maxTotalMinutes` 排除等待，按阶段及检查边界核验，单次调用仍由自身超时控制。回执保留总耗时 `durationMs`、累计等待 `waitingMs` 和执行耗时 `executionMs`。
 - `aap-recipe` 在构建前探测 `aap recipe --help`。缺少明确的 run 子命令时进入 `waiting_inputs`，不触发修复。若宿主使用其他适配器，请在项目中声明受支持的 `type: command` 检查，变更契约后重新规划。
 

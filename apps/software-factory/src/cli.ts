@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { configuredTraces } from "./trace/api.js";
+import { traceError, traceFilters, traceIdParam } from "./trace/http.js";
 import { AetherHubClient } from "./aether/hub-client.js";
 import {
   loadFactoryConfig, loadProjectConfig, loadWorkOrder, parseStructuredFile, validateProjectConfig, VALID_REASONING_EFFORTS,
@@ -68,6 +70,9 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     const token = argv[i]!;
     if (token.startsWith("--")) {
       const eq = token.indexOf("=");
+      if (command === "trace" && Object.hasOwn(flags, token.slice(2, eq > 2 ? eq : undefined))) {
+        throw new Error("Repeated trace flag");
+      }
       if (eq > 2) {
         flags[token.slice(2, eq)] = token.slice(eq + 1);
       } else {
@@ -143,7 +148,7 @@ Usage:
     sf discover [--factory <id> | --config <factory.yaml>]
     sf compile-role <role-name> [--target agy|codex|claude|aether-a2a] [--stage plan|build|review] [--model <model>] [--effort <level>] [--factory <id> | --config <factory.yaml>]
     sf plan <spec-path-or-id> [--effort <level>] [--factory <id> | --config <factory.yaml>]
-    sf run <spec-path-or-id> [--effort <level>] [--factory <id> | --config <factory.yaml>] [--approve] [--dry-run]
+    sf run <spec-path-or-id> [--previous-run <run-id>] [--effort <level>] [--factory <id> | --config <factory.yaml>] [--approve] [--dry-run]
     sf resume <run-id> [--approval-id <id>] [--effort <level>] [--factory <id> | --config <factory.yaml>] [--approve]
     sf signals --factory <id>  (foreground, one input-readiness event per JSON line on stdin)
     sf status [run-id] [--factory <id> | --config <factory.yaml>]
@@ -151,6 +156,9 @@ Usage:
     sf doctor [--factory <id> | --config <factory.yaml>] [--live]
 
   Session Management:
+    sf trace list (--factory <id> | --config <file>) [--project <id>] [--q <text>] [--status <status>] [--from <iso>] [--to <iso>] [--offset <n>] [--limit <n>]
+    sf trace get <run-id> (--factory <id> | --config <file>) [--project <id>] [--after-seq <n>] [--limit <n>]
+    sf trace replay <run-id> (--factory <id> | --config <file>) [--project <id>] [--at-seq <n>] [--after-seq <n>] [--limit <n>]
     sf session list [--factory <id>] [--project <project-id>] [--status <status>] [--limit <n>]
     sf session show <session-id> [--factory <id>]
     sf session events <session-id> [--after <seq>]
@@ -547,6 +555,35 @@ async function handlePipelineCommand(
   }
 }
 
+function handleTraceCommand(parsed: ParsedArgs, homeDir?: string): void {
+  const [op, id] = parsed.positionals;
+  if ((op !== "list" && op !== "get" && op !== "replay") || parsed.positionals.length !== (op === "list" ? 1 : 2)) {
+    throw new Error("Use sf trace list|get <run-id>|replay <run-id>");
+  }
+  const { config, factory, home, ...flags } = parsed.flags;
+  if ((config === undefined) === (factory === undefined)) throw new Error("Specify either --factory or --config");
+  if (home !== undefined && !homeDir) throw new Error("Missing --home value");
+  const names = new Map([["project", "projectId"], ["after-seq", "afterSeq"], ["at-seq", "atSeq"]]);
+  const filters = Object.fromEntries(Object.entries(flags).map(([key, value]) => [names.get(key) ?? key, value]));
+  if (Object.keys(filters).length !== Object.keys(flags).length) throw new Error("Repeated trace filter");
+  const query = traceFilters(op, filters);
+  try {
+    if (config !== undefined) {
+      if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
+      const api = configuredTraces(path.resolve(config));
+      const result = op === "list" ? { traces: api.list(query) } : api[op](traceIdParam(id), query);
+      console.log(JSON.stringify(result, null, 2));
+      return;
+    }
+    const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
+    const options = { ...query, factoryId: traceIdParam(factory) };
+    const result = op === "list" ? { traces: kernel.traces.list(options) } : kernel.traces[op](traceIdParam(id), options);
+    console.log(JSON.stringify(result, null, 2));
+  } catch (err) {
+    throw new Error(traceError(err));
+  }
+}
+
 async function handleSessionCommand(
   kernel: SoftwareFactoryKernel,
   parsed: ParsedArgs
@@ -932,6 +969,8 @@ async function main(): Promise<void> {
   const parsed = parseCliArgs(process.argv.slice(2));
   const homeDir = getStringFlag(parsed.flags, "home");
 
+  if (parsed.command === "trace") return handleTraceCommand(parsed, homeDir);
+
   // Offline onboarding must not initialize a registry or seed a factory.
   if (parsed.command === "project" && ["onboard", "replay", "check"].includes(parsed.positionals[0] ?? "")) {
     await runOnboarding(parsed);
@@ -1048,6 +1087,7 @@ async function main(): Promise<void> {
   }
 
   const target = resolveFactoryOrConfig(kernel, parsed.flags);
+  const previousRunId = parsed.flags["previous-run"] === undefined ? undefined : traceIdParam(parsed.flags["previous-run"]);
 
   switch (parsed.command) {
     case "validate": {
@@ -1118,6 +1158,7 @@ async function main(): Promise<void> {
         const res = await kernel.sessions.start({
           factoryId: target.factoryId,
           specPath,
+          previousRunId,
           mode: "plan",
           reasoningEffort: effort,
           wait: true,
@@ -1125,6 +1166,8 @@ async function main(): Promise<void> {
         printReceiptSummary(res.receipt!);
       } else {
         const receipt = await runWorkOrder({
+          factoryId: target.factoryId,
+          previousRunId,
           specPath,
           configPath: target.configPath ?? DEFAULT_CONFIG,
           homeDir: kernel.homeDir,
@@ -1144,6 +1187,7 @@ async function main(): Promise<void> {
         const res = await kernel.sessions.start({
           factoryId: target.factoryId,
           specPath,
+          previousRunId,
           mode: parsed.flags["dry-run"] ? "plan" : "run",
           approve: parsed.flags.approve === true || parsed.flags.approve === "true",
           reasoningEffort: effort,
@@ -1152,6 +1196,8 @@ async function main(): Promise<void> {
         receipt = res.receipt!;
       } else {
         receipt = await runWorkOrder({
+          factoryId: target.factoryId,
+          previousRunId,
           specPath,
           configPath: target.configPath ?? DEFAULT_CONFIG,
           homeDir: kernel.homeDir,
@@ -1182,6 +1228,7 @@ async function main(): Promise<void> {
         receipt = res.receipt!;
       } else {
         receipt = await resumeRun({
+          factoryId: target.factoryId,
           runId,
           configPath: target.configPath ?? DEFAULT_CONFIG,
           homeDir: kernel.homeDir,

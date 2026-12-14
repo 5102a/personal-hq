@@ -1,3 +1,4 @@
+import type { TraceQuery, TraceDetail, TraceSummary } from "../trace/api.js";
 import WebSocket from "ws";
 import type {
   FactoryEvent,
@@ -192,6 +193,28 @@ export class RemoteFactoryClient {
       ),
   };
 
+  private tracePath(query: TraceQuery, runId?: string, replay = false) {
+    const { factoryId } = query;
+    const valid = (id: string) => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(id);
+    if (!valid(factoryId) || (runId !== undefined && !valid(runId))) throw new Error("Invalid trace scope");
+    const params = new URLSearchParams();
+    for (const field of ["projectId", "afterSeq", "atSeq", "limit", "offset", "q", "status", "from", "to"] as const) {
+      if (query[field] !== undefined) params.set(field, String(query[field]));
+    }
+    const base = "/api/v1/factories/" + encodeURIComponent(factoryId) + "/traces";
+    const suffix = runId ? "/" + encodeURIComponent(runId) + (replay ? "/replay" : "") : "";
+    return base + suffix + (params.size ? "?" + params.toString() : "");
+  }
+
+  readonly traces = {
+    list: async (query: TraceQuery) =>
+      (await this.request<{ traces: TraceSummary[] }>("GET", this.tracePath(query))).traces,
+    get: (runId: string, query: TraceQuery) =>
+      this.request<TraceDetail>("GET", this.tracePath(query, runId)),
+    replay: (runId: string, query: TraceQuery) =>
+      this.request<TraceDetail>("GET", this.tracePath(query, runId, true)),
+  };
+
   readonly sessions = {
     list: (filter?: {
       factoryId?: string;
@@ -237,11 +260,11 @@ export class RemoteFactoryClient {
         `/api/v1/sessions/${encodeURIComponent(sessionId)}/approve`,
         opts
       ),
-    cancel: (sessionId: string) =>
-      this.request<{ sessionId: string; cancelled: boolean }>(
+    cancel: (sessionId: string, factoryId?: string) =>
+      this.request<{ sessionId: string; cancelled: boolean; reason?: "owner_unconfirmed" }>(
         "POST",
         `/api/v1/sessions/${encodeURIComponent(sessionId)}/cancel`,
-        {}
+        { factoryId }
       ),
   };
 

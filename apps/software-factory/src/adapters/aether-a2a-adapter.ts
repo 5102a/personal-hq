@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { AetherHubClient, extractTextFromA2aTask } from "../aether/hub-client.js";
+import { AetherHttpError, AetherHubClient, extractTextFromA2aTask, type A2aTask } from "../aether/hub-client.js";
 import { buildA2aRoleMetadata } from "../profiles/compiler.js";
 import type {
   AetherA2aProviderConfig,
@@ -11,7 +11,7 @@ import type {
   FileOperation,
   ReviewOutcome,
 } from "../types.js";
-import { applyFileOperations } from "../workspace/patch-applier.js";
+import { beforeDispatchFailure, ToolCall, tracedPatch } from "./trace.js";
 import {
   buildBuildPrompt,
   buildPlanPrompt,
@@ -66,34 +66,63 @@ export class AetherA2aAdapter implements AgentAdapter {
   ): Promise<{ task: Awaited<ReturnType<AetherHubClient["sendMessageStream"]>>; text: string }> {
     const execMeta = this.resolveExecution(opts.execution);
     let streamedChars = 0;
-    const task = await this.hub.sendMessageStream({
-      peer: this.config.peer,
-      agentId: this.config.agentId,
-      text: opts.text,
-      traceId: runtime.runId,
-      timeoutSec: opts.timeoutSec,
-      metadata: opts.metadata,
-      onDelta: ({ text, isFinal }) => {
-        if (!text) return;
-        const isStatusLine = text.startsWith("Waking ");
-        if (!isStatusLine && !isFinal) {
-          streamedChars += text.length;
-        }
-        // Avoid duplicating full final message if already streamed live
-        if (isFinal && streamedChars > 0) return;
-        runtime.onOutput?.({
-          stage,
-          role: roleName,
-          providerId: this.providerId,
-          ...(execMeta?.model ? { model: execMeta.model } : {}),
-          ...(execMeta?.reasoningEffort ? { reasoningEffort: execMeta.reasoningEffort } : {}),
-          stream: isStatusLine ? "status" : "text",
-          text,
-          final: isFinal,
-        });
-      },
-    });
-    const text = extractTextFromA2aTask(task);
+    let task: A2aTask;
+    let text: string;
+    let call: ToolCall | undefined;
+    let hostState: A2aTask["status"]["state"] | undefined;
+    try {
+      task = await this.hub.sendMessageStream({
+        peer: this.config.peer,
+        agentId: this.config.agentId,
+        text: opts.text,
+        traceId: runtime.runId,
+        timeoutSec: opts.timeoutSec,
+        metadata: opts.metadata,
+        onDispatch: (method) => {
+          // The hub retries only an explicitly unsupported streaming method.
+          const previous = call?.unsupported();
+          call = new ToolCall({
+            runtime, stage, providerId: this.providerId, role: roleName, model: execMeta?.model,
+          }, "aether.message." + method, opts.text, previous);
+        },
+        onTask: (taskId, state, timestamp) => {
+          if (state) hostState = state;
+          call?.observe(taskId, state, timestamp);
+        },
+        onDelta: ({ text, isFinal }) => {
+          if (!text) return;
+          const isStatusLine = text.startsWith("Waking ");
+          if (!isStatusLine && !isFinal) {
+            streamedChars += text.length;
+          }
+          // Avoid duplicating full final message if already streamed live
+          if (isFinal && streamedChars > 0) return;
+          runtime.onOutput?.({
+            stage,
+            role: roleName,
+            providerId: this.providerId,
+            ...(execMeta?.model ? { model: execMeta.model } : {}),
+            ...(execMeta?.reasoningEffort ? { reasoningEffort: execMeta.reasoningEffort } : {}),
+            stream: isStatusLine ? "status" : "text",
+            text,
+            final: isFinal,
+          });
+        },
+      });
+      if (task.status.state !== "completed") {
+        throw new Error("AetherDesk task has no completion receipt");
+      }
+      text = extractTextFromA2aTask(task);
+      call?.done(text);
+    } catch (error) {
+      if (!call) throw beforeDispatchFailure(error);
+      const rejected = error instanceof AetherHttpError &&
+        ([400, 401, 403, 404, 405, 413, 415, 422, 429, 501].includes(error.status)
+          || (stage !== "build" && error.status === 503));
+      const reason = rejected ? "provider_rejected" : hostState === "canceled" ? "provider_cancelled"
+        : hostState === "failed" ? "provider_failed" : undefined;
+      throw call.fail(error, reason, rejected);
+    }
     if (streamedChars === 0 && text.trim()) {
       runtime.onOutput?.({
         stage,
@@ -191,7 +220,7 @@ export class AetherA2aAdapter implements AgentAdapter {
       operations?: FileOperation[];
     }>(text);
     const ops = Array.isArray(parsed.operations) ? parsed.operations : [];
-    const applied = applyFileOperations({
+    const applied = tracedPatch(req, {
       worktreePath: req.runtime.worktreePath,
       operations: ops,
       allowedPaths: req.specView.scope.allowedPaths,

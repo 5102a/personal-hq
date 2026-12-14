@@ -8,10 +8,12 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
-Target package version `@5102a/software-factory` 0.5.0.
+Target package version `@5102a/software-factory` 0.6.0.
 
 ### Added
 
+- Follow live dispatches in the Web console and inspect previous attempts, tool calls and gate decisions. Search historical runs and replay the evidence available at a chosen event sequence without executing the work again.
+- Read per-run traces through the SDK, CLI, MCP and authenticated HTTP endpoints. Resume the event stream after a disconnect and inspect coverage gaps, including partial records from older runs.
 - Save acceptance criteria on a project-scoped requirement. Review work orders and retries together, with separate local checks, delivery and live evidence, elapsed time, known decision costs and manual interventions.
 - Save, compare and explicitly activate workflow versions. New runs pin the matching version. Switching the active version preserves earlier runs.
 - Inspect node attempts, waits and evidence. Track work order dependencies, resource reservations and approval requests. Human decisions bind to the current receipt, scope and expiry.
@@ -20,6 +22,8 @@ Target package version `@5102a/software-factory` 0.5.0.
 
 ### Changed
 
+- The daemon periodically reconciles pending trace records without resuming work. Live views flag unconfirmed execution owners and pending business evidence.
+- After dispatch, fallback requires explicit evidence that retrying is safe. A process without the active controller cannot mark a running task as cancelled.
 - The engine now defaults to `runtime.commitMode: verify-only`. Hosts must explicitly enable `commit` to create commits. Existing v1 configurations remain readable. Paused runs without a recovery snapshot require a new plan.
 - Waiting no longer consumes the execution budget. Deadlines and approval expiry still use wall time. Work orders can extend project-required checks but cannot remove them.
 

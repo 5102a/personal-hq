@@ -1,12 +1,52 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { RunReceipt, RunState, WorkOrder } from "../types.js";
 
+const renamePause = new Int32Array(new SharedArrayBuffer(4));
+const attemptsPerBurst = 16;
+const retryDelaysMs = [2, 4, 8, 16, 32, 64];
+
+// Windows readers can briefly deny replacement. Retry only the rename of the
+// same file. Short bursts catch gaps between consecutive reads. Six bounded
+// sleeps total 126 ms. Never remove the target.
+export function replaceAtomicFile(tmpPath: string, filePath: string): void {
+  const deadline = performance.now() + 350;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(tmpPath, filePath);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (process.platform !== "win32" || performance.now() >= deadline ||
+          (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY") || !fs.existsSync(tmpPath)) {
+        throw error;
+      }
+      if (attempt % attemptsPerBurst === 0) {
+        const delay = retryDelaysMs[attempt / attemptsPerBurst - 1];
+        if (delay === undefined || performance.now() + delay > deadline) throw error;
+        Atomics.wait(renamePause, 0, 0, delay);
+      }
+    }
+  }
+}
+
 export function writeJsonAtomic(filePath: string, data: unknown): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.tmp.${process.pid}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + "\n", "utf8");
-  fs.renameSync(tmpPath, filePath);
+  const content = JSON.stringify(data, null, 2) + "\n";
+  const tmpPath = filePath + ".tmp." + randomUUID();
+  const fd = fs.openSync(tmpPath, "wx");
+  try {
+    try {
+      fs.writeFileSync(fd, content, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+    replaceAtomicFile(tmpPath, filePath);
+  } catch (error) {
+    try { fs.unlinkSync(tmpPath); } catch { /* Preserve the original failure, including a lost source. */ }
+    throw error;
+  }
 }
 
 export function saveRunState(runDir: string, state: RunState): void {
