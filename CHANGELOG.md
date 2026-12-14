@@ -8,9 +8,13 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+Target package version `@5102a/software-factory` 0.5.0.
+
 ### Added
 
-- Group Software Factory runs by requirement and track work order dependencies, resource reservations, approvals, delivery receipts, release progress and manual interventions.
+- Save acceptance criteria on a project-scoped requirement. Review work orders and retries together, with separate local checks, delivery and live evidence, elapsed time, known decision costs and manual interventions.
+- Save, compare and explicitly activate workflow versions. New runs pin the matching version. Switching the active version preserves earlier runs.
+- Inspect node attempts, waits and evidence. Track work order dependencies, resource reservations and approval requests. Human decisions bind to the current receipt, scope and expiry.
 - Map existing project guides, repository checks and delivery history into a candidate workflow. Replay held-out cases and inspect node readiness before optionally trying trusted checks in a temporary copy.
 - Resume eligible waits from local events after checking current inputs, permissions and the Git baseline. The Web console can discover unregistered factories under the active home and display node evidence.
 

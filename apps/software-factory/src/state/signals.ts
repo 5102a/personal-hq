@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { loadRunState, writeJsonAtomic } from "../engine/gate.js";
+import { approvalScope, matchesWaitingReceipt, validDecisionExpiry } from "../delivery/approvals.js";
 import { StillWaiting } from "../engine/orchestrator.js";
 import type { ResumeSessionOptions, StartSessionResult } from "../kernel/kernel.js";
 import type { ExecutionNode, FactoryConfig, NodeObservation, RunReceipt, RunStatus } from "../types.js";
@@ -24,6 +25,7 @@ export interface ApprovalBinding {
   runId: string;
   receiptDigest: string;
   reason: string;
+  scope?: string;
   nodeId?: string;
   approvalId?: string;
 }
@@ -40,7 +42,7 @@ export interface NodeQuery {
 
 export interface SignalHost {
   readApproval?: (request: ApprovalBinding) => Promise<(ApprovalBinding & {
-    decision: "approved"; expiresAt: string; evidenceRef: string;
+    decision: "approved"; expiresAt: string; evidenceRef: string; source?: "host" | "human";
   }) | undefined>;
   queryNode?: (request: NodeQuery) => Promise<NodeObservation | undefined>;
 }
@@ -95,6 +97,7 @@ async function advanceNodes(dir: string, config: FactoryConfig, signal: SessionS
     const eventId = digest([signal.eventId, node.id, receiptDigest]);
     const recorded = rows.find(o => o.event.eventId === eventId);
     if (!recorded) {
+      const startedAt = new Date().toISOString();
       const observed = await query({ runId, factoryId, projectId: state.projectId, receiptDigest,
         node: structuredClone(node), revision, eventId });
       if (!observed) return held;
@@ -107,7 +110,7 @@ async function advanceNodes(dir: string, config: FactoryConfig, signal: SessionS
         priorRevision = prior.event.revision;
         continue;
       }
-      await updateProgress(dir, config, { observation: observed });
+      await updateProgress(dir, config, { observation: observed, startedAt });
     }
     const latest = runProgress(dir, state, receipt).observations.findLast(o => o.event.nodeId === node.id);
     if (latest?.event.eventId !== eventId || latest.confirmation?.status !== "confirmed" ||
@@ -148,7 +151,7 @@ export async function dispatchSignal(dir: string, config: FactoryConfig, signal:
       if (!receipt.executionNodes?.some(n => n.id === signal.nodeId && (n.kind === "pipeline" || n.kind === "delivery"))) {
         throw new Error("Invalid signal node");
       }
-    } else if (trigger === "approval" ? state.status !== "paused_for_approval" || !state.wait ||
+    } else if (trigger === "approval" ? !matchesWaitingReceipt(state, receipt) || !state.wait ||
         state.wait.reason === "dry_run_plan_only" : state.status !== "waiting_inputs" || state.wait?.reason !== trigger) {
       throw new Error("Signal does not match current wait");
     }
@@ -159,16 +162,18 @@ export async function dispatchSignal(dir: string, config: FactoryConfig, signal:
     if (trigger === "approval") {
       const { reason, nodeId, approvalId } = state.wait!;
       const request: ApprovalBinding = { factoryId, runId, receiptDigest, projectId: state.projectId, reason, nodeId, approvalId };
-      const proof = await host.readApproval?.({ ...request });
+      const scope = approvalScope(state.wait!);
+      const proof = await host.readApproval?.({ ...request, scope });
       if (!proof) return finish({ outcome: "waiting", status: state.status });
       if (proof.decision !== "approved" || !opaque(proof.evidenceRef) ||
+          !scope || (proof.scope !== undefined && proof.scope !== scope) ||
+          (proof.source !== undefined && proof.source !== "host" && proof.source !== "human") ||
           !Object.keys(request).every(k => proof[k as keyof ApprovalBinding] === request[k as keyof ApprovalBinding]) ||
-          typeof proof.expiresAt !== "string" || !/T.*(Z|[+-]\d\d:\d\d)$/.test(proof.expiresAt) ||
-          !(Date.parse(proof.expiresAt) > Date.now())) {
+          !validDecisionExpiry(proof.expiresAt)) {
         finish({ outcome: "waiting", status: state.status });
         throw new Error("Invalid approval binding");
       }
-      Object.assign(opts, { approve: true, approvalId, approvalExpiresAt: proof.expiresAt });
+      Object.assign(opts, { approve: true, approvalId, approvalExpiresAt: proof.expiresAt, approvalEvidenceRef: proof.evidenceRef });
       evidenceRef = proof.evidenceRef;
     }
     try {

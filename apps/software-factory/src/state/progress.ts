@@ -6,6 +6,7 @@ import { loadRunState, writeJsonAtomic } from "../engine/gate.js";
 import type {
   FactoryConfig, Intervention, NodeConfirmation, NodeObservation, RunProgress, RunReceipt, RunState,
 } from "../types.js";
+import { observationRequests, validateApprovalDecision, type ApprovalDecision } from "../delivery/approvals.js";
 import { claim, digest } from "./actions.js";
 
 type History = Pick<RunProgress, "observations" | "interventions">;
@@ -63,9 +64,9 @@ function opaque(value: unknown): value is string {
 }
 
 export type ProgressUpdate =
-  | { observation: NodeObservation }
+  | { observation: NodeObservation; startedAt?: string }
   | { intervention: Intervention }
-  | { review: { eventId: string; decision: "confirm" | "reject" } };
+  | { review: { eventId: string; decision: "confirm" | "reject"; approval?: ApprovalDecision } };
 
 export async function updateProgress(dir: string, config: FactoryConfig, update: ProgressUpdate) {
   const unlock = claim(path.join(dir, "progress.lock"));
@@ -92,13 +93,26 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
         if (!row || row.event.receiptDigest !== hash ||
             data.observations.findLast(o => o.event.nodeId === row.event.nodeId) !== row ||
             !["confirm", "reject"].includes(decision)) throw new Error("Invalid or stale review");
+        const { approval } = update.review;
+        if (approval) {
+          const request = observationRequests(state, receipt, runProgress(dir, state, receipt))
+            .find(item => item.approvalId === eventId && item.status === "pending");
+          if (!request || (decision === "confirm") !== (approval.decision === "approve")) {
+            throw new Error("Invalid or stale observation approval");
+          }
+          validateApprovalDecision(request, approval);
+          row.reviewBasis = approval.basis.trim();
+          row.reviewExpiresAt = approval.expiresAt;
+        }
         const status = decision === "confirm" ? "confirmed" : "rejected";
         if (row.confirmation?.status !== "review") {
           if (row.confirmation?.source === "human" && row.confirmation.status === status) return;
           throw new Error("Node is not waiting for review");
         }
+        row.reviewedAt = new Date().toISOString();
         row.confirmation = { ...row.confirmation, status, source: "human" };
       } else {
+        const startedAt = update.startedAt ?? new Date().toISOString();
         const e = structuredClone(update.observation);
         const node = receipt.executionNodes?.find(n => n.id === e.nodeId);
         if (e.runId !== state.runId || e.receiptDigest !== hash || !opaque(e.eventId) || !opaque(e.evidenceRef) ||
@@ -129,7 +143,7 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
             ? { status: "review", source: "human" }
             : await confirmExecutionNode(node, config, e);
         }
-        data.observations.push({ event: e, confirmation });
+        data.observations.push({ event: e, confirmation, startedAt, finishedAt: new Date().toISOString() });
       }
     }
     writeJsonAtomic(path.join(dir, "progress.json"), data);

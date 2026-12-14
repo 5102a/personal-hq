@@ -135,3 +135,7 @@ export type {
   DeliveryEvent, DeliveryKind, DeliverySource, DeliveryTrace, DeliveryTree, MappedNode,
   MappingInput, NodeProposal, OnboardOptions, ReplayIssue, ReplayReport,
 } from "../onboarding/model.js";
+export type { Requirement, RequirementInput, RequirementRun } from "../delivery/requirements.js";
+export type { WorkflowDefinition, WorkflowDiff } from "../delivery/workflows.js";
+export type { SaveWorkflowOptions } from "../delivery/api.js";
+export type { ApprovalRequest, ApprovalDecision } from "../delivery/approvals.js";

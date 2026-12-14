@@ -1,3 +1,5 @@
+import { createDeliveryBoard } from "./delivery.js";
+
 const DAEMON_TOKEN =
   document.querySelector('meta[name="sf-daemon-token"]')?.getAttribute("content") ?? "";
 
@@ -135,6 +137,9 @@ async function loadFactories() {
   renderFactoryList();
   if (state.selectedFactoryId) {
     await selectFactory(state.selectedFactoryId);
+  } else {
+    delivery.reset(null);
+    delivery.setProjects([]);
   }
 }
 
@@ -197,9 +202,12 @@ function renderFactoryList() {
 }
 
 async function selectFactory(factoryId) {
+  delivery.reset(factoryId);
   state.selectedFactoryId = factoryId;
   state.selectedSessionId = null;
   state.sessionDetail = null;
+  document.getElementById("session-detail-body").classList.add("hidden");
+  document.getElementById("session-detail-empty").classList.remove("hidden");
   state.projectFilter = "";
   state.lastDoctor = null;
   state.lastAgents = null;
@@ -238,6 +246,7 @@ async function selectFactory(factoryId) {
     api("GET", `/api/v1/factories/${encodeURIComponent(factoryId)}/pipelines`),
   ]);
 
+  if (factoryId !== state.selectedFactoryId) return;
   if (cfgRes.status === "fulfilled") {
     state.factoryConfig = cfgRes.value;
     renderFactoryConfig(cfgRes.value);
@@ -258,6 +267,8 @@ async function selectFactory(factoryId) {
     renderProjects([]);
     populateProjectFilters([]);
   }
+
+  delivery.setProjects(state.projects);
 
   if (pipelinesRes.status === "fulfilled") {
     state.pipelines = pipelinesRes.value.pipelines || [];
@@ -608,6 +619,7 @@ async function loadSessions() {
   if (state.projectFilter) qs.set("projectId", state.projectFilter);
   if (state.statusFilter) qs.set("status", state.statusFilter);
   const data = await api("GET", `/api/v1/sessions?${qs.toString()}`);
+  if (state.selectedFactoryId !== qs.get("factoryId")) return;
   state.sessions = data.sessions || [];
   document.getElementById("tab-sessions-count").textContent = String(state.sessions.length);
   renderSessionsList();
@@ -652,12 +664,22 @@ function renderSessionsList() {
   });
 }
 
-async function selectSession(sessionId) {
+async function selectSession(sessionId, expectedProjectId) {
+  const factoryId = state.selectedFactoryId;
+  if (state.selectedSessionId !== sessionId) {
+    state.sessionDetail = null;
+    document.getElementById("session-detail-body").classList.add("hidden");
+    document.getElementById("session-detail-empty").classList.remove("hidden");
+  }
   state.selectedSessionId = sessionId;
   state.fallbackOutputChunks = [];
   renderSessionsList();
   try {
-    const detail = await api("GET", `/api/v1/sessions/${encodeURIComponent(sessionId)}`);
+    const detail = await api("GET", `/api/v1/sessions/${encodeURIComponent(sessionId)}?factoryId=${encodeURIComponent(factoryId)}`);
+    if (sessionId !== state.selectedSessionId || factoryId !== state.selectedFactoryId) return;
+    if (detail.summary.factoryId !== factoryId || (expectedProjectId && detail.summary.projectId !== expectedProjectId)) {
+      throw new Error("会话与当前工厂或项目不匹配。");
+    }
     state.sessionDetail = detail;
     renderSessionDetail(detail);
     // For historical sessions without agent.output events, synthesize readable text from saved logs
@@ -1155,6 +1177,7 @@ function renderSessionDetail(detail) {
   document.getElementById("sd-meta").textContent =
     `${summary.projectId ? `Project: ${summary.projectId} · ` : ""}${summary.pipelineId ? `Pipeline: ${summary.pipelineId} · ` : ""}Spec: ${summary.specId} · 开始: ${fmtTime(summary.startedAt)} · 分支: ${st.worktreeBranch}${st.commitSha ? ` · Commit: ${st.commitSha.slice(0, 10)}` : ""}`;
 
+  delivery.sessionNodes(detail);
   // Action buttons
   if (detail.progress) {
     const { interventionCount, delivery, live } = detail.progress;
@@ -1271,7 +1294,7 @@ function renderSessionDetail(detail) {
 async function handleSessionAction(action, body) {
   if (!state.selectedSessionId) return;
   try {
-    await api("POST", `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/${action}`, body);
+    await api("POST", `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/${action}`, { ...body, factoryId: state.selectedFactoryId });
     showToast(`操作 ${action} 已提交`);
     await loadSessions();
     if (state.selectedSessionId) await selectSession(state.selectedSessionId);
@@ -2067,7 +2090,9 @@ function switchMainTab(name) {
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `panel-${name}`);
   });
-  if (name === "memory") {
+  if (name === "delivery") {
+    void delivery.load();
+  } else if (name === "memory") {
     void refreshMemoryAndAdrs();
   } else if (name === "decisions") {
     void refreshDecisionsAndWorkspaces();
@@ -2137,10 +2162,22 @@ function connectWebSocket() {
   });
 }
 
-function openCreateSpecModal(preselectProjectId = "") {
+function openCreateSpecModal(preselectProjectId = "", requirement) {
   if (!state.selectedFactoryId) return;
   const projSel = document.getElementById("spec-project");
   const plSel = document.getElementById("spec-pipeline");
+  const req = document.getElementById("spec-requirement");
+  req.value = requirement?.requirementId || "";
+  req.readOnly = projSel.disabled = Boolean(requirement);
+  const form = document.getElementById("form-create-spec");
+  form.dataset.factory = state.selectedFactoryId;
+  form.dataset.project = preselectProjectId;
+  if (requirement || form.dataset.linked) {
+    form.elements.namedItem("id").value = "";
+    form.elements.title.value = requirement?.title || "";
+    form.elements.goal.value = requirement?.acceptance.join("\n") || "";
+  }
+  form.dataset.linked = requirement ? "yes" : "";
   projSel.innerHTML =
     `<option value="">(不绑定项目，手动指定)</option>` +
     state.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.id)} · ${esc(p.name)}</option>`).join("");
@@ -2334,12 +2371,19 @@ function initEventBindings() {
     e.preventDefault();
     if (!state.selectedFactoryId) return;
     const errEl = document.getElementById("spec-error");
+    const { factory, project, linked } = e.target.dataset;
+    if (factory !== state.selectedFactoryId) {
+      errEl.textContent = "工厂已切换，请重新打开工单。";
+      errEl.classList.remove("hidden");
+      return;
+    }
     const submitBtn = document.getElementById("btn-submit-create-spec");
     errEl.classList.add("hidden");
     const fd = new FormData(e.target);
     const payload = {
       id: String(fd.get("id") || "").trim(),
-      project: String(fd.get("project") || "").trim() || undefined,
+      project: linked ? project : String(fd.get("project") || "").trim() || undefined,
+      requirementId: String(fd.get("requirementId") || "").trim() || undefined,
       pipeline: String(fd.get("pipeline") || "").trim() || undefined,
       reasoningEffort: String(fd.get("reasoningEffort") || "").trim() || undefined,
       title: String(fd.get("title") || "").trim(),
@@ -2355,8 +2399,9 @@ function initEventBindings() {
       document.getElementById("dialog-create-spec").close();
       e.target.reset();
       showToast(`已生成工单: ${created.spec.metadata.id}`);
-      await selectFactory(state.selectedFactoryId);
-      switchMainTab("config");
+      if (factory !== state.selectedFactoryId) return;
+      await selectFactory(factory);
+      if (!linked && factory === state.selectedFactoryId) switchMainTab("config");
     } catch (err) {
       errEl.textContent = err.message;
       errEl.classList.remove("hidden");
@@ -2528,6 +2573,14 @@ function initEventBindings() {
     }
   });
 }
+
+const delivery = createDeliveryBoard({
+  api, esc, fmtTime, showToast, openCreateSpecModal,
+  openSession(runId, projectId) {
+    switchMainTab("sessions");
+    void selectSession(runId, projectId);
+  },
+});
 
 initEventBindings();
 connectWebSocket();

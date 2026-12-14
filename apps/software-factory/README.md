@@ -206,7 +206,7 @@ const { project, report } = await checkProject(tree, {
 - 工厂默认使用 `runtime.commitMode: verify-only`。本地验证通过后保留工作树，即使 `cleanupWorktreeOnPass: true` 也不会清理未提交的改动。宿主在工厂的 `factory.yaml` 显式配置 `runtime.commitMode: commit` 才允许引擎在隔离分支提交，使用 Git 当前身份和 hooks。该设置适用于整个工厂，请只给可信项目启用。工单批准不授予提交权限。外部 CLI、Agent 和检查命令自身的权限仍由宿主隔离。
 - `runtime.worktreesDir` 可指定工作树根目录。相对路径基于工厂配置目录，子目录名为 runId。缺省保留原来的 `runs/<runId>/worktree`。已有目录会阻止创建。
 - 可给不同工单设置相同的 `metadata.requirementId`，或在 `sf init` 时传入 `--requirement demo-1`。未指定时使用工单 ID。调用本地 SDK 的 `kernel.sessions.byRequirement("demo-1")` 按工厂、项目和工单查看各次运行。
-- 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者需要 `sf resume <runId> --approve`，后者补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，无后台轮询。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单缺少快照，须重新规划。
+- 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者需要 `sf resume <runId> --approve`，若回执含 `wait.approvalId` 还需加 `--approval-id <id>`，后者补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，无后台轮询。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单若缺少快照，须重新规划。
 - 恢复会核对当前工单、计划、有效角色、工厂配置、目标与 Git 基线。已绑定的输入版本变化时须重新规划。审批和执行时限分别使用 `governance.approvalExpiresAt` 和 `limits.deadlineAt`，均填写带时区的 ISO 时间，继承时取最早值。执行预算 `maxTotalMinutes` 排除等待，按阶段及检查边界核验，单次调用仍由自身超时控制。回执保留总耗时 `durationMs`、累计等待 `waitingMs` 和执行耗时 `executionMs`。
 - `aap-recipe` 在构建前探测 `aap recipe --help`。缺少明确的 run 子命令时进入 `waiting_inputs`，不触发修复。若宿主使用其他适配器，请在项目中声明受支持的 `type: command` 检查，变更契约后重新规划。
 
@@ -339,18 +339,88 @@ await kernel.sessions.recoverSignals(runId, factoryId, host);
 - 工厂生成观测的 eventId 和 revision，宿主必须回传这两个字段并验证外部证据的真实目标、版本、环境与时序。外部通知只有唤醒作用。不要注册来自事件负载的脚本或命令，也不要把进程退出 0 直接视为交付成功。
 - 运行目录的 `signals.json` 保存已受理通知和处理结果，`progress.json` 保留证据。并发占用时由宿主按原事件 ID 重投。已经启动但执行结果未知的任务须先核对实际副作用。此入口不会启动驻留进程，不提供公共 webhook，不自动发起平台写操作。
 
-## 后续规划：从工单运行到需求交付
+## 从需求追踪交付
 
-以下四项仍处于规划阶段。目标是让使用者从一条需求进入，看到各工单使用的流程版本、卡住的节点、等待谁处理，以及哪些结果有交付或线上证据。先复用六阶段引擎和现有回执，逐步在本地 SDK 和 Web 提供可独立查询的记录。
+以下示例使用本地 SDK 和已登记的合成项目。先在隔离的工厂目录中准备 `sample` 工厂和 `demo` 项目。假设同一需求包含准备、验证两张工单，两张工单均设为 `project: demo`、`metadata.requirementId: sample-1`，工单 ID 为 `prepare` 和 `verify`。
 
-| 顺序 | 计划实体 | 已有基础 | 首个可验收结果 |
-| --- | --- | --- | --- |
-| 1 | 需求 `Requirement` | `requirementId` 和 `sessions.byRequirement` | 同一项目下，一条需求可关联多个工单和每次运行。重跑保留历史，跨项目同名需求互不影响。需求详情分别显示本地验证、交付、线上生效和人工干预次数。 |
-| 2 | 流程定义 `WorkflowDefinition` | `DeliveryTree`、历史回放和 `PipelineConfig` | 可查看节点依赖和来源，比较流程版本及回放差异。启用新版本后，在途运行仍能定位原版本。未验证的映射保留缺口，不能自动启用。 |
-| 3 | 节点实例 `NodeInstance` | `ExecutionNode`、等待、观测和确认记录 | 从一次运行查看每个节点的执行者、尝试次数、等待原因、执行耗时和证据。重启后只恢复已就绪的节点，重复通知不增加尝试次数，上游换版后重新核验相关证据。 |
-| 4 | 审批单 `ApprovalRequest` | `wait.approvalId`、`ApprovalBinding` 和裁判策略 | 可集中查看待办和决定依据，区分人工决定、模型判断和宿主核验。决定绑定当前运行、节点、操作范围及期限，过期或错配时继续等待。模型不得代替强制人工审批或授予外部写权限。 |
+### 一条需求下的多张工单
 
-每一步都用合成项目验证旧配置读取、运行历史保留及重启恢复。平台脚本与业务判断继续由项目适配器提供。存储格式、迁移方式和新增接口在各步实施前单独评审。
+```ts
+const factoryId = "sample", projectId = "demo", requirementId = "sample-1";
+kernel.requirements.save({
+  projectId, requirementId, title: "导出汇总报告",
+  acceptance: ["生成报告", "校验报告总数与输入一致"],
+  specIds: ["prepare", "verify"],
+}, factoryId);
+const requirement = await kernel.requirements.get(requirementId, projectId, factoryId);
+for (const order of requirement.workOrders) {
+  console.log(order.specId, order.runs[0]?.nextAction ?? "尚未运行");
+}
+```
+
+保存 `Requirement` 只登记标题、验收条件和关联工单，不创建或启动工单。已有工单和历史运行也会按工厂、项目和需求号归组。每张工单保留重跑历史，最新一次决定该工单当前的本地验证、投递与线上生效状态。缺少外部证据时保留 `unknown`。执行耗时、等待耗时和人工干预按历史记录累计，`costUsd` 只统计有记录的决策费用，缺项时为 `null`。
+
+### 在运行前审阅流程版本
+
+沿用上文的候选树、参考记录与独立回放集。项目和仓库取自登记信息，流水线默认采用项目默认值，也可在选项中指定 `pipelineId`。
+
+```ts
+const before = kernel.workflows.list(projectId, factoryId).find(w => w.active);
+const draft = await kernel.workflows.save(projectId, tree, { history, replay: holdout }, factoryId);
+console.log(draft.version, draft.gaps, draft.replay.status);
+if (before) {
+  console.log(kernel.workflows.compare(projectId, before.version, draft.version, factoryId));
+}
+```
+
+保存 `WorkflowDefinition` 时重新核对来源和回放，不执行项目检查命令。比较结果列出节点、来源、流水线、回放和缺口变化。消除缺口、通过独立回放并完成人工审阅后，再调用 `kernel.workflows.activate(projectId, draft.version, factoryId)`。启用只切换项目的活动版本，不改写流水线。新运行在流水线匹配时固定该版本，未绑定的运行显示 `workflowVersion: null`。同名流水线配置变化后须重新核验。切换版本不会替换在途运行的原始引用。
+
+### 找到等待节点和审批依据
+
+```ts
+const latest = await kernel.requirements.get(requirementId, projectId, factoryId);
+const run = latest.workOrders.find(o => o.specId === "verify")?.runs[0];
+if (run) {
+  console.table(await kernel.nodes.list(run.runId, projectId, factoryId));
+  const approvals = await kernel.approvals.list(projectId, factoryId);
+  console.table(approvals.filter(a => a.runId === run.runId && a.status === "pending"));
+}
+```
+
+- `NodeInstance` 展示记录中的执行者、尝试次数、耗时、等待原因、等待对象和证据引用。查询不触发重试。遇到 `stale` 时先重新核对输入和上游运行，不能沿用旧的成功证据。
+- `ApprovalRequest` 区分人工决定、宿主核验和模型判断。人工处理时，从最新待办原样取出 `factoryId`、`projectId`、`runId`、`receiptDigest`、`reason`、`scope` 和已有的 `nodeId`、`approvalId`。调用 `kernel.approvals.decide` 时传入这些字段及 `source: "human"`、`decision: "approve" | "reject"`、非空依据 `basis` 和带时区的未来时间 `expiresAt`。过期或绑定不符时重新查询，不能重放旧批准。
+- 批准可能恢复执行。宿主负责核验操作者身份和权限。模型建议不能替代强制人工审批，恢复权限不涵盖付款、提交、发布或外部写入。外部操作仍由宿主按独立授权执行并读回。
+
+### Web 控制台与 HTTP
+
+在「需求交付」选择项目，打开「需求」新建需求并逐行填写验收条件。关联新工单后，在已获执行授权的环境中启动运行，展开运行查看节点和阻塞原因。「流程版本」用于比较和启用版本，创建版本使用本地 SDK。「审批待办」用于查看历史和处理当前请求。
+
+HTTP 路径前缀为 `/api/v1/factories/:factoryId/delivery/`，每个请求都要带唯一的 `projectId` 查询参数。写请求需要守护进程令牌，审批请求体还需带上与路径、查询参数一致的工厂和项目 ID。
+
+| 目的 | GET | POST |
+| --- | --- | --- |
+| 需求 | `requirements`、`requirements/:id` | `requirements` |
+| 流程 | `workflows`、`workflows/:version`、`workflows/compare`（另传 `from` 和 `to`） | `workflows/:version/activate` |
+| 节点 | `nodes`（另传 `runId`） | 无 |
+| 审批 | `approvals` | `approvals/decide` |
+
+### 用合成项目验收
+
+从源码的 `apps/software-factory` 目录运行以下命令。测试使用临时 Git 仓库与模拟执行体，无需连接真实发布平台。
+
+```bash
+pnpm install --frozen-lockfile
+pnpm run build
+node --test dist/tests/delivery-journey-v05.test.js
+```
+
+核对同名需求跨项目隔离、切换流程后在途单保留原版本、重启后审批仍绑定原回执，以及重跑与外部回滚后的证据状态。该用例模拟回滚后，预期本地验证仍为 `passed`、投递仍为 `confirmed`、线上状态变为 `rolled_back`。完整回归使用 `pnpm run test:all`。模拟结果只证明本地流程和证据处理行为。
+
+### 升级与回滚
+
+- 升级前暂停派单，核对在途操作，备份工厂配置目录、运行目录和未提交工作树。需求元数据存放于运行目录下的 `.requirements`，流程历史保存在工厂配置目录的 `workflows-*.local.json`。外接目录须一并备份，按本地私有数据管理。
+- 保留 `apiVersion: software-factory/v1`。默认 `verify-only` 及恢复条件见[等待、恢复和本地验证](#等待恢复和本地验证)。旧暂停单只有在快照完整且复核通过时才可恢复。若缺少快照，先核对副作用，再从原工单创建新运行，保留旧回执。
+- 回退流程时，先比较版本并确认匹配的流水线配置，再显式启用合格的旧版本。回退软件时停止新版本写入，保留升级后记录，在隔离副本中用旧包与升级前备份验证。旧包可能采用不同的提交策略，不要让两个版本共用可写目录。回退本地版本不会撤销外部投递或发布，须由宿主另行核对。
 
 ## 许可证
 

@@ -67,6 +67,7 @@ export function writeRunReceipt(
     apiVersion: "software-factory/v1",
     kind: "RunReceipt",
     requirementId: state.requirementId,
+    workflowVersion: state.workflowVersion,
     dependencyRuns: state.dependencyRuns,
     resourceId: state.resourceId,
     executionNodes: state.executionNodes,
