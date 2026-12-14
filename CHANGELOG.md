@@ -8,7 +8,52 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
-Target package version `@5102a/software-factory` 0.6.0.
+## [0.9.0] - 2026-12-15
+
+### Added
+
+- **Cold-Start Data Readiness Gate, Capability Profiler & Multi-Objective Dynamic Router (`src/optimization/readiness.ts`, `profiler.ts`, `router.ts`)**:
+  - Added `evaluateDataReadiness()` and `assertDataReadinessForActivation()` to filter synthetic/mock/fixture runs and incomplete-coverage traces (`minCoverageRate`, default `0.8`), enforcing per-bucket (`role × taskType`) and total valid sample thresholds (`minSamplesPerBucket` / `minTotalValidSamples`, default `10`) before allowing active optimization.
+  - Added `buildCapabilityProfiles()` to aggregate Role Ledger entries and Trace summaries/diagnoses into P50/P95 latency, `firstPassRate`, `avgRepairRounds`, failure-mode distributions, and honest cost metrics (`avgKnownCostUsd`, `reportedCostCount`, `unreportedCostCount` without fabricating `$0`), persisted atomically to `~/.software-factory/optimization/profiles.json`.
+  - Added `rankTargetsDynamically()` supporting `disabled`, `shadow` (zero routing side effects with `shadowDiff`), and `active` modes with weighted multi-objective scoring (`successRate`, `latency`, `cost`, `circuitHealth`, `currentLoad`), `allowList`/`denyList`/open-circuit guardrails, mandatory static `fallbackTargets` preservation, and automatic `cold_start_blocked` fallback.
+- **Governed Self-Learning, Workflow Advisor, Decision Calibration & Offline Policy Evaluator (`src/optimization/experience.ts`, `workflow-advisor.ts`, `calibration.ts`, `evaluator.ts`)**:
+  - Added `ExperienceStore` (`~/.software-factory/optimization/experiences.json`) to extract deduplicated `lesson` and `anti_pattern` candidates into `pending_review`, apply approved items to scoped `memory.md` or ADRs with pre-mutation snapshots, and cleanly `rollback()` prior memory or supersede/deprecate created ADRs.
+  - Added `adviseWorkflowOptimizations()` to surface chronic bottlenecks, high-rework nodes, and redundant nodes from trace critical paths and optionally save non-activated candidate drafts (`activated: false`).
+  - Added `calibrateDecisions()` to compute `falsePositiveRate`, `falseNegativeRate`, confidence calibration buckets (`[0.5-0.7)`, `[0.7-0.85)`, `[0.85-1.0]`), honest cost totals, and `recommendedMinConfidence` hints.
+  - Added `evaluatePolicyOffline()` for side-effect-free dataset replay and `PolicyManager` (`disabled → shadow → active → rolled_back`) requiring both `readinessReady === true` and explicit `confirm === true` to activate, with single-step rollback.
+- **Optimization Orchestration, Five-Surface Parity & Closed-Loop Trial (`src/optimization/service.ts`, `src/engine/orchestrator.ts`, `web/global.js`, `tests/v09-closed-loop-trial.test.ts`)**:
+  - Exposed `kernel.optimization`, wired `resolveEngineDynamicRouting()` (`routing.shadow` / `routing.active` trace events and `decisions/routing-<nodeId>.json` artifacts), added CLI (`sf opt ...`), MCP (`sf_opt_*`), and authenticated HTTP routes (`/api/v1/optimization/...`), and added the **自优化与策略中心** panel in the Web Control Panel.
+  - Added `apps/software-factory/docs/ROADMAP-v0.7-v0.9.md` documenting the v0.7–v0.9 architecture, five-surface APIs, safety invariants, and exit criteria.
+
+## [0.8.0] - 2026-12-15
+
+### Added
+
+- **Parallel Task DAG & Glob NFA Write-Scope Mutexes (`src/parallel/dag.ts`, `src/parallel/scope-locks.ts`)**:
+  - Added `ParallelPlan` and `DagTaskNode` (`isolate` / `fail_fast` failure policies), `validateDag()` with cycle detection and deterministic topological ordering, `getReadyTasks()`, `getTransitiveDependents()`, and `annotateDagCriticalPath()`.
+  - Added NFA-based glob intersection (`globsOverlap`, `pathsOverlap`), static pre-check resolution (`detectScopeOverlaps`, `resolveScopeOverlaps`), and atomic file-backed TTL mutexes (`ScopeLockManager`).
+- **Auto-Integration Coordinator, Conflict Classifier & Selective Transitive Rollback (`src/parallel/integrator.ts`)**:
+  - Added `IntegrationCoordinator` to prepare isolated `sf/integrate/...` worktrees, merge passed branches in topological order, abort partial merges cleanly on conflict, classify conflicts as `mechanical_resolvable` vs. `escalate_human`, run post-integration deterministic/holdout QA (`runPostIntegrationQa()`), and perform selective transitive rollback (`rollbackBranch()`) preserving passed sibling branches and worktrees.
+- **Parallel Execution Service, Scheduler Advancement & Swimlane Console (`src/parallel/service.ts`, `src/runtime/scheduler.ts`, `web/trace-graph.js`, `web/global.js`, `tests/v08-parallel-trial.test.ts`)**:
+  - Added `kernel.parallel` (`<runsDir>/.parallel/<planId>.json`), wired `AutonomousScheduler` to step ready DAG tasks under `ScopeLockManager` and pool capacity while never auto-merging `escalate_human` conflicts (routing them to `ExceptionCenter` and `QuietNotifier`).
+  - Exposed HTTP (`/api/v1/factories/:id/parallel/plans...`), CLI (`sf parallel ...`), MCP (`sf_parallel_*`), and Web Console DAG swimlanes (`renderParallelDagGraph()`).
+
+## [0.7.0] - 2026-12-15
+
+### Added
+
+- **Single-Instance Daemon, Lifecycle & Multi-End Version Coherence (`src/daemon/lock.ts`, `version.ts`, `lifecycle.ts`)**:
+  - Added atomic `daemon.lock` with PID-liveness stale-lock recovery, `computeBuildFingerprint()`, read-only `inspectVersionCoherence()` across local package, running daemon, Web assets, global `sf` CLI, and AetherDesk peers, version history/rollback planning (`~/.software-factory/version-history.json`), detached zero-popup `startDaemonDetached()`, graceful `stopDaemon()` / `restartDaemon()`, CLI `sf daemon|version ...`, MCP `sf_daemon_status` / `sf_version_check`, and HTTP `/api/v1/daemon/shutdown` & `/api/v1/version/*`.
+- **Global Pool Leases, Smart Circuit Breaker, Autonomous Scheduler, Watchdog & Crash Recovery (`src/runtime/pool-runtime.ts`, `scheduler.ts`, `watchdog.ts`, `recovery.ts`)**:
+  - Added `GlobalPoolRuntime` (`~/.software-factory/pool-runtime.json`) with per-`provider::model` circuit breakers (`closed` / `open` / `half_open` single-probe, exponential backoff) and TTL concurrency leases with automatic expired-slot reclamation.
+  - Added `AutonomousScheduler` (`scheduler.lock`), `TaskWatchdog` (`heartbeat.json`), and `reconcileRun()` / `reconcileOnStartup()` crash recovery enforcing `paused_for_approval` non-bypass and `needs_reconciliation` side-effect safety (`reconciliation.json`).
+- **Exception Center, Quiet Notifier & Requirement Decomposition (`src/runtime/exceptions.ts`, `notifier.ts`, `src/delivery/decompose.ts`)**:
+  - Added `ExceptionCenter` (`resolveKernelException()`), `QuietNotifier` (60s deduplication, noisy event suppression), and `decomposeRequirement()` (auto-enqueuing Green/Yellow tasks while holding Red tasks as `CandidateWorkOrderRecord`).
+- **Trace Analytics, Persistent Index, Authorized Sandbox Replay & Global Scheduling Center (`src/trace/analytics.ts`, `index-store.ts`, `sandbox.ts`, `web/global.js`, `tests/v07-autonomous-trial.test.ts`)**:
+  - Added `compareRuns()`, `diagnoseTrace()`, `analyzeCriticalPath()`, `summarizeCostAndCoverage()`, `PersistentTraceIndex` (`.trace-index.json`), and `prepareSandboxReplay()` / `cleanupSandboxReplay()` requiring explicit `{ authorized: true }` for `verify-only` temporary worktrees.
+  - Added Global Scheduling Center Web Console (**全局调度中心**), Exception Center, Pool/Breaker dashboard, Quiet Notifications, Trace Analytics views, and Version Coherence modal.
+
+## [0.6.0] - 2026-12-15
 
 ### Added
 
