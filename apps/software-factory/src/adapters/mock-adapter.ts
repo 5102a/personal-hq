@@ -7,7 +7,7 @@ import type {
   MockProviderConfig,
   ReviewOutcome,
 } from "../types.js";
-import { applyFileOperations } from "../workspace/patch-applier.js";
+import { ToolCall, tracedPatch } from "./trace.js";
 import { buildBuildPrompt, buildPlanPrompt, buildReviewPrompt } from "./prompts.js";
 import type { AgentAdapter, BuildRequest, PlanRequest, ReviewRequest } from "./types.js";
 
@@ -55,6 +55,27 @@ export class MockAgentAdapter implements AgentAdapter {
     return JSON.parse(fs.readFileSync(resolved, "utf8")) as MockScenario;
   }
 
+  private scenario(req: PlanRequest | BuildRequest | ReviewRequest, prompt: string): MockScenario {
+    const stage = "round" in req ? "build" : "diff" in req ? "verify" : "plan";
+    const call = new ToolCall({
+      runtime: req.runtime, stage, providerId: this.providerId, role: req.role?.roleName,
+    }, "mock.scenario", prompt);
+    try {
+      const scenario = this.loadScenario();
+      const name = "round" in req ? "build-r" + req.round : "diff" in req ? "review" : "plan";
+      this.recordPrompt(req.runtime.logsDir, name, prompt);
+      if ("round" in req) {
+        const spec = scenario.builds?.[String(req.round)] ?? scenario.builds?.default;
+        if (spec?.throwError) throw new Error(spec.throwError);
+      }
+      call.done(JSON.stringify(scenario));
+      return scenario;
+    } catch (error) {
+      // Loading or rejecting a mock scenario occurs strictly before patch application.
+      throw call.fail(error, "provider_failed", true);
+    }
+  }
+
   private recordPrompt(logsDir: string, stage: string, prompt: string): void {
     const file = path.join(logsDir, "mock-prompts.jsonl");
     fs.appendFileSync(
@@ -70,8 +91,7 @@ export class MockAgentAdapter implements AgentAdapter {
   }
 
   async plan(req: PlanRequest): Promise<ExecutionPlan> {
-    const scenario = this.loadScenario();
-    this.recordPrompt(req.runtime.logsDir, "plan", buildPlanPrompt(req));
+    const scenario = this.scenario(req, buildPlanPrompt(req));
     const summary = scenario.plan?.summary ?? `Mock plan for ${req.specView.id}`;
     const steps = scenario.plan?.steps ?? ["Implement requirements", "Verify deterministic checks"];
     req.runtime.onOutput?.({
@@ -94,16 +114,12 @@ export class MockAgentAdapter implements AgentAdapter {
 
   async build(req: BuildRequest): Promise<BuildOutcome> {
     const started = Date.now();
-    const scenario = this.loadScenario();
-    this.recordPrompt(req.runtime.logsDir, `build-r${req.round}`, buildBuildPrompt(req, true));
+    const scenario = this.scenario(req, buildBuildPrompt(req, true));
 
     const roundSpec = scenario.builds?.[String(req.round)] ?? scenario.builds?.default;
-    if (roundSpec?.throwError) {
-      throw new Error(roundSpec.throwError);
-    }
 
     const ops = roundSpec?.operations ?? [];
-    const applied = applyFileOperations({
+    const applied = tracedPatch(req, {
       worktreePath: req.runtime.worktreePath,
       operations: ops,
       allowedPaths: req.specView.scope.allowedPaths,
@@ -130,8 +146,7 @@ export class MockAgentAdapter implements AgentAdapter {
 
   async review(req: ReviewRequest): Promise<ReviewOutcome> {
     const started = Date.now();
-    const scenario = this.loadScenario();
-    this.recordPrompt(req.runtime.logsDir, "review", buildReviewPrompt(req));
+    const scenario = this.scenario(req, buildReviewPrompt(req));
 
     const allChecksPassed = req.checks.every((c) => c.passed);
     const approved = scenario.review?.approved ?? allChecksPassed;

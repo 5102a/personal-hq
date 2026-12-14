@@ -1,3 +1,4 @@
+import { createTraceBoard } from "./trace.js";
 import { createDeliveryBoard } from "./delivery.js";
 
 const DAEMON_TOKEN =
@@ -138,6 +139,7 @@ async function loadFactories() {
   if (state.selectedFactoryId) {
     await selectFactory(state.selectedFactoryId);
   } else {
+    trace.reset(null);
     delivery.reset(null);
     delivery.setProjects([]);
   }
@@ -202,6 +204,7 @@ function renderFactoryList() {
 }
 
 async function selectFactory(factoryId) {
+  trace.reset(factoryId);
   delivery.reset(factoryId);
   state.selectedFactoryId = factoryId;
   state.selectedSessionId = null;
@@ -268,6 +271,7 @@ async function selectFactory(factoryId) {
     populateProjectFilters([]);
   }
 
+  trace.setProjects(state.projects);
   delivery.setProjects(state.projects);
 
   if (pipelinesRes.status === "fulfilled") {
@@ -1184,7 +1188,7 @@ function renderSessionDetail(detail) {
     document.getElementById("sd-meta").textContent +=
       ` · 人工干预 ${interventionCount} 次 · 投递 ${delivery} · 生效 ${live}`;
   }
-  const actions = [];
+  const actions = ['<button class="btn btn-sm" type="button" id="act-trace">执行追踪</button>'];
   if (summary.status === "paused_for_approval") {
     actions.push(`<button class="btn btn-ok btn-sm" id="act-approve" type="button">批准继续</button>`);
     actions.push(`<button class="btn btn-danger btn-sm" id="act-reject" type="button">拒绝</button>`);
@@ -1197,6 +1201,7 @@ function renderSessionDetail(detail) {
   }
   const actBox = document.getElementById("sd-actions");
   actBox.innerHTML = actions.join("");
+  actBox.querySelector("#act-trace").addEventListener("click", () => openTrace(summary.sessionId, summary.projectId));
   actBox.querySelector("#act-approve")?.addEventListener("click", () => handleSessionAction("approve", { approvalId: st.wait?.approvalId, decision: "approve", wait: false }));
   actBox.querySelector("#act-reject")?.addEventListener("click", () => handleSessionAction("approve", { approvalId: st.wait?.approvalId, decision: "reject", wait: true }));
   actBox.querySelector("#act-cancel")?.addEventListener("click", () => handleSessionAction("cancel", {}));
@@ -1294,8 +1299,12 @@ function renderSessionDetail(detail) {
 async function handleSessionAction(action, body) {
   if (!state.selectedSessionId) return;
   try {
-    await api("POST", `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/${action}`, { ...body, factoryId: state.selectedFactoryId });
-    showToast(`操作 ${action} 已提交`);
+    const result = await api("POST", `/api/v1/sessions/${encodeURIComponent(state.selectedSessionId)}/${action}`, { ...body, factoryId: state.selectedFactoryId });
+    if (action === "cancel" && result.cancelled === false) {
+      showToast("取消未确认，无法证明执行进程已停止。请先核对，勿直接重发。");
+    } else {
+      showToast(`操作 ${action} 已提交`);
+    }
     await loadSessions();
     if (state.selectedSessionId) await selectSession(state.selectedSessionId);
   } catch (err) {
@@ -2078,7 +2087,7 @@ function renderArtifacts(artifacts) {
     .join("");
 }
 
-function switchMainTab(name) {
+function switchMainTab(name, runId, projectId) {
   document.querySelectorAll(".tab").forEach((t) => {
     const active = t.getAttribute("data-tab") === name;
     t.classList.toggle("active", active);
@@ -2090,6 +2099,7 @@ function switchMainTab(name) {
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `panel-${name}`);
   });
+  trace.toggle(name === "trace", runId, projectId);
   if (name === "delivery") {
     void delivery.load();
   } else if (name === "memory") {
@@ -2574,7 +2584,13 @@ function initEventBindings() {
   });
 }
 
+const trace = createTraceBoard({ token: DAEMON_TOKEN, esc });
+function openTrace(runId, projectId) {
+  switchMainTab("trace", runId, projectId);
+}
+
 const delivery = createDeliveryBoard({
+  openTrace,
   api, esc, fmtTime, showToast, openCreateSpecModal,
   openSession(runId, projectId) {
     switchMainTab("sessions");

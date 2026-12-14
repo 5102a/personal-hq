@@ -1,6 +1,9 @@
 import { createDeliveryApi } from "../delivery/api.js";
 import { decorateNodes } from "../delivery/nodes.js";
-import { matchesWaitingReceipt, recordApprovalDecision, type ApprovalDecision } from "../delivery/approvals.js";
+import { createTraceApi } from "../trace/api.js";
+import { freezeLegacyBeforeMutation } from "../trace/store.js";
+import { closeTraceWait, traceReceipt, waitSpanId } from "../trace/runtime.js";
+import { matchesWaitingReceipt, recordApprovalDecision, traceApproval, type ApprovalDecision } from "../delivery/approvals.js";
 import { claim, digest } from "../state/actions.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -94,7 +97,6 @@ import type {
   ResolvedRoleTarget,
   RiskLevel,
   RunReceipt,
-  RunState,
   RunStatus,
   ScopeSnapshot,
   SessionDetail,
@@ -177,6 +179,7 @@ export interface FactoryKernelOptions {
 }
 
 export interface StartSessionOptions {
+  previousRunId?: string;
   factoryId?: string;
   specPath: string;
   mode?: "run" | "plan";
@@ -1555,6 +1558,8 @@ export class SoftwareFactoryKernel {
     }
   }
 
+  readonly traces = createTraceApi(this);
+
   readonly sessions = {
     signal: async (input: SessionSignal, host: SignalHost = {}): Promise<SignalResult> => {
       const signal = structuredClone(input);
@@ -1712,6 +1717,7 @@ export class SoftwareFactoryKernel {
         pipelinesDir: dirs.pipelinesDir,
         runsDir,
         runId: sessionId,
+        previousRunId: opts.previousRunId,
         approve: opts.approve,
         reasoningEffort: opts.reasoningEffort,
         dryRunPlanOnly: opts.mode === "plan",
@@ -1847,7 +1853,8 @@ export class SoftwareFactoryKernel {
           });
         } else {
           const waitingReceipt: RunReceipt = JSON.parse(fs.readFileSync(path.join(loc.runDir, "receipt.json"), "utf8"));
-          if (state.runId !== sessionId || (state.factoryId && state.factoryId !== loc.entry.id) ||
+          if (state.runId !== sessionId || state.configPath !== loc.entry.configPath ||
+              (state.factoryId && state.factoryId !== loc.entry.id) ||
               !matchesWaitingReceipt(state, waitingReceipt)) throw new Error("Stale waiting receipt");
           const receiptDigest = digest(waitingReceipt);
           if (opts.expectedReceiptDigest !== undefined && receiptDigest !== opts.expectedReceiptDigest) {
@@ -1869,13 +1876,21 @@ export class SoftwareFactoryKernel {
           }
           (state.operatorActions ??= []).push("reject");
           state.error = opts.comment?.trim() || "Rejected at approval gate";
+          const originalWait = state.wait;
+          const before = state.waitingMs ?? 0;
+          freezeLegacyBeforeMutation(loc.runDir);
           saveRunState(loc.runDir, state);
+          if (originalWait) {
+            traceApproval(loc.runDir, state, "rejected", waitSpanId(originalWait));
+            closeTraceWait(loc.runDir, originalWait, "rejected", (state.waitingMs ?? 0) - before);
+          }
           const ledgerPath = loc.config.runtime.ledgerPath
             ? path.isAbsolute(loc.config.runtime.ledgerPath)
               ? loc.config.runtime.ledgerPath
               : path.resolve(path.dirname(loc.entry.configPath), loc.config.runtime.ledgerPath)
             : undefined;
           const receipt = writeRunReceipt(loc.runDir, state, spec, [], [], ledgerPath);
+          traceReceipt(loc.runDir, receipt, "rejected");
           this.eventBus.emit({
             factoryId: loc.entry.id,
             sessionId,
@@ -1918,15 +1933,29 @@ export class SoftwareFactoryKernel {
       }
     },
 
-    cancel: async (sessionId: string, factoryId?: string): Promise<{ sessionId: string; cancelled: boolean }> => {
+    cancel: async (sessionId: string, factoryId?: string): Promise<{ sessionId: string; cancelled: boolean; reason?: "owner_unconfirmed" }> => {
       const active = this.activeSessions.get(sessionId);
       if (active && (!factoryId || active.factoryId === factoryId)) {
         active.controller.abort();
         return { sessionId, cancelled: true };
       }
       const loc = this.findSessionLocation(sessionId, factoryId);
-      const state: RunState = loadRunState(loc.runDir);
-      if (state.status === "paused_for_approval" || state.status === "waiting_inputs" || state.status === "running") {
+      const release = claim(path.join(loc.runDir, "resume.lock"));
+      try {
+        const state = loadRunState(loc.runDir);
+        if (state.runId !== sessionId || state.configPath !== loc.entry.configPath ||
+            (state.factoryId !== undefined && state.factoryId !== loc.entry.id)) throw new Error("Run identity changed");
+        // Another process may still be executing. A disk edit cannot cancel its controller.
+        if (state.status === "running") return { sessionId, cancelled: false, reason: "owner_unconfirmed" };
+        if (state.status !== "paused_for_approval" && state.status !== "waiting_inputs") {
+          return { sessionId, cancelled: false };
+        }
+        const waiting: RunReceipt = JSON.parse(fs.readFileSync(path.join(loc.runDir, "receipt.json"), "utf8"));
+        if (!state.wait || waiting.runId !== sessionId || waiting.status !== state.status ||
+            waiting.factoryId !== state.factoryId || waiting.projectId !== state.projectId ||
+            waiting.specId !== state.specId || digest(waiting.wait ?? null) !== digest(state.wait)) {
+          throw new Error("Stale waiting receipt");
+        }
         const dirs = this.getFactoryDirs(loc.entry);
         const spec = resolveEffectiveWorkOrder(state.specPath, loc.config, {
           projectsDir: dirs.projectsDir,
@@ -1935,8 +1964,16 @@ export class SoftwareFactoryKernel {
         state.status = "cancelled";
         (state.operatorActions ??= []).push("cancel");
         state.error = "Cancelled by operator";
+        const originalWait = state.wait;
+        const before = state.waitingMs ?? 0;
+        freezeLegacyBeforeMutation(loc.runDir);
         saveRunState(loc.runDir, state);
-        writeRunReceipt(loc.runDir, state, spec, [], []);
+        if (originalWait) {
+          traceApproval(loc.runDir, state, "cancelled", waitSpanId(originalWait));
+          closeTraceWait(loc.runDir, originalWait, "cancelled", (state.waitingMs ?? 0) - before);
+        }
+        const receipt = writeRunReceipt(loc.runDir, state, spec, [], []);
+        traceReceipt(loc.runDir, receipt);
         this.eventBus.emit({
           factoryId: loc.entry.id,
           sessionId,
@@ -1945,8 +1982,9 @@ export class SoftwareFactoryKernel {
           payload: { reason: "operator_cancel" },
         });
         return { sessionId, cancelled: true };
+      } finally {
+        release();
       }
-      return { sessionId, cancelled: false };
     },
 
     clean: async (

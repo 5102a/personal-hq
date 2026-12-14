@@ -1,0 +1,118 @@
+.tg-shell {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--surface);
+  border-radius: var(--radius-md);
+  container-type: inline-size;
+}
+.tg-toolbar, .tg-legend, .tg-actions, .tg-neighbors, .tg-relation, .tg-row, .tg-modes {
+  display: flex;
+  align-items: center;
+}
+.tg-toolbar, .tg-legend, .tg-actions, .tg-neighbors { flex-wrap: wrap; }
+.tg-toolbar, .tg-row { justify-content: space-between; }
+.tg-toolbar, .tg-neighbors { padding: 9px 12px; gap: 8px; }
+.tg-legend { gap: 12px; }
+.tg-collapsed { font-size: 12px; color: var(--muted); }
+.tg-modes { gap: 2px; border-radius: 8px; padding: 2px; background: var(--surface-subtle); }
+.tg-modes .tg-button { border-color: transparent; background: transparent; font-weight: 600; }
+.tg-modes .tg-button[aria-pressed="true"] { background: var(--surface); box-shadow: var(--shadow-sm); }
+.tg-actions { gap: 4px; margin-inline-start: auto; }
+.tg-dispatch { --wire: var(--accent); }
+.tg-call { --wire: var(--text-secondary); }
+.tg-previous { --wire: var(--warn); --dash: 7 3 1 3; }
+.tg-link { --wire: var(--muted); --dash: 5 4; }
+.tg-parent { --wire: var(--muted); --dash: 1 4; }
+.tg-legend span::before {
+  content: "";
+  display: inline-block;
+  vertical-align: middle;
+  width: 17px;
+  margin-right: 4px;
+  border-top: 2px solid var(--wire);
+}
+.tg-legend .tg-link::before, .tg-legend .tg-previous::before { border-top-style: dashed; }
+.tg-legend .tg-parent::before { border-top-style: dotted; }
+.tg-button, .tg-card {
+  appearance: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.tg-button { min-height: 28px; min-width: 28px; padding: 3px 7px; }
+.tg-button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.tg-button:disabled { color: var(--muted); cursor: default; }
+.tg-button:hover:enabled, .tg-card:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+.tg-shell :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+.tg-viewport {
+  display: grid;
+  place-content: safe center;
+  overflow: auto;
+  overscroll-behavior: contain;
+  height: clamp(384px, 46vh, 510px);
+  border-block: 1px solid var(--border);
+  background: radial-gradient(var(--border) 0.8px, transparent 1px) center / 16px 16px var(--bg);
+}
+.tg-bounds {
+  position: relative;
+  overflow: clip;
+}
+.tg-canvas { position: relative; transform-origin: left top; }
+.tg-canvas > svg { position: absolute; inset: 0; }
+.tg-canvas g { color: var(--wire); opacity: .62; }
+.tg-line, .tg-hit { stroke: currentColor; fill: none; stroke-linejoin: round; stroke-linecap: round; }
+.tg-line { stroke-width: 1.6; stroke-dasharray: var(--dash, none); }
+.tg-hit { stroke: transparent; stroke-width: 10; cursor: pointer; }
+.tg-canvas g:is(:hover, .tg-active) { opacity: 1; }
+.tg-canvas g:is(:hover, .tg-active) .tg-line { stroke-width: 2.6; }
+.tg-card {
+  --ink: var(--muted);
+  position: absolute;
+  display: grid;
+  font-size: 13px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+  padding: 7px 10px;
+  line-height: 1.35;
+  text-align: left;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+}
+.tg-card[data-status="running"] { --ink: var(--accent); }
+.tg-card:is([data-status="passed"], [data-status="confirmed"]) { --ink: var(--ok); }
+.tg-card:is([data-status="waiting"], [data-status="review"], [data-status="stale"]) { --ink: var(--warn); }
+.tg-card:is([data-status="failed"], [data-status="blocked"], [data-status="rejected"], [data-status="rolled_back"]) {
+  --ink: var(--err);
+  border-color: color-mix(in srgb, var(--ink) 55%, var(--border));
+}
+.tg-card[aria-pressed="true"] {
+  border-color: var(--accent);
+  box-shadow: inset 3px 0 var(--accent), 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+}
+.tg-seq { color: var(--muted); font-size: 12px; }
+.tg-name { font-size: 15px; color: var(--text); font-weight: 600; }
+.tg-name, .tg-detail, .tg-relation .tg-button {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.tg-status { color: var(--ink); font-weight: 600; }
+.tg-neighbors { max-height: 92px; overflow: auto; }
+.tg-relation { max-width: 100%; border-left: 2px solid var(--wire); }
+.tg-relation .tg-button { max-width: 210px; border: 0; }
+.tg-relation .tg-button + .tg-button, .tg-relation .tg-button:last-child { flex-shrink: 0; color: var(--accent); }
+.tg-warning, .tg-legend button { color: var(--warn); }
+.tg-empty { padding: 40px; text-align: center; color: var(--muted); }
+@container (max-width: 480px) {
+  .tg-toolbar, .tg-neighbors { padding: 8px; gap: 6px; }
+  .tg-legend { gap: 8px; }
+  .tg-actions { margin-inline-start: 0; }
+  .tg-button { min-height: 34px; }
+}

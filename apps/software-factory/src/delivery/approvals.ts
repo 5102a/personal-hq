@@ -1,4 +1,5 @@
 import type { ApprovalBinding } from "../state/signals.js";
+import { appendTrace } from "../trace/store.js";
 import { digest } from "../state/actions.js";
 import type { RunProgress, RunReceipt, RunState, RunWait, SessionDetail, WorkOrder } from "../types.js";
 
@@ -111,6 +112,27 @@ export function recordApprovalDecision(state: RunState, decision: ApprovalDecisi
     source: evidenceRef ? "host" : "human", evidenceRef, expiresAt,
     basis: evidenceRef ?? (opts.approvalBasis?.trim() || current.basis),
     decidedAt: new Date().toISOString(),
+  });
+}
+
+// Emit only after saveRunState has committed the request or decision. Free-form
+// basis, comment and permission text stay in the access-controlled approval record.
+export function traceApproval(
+  dir: string, state: RunState, action: "pending" | "approved" | "rejected" | "cancelled", waitSpanId: string
+): void {
+  const row = state.approvalHistory?.at(-1);
+  if (!row || row.status !== (action === "cancelled" ? "pending" : action)) return;
+  const spanId = "approval:" + digest([row.runId, row.receiptDigest, row.approvalId]).slice(0, 24);
+  appendTrace(dir, {
+    kind: "approval", type: action === "pending" ? "approval.requested" : "approval." + action,
+    status: action === "pending" ? "waiting" : action === "approved" ? "confirmed" : action,
+    parentSpanId: waitSpanId, spanId, sourceEventId: spanId + ":" + action,
+    source: action === "pending" ? "engine" : row.source,
+    occurredAt: action === "pending" ? row.requestedAt : row.decidedAt,
+    nodeId: row.nodeId, inputDigest: row.receiptDigest || undefined,
+    evidenceRefs: row.evidenceRef ? [row.evidenceRef] : undefined,
+    reason: ["node_review", "yellow_gate_approval", "decision_gate_escalation"].includes(row.reason)
+      ? row.reason : "approval",
   });
 }
 

@@ -36,6 +36,9 @@ export interface AgentOutputChunk {
 }
 
 export interface AdapterRuntimeContext {
+  traceSpanId?: string;
+  traceAttempt?: number;
+  traceNodeId?: string;
   runId: string;
   runDir: string;
   logsDir: string;

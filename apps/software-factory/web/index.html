@@ -6,6 +6,8 @@
   <meta name="color-scheme" content="light dark">
   <title>Software Factory Control Panel</title>
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/trace.css">
+  <link rel="stylesheet" href="/trace-graph.css">
 </head>
 <body>
   <header class="topbar">
@@ -58,6 +60,7 @@
           项目与流水线 <span id="tab-projects-count" class="count-badge">0</span>
         </button>
         <button id="tab-delivery" class="tab" data-tab="delivery" role="tab" aria-controls="panel-delivery" aria-selected="false" type="button">需求交付</button>
+        <button id="tab-trace" class="tab" data-tab="trace" role="tab" aria-controls="panel-trace" aria-selected="false" type="button">执行追踪</button>
         <button id="tab-config" class="tab" data-tab="config" role="tab" aria-selected="false" type="button">工厂配置与角色</button>
         <button id="tab-memory" class="tab" data-tab="memory" role="tab" aria-selected="false" type="button">
           五维记忆 &amp; ADR <span id="tab-adrs-count" class="count-badge">0</span>
@@ -70,6 +73,103 @@
         </button>
         <button id="tab-doctor" class="tab" data-tab="doctor" role="tab" aria-selected="false" type="button">运行环境 &amp; A2A</button>
       </nav>
+
+      <section id="panel-trace" class="tab-panel" role="tabpanel" aria-labelledby="tab-trace">
+        <div class="card trace-shell">
+          <nav class="trace-bar" aria-label="执行追踪视图">
+            <div class="action-group">
+              <button type="button" class="btn" data-trace-view="graph">调度拓扑</button>
+              <button type="button" class="btn" data-trace-view="events">Trace 明细</button>
+              <button type="button" class="btn" data-trace-view="archive" aria-pressed="true">历史回捞</button>
+            </div>
+            <div class="action-group">
+              <span id="trace-link" role="status" class="meta-text"></span>
+              <button type="button" class="btn btn-sm" id="trace-reconnect" hidden>重新连接</button>
+              <button type="button" class="btn btn-sm" id="trace-range" aria-expanded="false" aria-controls="trace-coverage" hidden>记录范围</button>
+              <button type="button" class="btn btn-primary" id="trace-live" hidden>回到现场</button>
+            </div>
+          </nav>
+          <div id="trace-note" class="card-body" role="status" hidden></div>
+
+          <section id="trace-archive" aria-label="历史回捞">
+            <form id="trace-query" class="card-body">
+              <div class="trace-bar">
+                <h3>回捞运行记录</h3>
+                <span class="meta-text">按运行开始时间筛选 · 本地时区</span>
+              </div>
+              <div class="trace-filters">
+                <label>项目<select id="trace-project" name="projectId" class="select-sm"><option value="">全部项目</option></select></label>
+                <label>搜索记录<input type="search" name="q" placeholder="需求、工单、运行、执行者或证据"></label>
+                <label>结果<select name="status" class="select-sm" id="trace-status"></select></label>
+                <label>开始于<input type="datetime-local" name="from" step="1"></label>
+                <label>截至<input type="datetime-local" name="to" step="1"></label>
+                <div class="action-group">
+                  <button class="btn btn-primary" type="submit">查询</button>
+                  <button class="btn" type="reset">清除条件</button>
+                </div>
+              </div>
+            </form>
+            <div id="trace-results" aria-live="polite"></div>
+            <div class="trace-bar" id="trace-archive-pages" hidden></div>
+          </section>
+
+          <section id="trace-run" aria-label="单次运行追踪" hidden>
+            <div class="trace-bar">
+              <div id="trace-context"></div>
+              <div id="trace-outcomes" class="action-group"></div>
+            </div>
+            <div id="trace-gap" role="status" hidden></div>
+            <div id="trace-coverage" hidden></div>
+            <div class="trace-stage">
+              <div id="trace-map" aria-label="本次运行的实际派单与调用关系"></div>
+              <div id="trace-stream" hidden>
+                <div id="trace-lanes" aria-label="执行者事件分布"></div>
+                <div class="trace-bar">
+                  <h4 id="trace-count">事件序列</h4>
+                  <select class="select-sm" id="trace-filter" aria-label="筛选事件">
+                    <option value="all">全部事件</option>
+                    <option value="related">所选调用及关联</option>
+                    <option value="dispatch">派单与改派</option>
+                    <option value="errors">异常与阻塞</option>
+                    <option value="proof">门禁与交付</option>
+                  </select>
+                </div>
+                <div id="trace-rows"></div>
+                <div class="trace-bar" id="trace-event-pages"></div>
+              </div>
+              <aside id="trace-inspector" aria-label="选中节点详情"></aside>
+            </div>
+            <section class="trace-player" aria-label="时间轴与回放">
+              <div class="trace-bar">
+                <div id="trace-current" class="action-group"></div>
+                <div class="action-group">
+                  <button type="button" id="trace-problem" class="btn btn-sm">定位首次异常</button>
+                  <button type="button" id="trace-retry" class="btn btn-sm">定位改派</button>
+                </div>
+              </div>
+              <div id="trace-ticks" aria-hidden="true"></div>
+              <input id="trace-seek" type="range" min="0" max="0" step="1" value="0" aria-label="按入库事件回放" aria-keyshortcuts="ArrowLeft ArrowRight ArrowUp ArrowDown Home End" title="方向键逐条定位，Home 跳到开头，End 跳到末尾">
+              <div class="trace-bar">
+                <div class="action-group">
+                  <button type="button" class="btn" id="trace-start">开头</button>
+                  <button type="button" class="btn" id="trace-prev">上一事件</button>
+                  <button type="button" class="btn btn-primary" id="trace-play">播放</button>
+                  <button type="button" class="btn" id="trace-next">下一事件</button>
+                  <select class="select-sm" id="trace-rate" aria-label="播放间隔和倍速">
+                    <option value="0">逐事件</option>
+                    <option value="1">实际间隔 1×</option>
+                    <option value="2">实际间隔 2×</option>
+                    <option value="4">实际间隔 4×</option>
+                    <option value="8">实际间隔 8×</option>
+                  </select>
+                  <label class="meta-text"><input type="checkbox" id="trace-skip" checked> 跳过长等待</label>
+                </div>
+                <span class="meta-text">只读回放 · 不触发执行</span>
+              </div>
+            </section>
+          </section>
+        </div>
+      </section>
 
       <section id="panel-delivery" class="tab-panel" role="tabpanel" aria-labelledby="tab-delivery">
         <div class="delivery-toolbar">

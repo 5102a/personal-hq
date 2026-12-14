@@ -3,12 +3,11 @@ import path from "node:path";
 import type {
   BuildOutcome,
   ExecutionPlan,
-  ExecutionTargetConfig,
   FileOperation,
   OpenAICompatibleProviderConfig,
   ReviewOutcome,
 } from "../types.js";
-import { applyFileOperations } from "../workspace/patch-applier.js";
+import { ToolCall, tracedPatch } from "./trace.js";
 import {
   buildBuildPrompt,
   buildPlanPrompt,
@@ -52,10 +51,12 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
   }
 
   private async chatCompletion(
+    req: PlanRequest | BuildRequest | ReviewRequest,
+    stage: "plan" | "build" | "verify",
     systemPrompt: string,
-    userPrompt: string,
-    execution?: ExecutionTargetConfig
+    userPrompt: string
   ): Promise<{ content: string; model: string }> {
+    const { execution } = req;
     const base = this.config.baseUrl.replace(/\/+$/, "");
     const url = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
     const apiKey = this.resolveApiKey();
@@ -84,36 +85,51 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       body.max_tokens = this.config.maxTokens;
     }
 
-    const resp = await fetch(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const payload = JSON.stringify(body);
+    const call = new ToolCall({
+      runtime: req.runtime, stage, providerId: this.providerId, role: req.role?.roleName, model,
+    }, "openai.chat-completions", payload);
+    let rejected = false;
+    try {
+      const resp = await fetch(url, {
+        method: "POST", headers, body: payload, signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!resp.ok) {
+        rejected = [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(resp.status);
+        const errText = await resp.text().catch(() => "");
+        throw new Error(
+          `Provider '${this.providerId}' HTTP ${resp.status} from ${url}: ${errText.slice(0, 400)}`
+        );
+      }
 
-    if (!resp.ok) {
-      const errText = await resp.text().catch(() => "");
-      throw new Error(
-        `Provider '${this.providerId}' HTTP ${resp.status} from ${url}: ${errText.slice(0, 400)}`
-      );
+      const data = (await resp.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; cost_usd?: number };
+      };
+      const content = data.choices?.[0]?.message?.content;
+      if (!content || typeof content !== "string") {
+        throw new Error(`Provider '${this.providerId}' returned empty completion content`);
+      }
+      const tokens = (value?: number) =>
+        value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+      const usd = data.usage?.cost_usd;
+      call.done(content, {
+        costUsd: typeof usd === "number" && Number.isFinite(usd) && usd >= 0 ? usd : undefined,
+        tokensIn: tokens(data.usage?.prompt_tokens),
+        tokensOut: tokens(data.usage?.completion_tokens),
+      });
+      return { content, model };
+    } catch (error) {
+      throw call.fail(error, rejected ? "provider_rejected" : undefined, rejected);
     }
-
-    const data = (await resp.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-    };
-    const content = data.choices?.[0]?.message?.content;
-    if (!content) {
-      throw new Error(`Provider '${this.providerId}' returned empty completion content`);
-    }
-    return { content, model };
   }
 
   async plan(req: PlanRequest): Promise<ExecutionPlan> {
     const prompt = buildPlanPrompt(req);
     const { content: raw, model } = await this.chatCompletion(
+      req, "plan",
       "You are a precise software architect. Always respond with valid JSON only.",
-      prompt,
-      req.execution
+      prompt
     );
     req.runtime.onOutput?.({
       stage: "plan",
@@ -149,9 +165,9 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
     const started = Date.now();
     const prompt = buildBuildPrompt(req, true);
     const { content: raw, model } = await this.chatCompletion(
+      req, "build",
       "You are a disciplined software engineer. Output ONLY valid JSON file operations.",
-      prompt,
-      req.execution
+      prompt
     );
     req.runtime.onOutput?.({
       stage: "build",
@@ -172,7 +188,7 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
     }>(raw);
 
     const ops = Array.isArray(parsed.operations) ? parsed.operations : [];
-    const applied = applyFileOperations({
+    const applied = tracedPatch(req, {
       worktreePath: req.runtime.worktreePath,
       operations: ops,
       allowedPaths: req.specView.scope.allowedPaths,
@@ -195,9 +211,9 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
     const started = Date.now();
     const prompt = buildReviewPrompt(req);
     const { content: raw, model } = await this.chatCompletion(
+      req, "verify",
       "You are an independent code reviewer. Output ONLY valid JSON.",
-      prompt,
-      req.execution
+      prompt
     );
     req.runtime.onOutput?.({
       stage: "verify",

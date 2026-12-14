@@ -7,7 +7,12 @@ import { StillWaiting } from "../engine/orchestrator.js";
 import type { ResumeSessionOptions, StartSessionResult } from "../kernel/kernel.js";
 import type { ExecutionNode, FactoryConfig, NodeObservation, RunReceipt, RunStatus } from "../types.js";
 import { claim, digest } from "./actions.js";
-import { runProgress, updateProgress } from "./progress.js";
+import type { TraceEvent, TraceInput } from "../trace/model.js";
+import { appendTrace, freezeLegacyBeforeMutation, pendingKeys, readTrace } from "../trace/store.js";
+import { waitSpanId } from "../trace/runtime.js";
+import {
+  flushTrace, history, missingTrace, outboxEvents, runProgress, stageTrace, updateProgress, type TraceOutbox,
+} from "./progress.js";
 
 type Trigger = "external_inputs" | "dependencies" | "resources" | "verifier_environment" | "approval" | "observation";
 export interface SessionSignal {
@@ -53,12 +58,45 @@ export interface SignalResult {
   nodeId?: string;
   evidenceRef?: string;
 }
-interface Entry { signal: SessionSignal; result?: SignalResult }
+interface Entry extends TraceOutbox { signal: SessionSignal; result?: SignalResult }
 const opaque = (s: unknown) => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(s);
 
 function inbox(dir: string): Entry[] {
   const file = path.join(dir, "signals.json");
   return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : [];
+}
+
+function pendingEvents(dir: string, journal?: readonly TraceEvent[]) {
+  const progress = history(dir);
+  const signals = inbox(dir)[0];
+  if (!progress.traceOutbox && !signals?.traceOutbox) return [];
+  const state = loadRunState(dir);
+  const events = [
+    ...outboxEvents(progress, state),
+    ...(signals ? outboxEvents(signals, state) : []),
+  ];
+  return missingTrace(events, journal ?? readTrace(dir).events);
+}
+
+export function pendingBusinessTrace(
+  dir: string, journal?: readonly TraceEvent[], queued?: { overlap: number }
+): number {
+  if (queued) queued.overlap = 0;
+  try {
+    const events = pendingEvents(dir, journal);
+    if (queued && events.length) {
+      const keys = pendingKeys(dir);
+      queued.overlap = events.filter(e => keys.has(digest([e.source, e.sourceEventId]))).length;
+    }
+    return events.length;
+  }
+  catch { return 1; } // An unreadable outbox cannot establish complete coverage.
+}
+
+export function recoverBusinessTrace(dir: string): void {
+  for (const event of pendingEvents(dir)) {
+    if (!appendTrace(dir, event)) throw new Error("Business trace recovery incomplete");
+  }
 }
 
 export function pendingSignals(dir: string) {
@@ -76,7 +114,7 @@ function validateSignal(signal: SessionSignal) {
 }
 
 async function advanceNodes(dir: string, config: FactoryConfig, signal: SessionSignal, receipt: RunReceipt,
-  query: SignalHost["queryNode"]): Promise<SignalResult> {
+  query: SignalHost["queryNode"], signalSpanId: string): Promise<SignalResult> {
   const state = loadRunState(dir);
   const { runId, receiptDigest, factoryId } = signal;
   const nodes = receipt.executionNodes ?? [];
@@ -110,7 +148,7 @@ async function advanceNodes(dir: string, config: FactoryConfig, signal: SessionS
         priorRevision = prior.event.revision;
         continue;
       }
-      await updateProgress(dir, config, { observation: observed, startedAt });
+      await updateProgress(dir, config, { observation: observed, startedAt, signalSpanId });
     }
     const latest = runProgress(dir, state, receipt).observations.findLast(o => o.event.nodeId === node.id);
     if (latest?.event.eventId !== eventId || latest.confirmation?.status !== "confirmed" ||
@@ -126,19 +164,37 @@ export async function dispatchSignal(dir: string, config: FactoryConfig, signal:
   validateSignal(signal);
   const { eventId, factoryId, runId, receiptDigest, trigger } = signal;
   const release = claim(path.join(dir, "signals.lock"));
+  const spanId = "signal:" + digest(eventId).slice(0, 24);
+  let processing = false;
   try {
     const state = loadRunState(dir);
     if (state.runId !== runId || state.factoryId !== factoryId) throw new Error("Wrong signal scope");
     const rows = inbox(dir);
+    if (rows[0]) flushTrace(dir, rows[0], state);
+    if (trigger === "observation") flushTrace(dir, history(dir), state);
     const prior = rows.find(r => r.signal.eventId === eventId);
     if (prior && !isDeepStrictEqual(prior.signal, signal)) throw new Error("Conflicting signal");
     if (prior?.result) return { outcome: "duplicate", status: state.status };
     const receipt: RunReceipt = JSON.parse(fs.readFileSync(path.join(dir, "receipt.json"), "utf8"));
-    const persist = () => writeJsonAtomic(path.join(dir, "signals.json"), rows);
+    // Keep the shared signal outbox on the first entry for v0.5 array compatibility.
+    const persist = (input: TraceInput) => {
+      freezeLegacyBeforeMutation(dir);
+      stageTrace(rows[0]!, state, [input]);
+      writeJsonAtomic(path.join(dir, "signals.json"), rows);
+      flushTrace(dir, rows[0]!, state, true);
+    };
     const entry: Entry = prior ?? { signal };
-    const finish = (result: SignalResult) => {
+    const finish = (result: SignalResult, invalidProof = false) => {
       entry.result = result;
-      persist();
+      processing = false;
+      persist({
+        kind: "signal", type: invalidProof ? "signal.rejected" : "signal." + result.outcome, spanId,
+        status: invalidProof ? "rejected" : result.outcome === "superseded" ? "stale" :
+          result.outcome === "waiting" ? "blocked" : "passed",
+        source: "signals", sourceEventId: spanId + ":result", nodeId: signal.nodeId ?? result.nodeId,
+        reason: invalidProof ? "invalid_approval" : trigger, inputDigest: receiptDigest,
+        evidenceRefs: result.evidenceRef ? [result.evidenceRef] : undefined,
+      });
       return result;
     };
     if (receipt.runId !== runId || receipt.factoryId !== factoryId || digest(receipt) !== receiptDigest ||
@@ -155,8 +211,16 @@ export async function dispatchSignal(dir: string, config: FactoryConfig, signal:
         state.wait.reason === "dry_run_plan_only" : state.status !== "waiting_inputs" || state.wait?.reason !== trigger) {
       throw new Error("Signal does not match current wait");
     }
-    if (!prior) { rows.push(entry); persist(); }
-    if (trigger === "observation") return finish(await advanceNodes(dir, config, signal, receipt, host.queryNode));
+    if (!prior) {
+      rows.push(entry);
+      persist({
+        kind: "signal", type: "signal.received", spanId, status: "running", source: "signals",
+        sourceEventId: spanId + ":received", reason: trigger, inputDigest: receiptDigest,
+        nodeId: signal.nodeId, parentSpanId: state.wait ? waitSpanId(state.wait) : "run",
+      });
+    }
+    processing = true;
+    if (trigger === "observation") return finish(await advanceNodes(dir, config, signal, receipt, host.queryNode, spanId));
     const opts: ResumeSessionOptions = { factoryId, expectedReceiptDigest: receiptDigest };
     let evidenceRef: string | undefined;
     if (trigger === "approval") {
@@ -170,7 +234,7 @@ export async function dispatchSignal(dir: string, config: FactoryConfig, signal:
           (proof.source !== undefined && proof.source !== "host" && proof.source !== "human") ||
           !Object.keys(request).every(k => proof[k as keyof ApprovalBinding] === request[k as keyof ApprovalBinding]) ||
           !validDecisionExpiry(proof.expiresAt)) {
-        finish({ outcome: "waiting", status: state.status });
+        finish({ outcome: "waiting", status: state.status }, true);
         throw new Error("Invalid approval binding");
       }
       Object.assign(opts, { approve: true, approvalId, approvalExpiresAt: proof.expiresAt, approvalEvidenceRef: proof.evidenceRef });
@@ -183,6 +247,13 @@ export async function dispatchSignal(dir: string, config: FactoryConfig, signal:
       if (error instanceof StillWaiting) return finish({ outcome: "waiting", status: state.status });
       throw error;
     }
+  } catch (error) {
+    // Keep the inbox pending. A caller must reconcile any external effect before retry.
+    if (processing) appendTrace(dir, {
+      kind: "signal", type: "signal.unresolved", status: "unknown", source: "signals",
+      spanId, sourceEventId: spanId + ":unresolved", reason: trigger, inputDigest: receiptDigest,
+    });
+    throw error;
   } finally {
     release();
   }

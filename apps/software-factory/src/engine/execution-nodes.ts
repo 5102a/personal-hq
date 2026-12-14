@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { appendTrace } from "../trace/store.js";
 import { executeDecisionGate } from "../decision/engine.js";
 import { claim, digest } from "../state/actions.js";
 import type { ExecutionNode, FactoryConfig, NodeConfirmation, RunState } from "../types.js";
@@ -9,10 +10,52 @@ export function nodePolicyDigest(config: FactoryConfig) {
   return digest([config.decisionGates, config.decisionUnits]);
 }
 
+export function nodeDecisionSpanId(nodeId: string, attempt: number) {
+  return "decision:node:" + digest(nodeId).slice(0, 24) + ":" + attempt;
+}
+
+interface NodeTrace {
+  runDir: string;
+  parentSpanId: string;
+  nodeId: string;
+  attempt: number;
+  links?: string[];
+}
+
 export async function confirmExecutionNode(
   node: ExecutionNode,
   config: FactoryConfig,
-  facts: Record<string, unknown>
+  facts: Record<string, unknown>,
+  trace?: NodeTrace
+): Promise<NodeConfirmation> {
+  if (!trace) return confirm(node, config, facts);
+  const { runDir, parentSpanId, nodeId, attempt, links } = trace;
+  const spanId = nodeDecisionSpanId(nodeId, attempt);
+  const common = {
+    kind: "decision", spanId, parentSpanId, links, attempt, source: "verifier",
+    nodeId: /^[a-z][a-z0-9_-]{1,63}$/.test(nodeId) ? nodeId : undefined,
+  } as const;
+  appendTrace(runDir, {
+    ...common, type: "decision.started", status: "running", sourceEventId: spanId + ":running",
+  });
+  const started = Date.now();
+  let costUsd: number | undefined;
+  const result = await confirm(node, config, facts, cost => { costUsd = cost ?? undefined; });
+  const reason = result.source === "human" ? (node.decisionGate ? "policy_review" : "human_required")
+    : result.source === "model" ? (result.status === "review" ? "model_review" : "model_confirmed")
+    : "evidence_confirmed";
+  appendTrace(runDir, {
+    ...common, type: "decision." + result.status, status: result.status, reason, costUsd,
+    durationMs: Math.max(0, Date.now() - started), sourceEventId: spanId + ":" + result.status,
+  });
+  return result;
+}
+
+async function confirm(
+  node: ExecutionNode,
+  config: FactoryConfig,
+  facts: Record<string, unknown>,
+  onCost?: (cost: number | null) => void
 ): Promise<NodeConfirmation> {
   if (!node.decisionGate) {
     return node.kind === "approval"
@@ -30,6 +73,7 @@ export async function confirmExecutionNode(
       gate, units: config.decisionUnits,
       item: { id: node.id, evidence: "ready", state: JSON.stringify({ nodeId: node.id, kind: node.kind, facts }) },
     });
+    onCost?.(result.knownCostUsd);
     const { unitId, status, confidence, callsUsed } = result;
     const positive = status === "decided" && result.decision === true && !result.needsReview &&
       callsUsed > 0 && confidence !== undefined && confidence >= threshold && confidence <= 1;

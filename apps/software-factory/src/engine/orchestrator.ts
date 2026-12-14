@@ -1,12 +1,15 @@
 import crypto from "node:crypto";
 import { pinWorkflow } from "../delivery/workflows.js";
-import { matchesWaitingReceipt, recordApprovalRequest, recordApprovalDecision } from "../delivery/approvals.js";
+import { matchesWaitingReceipt, recordApprovalRequest, recordApprovalDecision, traceApproval } from "../delivery/approvals.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { loadContextSnippets, toSanitizedSpecView } from "../adapters/prompts.js";
 import { createAdapter } from "../adapters/registry.js";
 import type { AdapterRuntimeContext, AgentOutputChunk } from "../adapters/types.js";
+import { adapterFailure } from "../adapters/trace.js";
+import { freezeLegacyBeforeMutation } from "../trace/store.js";
+import { claimTraceOwner, closeTraceWait, emitEngine, EngineTrace, waitSpanId } from "../trace/runtime.js";
 import {
   loadFactoryConfig,
   resolveEffectiveReasoningEffort,
@@ -15,7 +18,7 @@ import {
 } from "../config/loader.js";
 import { executeDecisionGate } from "../decision/engine.js";
 import { claim, digest } from "../state/actions.js";
-import { confirmExecutionNode, dependencyRuns, expiredBuildGrant, matchingResources, nodePolicyDigest, reserveResource } from "./execution-nodes.js";
+import { confirmExecutionNode, nodeDecisionSpanId, dependencyRuns, expiredBuildGrant, matchingResources, nodePolicyDigest, reserveResource } from "./execution-nodes.js";
 import { resolveInputs } from "./inputs.js";
 import { recallAdrs } from "../state/adr-store.js";
 import {
@@ -80,6 +83,7 @@ export interface RunWorkOrderOptions {
   dryRunPlanOnly?: boolean;
   reasoningEffort?: ReasoningEffort;
   runId?: string;
+  previousRunId?: string;
   onEvent?: PipelineEventCallback;
   signal?: AbortSignal;
 }
@@ -135,18 +139,29 @@ function formatTargetLabel(target: ResolvedRoleTarget, execCfg: ExecutionTargetC
   return parts.length > 0 ? `'${target.provider}' (${parts.join(", ")})` : `'${target.provider}'`;
 }
 
-async function runWithProviderFallback<T>(
+type Route = ReturnType<EngineTrace["route"]>;
+type Attempt = ReturnType<EngineTrace["attempt"]>;
+
+async function runWithProviderFallback<T extends { model?: string; approved?: boolean }>(
   targets: ResolvedRoleTarget[],
   startIndex: number,
   config: FactoryConfig,
   configDir: string,
-  stageCtx: { riskLevel: WorkOrder["metadata"]["riskLevel"]; stage: "plan" | "build" | "repair" | "review"; round?: number },
+  stageCtx: {
+    riskLevel: WorkOrder["metadata"]["riskLevel"];
+    stage: "plan" | "build" | "repair" | "review";
+    round?: number;
+    trace: EngineTrace;
+    route?: Route;
+    checkExecution: () => void;
+  },
   fn: (
     target: ResolvedRoleTarget,
     execution: ExecutionTargetConfig,
-    adapter: ReturnType<typeof createAdapter>
+    adapter: ReturnType<typeof createAdapter>,
+    context: Attempt["context"]
   ) => Promise<T>,
-  onStart: (providerId: string) => void,
+  onStart: (providerId: string, model?: string, route?: Route) => Attempt,
   onStatus?: (target: ResolvedRoleTarget, execution: ExecutionTargetConfig, text: string) => void
 ): Promise<{
   result: T;
@@ -154,9 +169,12 @@ async function runWithProviderFallback<T>(
   target: ResolvedRoleTarget;
   execution: ExecutionTargetConfig;
   index: number;
+  spanId: string;
 }> {
   let lastError: unknown;
+  let route = stageCtx.route;
   for (let i = startIndex; i < targets.length; i++) {
+    stageCtx.checkExecution();
     const target = targets[i]!;
     const effectiveEffort = resolveEffectiveReasoningEffort({
       configured: target.reasoningEffort,
@@ -169,14 +187,34 @@ async function runWithProviderFallback<T>(
       reasoningEffort: effectiveEffort,
     };
     const label = formatTargetLabel(target, execution);
-    onStart(target.provider);
+    const provider = config.providers[target.provider];
+    const attempt = onStart(target.provider, execution.model ?? (provider && "model" in provider ? provider.model : undefined), route);
     onStatus?.(target, execution, `▶ Invoking ${label}...`);
+    let sent = false;
+    let result: T;
     try {
+      stageCtx.checkExecution();
       const adapter = createAdapter(target.provider, config, configDir);
-      const result = await fn(target, execution, adapter);
-      return { result, providerId: target.provider, target, execution, index: i };
+      attempt.send();
+      sent = true;
+      result = await fn(target, execution, adapter, attempt.context);
     } catch (err) {
       lastError = err;
+      const failure = adapterFailure(err);
+      const cancelled = err instanceof Error && err.name === "AbortError";
+      // An exception after dispatch is not proof that the task stopped or that
+      // no writes occurred. Only the adapter can attest to a safe fallback.
+      const retrySafe = !sent || failure?.retrySafe === true;
+      const reason = cancelled ? "operator_cancelled" : failure?.reason ?? (sent ? "provider_unconfirmed" : "provider_unavailable");
+      const spanId = attempt.finish(cancelled ? "cancelled" : retrySafe ? "failed" : "unknown",
+        reason, failure?.evidenceRefs);
+      if (cancelled) throw err;
+      stageCtx.checkExecution();
+      if (!retrySafe || targets[i + 1]) {
+        route = stageCtx.trace.route(spanId, retrySafe ? reason : "effects_unconfirmed",
+          retrySafe, [], failure?.evidenceRefs);
+      }
+      if (!retrySafe) throw err;
       const msg = err instanceof Error ? err.message : String(err);
       const next = targets[i + 1];
       const nextLabel = next
@@ -197,7 +235,11 @@ async function runWithProviderFallback<T>(
           ? `⚠ ${label} failed (${msg.slice(0, 180)}); falling back to ${nextLabel}...`
           : `✖ ${label} failed (${msg.slice(0, 240)}).`
       );
+      continue;
     }
+    const rejected = result.approved === false;
+    const spanId = attempt.finish(rejected ? "rejected" : "passed", rejected ? "review_rejected" : undefined, undefined, result);
+    return { result, providerId: target.provider, target, execution, index: i, spanId };
   }
   throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
@@ -425,6 +467,7 @@ async function executePipeline(
     projectsDir: string;
     pipelinesDir: string;
     verifierReady?: boolean;
+    resumedFrom?: string;
   }
 ): Promise<RunReceipt> {
   const effectiveHomeDir = inferHomeDir(configDir, runtimeMeta?.homeDir);
@@ -442,11 +485,13 @@ async function executePipeline(
   if (!state.decisions) state.decisions = [];
   let roleAttemptCounter = state.nodes.reduce((max, node) =>
     Math.max(max, ...node.attempts.map(a => a.attempt)), 0);
-  const trackInvocation = (nodeId: string) => (providerId: string) => {
+  const trace = new EngineTrace(runDir, runtimeMeta?.resumedFrom);
+  const trackInvocation = (nodeId: string) => (providerId: string, model?: string, route?: Route) => {
     const node = state.nodes!.find(n => n.nodeId === nodeId)!;
     node.assignedProvider = providerId;
     node.invocationCount = (node.invocationCount ?? 0) + 1;
     saveRunState(runDir, state);
+    return trace.attempt(nodeId, node.roleId, node.invocationCount, providerId, model, route);
   };
 
   const emit = (type: FactoryEventType, payload: Record<string, unknown> = {}) => {
@@ -502,6 +547,11 @@ async function executePipeline(
     spec.limits?.escalateAfterSameCause ?? config.defaults.escalateAfterSameCause;
   const stepTimeoutSec = spec.limits?.stepTimeoutSec ?? config.defaults.stepTimeoutSec;
 
+  const prerequisites: string[] = [];
+  const finish = (receipt: RunReceipt) => {
+    trace.receipt(receipt);
+    return receipt;
+  };
   const pause = (reason: RunWait["reason"], gaps: RunWait["gaps"] = [], nodeId?: string) => {
     checkExecution();
     state.status = gaps.length ? "waiting_inputs" : "paused_for_approval";
@@ -516,6 +566,9 @@ async function executePipeline(
     const receipt = writeRunReceipt(runDir, state, spec, [], [], ledgerPath);
     if (state.status === "paused_for_approval") recordApprovalRequest(state, receipt, spec);
     saveRunState(runDir, state);
+    const waitId = trace.wait(state.wait, prerequisites);
+    if (state.status === "paused_for_approval") traceApproval(runDir, state, "pending", waitId);
+    finish(receipt);
     emit("session.paused", { reason, nodeId, approvalId: state.wait.approvalId, nextStage: state.currentStage, gaps });
     return receipt;
   };
@@ -524,19 +577,19 @@ async function executePipeline(
   const builderRole = spec.pipeline?.roles?.builder ?? "builder";
   const reviewerRole = spec.pipeline?.roles?.reviewer ?? "reviewer";
 
-  const { plannerDef, builderDef, reviewerDef } = effectiveRoles(state, spec, config);
-
-  const plannerTargets = plannerDef.targets;
-  const builderTargets = builderDef.targets;
-  const reviewerTargets = reviewerDef.targets;
-
-  const specView = toSanitizedSpecView(spec);
   let changedFiles: string[] = [];
   let scopeViolations: string[] = [];
 
   try {
+    const { plannerDef, builderDef, reviewerDef } = effectiveRoles(state, spec, config);
+    const plannerTargets = plannerDef.targets;
+    const builderTargets = builderDef.targets;
+    const reviewerTargets = reviewerDef.targets;
+    const specView = toSanitizedSpecView(spec);
+
     // Stage 1: INTAKE
     if (state.currentStage === "intake") {
+      trace.startStage("intake", "intake");
       checkExecution();
       upsertNodeState(state, { nodeId: "intake", stage: "intake", kind: "shell", status: "running" });
       emit("stage.changed", { stage: "intake", status: state.status });
@@ -557,9 +610,12 @@ async function executePipeline(
       if (spec.metadata.riskLevel === "red") {
         upsertNodeState(state, { nodeId: "intake", stage: "intake", kind: "shell", status: "failed", error: "blocked_red_gate" });
         state.status = "blocked_red_gate";
+        trace.emit({ kind: "gate", type: "gate.blocked", spanId: "gate:red", parentSpanId: "stage:intake",
+          status: "blocked", reason: state.status });
+        trace.finishStage("blocked", state.status);
         state.currentStage = "gate";
         saveRunState(runDir, state);
-        const receipt = writeRunReceipt(runDir, state, spec, [], [], ledgerPath);
+        const receipt = finish(writeRunReceipt(runDir, state, spec, [], [], ledgerPath));
         emit("session.failed", { status: state.status, reason: "blocked_red_gate" });
         return receipt;
       }
@@ -570,6 +626,7 @@ async function executePipeline(
       const intakeGate =
         runtimeMeta?.pipeline?.decisionGates?.intake ?? config.decisionGates?.intake;
       if (intakeGate && config.decisionUnits && Object.keys(config.decisionUnits).length > 0) {
+        trace.intakeDecision("running");
         upsertNodeState(state, { nodeId: "decision:intake", stage: "intake", kind: "decision", status: "running" });
         const recalledAdrs = recallAdrs(
           {
@@ -597,6 +654,8 @@ async function executePipeline(
         state.decisions!.push(decisionRes);
         const decFile = path.join(runDir, "decisions", `intake-${state.decisions!.length}.json`);
         writeJsonAtomic(decFile, decisionRes);
+        trace.intakeDecision(decisionRes.needsReview ? "review" : decisionRes.status === "error" ? "failed" : "passed",
+          decisionRes.status, decisionRes.elapsedMs, digest(decisionRes), decisionRes.knownCostUsd ?? undefined);
         recordSideEffect(configDir, runDir, {
           factoryId,
           projectId: state.projectId,
@@ -632,22 +691,35 @@ async function executePipeline(
           !state.approved
         ) {
           state.currentStage = "plan";
+          prerequisites.push("decision:intake");
+          trace.finishStage("review", "decision_gate_escalation");
           return pause("decision_gate_escalation");
         }
       }
 
       state.currentStage = "plan";
       saveRunState(runDir, state);
+      trace.finishStage("passed");
     }
 
     if (!dryRunPlanOnly) {
       const deps = checkDependencies(runDir, state, config, runtimeMeta?.projectsDir, runtimeMeta?.pipelinesDir);
+      for (const node of state.executionNodes ?? []) {
+        if (node.kind !== "work_order") continue;
+        const spanId = "dependency:" + digest([node.id, runtimeMeta?.resumedFrom]).slice(0, 24);
+        const missing = deps.missing.includes(node.specId);
+        trace.emit({ kind: "check", type: "dependency.checked", spanId, parentSpanId: "run",
+          status: missing ? "blocked" : "passed", reason: "work_order",
+          nodeId: node.id, relatedRunId: deps.runs?.[node.specId] });
+        prerequisites.push(spanId);
+      }
       if (deps.missing.length) return pause("dependencies", [{ owner: "work_order", inputs: deps.missing }]);
       state.dependencyRuns = deps.runs;
     }
 
     // Stage 2: PLAN
     if (state.currentStage === "plan") {
+      trace.startStage("plan", "plan", prerequisites);
       checkExecution();
       upsertNodeState(state, { nodeId: "plan", stage: "plan", kind: "agent", roleId: plannerRole, status: "running" });
       emit("stage.changed", { stage: "plan", status: state.status });
@@ -689,15 +761,15 @@ async function executePipeline(
         0,
         config,
         configDir,
-        { riskLevel: spec.metadata.riskLevel, stage: "plan" },
-        (target, execution, adapter) =>
+        { riskLevel: spec.metadata.riskLevel, stage: "plan", trace, checkExecution },
+        (target, execution, adapter, context) =>
           adapter.plan({
             providerId: target.provider,
             execution,
             role: plannerDef.roleContext,
             specView,
             contextSnippets,
-            runtime: runtimeCtx,
+            runtime: { ...runtimeCtx, ...context },
           }),
         trackInvocation("plan"),
         (target, execution, text) =>
@@ -774,6 +846,7 @@ async function executePipeline(
         plannedFilesCount: planned.result.plannedFiles.length,
       });
 
+      trace.finishStage("passed", undefined, ["plan:" + digest(state.plan)]);
       state.currentStage = "build";
       if (dryRunPlanOnly) return pause("dry_run_plan_only");
     }
@@ -781,7 +854,8 @@ async function executePipeline(
     checkExecution();
     const { versions, gaps } = resolveInputs(spec, runtimeMeta?.project);
     if (gaps.length) return pause("external_inputs", gaps);
-    if (!runtimeMeta?.verifierReady && !await hasVerifierCapabilities(spec, holdoutBaseDir, gitCtx)) {
+    if (!runtimeMeta?.verifierReady && !await hasVerifierCapabilities(spec, holdoutBaseDir, gitCtx,
+      { runDir, parentSpanId: "run", nodeId: "verifier" })) {
       return pause("verifier_environment", [{ owner: "environment", inputs: ["aap recipe run"] }]);
     }
     const renewExpiredGrant = () => {
@@ -806,7 +880,8 @@ async function executePipeline(
         goal: spec.intent.goal, plan: state.plan?.summary, requirements: spec.intent.requirements,
         plannedFiles: state.plan?.plannedFiles, risks: state.plan?.risks,
         ...(node.kind === "work_order" ? { upstream: node.specId, upstreamRun: state.dependencyRuns?.[node.specId] } : {}),
-      });
+      }, { runDir, parentSpanId: "run", nodeId: node.id, attempt: 1, links: [...prerequisites] });
+      prerequisites.push(nodeDecisionSpanId(node.id, 1));
       state.confirmations[node.id] = confirmation;
       (state.executionTimings ??= {})[node.id] = { startedAt, finishedAt: new Date().toISOString() };
       checkExecution();
@@ -820,9 +895,16 @@ async function executePipeline(
       state.resourceId = lease.id;
       (state.executionTimings ??= {})[resource.id] = { startedAt, finishedAt: new Date().toISOString() };
       (state.confirmations ??= {})[resource.id] = { status: "confirmed", source: "evidence" };
+      const spanId = "resource:lease:" + (runtimeMeta?.resumedFrom ?? "initial");
+      trace.emit({ kind: "check", type: "resource.reserved", spanId, parentSpanId: "run",
+        status: "confirmed", nodeId: resource.id, evidenceRefs: ["resource:" + digest(lease.id)] });
+      prerequisites.push(spanId);
     }
     if (spec.metadata.riskLevel === "yellow" && state.approved && !state.operatorActions?.length) {
       state.operatorActions = ["approve"];
+      trace.emit({ kind: "approval", type: "approval.preapproved", spanId: "approval:initial",
+        parentSpanId: "run", status: "confirmed", reason: "yellow_gate_approval" });
+      prerequisites.push("approval:initial");
     }
     checkExecution();
     if (fs.existsSync(state.worktreePath)) throw new Error("Worktree path already exists");
@@ -835,6 +917,7 @@ async function executePipeline(
     const expiredBeforeBuild = renewExpiredGrant();
     if (expiredBeforeBuild) return expiredBeforeBuild;
     saveRunState(runDir, state);
+    trace.startStage("workspace", "build", prerequisites);
     await createWorktree(
       state.targetRepo, state.baseSha!, state.worktreeBranch, state.worktreePath, gitCtx
     );
@@ -865,6 +948,7 @@ async function executePipeline(
       path: state.worktreePath,
       summary: `Isolated worktree on branch '${state.worktreeBranch}' from '${state.baseBranch}'`,
     });
+    trace.finishStage("passed", "workspace_ready");
 
     const worktreeRuntime: AdapterRuntimeContext = {
       runId: state.runId,
@@ -877,6 +961,7 @@ async function executePipeline(
     };
 
     let repairFeedback: string | undefined;
+    let repairRoute: Route | undefined;
 
     // Stages 3-5: BUILD -> VERIFY -> REPAIR loop
     while (true) {
@@ -886,6 +971,7 @@ async function executePipeline(
       const roundNumber = state.repairRound + 1;
       const buildNodeId = state.repairRound === 0 ? "build" : `repair-${roundNumber}`;
       state.currentStage = state.repairRound === 0 ? "build" : "repair";
+      trace.startStage(buildNodeId, state.currentStage);
       upsertNodeState(state, {
         nodeId: buildNodeId,
         stage: state.currentStage,
@@ -930,8 +1016,9 @@ async function executePipeline(
           riskLevel: spec.metadata.riskLevel,
           stage: state.repairRound === 0 ? "build" : "repair",
           round: roundNumber,
+          trace, checkExecution, route: repairRoute,
         },
-        (target, execution, adapter) =>
+        (target, execution, adapter, context) =>
           adapter.build({
             providerId: target.provider,
             execution,
@@ -941,7 +1028,7 @@ async function executePipeline(
             round: roundNumber,
             contextSnippets,
             repairFeedback,
-            runtime: worktreeRuntime,
+            runtime: { ...worktreeRuntime, ...context },
           }),
         trackInvocation(buildNodeId),
         (target, execution, text) =>
@@ -1029,15 +1116,19 @@ async function executePipeline(
         round: roundNumber,
         durationMs: built.result.durationMs,
       });
+      trace.finishStage("passed", undefined, ["result:" + digest(built.result)]);
       checkExecution();
       state.currentStage = "verify";
       const verifyNodeId = `verify-r${roundNumber}`;
+      const verificationSpan = trace.startStage(verifyNodeId, "verify", [built.spanId]);
+      trace.waitForChecks(roundNumber, verificationSpan);
       upsertNodeState(state, { nodeId: verifyNodeId, stage: "verify", kind: "shell", status: "running" });
       saveRunState(runDir, state);
       emit("stage.changed", { stage: "verify", round: roundNumber });
 
       if (resource) assertFresh(state.inputDigest, versions);
       const verification = await runVerificationSuite({
+        trace: { runDir, parentSpanId: verificationSpan, nodeId: verifyNodeId, attempt: roundNumber, links: [built.spanId] },
         spec,
         runId: state.runId,
         worktreePath: state.worktreePath,
@@ -1053,6 +1144,10 @@ async function executePipeline(
         roleDenyDirs: builderDef.roleContext.capabilities.denyDirs,
       });
 
+      trace.linkGate(verification.traceLinks ?? []);
+      trace.finishStage(verification.allPassed && verification.scopePassed ? "passed" : "failed",
+        !verification.scopePassed ? "scope_violation" : !verification.allPassed ? "checks_failed" : undefined,
+        ["checks:" + digest(verification.checks)]);
       state.lastChecks = verification.checks;
       upsertNodeState(state, { nodeId: verifyNodeId, stage: "verify", kind: "shell",
         status: verification.allPassed && verification.scopePassed ? "passed" : "failed" });
@@ -1068,10 +1163,11 @@ async function executePipeline(
 
       // Hard-stop on scope violation (defense in depth)
       if (!verification.scopePassed) {
+        trace.gateStatus("blocked", "scope_violation");
         state.status = "failed_scope_violation";
         state.currentStage = "gate";
         saveRunState(runDir, state);
-        const receipt = writeRunReceipt(runDir, state, spec, changedFiles, scopeViolations, ledgerPath);
+        const receipt = finish(writeRunReceipt(runDir, state, spec, changedFiles, scopeViolations, ledgerPath));
         emit("session.failed", { status: state.status, scopeViolations });
         return receipt;
       }
@@ -1086,6 +1182,7 @@ async function executePipeline(
 
       if (verification.allPassed && reviewEnabled) {
         const reviewNodeId = `review-r${roundNumber}`;
+        trace.startStage(reviewNodeId, "review");
         upsertNodeState(state, {
           nodeId: reviewNodeId,
           stage: "verify",
@@ -1117,8 +1214,8 @@ async function executePipeline(
           0,
           config,
           configDir,
-          { riskLevel: spec.metadata.riskLevel, stage: "review", round: roundNumber },
-          (target, execution, adapter) =>
+          { riskLevel: spec.metadata.riskLevel, stage: "review", round: roundNumber, trace, checkExecution },
+          (target, execution, adapter, context) =>
             adapter.review({
               providerId: target.provider,
               execution,
@@ -1130,7 +1227,7 @@ async function executePipeline(
                 : diff,
               changedFiles,
               checks: verification.checks,
-              runtime: worktreeRuntime,
+              runtime: { ...worktreeRuntime, ...context },
             }),
           trackInvocation(reviewNodeId),
           (target, execution, text) =>
@@ -1209,6 +1306,8 @@ async function executePipeline(
           blockersCount: reviewed.result.blockers.length,
           durationMs: reviewed.result.durationMs,
         });
+        trace.finishStage(reviewed.result.approved ? "passed" : "rejected",
+          reviewed.result.approved ? undefined : "review_rejected", ["result:" + digest(reviewed.result)]);
         if (requireApprove && !reviewed.result.approved) {
           reviewApproved = false;
           reviewFeedback = [
@@ -1221,6 +1320,8 @@ async function executePipeline(
       if (verification.allPassed && reviewApproved) {
         // Stage 6: GATE & COMMIT
         checkExecution();
+        trace.startStage("gate", "gate");
+        trace.gateStatus("running", "requirements_met");
         upsertNodeState(state, { nodeId: "gate", stage: "gate", kind: "shell", status: "running" });
         saveRunState(runDir, state);
         emit("stage.changed", { stage: "gate", round: roundNumber });
@@ -1313,7 +1414,10 @@ async function executePipeline(
           lastStatus: "passed",
         });
 
-        const receipt = writeRunReceipt(runDir, state, spec, changedFiles, [], ledgerPath);
+        trace.finishStage("passed");
+        trace.gateStatus("passed", "local_verified", ["checks:" + digest(state.lastChecks),
+          ...(state.lastReview ? ["review:" + digest(state.lastReview)] : [])]);
+        const receipt = finish(writeRunReceipt(runDir, state, spec, changedFiles, [], ledgerPath));
         emit("session.completed", {
           status: "passed",
           commitSha: state.commitSha,
@@ -1322,6 +1426,9 @@ async function executePipeline(
         return receipt;
       }
 
+      const rejection = verification.allPassed ? "review_rejected" : "checks_failed";
+      trace.gateStatus("failed", rejection);
+      const previousRoute = state.builderRouteIndex;
       // Track same-cause failure escalation
       const currentFingerprint = verification.allPassed
         ? `review:${reviewFeedback.slice(0, 120)}`
@@ -1353,11 +1460,13 @@ async function executePipeline(
         state.status = "failed_exhausted";
         state.currentStage = "gate";
         saveRunState(runDir, state);
-        const receipt = writeRunReceipt(runDir, state, spec, changedFiles, scopeViolations, ledgerPath);
+        const receipt = finish(writeRunReceipt(runDir, state, spec, changedFiles, scopeViolations, ledgerPath));
         emit("session.failed", { status: state.status, repairRound: state.repairRound });
         return receipt;
       }
 
+      repairRoute = trace.route(built.spanId, previousRoute !== state.builderRouteIndex
+        ? "same_cause_escalation" : rejection, true, ["gate:r" + roundNumber]);
       state.repairRound += 1;
       repairFeedback = verification.allPassed
         ? reviewFeedback
@@ -1367,6 +1476,7 @@ async function executePipeline(
   } catch (err) {
     outputForwarder.flush();
     const isCancelled = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
+    trace.abort(isCancelled, isCancelled ? "operator_cancelled" : adapterFailure(err)?.reason ?? "execution_error");
     for (const node of state.nodes) {
       if (node.status === "running") {
         node.status = "failed";
@@ -1384,7 +1494,7 @@ async function executePipeline(
         // ignore
       }
     }
-    const receipt = writeRunReceipt(runDir, state, spec, changedFiles, scopeViolations, ledgerPath);
+    const receipt = finish(writeRunReceipt(runDir, state, spec, changedFiles, scopeViolations, ledgerPath));
     emit(isCancelled ? "session.cancelled" : "session.failed", {
       status: state.status,
       error: state.error,
@@ -1410,6 +1520,20 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
   const runId = opts.runId ?? generateRunId(spec.metadata.id);
   const runsDir = opts.runsDir ? path.resolve(opts.runsDir) : resolveRunsDir(config, configDir);
   checkRunId(runId);
+  if (opts.previousRunId !== undefined) {
+    checkRunId(opts.previousRunId);
+    const priorDir = path.join(runsDir, opts.previousRunId);
+    const priorFile = path.join(priorDir, "state.json");
+    if (!fs.existsSync(priorFile) || !fs.lstatSync(priorDir).isDirectory() || !fs.lstatSync(priorFile).isFile()) {
+      throw new Error("Unknown previous run in this scope");
+    }
+    const prior = loadRunState(priorDir);
+    if (prior.runId !== opts.previousRunId || prior.configPath !== absConfigPath ||
+        prior.factoryId !== opts.factoryId || prior.projectId !== resolved.projectId ||
+        prior.specId !== spec.metadata.id || prior.requirementId !== (spec.metadata.requirementId ?? spec.metadata.id)) {
+      throw new Error("Unknown previous run in this scope");
+    }
+  }
   const targetRepo = resolveTargetRepo(spec, specDir);
   const workflowVersion = resolved.projectId
     ? pinWorkflow(configDir, opts.factoryId ?? path.basename(configDir), resolved.projectId, resolved.pipeline, {
@@ -1431,6 +1555,7 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
     apiVersion: "software-factory/v1",
     kind: "RunState",
     runId,
+    ...(opts.previousRunId ? { previousRunId: opts.previousRunId } : {}),
     ...(opts.factoryId ? { factoryId: opts.factoryId } : {}),
     ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
     ...(resolved.pipelineId ? { pipelineId: resolved.pipelineId } : {}),
@@ -1466,31 +1591,42 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
     error: null,
   };
 
-  saveRunState(runDir, state);
-  opts.onEvent?.("session.created", {
-    runId,
-    specId: spec.metadata.id,
-    ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
-    ...(resolved.pipelineId ? { pipelineId: resolved.pipelineId } : {}),
-    riskLevel: spec.metadata.riskLevel,
-    dryRunPlanOnly: Boolean(opts.dryRunPlanOnly),
-  });
-  return executePipeline(
-    state,
-    spec,
-    config,
-    configDir,
-    runDir,
-    Boolean(opts.dryRunPlanOnly),
-    opts.onEvent,
-    opts.signal,
-    {
-      homeDir: opts.homeDir,
-      projectsDir, pipelinesDir,
-      project: resolved.project,
-      pipeline: resolved.pipeline,
+  const releaseOwner = claimTraceOwner(runDir);
+  try {
+    saveRunState(runDir, state);
+    emitEngine(runDir, { kind: "run", type: "run.created", spanId: "run", status: "running",
+      occurredAt: now, relatedRunId: state.previousRunId, local: "pending" });
+    try {
+      opts.onEvent?.("session.created", {
+        runId,
+        specId: spec.metadata.id,
+        ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
+        ...(resolved.pipelineId ? { pipelineId: resolved.pipelineId } : {}),
+        riskLevel: spec.metadata.riskLevel,
+        dryRunPlanOnly: Boolean(opts.dryRunPlanOnly),
+      });
+    } catch {
+      // Observers cannot interrupt a newly claimed run.
     }
-  );
+    return await executePipeline(
+      state,
+      spec,
+      config,
+      configDir,
+      runDir,
+      Boolean(opts.dryRunPlanOnly),
+      opts.onEvent,
+      opts.signal,
+      {
+        homeDir: opts.homeDir,
+        projectsDir, pipelinesDir,
+        project: resolved.project,
+        pipeline: resolved.pipeline,
+      }
+    );
+  } finally {
+    releaseOwner();
+  }
 }
 
 export class StillWaiting extends Error {}
@@ -1543,13 +1679,19 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
     if (state.wait.reason === "external_inputs" && gaps.length) throw new StillWaiting("External inputs still missing");
     const verifierReady = state.wait.reason === "verifier_environment";
     if (verifierReady &&
-        !await hasVerifierCapabilities(spec, path.join(configDir, "holdout"), config.runtime)) {
+        !await hasVerifierCapabilities(spec, path.join(configDir, "holdout"), config.runtime,
+          // A probe can still reject resume. Do not create the first journal
+          // entry of a legacy run before its waiting snapshot can be frozen.
+          fs.existsSync(path.join(runDir, "trace", "events.jsonl"))
+            ? { runDir, parentSpanId: waitSpanId(state.wait), nodeId: "verifier" } : undefined)) {
       throw new StillWaiting("Verifier environment still unavailable");
     }
     if (state.plan && digest(JSON.parse(fs.readFileSync(path.join(runDir, "plan.json"), "utf8"))) !== digest(state.plan)) {
       throw new Error("Plan changed. Replan as a new run.");
     }
-    const { approvalId, nodeId } = state.wait;
+    const wait = state.wait;
+    const priorWaitingMs = state.waitingMs ?? 0;
+    const { approvalId, nodeId } = wait;
     const approved = opts.approve === true && state.status === "paused_for_approval";
     if (approved) (state.operatorActions ??= []).push("approve");
     if (approved && state.wait.reason === "node_review") {
@@ -1579,19 +1721,42 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
       }
       recordApprovalDecision(state, "approve", { ...opts, expectedReceiptDigest });
     }
-    state.status = "running";
-    state.error = null;
-    saveRunState(runDir, state);
-    if (approved) {
-      try {
-        opts.onEvent?.("session.approved", { stage: state.currentStage, approvalId, nodeId });
-      } catch {
-        // Observers cannot interrupt a claimed run.
+    const releaseOwner = claimTraceOwner(runDir);
+    try {
+      // Freeze the old waiting snapshot while resume.lock still protects it.
+      // An unauthorized, stale or read-only request never reaches this point.
+      freezeLegacyBeforeMutation(runDir);
+      state.status = "running";
+      state.error = null;
+      saveRunState(runDir, state);
+      const resumedFrom = waitSpanId(wait);
+      if (approved && wait.reason !== "dry_run_plan_only") traceApproval(runDir, state, "approved", resumedFrom);
+      closeTraceWait(runDir, wait, "passed", (state.waitingMs ?? 0) - priorWaitingMs);
+      emitEngine(runDir, { kind: "run", type: "run.resumed", spanId: "run", status: "running",
+        sourceEventId: "resume:" + resumedFrom, reason: wait.reason, waitingMs: state.waitingMs, local: "pending" });
+      if (approved) {
+        try {
+          opts.onEvent?.("session.approved", { stage: state.currentStage, approvalId, nodeId });
+        } catch {
+          // Observers cannot interrupt a claimed run.
+        }
       }
+      let started = false;
+      return async () => {
+        if (started) throw new Error("Resume already consumed");
+        started = true;
+        try {
+          return await executePipeline(state, spec, config, configDir, runDir, false, opts.onEvent, opts.signal, {
+            homeDir: opts.homeDir, projectsDir, pipelinesDir, project, pipeline, verifierReady, resumedFrom,
+          });
+        } finally {
+          releaseOwner();
+        }
+      };
+    } catch (error) {
+      releaseOwner();
+      throw error;
     }
-    return () => executePipeline(state, spec, config, configDir, runDir, false, opts.onEvent, opts.signal, {
-      homeDir: opts.homeDir, projectsDir, pipelinesDir, project, pipeline, verifierReady,
-    });
   } finally {
     release();
   }

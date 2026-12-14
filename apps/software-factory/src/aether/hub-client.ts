@@ -86,6 +86,28 @@ export interface A2aTask {
   metadata?: Record<string, unknown>;
 }
 
+interface A2aObservations {
+  onDispatch?: (method: "stream" | "send") => void;
+  onTask?: (taskId?: string, state?: A2aTask["status"]["state"], timestamp?: string) => void;
+}
+
+export class AetherHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+// A contradictory receipt takes precedence over HTTP method negotiation.
+// An error response containing task evidence is never proof of non-dispatch.
+function hasTaskEvidence(body: string): boolean {
+  try {
+    const value = JSON.parse(body);
+    return value?.result != null || value?.taskId != null || value?.status?.state != null;
+  } catch {
+    return false;
+  }
+}
+
 export interface A2aJsonRpcResponse {
   jsonrpc: "2.0";
   id: string | number | null;
@@ -210,8 +232,11 @@ export class AetherHubClient {
       signal: AbortSignal.timeout(Math.ceil((opts.timeoutSec ?? 15) * 1000)),
     });
     if (!resp.ok) {
-      const txt = await resp.text().catch(() => "");
-      throw new Error(`AetherDesk Hub HTTP ${resp.status} on ${endpointPath}: ${txt.slice(0, 300)}`);
+      const txt = await resp.text();
+      if (endpointPath.startsWith("/a2a/") && hasTaskEvidence(txt)) {
+        throw new Error("AetherDesk Hub returned conflicting task evidence");
+      }
+      throw new AetherHttpError(resp.status, `AetherDesk Hub HTTP ${resp.status} on ${endpointPath}: ${txt.slice(0, 300)}`);
     }
     return (await resp.json()) as T;
   }
@@ -269,7 +294,7 @@ export class AetherHubClient {
     });
   }
 
-  async sendMessageStream(opts: {
+  async sendMessageStream(opts: A2aObservations & {
     peer?: string;
     agentId: string;
     text: string;
@@ -308,6 +333,7 @@ export class AetherHubClient {
       headers["X-Aether-Trace-Id"] = opts.traceId;
     }
 
+    opts.onDispatch?.("stream");
     const resp = await fetch(url, {
       method: "POST",
       headers,
@@ -315,18 +341,21 @@ export class AetherHubClient {
       signal: AbortSignal.timeout(Math.ceil((opts.timeoutSec ?? 600) * 1000)),
     });
 
-    if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
-      return this.sendMessage(opts);
-    }
     if (!resp.ok) {
-      const txt = await resp.text().catch(() => "");
-      throw new Error(`AetherDesk Hub HTTP ${resp.status} on ${rpcPath}: ${txt.slice(0, 300)}`);
+      const txt = await resp.text();
+      if (hasTaskEvidence(txt) || resp.headers.get("content-type")?.includes("text/event-stream")) {
+        throw new Error("AetherDesk Hub returned conflicting task evidence");
+      }
+      if (resp.status === 404 || resp.status === 405 || resp.status === 501) {
+        return this.sendMessage(opts);
+      }
+      throw new AetherHttpError(resp.status, `AetherDesk Hub HTTP ${resp.status} on ${rpcPath}: ${txt.slice(0, 300)}`);
     }
 
     const contentType = (resp.headers.get("content-type") ?? "").toLowerCase();
     if (!contentType.includes("text/event-stream") || !resp.body) {
       const jsonResp = (await resp.json()) as A2aJsonRpcResponse;
-      if (jsonResp.error?.code === -32601) {
+      if (jsonResp.error?.code === -32601 && jsonResp.result == null) {
         return this.sendMessage(opts);
       }
       if (jsonResp.error) {
@@ -338,6 +367,7 @@ export class AetherHubClient {
       if (!task || !task.status) {
         throw new Error(`AetherDesk A2A RPC returned malformed result without task status`);
       }
+      opts.onTask?.(task.id, task.status.state, task.status.timestamp);
       if (task.status.state === "failed" || task.status.state === "canceled") {
         const detail = extractTextFromA2aTask(task);
         throw new Error(
@@ -353,9 +383,9 @@ export class AetherHubClient {
     let buffer = "";
     let streamedText = "";
     let lastTask: A2aTask | null = null;
-    let taskId = `stream-${Date.now()}`;
+    let taskId: string | undefined;
     let contextId = opts.traceId ?? "";
-    let finalState: A2aTask["status"]["state"] = "completed";
+    let finalState: A2aTask["status"]["state"] | undefined;
     let finalMessage: A2aMessage | undefined;
     const collectedArtifacts: A2aArtifact[] = [];
 
@@ -385,13 +415,17 @@ export class AetherHubClient {
       const res = parsed.result as Record<string, unknown> | undefined;
       if (!res) return;
 
-      if (typeof res.taskId === "string") taskId = res.taskId;
-      else if (typeof res.id === "string") taskId = res.id;
+      const observedId = res.taskId ?? res.id;
+      if (typeof observedId === "string" && observedId) {
+        if (taskId && taskId !== observedId) throw new Error("AetherDesk stream changed task ID");
+        taskId = observedId;
+      }
       if (typeof res.contextId === "string") contextId = res.contextId;
 
       const kind = typeof res.kind === "string" ? res.kind : undefined;
       const isFinal = Boolean(res.final);
       const statusObj = res.status as A2aTask["status"] | undefined;
+      opts.onTask?.(taskId, statusObj?.state, statusObj?.timestamp);
       if (statusObj?.state) {
         finalState = statusObj.state;
       }
@@ -459,10 +493,14 @@ export class AetherHubClient {
     }
     flushFrame();
 
+    // EOF alone is not a completion receipt. Aether can send a status update,
+    // a full final task, or both. Never use a stale earlier snapshot as the result.
+    if (!finalState) throw new Error("AetherDesk stream ended without task status");
     const finalTextFromMsg = extractPartsText(finalMessage?.parts);
     const mergedText = finalTextFromMsg.trim() ? finalTextFromMsg : streamedText;
-    const task: A2aTask = lastTask ?? {
-      id: taskId,
+    const snapshot: A2aTask | null = lastTask as A2aTask | null;
+    const task: A2aTask = snapshot?.status.state === finalState ? snapshot : {
+      id: taskId ?? "",
       contextId,
       status: {
         state: finalState,
@@ -485,7 +523,7 @@ export class AetherHubClient {
     return task;
   }
 
-  async sendMessage(opts: {
+  async sendMessage(opts: A2aObservations & {
     peer?: string;
     agentId: string;
     text: string;
@@ -518,6 +556,7 @@ export class AetherHubClient {
       headers["X-Aether-Trace-Id"] = opts.traceId;
     }
 
+    opts.onDispatch?.("send");
     const resp = await this.requestJson<A2aJsonRpcResponse>(rpcPath, {
       method: "POST",
       body: rpcBody,
@@ -535,6 +574,7 @@ export class AetherHubClient {
     if (!task || !task.status) {
       throw new Error(`AetherDesk A2A RPC returned malformed result without task status`);
     }
+    opts.onTask?.(task.id, task.status.state, task.status.timestamp);
     if (task.status.state === "failed" || task.status.state === "canceled") {
       const detail = extractTextFromA2aTask(task);
       throw new Error(

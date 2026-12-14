@@ -7,11 +7,63 @@ import type {
   FactoryConfig, Intervention, NodeConfirmation, NodeObservation, RunProgress, RunReceipt, RunState,
 } from "../types.js";
 import { observationRequests, validateApprovalDecision, type ApprovalDecision } from "../delivery/approvals.js";
+import type { TraceEvent, TraceInput } from "../trace/model.js";
+import { appendTrace, freezeLegacyBeforeMutation, readTrace } from "../trace/store.js";
 import { claim, digest } from "./actions.js";
 
-type History = Pick<RunProgress, "observations" | "interventions">;
+export interface TraceOutbox {
+  traceOutbox?: { events: TraceInput[]; checksum: string };
+}
 
-function history(dir: string): History {
+type History = Pick<RunProgress, "observations" | "interventions"> & TraceOutbox;
+
+function seal(state: RunState, events: TraceInput[]) {
+  return digest([state.factoryId, state.projectId, state.runId, events]);
+}
+
+// The outbox and business change share a single atomic rename. Acknowledgement
+// lives in Trace itself, so recovery never rewrites the business files.
+export function stageTrace(box: TraceOutbox, state: RunState, inputs: TraceInput[]) {
+  // Do not silently re-sign a corrupt or foreign batch after a later mutation.
+  let previous: TraceInput[];
+  try { previous = outboxEvents(box, state); }
+  catch { return; }
+  const events = [...previous, ...inputs.map(input => ({
+    ...input, occurredAt: input.occurredAt ?? new Date().toISOString(),
+  }))];
+  box.traceOutbox = { events, checksum: seal(state, events) };
+}
+
+export function outboxEvents(box: TraceOutbox, state: RunState): TraceInput[] {
+  const batch = box.traceOutbox;
+  if (!batch) return [];
+  if (!Array.isArray(batch.events) || batch.checksum !== seal(state, batch.events)) {
+    throw new Error("Invalid business trace outbox");
+  }
+  return batch.events;
+}
+
+export function missingTrace(events: TraceInput[], journal: readonly TraceEvent[]) {
+  const seen = new Set(journal.map(e => e.source + "/" + e.sourceEventId));
+  return events.filter(e => !seen.has(e.source + "/" + e.sourceEventId));
+}
+
+// Prune acknowledged events only in memory. The next normal transaction
+// compacts this outbox; duplicates and daemon recovery do not modify business state.
+export function flushTrace(dir: string, box: TraceOutbox, state: RunState, committed = false) {
+  if (!box.traceOutbox) return;
+  try {
+    let events = outboxEvents(box, state);
+    if (!committed) events = missingTrace(events, readTrace(dir).events);
+    const pending = events.filter(event => !appendTrace(dir, event));
+    if (pending.length) box.traceOutbox = { events: pending, checksum: seal(state, pending) };
+    else delete box.traceOutbox;
+  } catch {
+    // The committed outbox stays available for recovery.
+  }
+}
+
+export function history(dir: string): History {
   const file = path.join(dir, "progress.json");
   return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { observations: [], interventions: [] };
 }
@@ -22,14 +74,17 @@ export function interventionCount(dir: string, state: RunState, data = history(d
 }
 
 export function runProgress(dir: string, state: RunState, receipt: RunReceipt | null): RunProgress {
-  const data = history(dir);
+  return projectProgress(dir, state, receipt, history(dir));
+}
+
+function projectProgress(dir: string, state: RunState, receipt: RunReceipt | null, data: History): RunProgress {
   const receiptDigest = receipt ? digest(receipt) : undefined;
   const latest = new Map(data.observations.filter(o => o.event.receiptDigest === receiptDigest)
     .map(o => [o.event.nodeId, o]));
   const nodes = state.executionNodes ?? [];
   const delivery = nodes.filter(n => n.kind === "delivery").map(n => latest.get(n.id));
   const progress: RunProgress = {
-    ...data, receiptDigest, interventionCount: interventionCount(dir, state, data),
+    observations: data.observations, interventions: data.interventions, receiptDigest, interventionCount: interventionCount(dir, state, data),
     delivery: !delivery.length ? "unknown"
       : delivery.some(o => o?.event.status === "failed" || o?.confirmation?.status === "rejected") ? "failed"
       : delivery.some(o => o?.confirmation?.status === "review") ? "review"
@@ -63,8 +118,78 @@ function opaque(value: unknown): value is string {
   return typeof value === "string" && /^[a-zA-Z0-9_.-]{1,128}$/.test(value);
 }
 
+function observationSpan(event: NodeObservation) {
+  return "observe:" + digest(event.eventId).slice(0, 24);
+}
+
+function traceProgress(
+  emit: (event: TraceInput) => void, row: RunProgress["observations"][number], before: RunProgress, after: RunProgress, review: boolean
+) {
+  const { event, confirmation } = row;
+  const { nodeId, revision, evidenceRef, receiptDigest } = event;
+  const spanId = observationSpan(event);
+  const approvalId = "approval:" + spanId;
+  const binding = { nodeId, revision, evidenceRefs: [evidenceRef], inputDigest: receiptDigest };
+  // Per-node revision orders evidence, not the aggregate snapshot across nodes.
+  // Both counts are monotonic in the committed history protected by progress.lock.
+  const summary = {
+    delivery: after.delivery, live: after.live,
+    progressRevision: after.observations.length + after.interventionCount,
+  };
+  if (review) {
+    const rejected = confirmation?.status === "rejected";
+    emit({
+      ...binding, ...summary, spanId: approvalId, parentSpanId: spanId, kind: "approval",
+      type: rejected ? "approval.rejected" : "approval.approved", status: rejected ? "rejected" : "confirmed",
+      source: "human", sourceEventId: approvalId + ":decision", reason: "observation_review", occurredAt: row.reviewedAt,
+    });
+    emit({
+      ...binding, spanId, kind: "observation", type: "observation.reviewed",
+      status: rejected ? "rejected" : "confirmed", source: "progress", sourceEventId: spanId + ":reviewed",
+      reason: event.kind, occurredAt: row.reviewedAt,
+    });
+  } else {
+    const status = confirmation?.status ?? (event.status === "failed" || event.status === "rolled_back" ||
+      event.status === "running" ? event.status : "unknown");
+    emit({
+      ...binding, ...summary, spanId, kind: "observation", type: "observation." + event.status, status,
+      source: "progress", sourceEventId: spanId + ":observed", occurredAt: row.finishedAt,
+      reason: event.kind,
+    });
+    if (status === "review") emit({
+      ...binding, parentSpanId: spanId, spanId: approvalId, kind: "approval", type: "approval.requested",
+      source: "progress", sourceEventId: approvalId + ":request", reason: "observation_review",
+      status: "review", occurredAt: row.finishedAt,
+    });
+  }
+
+  // A newer upstream observation can invalidate a different node without
+  // generating a fresh event for it. Preserve the original evidence history.
+  for (const prior of before.pipeline ?? []) {
+    if (prior.nodeId === nodeId || !prior.evidenceRef) continue;
+    const now = after.pipeline?.find(p => p.nodeId === prior.nodeId);
+    if (now?.status !== "blocked" && now?.status !== "waiting") continue;
+    const old = before.observations.findLast(o =>
+      o.event.receiptDigest === receiptDigest && o.event.nodeId === prior.nodeId);
+    if (!old) continue;
+    const oldSpanId = observationSpan(old.event);
+    const stale = {
+      source: "progress", nodeId: prior.nodeId, revision: old.event.revision,
+      status: "stale", reason: "upstream_changed",
+    } as const;
+    emit({
+      ...stale, links: [spanId], kind: "observation", type: "observation.stale", spanId: oldSpanId,
+      sourceEventId: oldSpanId + ":stale:" + spanId,
+    });
+    if (prior.status === "review") emit({
+      ...stale, links: [spanId], kind: "approval", type: "approval.stale", spanId: "approval:" + oldSpanId,
+      sourceEventId: "approval:" + oldSpanId + ":stale:" + spanId,
+    });
+  }
+}
+
 export type ProgressUpdate =
-  | { observation: NodeObservation; startedAt?: string }
+  | { observation: NodeObservation; startedAt?: string; signalSpanId?: string }
   | { intervention: Intervention }
   | { review: { eventId: string; decision: "confirm" | "reject"; approval?: ApprovalDecision } };
 
@@ -73,6 +198,8 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
   try {
     const state = loadRunState(dir);
     const data = history(dir);
+    flushTrace(dir, data, state);
+    const batch: TraceInput[] = [];
     if ("intervention" in update) {
       const { id, kind } = update.intervention;
       if (!opaque(id) || !["clarification", "unblock", "retry", "other"].includes(kind)) {
@@ -80,13 +207,22 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
       }
       const prior = data.interventions.find(i => i.id === id);
       if (prior && prior.kind !== kind) throw new Error("Conflicting intervention");
-      if (!prior) data.interventions.push({ id, kind });
+      if (prior) return;
+      freezeLegacyBeforeMutation(dir);
+      data.interventions.push({ id, kind });
+      const spanId = "intervention:" + digest(id).slice(0, 24);
+      batch.push({
+        spanId, parentSpanId: "run", source: "human", sourceEventId: spanId,
+        kind: "intervention", type: "intervention.recorded", status: "confirmed", reason: kind,
+      });
     } else {
       const receipt: RunReceipt = JSON.parse(fs.readFileSync(path.join(dir, "receipt.json"), "utf8"));
       if (state.status !== "passed" || receipt.status !== "passed" || receipt.runId !== state.runId) {
         throw new Error("A completed local run is required");
       }
+      const before = projectProgress(dir, state, receipt, data);
       const hash = digest(receipt);
+      let changed: RunProgress["observations"][number];
       if ("review" in update) {
         const { eventId, decision } = update.review;
         const row = data.observations.find(o => o.event.eventId === eventId);
@@ -95,7 +231,7 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
             !["confirm", "reject"].includes(decision)) throw new Error("Invalid or stale review");
         const { approval } = update.review;
         if (approval) {
-          const request = observationRequests(state, receipt, runProgress(dir, state, receipt))
+          const request = observationRequests(state, receipt, before)
             .find(item => item.approvalId === eventId && item.status === "pending");
           if (!request || (decision === "confirm") !== (approval.decision === "approve")) {
             throw new Error("Invalid or stale observation approval");
@@ -109,8 +245,10 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
           if (row.confirmation?.source === "human" && row.confirmation.status === status) return;
           throw new Error("Node is not waiting for review");
         }
+        freezeLegacyBeforeMutation(dir);
         row.reviewedAt = new Date().toISOString();
         row.confirmation = { ...row.confirmation, status, source: "human" };
+        changed = row;
       } else {
         const startedAt = update.startedAt ?? new Date().toISOString();
         const e = structuredClone(update.observation);
@@ -136,17 +274,30 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
         }
         const latest = data.observations.findLast(o => o.event.nodeId === e.nodeId);
         if (latest && latest.event.revision >= e.revision) throw new Error("Stale observation revision");
+        freezeLegacyBeforeMutation(dir);
+        const spanId = observationSpan(e);
+        appendTrace(dir, {
+          kind: "observation", type: "observation.received", status: "running", spanId,
+          parentSpanId: update.signalSpanId ?? "run", source: "progress", sourceEventId: spanId + ":received",
+          nodeId: e.nodeId, revision: e.revision, inputDigest: hash, occurredAt: startedAt, reason: e.kind,
+        });
         const positive = e.status === "delivered" || e.status === "succeeded" || e.status === "live";
         let confirmation: NodeConfirmation | undefined;
         if (positive) {
           confirmation = node.decisionGate && state.nodePolicyDigest !== nodePolicyDigest(config)
             ? { status: "review", source: "human" }
-            : await confirmExecutionNode(node, config, e);
+            : await confirmExecutionNode(node, config, e, {
+                runDir: dir, parentSpanId: spanId, nodeId: e.nodeId, attempt: e.revision,
+              });
         }
-        data.observations.push({ event: e, confirmation, startedAt, finishedAt: new Date().toISOString() });
+        changed = { event: e, confirmation, startedAt, finishedAt: new Date().toISOString() };
+        data.observations.push(changed);
       }
+      traceProgress(event => batch.push(event), changed, before, projectProgress(dir, state, receipt, data), "review" in update);
     }
+    stageTrace(data, state, batch);
     writeJsonAtomic(path.join(dir, "progress.json"), data);
+    flushTrace(dir, data, state, true);
   } finally {
     unlock();
   }

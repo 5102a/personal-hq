@@ -1,11 +1,94 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execShellSilent, execSilent } from "../exec/silent-exec.js";
+import { digest } from "../state/actions.js";
+import type { TraceInput, TraceStatus } from "../trace/model.js";
+import { appendTrace } from "../trace/store.js";
+import { execShellSilent, execSilent, type SilentExecResult } from "../exec/silent-exec.js";
 import type { CheckResult, SilentExecMode, WorkOrder } from "../types.js";
 import { getChangedFiles } from "../workspace/git-worktree.js";
 import { evaluateScope } from "../workspace/scope.js";
 
+interface VerifyTrace {
+  runDir: string;
+  parentSpanId: string;
+  nodeId: string;
+  attempt: number;
+  links?: string[];
+}
+
+// Only ordinal check identities, version digests and fixed outcome codes cross this boundary.
+// Neither the check names nor the rendered commands, diagnostics or holdout paths belong here.
+function verificationTrace(opts: VerifyOptions) {
+  const trace = opts.trace;
+  const traceLinks: string[] = [];
+  const prerequisites = new Map<string, string>();
+  let current: { spanId: string; started: number } | undefined;
+  const emit = (event: TraceInput) => {
+    if (!trace) return;
+    appendTrace(trace.runDir, {
+      source: "verifier", sourceEventId: event.spanId + ":" + event.status,
+      parentSpanId: trace.parentSpanId, stage: "verify", nodeId: trace.nodeId, attempt: trace.attempt, ...event,
+    });
+  };
+
+  function start(layer: CheckResult["layer"], index: number, check?: { name: string; requires?: string[]; inputs?: string[] }) {
+    if (!trace) return;
+    const spanId = `check:${layer}:${trace.attempt}:${index}`;
+    const links = layer === "scope" ? trace.links ?? [] : [traceLinks[0]!];
+    for (const name of check?.requires ?? []) {
+      const id = prerequisites.get(name);
+      if (id) links.push(id);
+    }
+    if (layer === "deterministic" && check) prerequisites.set(check.name, spanId);
+    traceLinks.push(spanId);
+    current = { spanId, started: Date.now() };
+    const inputDigest = check?.inputs?.length
+      ? digest(check.inputs.map(id => [id, opts.inputVersions[id]])) : undefined;
+    emit({ type: "check.started", kind: "check", spanId, links, status: "running", inputDigest });
+  }
+
+  function finish(status: TraceStatus, reason?: string, result?: CheckResult) {
+    if (!current) return;
+    const { spanId, started } = current;
+    const durationMs = status === "blocked" ? 0 : Math.max(0, Date.now() - started);
+    const outputDigest = result && digest(result);
+    emit({ type: "check." + status, kind: "check", spanId, status, reason, durationMs,
+      outputDigest, evidenceRefs: outputDigest ? ["check:" + outputDigest] : undefined });
+    current = undefined;
+  }
+
+  function commandResult(result: SilentExecResult | string[]) {
+    return Array.isArray(result) ? undefined : result;
+  }
+
+  async function tool<T extends SilentExecResult | string[]>(tool: string, call: () => Promise<T>): Promise<T> {
+    if (!current) return call();
+    const parentSpanId = current.spanId;
+    const spanId = "tool:" + parentSpanId;
+    const common = { kind: "tool", spanId, parentSpanId, tool } as const;
+    emit({ ...common, type: "tool.started", status: "running" });
+    const started = Date.now();
+    try {
+      const result = await call();
+      const command = commandResult(result);
+      const status = command && (command.timedOut || command.exitCode !== 0) ? "failed" : "passed";
+      const durationMs = command?.durationMs ?? Math.max(0, Date.now() - started);
+      const reason = command?.timedOut ? "timeout" : command?.error ? "execution_error"
+        : status === "failed" ? "nonzero_exit" : undefined;
+      emit({ ...common, type: "tool." + status, status, durationMs, reason });
+      return result;
+    } catch (error) {
+      emit({ ...common, type: "tool.failed", status: "failed", reason: "execution_error",
+        durationMs: Math.max(0, Date.now() - started) });
+      throw error;
+    }
+  }
+  return { start, finish, tool, traceLinks };
+}
+
 export interface VerifyOptions {
+  trace?: VerifyTrace;
   spec: WorkOrder;
   runId: string;
   worktreePath: string;
@@ -22,6 +105,7 @@ export interface VerifyOptions {
 }
 
 export interface VerificationSummary {
+  traceLinks?: string[];
   allPassed: boolean;
   scopePassed: boolean;
   changedFiles: string[];
@@ -63,28 +147,68 @@ function summarizeDeterministicOutput(stdout: string, stderr: string, timedOut: 
 export async function hasVerifierCapabilities(
   spec: WorkOrder,
   cwd: string,
-  runtime: Pick<VerifyOptions, "silentExecMode" | "pythonwPath">
+  runtime: Pick<VerifyOptions, "silentExecMode" | "pythonwPath">,
+  trace?: Omit<VerifyTrace, "attempt"> & { attempt?: number }
 ): Promise<boolean> {
   if (!spec.gates.holdout?.some((check) => check.type === "aap-recipe")) return true;
-  const help = await execSilent({
-    command: "aap",
-    args: ["recipe", "--help"],
-    cwd: fs.existsSync(cwd) ? cwd : path.dirname(cwd),
-    timeoutSec: 10,
-    mode: runtime.silentExecMode,
-    pythonwPath: runtime.pythonwPath,
-  });
-  const advertised = /^\s*(?:(?:Usage:\s*)?aap\s+recipe\s+)?run(?:\s|$)/m;
-  return help.exitCode === 0 && !help.timedOut && advertised.test(help.stdout);
+  const spanId = "tool:verifier:" + randomUUID();
+  const started = Date.now();
+  const emit = (status: TraceStatus, reason?: string) => {
+    if (trace) appendTrace(trace.runDir, {
+      source: "verifier", sourceEventId: spanId + ":" + status, type: "tool." + status, kind: "tool",
+      spanId, parentSpanId: trace.parentSpanId, nodeId: trace.nodeId, attempt: trace.attempt,
+      tool: "verifier-capability", status, reason,
+      durationMs: status === "running" ? undefined : Math.max(0, Date.now() - started),
+    });
+  };
+  emit("running");
+  try {
+    const help = await execSilent({
+      command: "aap",
+      args: ["recipe", "--help"],
+      cwd: fs.existsSync(cwd) ? cwd : path.dirname(cwd),
+      timeoutSec: 10,
+      mode: runtime.silentExecMode,
+      pythonwPath: runtime.pythonwPath,
+    });
+    const advertised = /^\s*(?:(?:Usage:\s*)?aap\s+recipe\s+)?run(?:\s|$)/m;
+    const available = help.exitCode === 0 && !help.timedOut && advertised.test(help.stdout);
+    emit(available ? "passed" : "blocked", available ? undefined : help.timedOut ? "timeout" : "verifier_environment");
+    return available;
+  } catch (error) {
+    emit("failed", "execution_error");
+    throw error;
+  }
 }
 
 export async function runVerificationSuite(opts: VerifyOptions): Promise<VerificationSummary> {
+  const trace = verificationTrace(opts);
+  try {
+    const result = await verify(opts, trace);
+    if (opts.trace) result.traceLinks = trace.traceLinks;
+    return result;
+  } catch (error) {
+    const cancelled = error instanceof Error && error.name === "AbortError";
+    trace.finish(cancelled ? "cancelled" : "failed", cancelled ? "cancelled" : "verification_error");
+    throw error;
+  }
+}
+
+async function verify(opts: VerifyOptions, trace: ReturnType<typeof verificationTrace>): Promise<VerificationSummary> {
   const checks: CheckResult[] = [];
+  function record(check: CheckResult) {
+    checks.push(check);
+    const status = check.passed ? "passed" : check.blockedBy?.length ? "blocked" : "failed";
+    const reason = check.passed ? undefined : check.layer === "scope" ? "scope_violation"
+      : check.blockedBy?.length ? "prerequisite_failed" : check.timedOut ? "timeout" : "check_failed";
+    trace.finish(status, reason, check);
+  }
   const env = opts.resourceId ? { SF_RESOURCE_ID: opts.resourceId } : undefined;
   const gitCtx = { silentExecMode: opts.silentExecMode, pythonwPath: opts.pythonwPath };
 
   // Layer 1: Deterministic Scope Boundary Check (WorkOrder scope ∩ Role directory policy)
-  const changedFiles = await getChangedFiles(opts.worktreePath, gitCtx);
+  trace.start("scope", 1);
+  const changedFiles = await trace.tool("git-status", () => getChangedFiles(opts.worktreePath, gitCtx));
   const scopeEval = evaluateScope(
     changedFiles,
     opts.spec.scope.allowedPaths,
@@ -94,7 +218,7 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
   );
   const scopeViolations = scopeEval.violations.map((v) => `${v.path} (${v.reason})`);
 
-  checks.push({
+  record({
     layer: "scope",
     name: "scope-boundary",
     passed: scopeEval.ok,
@@ -120,24 +244,25 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
 
   // Layer 2: Deterministic Repo Checks (lint, typecheck, build, unit tests)
   const passedNames = new Set<string>();
-  for (const det of opts.spec.gates.deterministic ?? []) {
+  for (const [index, det] of (opts.spec.gates.deterministic ?? []).entries()) {
+    trace.start("deterministic", index + 1, det);
     opts.checkExecution();
     const blockedBy = det.requires?.filter(name => !passedNames.has(name));
     if (blockedBy?.length) {
-      checks.push({
+      record({
         layer: "deterministic", name: det.name, passed: false, blockedBy,
         exitCode: -1, durationMs: 0, timedOut: false, sanitizedSymptom: "Not run. Blocked by " + blockedBy.join(", "),
       });
       continue;
     }
     const checkCwd = det.cwd ? path.resolve(opts.worktreePath, det.cwd) : opts.worktreePath;
-    const res = await execShellSilent(det.command, {
+    const res = await trace.tool("shell", () => execShellSilent(det.command, {
       cwd: checkCwd,
       env,
       timeoutSec: det.timeoutSec ?? opts.defaultTimeoutSec,
       mode: opts.silentExecMode,
       pythonwPath: opts.pythonwPath,
-    });
+    }));
     const logPath = path.join(opts.logsDir, `det-${sanitizeFilename(det.name)}.log`);
     fs.writeFileSync(
       logPath,
@@ -147,7 +272,7 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
 
     const passed = !res.timedOut && res.exitCode === 0;
     if (passed) passedNames.add(det.name);
-    checks.push({
+    record({
       layer: "deterministic",
       name: det.name,
       ...(det.inputs ? { inputVersions: Object.fromEntries(det.inputs.map(id => [id, opts.inputVersions[id]!])) } : {}),
@@ -164,7 +289,8 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
 
   // Layer 3: Isolated Holdout Checks (executed outside builder visibility)
   const holdoutDir = path.join(opts.holdoutBaseDir, opts.spec.metadata.id);
-  for (const h of opts.spec.gates.holdout ?? []) {
+  for (const [index, h] of (opts.spec.gates.holdout ?? []).entries()) {
+    trace.start("holdout", index + 1, h);
     opts.checkExecution();
     let res;
     let executedLabel = "";
@@ -175,7 +301,7 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
       }
       args.push("--json");
       executedLabel = `aap ${args.join(" ")}`;
-      res = await execSilent({
+      res = await trace.tool("aap-recipe", () => execSilent({
         command: "aap",
         args,
         cwd: fs.existsSync(opts.holdoutBaseDir) ? opts.holdoutBaseDir : path.dirname(opts.holdoutBaseDir),
@@ -183,8 +309,9 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
         timeoutSec: h.timeoutSec ?? opts.defaultTimeoutSec,
         mode: opts.silentExecMode,
         pythonwPath: opts.pythonwPath,
-      });
+      }));
       if (res.exitCode === 127 || res.error || (res.exitCode !== 0 && /unknown (?:command|subcommand)|unsupported subcommand/i.test(res.stderr))) {
+        trace.finish("failed", "verifier_environment");
         throw new Error("Verifier environment lost AAP recipe support. Check the adapter before starting a new run.");
       }
     } else {
@@ -194,13 +321,13 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
         .replace(/\{\{specId\}\}/g, opts.spec.metadata.id)
         .replace(/\{\{runId\}\}/g, opts.runId);
       executedLabel = renderedCmd;
-      res = await execShellSilent(renderedCmd, {
+      res = await trace.tool("shell", () => execShellSilent(renderedCmd, {
         cwd: fs.existsSync(holdoutDir) ? holdoutDir : opts.holdoutBaseDir,
         env,
         timeoutSec: h.timeoutSec ?? opts.defaultTimeoutSec,
         mode: opts.silentExecMode,
         pythonwPath: opts.pythonwPath,
-      });
+      }));
     }
 
     const logPath = path.join(opts.logsDir, `holdout-${sanitizeFilename(h.name)}.log`);
@@ -220,7 +347,7 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
           ? redactHoldoutOutput(`${res.stderr}\n${res.stdout}`, holdoutDir)
           : summarizeDeterministicOutput(res.stdout, res.stderr, res.timedOut);
 
-    checks.push({
+    record({
       layer: "holdout",
       name: h.name,
       ...(h.inputs ? { inputVersions: Object.fromEntries(h.inputs.map(id => [id, opts.inputVersions[id]!])) } : {}),
