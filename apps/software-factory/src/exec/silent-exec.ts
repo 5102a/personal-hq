@@ -34,6 +34,8 @@ export interface SilentExecOptions {
   pythonwPath?: string;
   onStdout?: (text: string) => void;
   onStderr?: (text: string) => void;
+  /** Include package-manager children in POSIX timeout cleanup. */
+  killProcessGroup?: boolean;
 }
 
 export interface SilentExecResult {
@@ -275,7 +277,9 @@ function execViaNodeHidden(opts: SilentExecOptions): Promise<SilentExecResult> {
   return new Promise((resolve) => {
     const started = Date.now();
     const timeoutMs = Math.ceil((opts.timeoutSec ?? 300) * 1000);
+    const group = process.platform !== "win32" && opts.killProcessGroup === true;
     const child = spawn(opts.command, opts.args ?? [], {
+      detached: group,
       cwd: opts.cwd,
       env: normalizeChildEnv(opts.env),
       shell: Boolean(opts.shell),
@@ -291,7 +295,7 @@ function execViaNodeHidden(opts: SilentExecOptions): Promise<SilentExecResult> {
     const timer = setTimeout(() => {
       timedOut = true;
       if (child.pid) {
-        killTreeHidden(child.pid);
+        killTreeHidden(group ? -child.pid : child.pid);
       } else {
         child.kill();
       }

@@ -18,8 +18,14 @@ import {
   validateProjectConfig,
   type ResolvedWorkOrderResult,
 } from "../config/loader.js";
+import { onboardProject } from "../onboarding/map.js";
+import { checkProject, type ProjectCheckOptions } from "../onboarding/check.js";
+import type { DeliveryTree, OnboardOptions } from "../onboarding/model.js";
+import { updateProgress } from "../state/progress.js";
+import { dispatchSignal, pendingSignals, type SessionSignal, type SignalHost, type SignalResult } from "../state/signals.js";
+import { staleChecks } from "../engine/inputs.js";
 import { loadRunState, saveRunState, writeRunReceipt } from "../engine/gate.js";
-import { resumeRun, runWorkOrder } from "../engine/orchestrator.js";
+import { checkRunId, prepareResume, runWorkOrder } from "../engine/orchestrator.js";
 import { executeDecisionGate } from "../decision/engine.js";
 import type { DecisionQuestionTransport } from "../decision/protocols.js";
 import { execSilent, findPythonw } from "../exec/silent-exec.js";
@@ -70,6 +76,8 @@ import type {
   FactoryStorageMode,
   FactorySummary,
   LocalCliPreset,
+  Intervention,
+  NodeObservation,
   PersistenceScope,
   PipelineConfig,
   PipelineSummary,
@@ -138,6 +146,8 @@ export interface UpsertProjectInput {
 }
 
 export interface CreateWorkOrderInput {
+  executionNodes?: WorkOrder["executionNodes"];
+  requirementId?: string;
   id: string;
   title?: string;
   project?: string;
@@ -180,6 +190,9 @@ export interface StartSessionResult {
 }
 
 export interface ResumeSessionOptions {
+  expectedReceiptDigest?: string;
+  approvalExpiresAt?: string;
+  approvalId?: string;
   factoryId?: string;
   approve?: boolean;
   reasoningEffort?: ReasoningEffort;
@@ -187,6 +200,7 @@ export interface ResumeSessionOptions {
 }
 
 export interface ApproveSessionOptions {
+  approvalId?: string;
   factoryId?: string;
   decision: "approve" | "reject";
   comment?: string;
@@ -358,6 +372,7 @@ export class SoftwareFactoryKernel {
     sessionId: string,
     factoryId?: string
   ): { entry: FactoryRegistryEntry; config: FactoryConfig; runsDir: string; runDir: string } {
+    checkRunId(sessionId);
     const candidates = factoryId
       ? [this.resolveFactoryEntry(factoryId)]
       : this.registry.listEntries();
@@ -746,9 +761,11 @@ export class SoftwareFactoryKernel {
       const rawDoc: Record<string, unknown> = {
         apiVersion: "software-factory/v1",
         kind: "WorkOrder",
+        ...(input.executionNodes !== undefined ? { executionNodes: input.executionNodes } : {}),
         metadata: {
           id,
           title: input.title?.trim() || `Deliverable for ${id}`,
+          ...(input.requirementId?.trim() ? { requirementId: input.requirementId.trim() } : {}),
           ...(input.riskLevel ? { riskLevel: input.riskLevel } : input.project ? {} : { riskLevel: "green" }),
         },
         ...(input.project ? { project: input.project } : {}),
@@ -1179,6 +1196,21 @@ export class SoftwareFactoryKernel {
   };
 
   readonly projects = {
+    onboard: (projectId: string, options: Omit<OnboardOptions, "repo" | "requiredGates"> = {}, factoryId?: string) => {
+      if (!ID_PATTERN.test(projectId)) throw new Error("Invalid project id");
+      const entry = this.resolveFactoryEntry(factoryId);
+      const { config } = this.projects.get(projectId, entry.id);
+      const repo = path.resolve(this.getFactoryDirs(entry).rootDir, config.target.repo);
+      return onboardProject({ ...options, repo, requiredGates: config.requiredGates });
+    },
+
+    check: (projectId: string, tree: DeliveryTree, options: Omit<ProjectCheckOptions, "repo" | "projectId" | "project"> = {}, factoryId?: string) => {
+      if (!ID_PATTERN.test(projectId)) throw new Error("Invalid project id");
+      const { config, summary } = this.projects.get(projectId, factoryId);
+      const project = { ...config, target: { ...config.target, repo: summary.repo } };
+      return checkProject(tree, { ...options, repo: summary.repo, projectId, project });
+    },
+
     list: (factoryId?: string): ProjectSummary[] => {
       const entry = this.resolveFactoryEntry(factoryId);
       const dirs = this.getFactoryDirs(entry);
@@ -1500,6 +1532,66 @@ export class SoftwareFactoryKernel {
   };
 
   readonly sessions = {
+    signal: async (input: SessionSignal, host: SignalHost = {}): Promise<SignalResult> => {
+      const signal = structuredClone(input);
+      const loc = this.findSessionLocation(signal.runId, signal.factoryId);
+      if (signal.trigger === "observation" && (await this.sessions.get(signal.runId, signal.factoryId)).staleChecks?.length) {
+        throw new Error("Stale verification evidence. Recheck the affected inputs.");
+      }
+      const result = await dispatchSignal(loc.runDir, loc.config, signal, host, opts => this.sessions.resume(signal.runId, opts));
+      if (result.outcome !== "duplicate") {
+        this.eventBus.emit({ factoryId: loc.entry.id, sessionId: signal.runId, runDir: loc.runDir, type: "session.signal",
+          payload: { eventId: signal.eventId, trigger: signal.trigger, ...result } });
+      }
+      return result;
+    },
+
+    recoverSignals: async (sessionId: string, factoryId: string, host: SignalHost = {}): Promise<SignalResult[]> => {
+      const loc = this.findSessionLocation(sessionId, factoryId);
+      const results: SignalResult[] = [];
+      for (const signal of pendingSignals(loc.runDir)) {
+        if (signal.runId !== sessionId || signal.factoryId !== factoryId) throw new Error("Wrong pending signal scope");
+        results.push(await this.sessions.signal(signal, host));
+      }
+      return results;
+    },
+
+    observe: async (sessionId: string, query: () => Promise<NodeObservation>, factoryId?: string) => {
+      const loc = this.findSessionLocation(sessionId, factoryId);
+      const observation = await query();
+      await updateProgress(loc.runDir, loc.config, { observation });
+      return (await this.sessions.get(sessionId, loc.entry.id)).progress!;
+    },
+
+    reviewObservation: async (
+      sessionId: string, eventId: string, decision: "confirm" | "reject", factoryId?: string
+    ) => {
+      const loc = this.findSessionLocation(sessionId, factoryId);
+      await updateProgress(loc.runDir, loc.config, { review: { eventId, decision } });
+      return (await this.sessions.get(sessionId, loc.entry.id)).progress!;
+    },
+
+    recordIntervention: async (sessionId: string, intervention: Intervention, factoryId?: string) => {
+      const loc = this.findSessionLocation(sessionId, factoryId);
+      await updateProgress(loc.runDir, loc.config, { intervention });
+      return (await this.sessions.get(sessionId, loc.entry.id)).progress!;
+    },
+
+    byRequirement: (requirementId: string, factoryId?: string) => {
+      const groups = new Map<string, SessionSummary[]>();
+      for (const session of this.sessions.list({ factoryId })) {
+        if (session.requirementId !== requirementId) continue;
+        const key = JSON.stringify([session.factoryId, session.projectId, session.specId]);
+        const group = groups.get(key) ?? [];
+        group.push(session);
+        groups.set(key, group);
+      }
+      return Array.from(groups.values(), runs => ({
+        factoryId: runs[0]!.factoryId, projectId: runs[0]!.projectId, specId: runs[0]!.specId, runs,
+        interventionCount: runs.reduce((count, r) => count + (r.interventionCount ?? 0), 0),
+      }));
+    },
+
     list: (filter?: {
       factoryId?: string;
       projectId?: string;
@@ -1536,12 +1628,23 @@ export class SoftwareFactoryKernel {
 
     get: async (sessionId: string, factoryId?: string): Promise<SessionDetail> => {
       const loc = this.findSessionLocation(sessionId, factoryId);
-      return loadSessionDetail({
+      const detail = await loadSessionDetail({
         factoryId: loc.entry.id,
         config: loc.config,
         runDir: loc.runDir,
         live: this.activeSessions.has(sessionId),
       });
+      const { projectId, lastChecks } = detail.state;
+      if (projectId && lastChecks.some(check => check.inputVersions)) {
+        let project: ProjectConfig | undefined;
+        try {
+          project = this.projects.get(projectId, loc.entry.id).config;
+        } catch {
+          // Without a readable input declaration, dependent evidence cannot be trusted.
+        }
+        detail.staleChecks = staleChecks(lastChecks, project).map(({ layer, name }) => ({ layer, name }));
+      }
+      return detail;
     },
 
     getEvents: (
@@ -1569,7 +1672,9 @@ export class SoftwareFactoryKernel {
       const spec = resolved.spec;
       const runsDir = resolveRunsDirForConfig(config, entry.configPath, dirs.runsDirOverride);
       const sessionId = opts.runId ?? generateSessionId(spec.metadata.id);
+      checkRunId(sessionId);
       const runDir = path.join(runsDir, sessionId);
+      if (this.activeSessions.has(sessionId) || fs.existsSync(runDir)) throw new Error("Session already exists");
 
       const controller = new AbortController();
       const promise = runWorkOrder({
@@ -1635,7 +1740,7 @@ export class SoftwareFactoryKernel {
       const loc = this.findSessionLocation(sessionId, opts?.factoryId);
       const dirs = this.getFactoryDirs(loc.entry);
       const controller = new AbortController();
-      const promise = resumeRun({
+      const execute = await prepareResume({
         runId: sessionId,
         configPath: loc.entry.configPath,
         homeDir: this.homeDir,
@@ -1644,6 +1749,9 @@ export class SoftwareFactoryKernel {
         pipelinesDir: dirs.pipelinesDir,
         runsDir: loc.runsDir,
         approve: opts?.approve,
+        expectedReceiptDigest: opts?.expectedReceiptDigest,
+        approvalExpiresAt: opts?.approvalExpiresAt,
+        approvalId: opts?.approvalId,
         reasoningEffort: opts?.reasoningEffort,
         signal: controller.signal,
         onEvent: (type, payload) => {
@@ -1655,7 +1763,8 @@ export class SoftwareFactoryKernel {
             payload,
           });
         },
-      }).finally(() => {
+      });
+      const promise = execute().finally(() => {
         this.activeSessions.delete(sessionId);
       });
 
@@ -1691,12 +1800,17 @@ export class SoftwareFactoryKernel {
     ): Promise<StartSessionResult> => {
       const loc = this.findSessionLocation(sessionId, opts.factoryId);
       const state = loadRunState(loc.runDir);
+      if (opts.decision !== "approve" && opts.decision !== "reject") throw new Error("Explicit decision required");
       if (state.status !== "paused_for_approval") {
         throw new Error(
           `Session '${sessionId}' is in status '${state.status}', not 'paused_for_approval'.`
         );
       }
 
+      if (state.wait?.approvalId !== opts.approvalId) throw new Error("Missing or stale approval id");
+      const result = opts.decision === "approve"
+        ? await this.sessions.resume(sessionId, { factoryId: loc.entry.id, approve: true, approvalId: opts.approvalId, wait: opts.wait })
+        : undefined;
       if (opts.comment?.trim() && opts.recordAdr !== false) {
         try {
           const scope: AdrScope = opts.adrScope ?? (state.projectId ? "project" : "factory");
@@ -1708,7 +1822,7 @@ export class SoftwareFactoryKernel {
             category: "human-gate",
             trigger: `Approval decision on session ${sessionId} (${state.specId}, stage=${state.currentStage})`,
             decision: opts.comment.trim(),
-            autonomyRule: opts.decision === "approve" ? "auto_allow" : "escalate_human",
+            autonomyRule: "escalate_human",
             appliesTo: state.pipelineId ? { pipelines: [state.pipelineId] } : undefined,
             source: "human_approval",
             sourceRunId: sessionId,
@@ -1725,6 +1839,12 @@ export class SoftwareFactoryKernel {
           pipelinesDir: dirs.pipelinesDir,
         }).spec;
         state.status = "cancelled";
+        if (state.wait?.reason === "node_review" && state.wait.nodeId && state.confirmations) {
+          state.confirmations[state.wait.nodeId] = {
+            ...state.confirmations[state.wait.nodeId], status: "rejected", source: "human",
+          };
+        }
+        (state.operatorActions ??= []).push("reject");
         state.error = opts.comment?.trim() || "Rejected at approval gate";
         saveRunState(loc.runDir, state);
         const ledgerPath = loc.config.runtime.ledgerPath
@@ -1748,18 +1868,7 @@ export class SoftwareFactoryKernel {
         };
       }
 
-      this.eventBus.emit({
-        factoryId: loc.entry.id,
-        sessionId,
-        runDir: loc.runDir,
-        type: "session.approved",
-        payload: { comment: opts.comment ?? "" },
-      });
-      return this.sessions.resume(sessionId, {
-        factoryId: loc.entry.id,
-        approve: true,
-        wait: opts.wait,
-      });
+      return result!;
     },
 
     cancel: async (sessionId: string, factoryId?: string): Promise<{ sessionId: string; cancelled: boolean }> => {
@@ -1770,13 +1879,14 @@ export class SoftwareFactoryKernel {
       }
       const loc = this.findSessionLocation(sessionId, factoryId);
       const state: RunState = loadRunState(loc.runDir);
-      if (state.status === "paused_for_approval" || state.status === "running") {
+      if (state.status === "paused_for_approval" || state.status === "waiting_inputs" || state.status === "running") {
         const dirs = this.getFactoryDirs(loc.entry);
         const spec = resolveEffectiveWorkOrder(state.specPath, loc.config, {
           projectsDir: dirs.projectsDir,
           pipelinesDir: dirs.pipelinesDir,
         }).spec;
         state.status = "cancelled";
+        (state.operatorActions ??= []).push("cancel");
         state.error = "Cancelled by operator";
         saveRunState(loc.runDir, state);
         writeRunReceipt(loc.runDir, state, spec, [], []);
@@ -1798,6 +1908,7 @@ export class SoftwareFactoryKernel {
     ): Promise<{ sessionId: string; branch: string; branchDeleted: boolean }> => {
       const loc = this.findSessionLocation(sessionId, opts?.factoryId);
       const state = loadRunState(loc.runDir);
+      if (state.worktreeCreated === false) throw new Error("Run does not own a worktree");
       const deleteBranch = Boolean(opts?.deleteBranch);
       await removeWorktree(state.targetRepo, state.worktreePath, state.worktreeBranch, deleteBranch, {
         silentExecMode: loc.config.runtime.silentExecMode,

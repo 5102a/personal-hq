@@ -120,3 +120,18 @@ export {
   createRemoteFactoryClient,
   type RemoteFactoryClientOptions,
 } from "./remote-client.js";
+export { coordinateAction, type ExternalAction, type ActionGrant, type ActionObservation } from "../state/actions.js";
+export { staleChecks } from "../engine/inputs.js";
+export type { SessionSignal, SignalHost, SignalResult, ApprovalBinding, NodeQuery } from "../state/signals.js";
+export { watchReadySessions, type ReadySessionResult } from "./ready.js";
+export { localMappingAgent } from "../onboarding/agent.js";
+export { onboardProject } from "../onboarding/map.js";
+export {
+  checkProject, type ProjectCheckOptions, type ProjectCheckReport, type NodeReadiness, type ProbeRequest, type ProbeResponse,
+} from "../onboarding/check.js";
+export type { TrialResult } from "../onboarding/trial.js";
+export { replayDelivery } from "../onboarding/replay.js";
+export type {
+  DeliveryEvent, DeliveryKind, DeliverySource, DeliveryTrace, DeliveryTree, MappedNode,
+  MappingInput, NodeProposal, OnboardOptions, ReplayIssue, ReplayReport,
+} from "../onboarding/model.js";

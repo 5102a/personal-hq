@@ -8,6 +8,7 @@ import type {
   SessionLogFile,
   SessionSummary,
 } from "../types.js";
+import { interventionCount, runProgress } from "../state/progress.js";
 import { getWorktreeDiff } from "../workspace/git-worktree.js";
 import { readSessionEvents } from "./event-bus.js";
 
@@ -43,10 +44,13 @@ export function listSessionSummariesInRunsDir(
       const st = JSON.parse(fs.readFileSync(stateFile, "utf8")) as RunState;
       summaries.push({
         sessionId: st.runId || dir.name,
+        interventionCount: interventionCount(path.join(runsDir, dir.name), st),
         factoryId: st.factoryId || factoryId,
         ...(st.projectId ? { projectId: st.projectId } : {}),
         ...(st.pipelineId ? { pipelineId: st.pipelineId } : {}),
         specId: st.specId,
+        requirementId: st.requirementId ?? st.specId,
+        wait: st.wait,
         specPath: st.specPath,
         status: st.status,
         currentStage: st.currentStage,
@@ -120,7 +124,7 @@ export async function loadSessionDetail(opts: {
   const logs = listSessionLogs(opts.runDir);
 
   let diffSnippet: string | null = null;
-  if (state.worktreePath && fs.existsSync(state.worktreePath)) {
+  if (state.worktreeCreated !== false && state.worktreePath && fs.existsSync(state.worktreePath)) {
     try {
       const diff = await getWorktreeDiff(state.worktreePath, 16_000, {
         silentExecMode: opts.config.runtime.silentExecMode,
@@ -132,12 +136,16 @@ export async function loadSessionDetail(opts: {
     }
   }
 
+  const progress = runProgress(opts.runDir, state, receipt);
   const summary: SessionSummary = {
+    interventionCount: progress.interventionCount,
     sessionId: state.runId,
     factoryId: state.factoryId || opts.factoryId,
     ...(state.projectId ? { projectId: state.projectId } : {}),
     ...(state.pipelineId ? { pipelineId: state.pipelineId } : {}),
     specId: state.specId,
+    requirementId: state.requirementId ?? state.specId,
+    wait: state.wait,
     specPath: state.specPath,
     status: state.status,
     currentStage: state.currentStage,
@@ -153,6 +161,7 @@ export async function loadSessionDetail(opts: {
 
   return {
     summary,
+    progress,
     state,
     receipt,
     events,

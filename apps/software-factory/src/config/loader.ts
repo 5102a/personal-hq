@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -9,6 +10,7 @@ import type {
   DecisionBackendKind,
   DecisionGateConfig,
   DecisionUnitConfig,
+  ExecutionNode,
   FactoryConfig,
   FactoryDefaults,
   LocalCliPreset,
@@ -459,6 +461,25 @@ export function validateFactoryConfig(raw: unknown): {
   }
 
   const runtimeRaw = isRecord(raw.runtime) ? raw.runtime : {};
+  if (runtimeRaw.commitMode !== undefined && runtimeRaw.commitMode !== "verify-only" && runtimeRaw.commitMode !== "commit") {
+    issues.push({ path: "runtime.commitMode", message: "Expected verify-only or commit" });
+  }
+  if (runtimeRaw.worktreesDir !== undefined && !isNonEmptyString(runtimeRaw.worktreesDir)) {
+    issues.push({ path: "runtime.worktreesDir", message: "Expected a directory" });
+  }
+  if (runtimeRaw.resources !== undefined) {
+    if (!isRecord(runtimeRaw.resources)) {
+      issues.push({ path: "runtime.resources", message: "Expected a resource map" });
+    } else {
+      for (const [id, resource] of Object.entries(runtimeRaw.resources)) {
+        if (!SPEC_ID_PATTERN.test(id) || !isRecord(resource) || !isStringArray(resource.capabilities) ||
+            !resource.capabilities.length || (resource.enabled !== undefined && typeof resource.enabled !== "boolean") ||
+            (resource.expiresAt !== undefined && !isInstant(resource.expiresAt))) {
+          issues.push({ path: `runtime.resources.${id}`, message: "Invalid resource id, capabilities, availability or expiry" });
+        }
+      }
+    }
+  }
   const silentExecMode = runtimeRaw.silentExecMode ?? "auto";
   if (silentExecMode !== "auto" && silentExecMode !== "pythonw" && silentExecMode !== "node-hidden") {
     issues.push({ path: "runtime.silentExecMode", message: "Must be 'auto', 'pythonw', or 'node-hidden'" });
@@ -631,6 +652,9 @@ export function validateFactoryConfig(raw: unknown): {
         : undefined,
     },
     runtime: {
+      ...(runtimeRaw.resources ? { resources: runtimeRaw.resources as FactoryConfig["runtime"]["resources"] } : {}),
+      commitMode: runtimeRaw.commitMode === "commit" ? "commit" : "verify-only",
+      ...(isNonEmptyString(runtimeRaw.worktreesDir) ? { worktreesDir: runtimeRaw.worktreesDir } : {}),
       runsDir: isNonEmptyString(runtimeRaw.runsDir) ? String(runtimeRaw.runsDir) : "./runs",
       ledgerPath: isNonEmptyString(runtimeRaw.ledgerPath) ? String(runtimeRaw.ledgerPath) : undefined,
       ...(transportModeRaw ? { transportMode: transportModeRaw as FactoryConfig["runtime"]["transportMode"] } : {}),
@@ -656,10 +680,39 @@ export function validateFactoryConfig(raw: unknown): {
   return { valid: true, issues: [], config };
 }
 
+function isInstant(value: unknown): value is string {
+  return typeof value === "string" && /T.*(Z|[+-]\d\d:\d\d)$/.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function validateCheckOrder(checks: unknown, prefix: string, issues: ValidationIssue[]): void {
+  if (!Array.isArray(checks) || !checks.some(c => c?.requires?.length)) return;
+  const positions = new Map<string, number>();
+  checks.forEach((check, index) => {
+    if (isRecord(check) && isNonEmptyString(check.name)) {
+      positions.set(check.name, positions.has(check.name) ? Infinity : index);
+    }
+  });
+  for (const [index, check] of checks.entries()) {
+    if (!isRecord(check) || !isNonEmptyString(check.name)) continue;
+    if (isStringArray(check.requires) && check.requires.some(name => (positions.get(name) ?? Infinity) >= index)) {
+      issues.push({ path: `${prefix}.deterministic[${index}].requires`, message: "Expected unique earlier deterministic checks" });
+    }
+  }
+}
+
 function validateGatesObject(gates: unknown, prefix: string, issues: ValidationIssue[]): void {
   if (!isRecord(gates)) {
     issues.push({ path: prefix, message: "Must be an object declaring deterministic/holdout/review gates" });
     return;
+  }
+  for (const layer of ["deterministic", "holdout"]) {
+    const list = gates[layer];
+    if (!Array.isArray(list)) continue;
+    list.forEach((check, index) => {
+      if (isRecord(check) && !isOptionalStringArray(check.inputs)) {
+        issues.push({ path: `${prefix}.${layer}[${index}].inputs`, message: "Expected input ids" });
+      }
+    });
   }
   if (gates.deterministic !== undefined) {
     if (!Array.isArray(gates.deterministic)) {
@@ -671,6 +724,9 @@ function validateGatesObject(gates: unknown, prefix: string, issues: ValidationI
             path: `${prefix}.deterministic[${idx}]`,
             message: "Each deterministic check requires non-empty 'name' and 'command'",
           });
+        } else if (item.requires !== undefined && (!isStringArray(item.requires) ||
+            new Set(item.requires).size !== item.requires.length)) {
+          issues.push({ path: `${prefix}.deterministic[${idx}].requires`, message: "Expected distinct check names" });
         }
       });
     }
@@ -734,6 +790,26 @@ export function validateProjectConfig(raw: unknown): {
   if (!isRecord(raw.target) || !isNonEmptyString(raw.target.repo)) {
     issues.push({ path: "target.repo", message: "Required non-empty repository path" });
   }
+  if (raw.requiredGates !== undefined) {
+    validateGatesObject(raw.requiredGates, "requiredGates", issues);
+    if (isRecord(raw.requiredGates)) validateCheckOrder(raw.requiredGates.deterministic, "requiredGates", issues);
+    if (isRecord(raw.requiredGates) && Object.keys(raw.requiredGates).some(k => !["deterministic", "holdout"].includes(k))) {
+      issues.push({ path: "requiredGates", message: "Only deterministic and holdout checks are supported" });
+    }
+  }
+  if (raw.externalInputs !== undefined) {
+    if (!isRecord(raw.externalInputs)) {
+      issues.push({ path: "externalInputs", message: "Expected input declarations" });
+    } else {
+      for (const [id, input] of Object.entries(raw.externalInputs)) {
+        if (!SPEC_ID_PATTERN.test(id) || !isRecord(input) || !isNonEmptyString(input.owner) ||
+            (input.version !== undefined && !isNonEmptyString(input.version)) ||
+            (input.expiresAt !== undefined && !isInstant(input.expiresAt))) {
+          issues.push({ path: `externalInputs.${id}`, message: "Invalid id, owner, version or expiration" });
+        }
+      }
+    }
+  }
   if (raw.defaults !== undefined) {
     if (!isRecord(raw.defaults)) {
       issues.push({ path: "defaults", message: "Must be an object" });
@@ -773,6 +849,42 @@ export function validateProjectConfig(raw: unknown): {
   return { valid: true, issues: [], project: raw as unknown as ProjectConfig };
 }
 
+function validateExecutionNodes(raw: unknown, issues: ValidationIssue[]): ExecutionNode[] {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    issues.push({ path: "executionNodes", message: "Expected an array" });
+    return [];
+  }
+  const ids = new Set<string>();
+  for (const [index, node] of raw.entries()) {
+    const key = `executionNodes[${index}]`;
+    if (!isRecord(node) || !isNonEmptyString(node.id) || !SPEC_ID_PATTERN.test(node.id) || ids.has(node.id)) {
+      issues.push({ path: key, message: "Expected a unique node id" });
+      continue;
+    }
+    ids.add(node.id);
+    const fields = ["kind", "id", "decisionGate"];
+    if (node.kind === "resource") fields.push("capabilities");
+    if (node.kind === "work_order") fields.push("specId");
+    if (node.kind === "pipeline") fields.push("version", "environment", "live");
+    if (node.kind === "delivery") fields.push("target");
+    if (Object.keys(node).some(name => !fields.includes(name))) {
+      issues.push({ path: key, message: "Unexpected execution node field" });
+    }
+    if (node.decisionGate !== undefined && (!isNonEmptyString(node.decisionGate) || node.kind === "resource")) {
+      issues.push({ path: key, message: "Only confirmation nodes accept a named decision gate" });
+    }
+    const valid = node.kind === "approval" ||
+      (node.kind === "work_order" && isNonEmptyString(node.specId) && SPEC_ID_PATTERN.test(node.specId)) ||
+      (node.kind === "resource" && isStringArray(node.capabilities) && node.capabilities.length > 0) ||
+      (node.kind === "delivery" && isNonEmptyString(node.target)) ||
+      (node.kind === "pipeline" && isNonEmptyString(node.version) && isNonEmptyString(node.environment) &&
+        (node.live === undefined || typeof node.live === "boolean"));
+    if (!valid) issues.push({ path: key, message: "Unknown execution node kind or missing required fields" });
+  }
+  return raw as ExecutionNode[];
+}
+
 export function validatePipelineConfig(
   raw: unknown,
   config?: FactoryConfig
@@ -804,6 +916,7 @@ export function validatePipelineConfig(
       issues.push({ path: "metadata.tags", message: "Must be an array of strings" });
     }
   }
+  validateExecutionNodes(raw.executionNodes, issues);
   if (raw.stages !== undefined) {
     if (
       !Array.isArray(raw.stages) ||
@@ -873,6 +986,10 @@ export function validatePipelineConfig(
   return { valid: true, issues: [], pipeline: raw as unknown as PipelineConfig };
 }
 
+function firstIdenticalCheck(check: unknown, index: number, all: unknown[]): boolean {
+  return all.findIndex(other => isDeepStrictEqual(other, check)) === index;
+}
+
 export function loadProjectConfig(projectPath: string): ProjectConfig {
   const absPath = path.resolve(projectPath);
   const parsed = parseStructuredFile(absPath);
@@ -886,32 +1003,40 @@ export function loadProjectConfig(projectPath: string): ProjectConfig {
   if (repoDir && fs.existsSync(repoDir)) {
     const nativeProjectYaml = path.join(repoDir, ".software-factory", "project.yaml");
     if (fs.existsSync(nativeProjectYaml) && path.resolve(nativeProjectYaml) !== absPath) {
-      try {
-        const nativeRaw = parseStructuredFile(nativeProjectYaml);
-        const nativeCheck = validateProjectConfig(nativeRaw);
-        if (nativeCheck.valid && nativeCheck.project) {
-          const np = nativeCheck.project;
-          return {
-            ...np,
-            ...project,
-            metadata: {
-              ...np.metadata,
-              ...project.metadata,
-              integrationMode: project.metadata.integrationMode ?? "factory-native",
+      const nativeRaw = parseStructuredFile(nativeProjectYaml);
+      const nativeCheck = validateProjectConfig(nativeRaw);
+      if (nativeCheck.valid && nativeCheck.project) {
+        const np = nativeCheck.project;
+        return {
+          ...np,
+          ...project,
+          ...((np.requiredGates || project.requiredGates) ? {
+            requiredGates: {
+              deterministic: [...(np.requiredGates?.deterministic ?? []), ...(project.requiredGates?.deterministic ?? [])].filter(firstIdenticalCheck),
+              holdout: [...(np.requiredGates?.holdout ?? []), ...(project.requiredGates?.holdout ?? [])].filter(firstIdenticalCheck),
             },
-            target: {
-              ...np.target,
-              ...project.target,
-              repo: project.target.repo,
-            },
-            defaults: {
-              ...(np.defaults ?? {}),
-              ...(project.defaults ?? {}),
-            },
-          };
-        }
-      } catch {
-        // fallback to managed project.yaml if repo native yaml is malformed
+          } : {}),
+          ...((np.externalInputs || project.externalInputs) ? {
+            externalInputs: { ...np.externalInputs, ...project.externalInputs },
+          } : {}),
+          metadata: {
+            ...np.metadata,
+            ...project.metadata,
+            integrationMode: project.metadata.integrationMode ?? "factory-native",
+          },
+          target: {
+            ...np.target,
+            ...project.target,
+            repo: project.target.repo,
+          },
+          defaults: {
+            ...(np.defaults ?? {}),
+            ...(project.defaults ?? {}),
+          },
+        };
+      }
+      if (isRecord(nativeRaw) && (nativeRaw.requiredGates || nativeRaw.externalInputs)) {
+        throw new Error("Invalid native project verification policy");
       }
     }
   }
@@ -1259,6 +1384,9 @@ export function validateWorkOrder(
     if (!isNonEmptyString(raw.metadata.title)) {
       issues.push({ path: "metadata.title", message: "Required non-empty string" });
     }
+    if (raw.metadata.requirementId !== undefined && !isNonEmptyString(raw.metadata.requirementId)) {
+      issues.push({ path: "metadata.requirementId", message: "Expected a non-empty requirement id" });
+    }
     const effectiveRisk = raw.metadata.riskLevel ?? project?.defaults?.riskLevel;
     if (!VALID_RISKS.includes(effectiveRisk as RiskLevel)) {
       issues.push({ path: "metadata.riskLevel", message: "Must be 'green', 'yellow', or 'red'" });
@@ -1296,6 +1424,30 @@ export function validateWorkOrder(
     issues.push({ path: "scope.forbiddenPaths", message: "Must be an array of path globs" });
   }
 
+  const nodes = validateExecutionNodes(raw.executionNodes, issues);
+  const inherited = validateExecutionNodes(pipeline?.executionNodes, issues);
+  if (issues.length) return { valid: false, issues };
+  const executionNodes = [...inherited, ...nodes];
+  if (new Set(executionNodes.map(n => n.id)).size !== executionNodes.length) {
+    issues.push({ path: "executionNodes", message: "Cannot replace pipeline nodes" });
+  }
+  for (const node of executionNodes) {
+    if (node.kind === "work_order" && isRecord(raw.metadata) &&
+        (!isNonEmptyString(raw.metadata.requirementId) || node.specId === raw.metadata.id)) {
+      issues.push({ path: "executionNodes", message: "Dependencies require a requirementId and another work order id" });
+    }
+    if (node.decisionGate && config && !Object.hasOwn(config.decisionGates ?? {}, node.decisionGate)) {
+      issues.push({ path: "executionNodes", message: "Unknown factory decision gate" });
+    }
+  }
+  const stages = executionNodes.filter(n => n.kind === "pipeline");
+  if (stages.some((n, index) => (n.live && index !== stages.length - 1) ||
+      n.environment !== stages[0]?.environment || n.version !== stages[0]?.version)) {
+    issues.push({ path: "executionNodes", message: "Pipeline nodes must share environment and version, with live last" });
+  }
+  if (executionNodes.filter(n => n.kind === "resource").length > 1) {
+    issues.push({ path: "executionNodes", message: "Combine required capabilities on one resource node" });
+  }
   if (raw.gates !== undefined) {
     validateGatesObject(raw.gates, "gates", issues);
   } else if (!project) {
@@ -1373,12 +1525,60 @@ export function validateWorkOrder(
         }
       : undefined;
 
+  function earliest(key: string, ...values: unknown[]) {
+    let result: string | undefined;
+    for (const value of values) {
+      if (value === undefined) continue;
+      if (!isInstant(value)) issues.push({ path: key, message: "Expected ISO timestamp with timezone" });
+      else if (!result || Date.parse(value) < Date.parse(result)) result = value;
+    }
+    return result;
+  }
+  if (mergedLimits) {
+    mergedLimits.deadlineAt = earliest("limits.deadlineAt", pipeline?.limits?.deadlineAt,
+      project?.defaults?.limits?.deadlineAt, mergedLimits.deadlineAt);
+  }
+  if (mergedGovernance) {
+    mergedGovernance.approvalExpiresAt = earliest("governance.approvalExpiresAt",
+      pipeline?.governance?.approvalExpiresAt, project?.defaults?.governance?.approvalExpiresAt,
+      mergedGovernance.approvalExpiresAt);
+  }
+  const gates: WorkOrder["gates"] = {};
+  for (const layer of ["deterministic", "holdout"] as const) {
+    const required = (project?.requiredGates?.[layer] ?? []).filter(firstIdenticalCheck);
+    const selected = rawGates?.[layer] ?? projGates?.[layer];
+    if (!required.length && !selected) continue;
+    const checks = [...required];
+    for (const check of selected ?? []) {
+      const prior = required.find(c => c.name === check.name);
+      if (!prior) checks.push(check);
+      else if (!isDeepStrictEqual(prior, check)) {
+        issues.push({ path: `gates.${layer}`, message: `Cannot override required check '${check.name}'` });
+      }
+    }
+    if (new Set(required.map(c => c.name)).size !== required.length) {
+      issues.push({ path: `requiredGates.${layer}`, message: "Duplicate required check name" });
+    }
+    for (const check of checks) {
+      for (const id of check.inputs ?? []) {
+        if (!Object.hasOwn(project?.externalInputs ?? {}, id)) {
+          issues.push({ path: `gates.${layer}`, message: `Undeclared external input '${id}'` });
+        }
+      }
+    }
+    Object.assign(gates, { [layer]: checks });
+  }
+  validateCheckOrder(gates.deterministic, "gates", issues);
+  if (issues.length) return { valid: false, issues };
+
   const spec: WorkOrder = {
     apiVersion: "software-factory/v1",
     kind: "WorkOrder",
+    ...(executionNodes.length ? { executionNodes } : {}),
     metadata: {
       id: String(rawMeta.id),
       title: String(rawMeta.title),
+      ...(isNonEmptyString(rawMeta.requirementId) ? { requirementId: rawMeta.requirementId.trim() } : {}),
       riskLevel: (rawMeta.riskLevel ?? project?.defaults?.riskLevel) as RiskLevel,
       ...(isNonEmptyString(rawMeta.owner) ? { owner: String(rawMeta.owner) } : {}),
       ...(Array.isArray(rawMeta.tags) ? { tags: rawMeta.tags.map(String) } : {}),
@@ -1409,16 +1609,7 @@ export function validateWorkOrder(
     },
     ...(effectivePipeline ? { pipeline: effectivePipeline } : {}),
     gates: {
-      ...(rawGates?.deterministic !== undefined
-        ? { deterministic: rawGates.deterministic }
-        : projGates?.deterministic !== undefined
-          ? { deterministic: projGates.deterministic }
-          : {}),
-      ...(rawGates?.holdout !== undefined
-        ? { holdout: rawGates.holdout }
-        : projGates?.holdout !== undefined
-          ? { holdout: projGates.holdout }
-          : {}),
+      ...gates,
       ...(mergedReview ? { review: mergedReview } : {}),
     },
     ...(mergedLimits ? { limits: mergedLimits } : {}),

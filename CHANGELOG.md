@@ -8,6 +8,17 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+### Added
+
+- Group Software Factory runs by requirement and track work order dependencies, resource reservations, approvals, delivery receipts, release progress and manual interventions.
+- Map existing project guides, repository checks and delivery history into a candidate workflow. Replay held-out cases and inspect node readiness before optionally trying trusted checks in a temporary copy.
+- Resume eligible waits from local events after checking current inputs, permissions and the Git baseline. The Web console can discover unregistered factories under the active home and display node evidence.
+
+### Changed
+
+- The engine now defaults to `runtime.commitMode: verify-only`. Hosts must explicitly enable `commit` to create commits. Existing v1 configurations remain readable. Paused runs without a recovery snapshot require a new plan.
+- Waiting no longer consumes the execution budget. Deadlines and approval expiry still use wall time. Work orders can extend project-required checks but cannot remove them.
+
 ## [0.4.1] - 2026-12-14
 
 ### Fixed

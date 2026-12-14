@@ -14,6 +14,9 @@ export interface VerifyOptions {
   defaultTimeoutSec: number;
   silentExecMode: SilentExecMode;
   pythonwPath?: string;
+  inputVersions: Record<string, string>;
+  resourceId?: string;
+  checkExecution: () => void;
   roleWriteDirs?: string[];
   roleDenyDirs?: string[];
 }
@@ -57,8 +60,27 @@ function summarizeDeterministicOutput(stdout: string, stderr: string, timedOut: 
   return combined.slice(-8).join(" | ").slice(0, 600) || "Command failed with non-zero exit code.";
 }
 
+export async function hasVerifierCapabilities(
+  spec: WorkOrder,
+  cwd: string,
+  runtime: Pick<VerifyOptions, "silentExecMode" | "pythonwPath">
+): Promise<boolean> {
+  if (!spec.gates.holdout?.some((check) => check.type === "aap-recipe")) return true;
+  const help = await execSilent({
+    command: "aap",
+    args: ["recipe", "--help"],
+    cwd: fs.existsSync(cwd) ? cwd : path.dirname(cwd),
+    timeoutSec: 10,
+    mode: runtime.silentExecMode,
+    pythonwPath: runtime.pythonwPath,
+  });
+  const advertised = /^\s*(?:(?:Usage:\s*)?aap\s+recipe\s+)?run(?:\s|$)/m;
+  return help.exitCode === 0 && !help.timedOut && advertised.test(help.stdout);
+}
+
 export async function runVerificationSuite(opts: VerifyOptions): Promise<VerificationSummary> {
   const checks: CheckResult[] = [];
+  const env = opts.resourceId ? { SF_RESOURCE_ID: opts.resourceId } : undefined;
   const gitCtx = { silentExecMode: opts.silentExecMode, pythonwPath: opts.pythonwPath };
 
   // Layer 1: Deterministic Scope Boundary Check (WorkOrder scope ∩ Role directory policy)
@@ -97,10 +119,21 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
   }
 
   // Layer 2: Deterministic Repo Checks (lint, typecheck, build, unit tests)
+  const passedNames = new Set<string>();
   for (const det of opts.spec.gates.deterministic ?? []) {
+    opts.checkExecution();
+    const blockedBy = det.requires?.filter(name => !passedNames.has(name));
+    if (blockedBy?.length) {
+      checks.push({
+        layer: "deterministic", name: det.name, passed: false, blockedBy,
+        exitCode: -1, durationMs: 0, timedOut: false, sanitizedSymptom: "Not run. Blocked by " + blockedBy.join(", "),
+      });
+      continue;
+    }
     const checkCwd = det.cwd ? path.resolve(opts.worktreePath, det.cwd) : opts.worktreePath;
     const res = await execShellSilent(det.command, {
       cwd: checkCwd,
+      env,
       timeoutSec: det.timeoutSec ?? opts.defaultTimeoutSec,
       mode: opts.silentExecMode,
       pythonwPath: opts.pythonwPath,
@@ -113,9 +146,11 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
     );
 
     const passed = !res.timedOut && res.exitCode === 0;
+    if (passed) passedNames.add(det.name);
     checks.push({
       layer: "deterministic",
       name: det.name,
+      ...(det.inputs ? { inputVersions: Object.fromEntries(det.inputs.map(id => [id, opts.inputVersions[id]!])) } : {}),
       passed,
       exitCode: res.exitCode,
       durationMs: res.durationMs,
@@ -130,6 +165,7 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
   // Layer 3: Isolated Holdout Checks (executed outside builder visibility)
   const holdoutDir = path.join(opts.holdoutBaseDir, opts.spec.metadata.id);
   for (const h of opts.spec.gates.holdout ?? []) {
+    opts.checkExecution();
     let res;
     let executedLabel = "";
     if (h.type === "aap-recipe") {
@@ -142,11 +178,15 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
       res = await execSilent({
         command: "aap",
         args,
-        cwd: opts.holdoutBaseDir,
+        cwd: fs.existsSync(opts.holdoutBaseDir) ? opts.holdoutBaseDir : path.dirname(opts.holdoutBaseDir),
+        env,
         timeoutSec: h.timeoutSec ?? opts.defaultTimeoutSec,
         mode: opts.silentExecMode,
         pythonwPath: opts.pythonwPath,
       });
+      if (res.exitCode === 127 || res.error || (res.exitCode !== 0 && /unknown (?:command|subcommand)|unsupported subcommand/i.test(res.stderr))) {
+        throw new Error("Verifier environment lost AAP recipe support. Check the adapter before starting a new run.");
+      }
     } else {
       const renderedCmd = (h.command ?? "")
         .replace(/\{\{worktree\}\}/g, opts.worktreePath)
@@ -156,6 +196,7 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
       executedLabel = renderedCmd;
       res = await execShellSilent(renderedCmd, {
         cwd: fs.existsSync(holdoutDir) ? holdoutDir : opts.holdoutBaseDir,
+        env,
         timeoutSec: h.timeoutSec ?? opts.defaultTimeoutSec,
         mode: opts.silentExecMode,
         pythonwPath: opts.pythonwPath,
@@ -182,6 +223,7 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
     checks.push({
       layer: "holdout",
       name: h.name,
+      ...(h.inputs ? { inputVersions: Object.fromEntries(h.inputs.map(id => [id, opts.inputVersions[id]!])) } : {}),
       passed,
       exitCode: res.exitCode,
       durationMs: res.durationMs,

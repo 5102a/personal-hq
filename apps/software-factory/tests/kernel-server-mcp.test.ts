@@ -41,8 +41,8 @@ function writeFactoryFixture(root: string, name: string, repoDir: string, riskLe
         plannedFiles: ["src/greet.mjs"],
         risks: [],
       },
-      buildRounds: [
-        {
+      builds: {
+        default: {
           summary: "Implemented greet",
           operations: [
             {
@@ -52,7 +52,7 @@ function writeFactoryFixture(root: string, name: string, repoDir: string, riskLe
             },
           ],
         },
-      ],
+      },
       review: { approved: true, summary: "Clean minimal diff", blockers: [], suggestions: [] },
     }),
     "utf8"
@@ -68,6 +68,7 @@ metadata:
   description: Test factory ${name}
 runtime:
   runsDir: ./runs
+  commitMode: commit
   silentExecMode: node-hidden
 providers:
   mock-main:
