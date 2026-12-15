@@ -60,7 +60,7 @@ function coverageText(c) {
   return issues.join(" · ") || (c.complete ? "事件序号连续" : "部分记录不可用");
 }
 
-export function createTraceBoard({ token, esc }) {
+export function createTraceBoard({ token, esc, onDrillChange }) {
   const panel = document.getElementById("panel-trace");
   const views = panel.querySelectorAll("[data-trace-view]");
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
@@ -68,6 +68,7 @@ export function createTraceBoard({ token, esc }) {
   let view = "archive", archivePage = 0, archiveRows = [], queryId = 0;
   let live = true, manual = false, selected, pinned, snapshot = [], cursor = -1, eventPage = 0, proof = false;
   let stream, timer, playTimer, retryTimer, paintFrame, loading, reconnects = 0;
+  let analyticsMode = null;
 
   function badge(value) {
     const style = ["confirmed", "passed", "delivered", "live"].includes(value) ? "ok"
@@ -121,12 +122,14 @@ export function createTraceBoard({ token, esc }) {
     archiveRows = [];
     snapshot = [];
     view = "archive";
+    analyticsMode = null;
     $("query").reset();
     $("results").replaceChildren();
     $("project").replaceChildren(new Option("全部项目", ""));
-    for (const name of ["context", "outcomes", "map", "inspector", "rows", "lanes", "coverage", "gap", "current"]) {
-      $(name).replaceChildren();
+    for (const name of ["context", "outcomes", "map", "inspector", "rows", "lanes", "coverage", "gap", "current", "analytics-panel"]) {
+      $(name)?.replaceChildren();
     }
+    if ($("analytics-panel")) $("analytics-panel").hidden = true;
     if (active) show("archive");
   }
 
@@ -158,6 +161,12 @@ export function createTraceBoard({ token, esc }) {
     $("run").hidden = view === "archive" || !history;
     $("range").hidden = view === "archive" || !history;
     $("live").hidden = !history || live || view === "archive";
+    const hideAnalytics = view === "archive" || !history;
+    for (const key of ["btn-compare", "btn-critical", "btn-diagnose"]) {
+      const btn = $(key);
+      if (btn) btn.hidden = hideAnalytics;
+    }
+    updateAnalyticsButtons();
     for (const button of views) {
       button.setAttribute("aria-pressed", String(button.dataset.traceView === view));
       button.disabled = !history && button.dataset.traceView !== "archive";
@@ -233,6 +242,11 @@ export function createTraceBoard({ token, esc }) {
     manual = false;
     selected = pinned = undefined;
     proof = false;
+    analyticsMode = null;
+    if ($("analytics-panel")) {
+      $("analytics-panel").hidden = true;
+      $("analytics-panel").replaceChildren();
+    }
     eventPage = reconnects = 0;
     $("filter").value = "all";
     $("coverage").hidden = true;
@@ -404,6 +418,7 @@ export function createTraceBoard({ token, esc }) {
     selected = spanId;
     pinned = undefined;
     proof = false;
+    onDrillChange?.({ spanId });
     paint(true);
   }
 
@@ -672,6 +687,175 @@ export function createTraceBoard({ token, esc }) {
   $("retry").addEventListener("click", () => {
     seek(retryIndex(snapshot, cursor));
   });
+  function updateAnalyticsButtons() {
+    for (const [id, mode] of [["btn-compare", "compare"], ["btn-critical", "critical"], ["btn-diagnose", "diagnose"]]) {
+      $(id)?.setAttribute("aria-pressed", String(analyticsMode === mode));
+    }
+  }
+
+  function fmtCostHonest(usd) {
+    return usd == null ? "未上报" : `$${Number(usd).toFixed(4)}`;
+  }
+
+  function fmtDeltaMs(ms) {
+    if (ms == null) return "未上报";
+    return `${ms >= 0 ? "+" : ""}${ms} ms`;
+  }
+
+  async function toggleAnalytics(mode) {
+    const box = $("analytics-panel");
+    if (!box || !history) return;
+    if (analyticsMode === mode) {
+      analyticsMode = null;
+      box.hidden = true;
+      box.replaceChildren();
+      updateAnalyticsButtons();
+      return;
+    }
+    analyticsMode = mode;
+    updateAnalyticsButtons();
+    box.hidden = false;
+    box.innerHTML = `<div class="meta-text">正在计算 ${esc(mode)} 分析…</div>`;
+
+    const { runId, projectId, previousRunId } = history.summary;
+    try {
+      if (mode === "diagnose") {
+        const d = await read(path(runId, "/diagnose", { projectId }));
+        if (analyticsMode !== "diagnose") return;
+        box.innerHTML = `
+          <div class="trace-bar">
+            <strong>自动故障诊断 (Auto Diagnosis)</strong>
+            <span class="pill ${d.healthy ? "pill-ok" : "pill-err"}">${d.healthy ? "健康" : `异常: ${esc(d.failureMode || "unknown")}`}</span>
+          </div>
+          ${d.healthy
+            ? `<div class="meta-text">本次运行未检测到失败、阻塞或回执异常。</div>`
+            : `<div class="trace-analytics-grid">
+                <div class="trace-analytics-card">
+                  <strong>首个故障点</strong>
+                  ${d.firstFailureSpan
+                    ? `<div><button type="button" class="trace-text" data-span="${esc(d.firstFailureSpan.spanId)}">${esc(d.firstFailureSpan.spanId)}</button> · ${esc(d.firstFailureSpan.status)}${d.firstFailureSpan.reason ? ` (${esc(d.firstFailureSpan.reason)})` : ""}</div>
+                       <div class="meta-text">阶段: ${esc(d.firstFailureSpan.stage || "--")} · 执行者: ${esc(d.firstFailureSpan.providerId || d.firstFailureSpan.role || "--")}</div>`
+                    : `<div class="meta-text">未定位到具体失败 Span</div>`}
+                </div>
+                <div class="trace-analytics-card">
+                  <strong>重试与降级链 (${d.retryChain.length})</strong>
+                  <div class="meta-text">${d.fallbackAttempted ? "已触发降级/重试" : "未触发降级"}</div>
+                  ${d.retryChain.map(s => `<div class="mono">#${esc(s.attempt ?? "-")} ${esc(s.spanId)} → ${esc(s.status)}${s.providerId ? ` (${esc(s.providerId)})` : ""}</div>`).join("") || `<div class="meta-text">无重试链</div>`}
+                </div>
+                <div class="trace-analytics-card">
+                  <strong>影响面与修复建议</strong>
+                  <div class="meta-text">受影响节点: ${esc(d.affectedNodeIds.join(", ") || "无")} · 受影响 Span: ${d.affectedSpans.length}</div>
+                  <ul style="margin:0;padding-left:16px;">${d.remediationHints.map(h => `<li>${esc(h)}</li>`).join("") || "<li>无额外建议</li>"}</ul>
+                </div>
+              </div>`}`;
+        return;
+      }
+
+      if (mode === "critical") {
+        const cp = await read(path(runId, "/critical-path", { projectId }));
+        if (analyticsMode !== "critical") return;
+        const total = Math.max(1, cp.totalDurationMs || 0);
+        const activePct = Math.round(((cp.activeExecutionMs || 0) / total) * 100);
+        const waitPct = 100 - activePct;
+        box.innerHTML = `
+          <div class="trace-bar">
+            <strong>关键路径耗时分析 (Critical Path)</strong>
+            <span class="meta-text num">总耗时 ${elapsed(cp.totalDurationMs)} · 有效执行 ${elapsed(cp.activeExecutionMs)} · 等待 ${elapsed(cp.waitingMs)} (${Math.round((cp.waitRatio || 0) * 100)}%)</span>
+          </div>
+          <div class="trace-timing-bar" title="有效执行 ${activePct}% / 等待 ${waitPct}%">
+            <div class="trace-timing-active" style="width:${activePct}%"></div>
+            <div class="trace-timing-wait" style="width:${waitPct}%"></div>
+          </div>
+          <div class="trace-analytics-grid">
+            <div class="trace-analytics-card">
+              <strong>关键路径 Span (Top ${cp.criticalPath.spans.length})</strong>
+              ${cp.criticalPath.spans.slice(0, 6).map(s =>
+                `<div class="item-box-row">
+                  <button type="button" class="trace-text" data-span="${esc(s.spanId)}">${esc(s.spanId)}</button>
+                  <span class="num">${elapsed(s.totalMs)} (${Math.round((s.shareOfCriticalPath || 0) * 100)}%)</span>
+                </div>`).join("") || `<div class="meta-text">暂无计时 Span</div>`}
+            </div>
+            <div class="trace-analytics-card">
+              <strong>最慢节点 (Top Nodes)</strong>
+              ${cp.slowestNodes.slice(0, 5).map(n =>
+                `<div class="item-box-row"><span class="mono">${esc(n.nodeId)}</span><span class="num">${elapsed(n.totalMs)} (exec ${elapsed(n.activeMs)} / wait ${elapsed(n.waitingMs)})</span></div>`
+              ).join("") || `<div class="meta-text">暂无节点统计</div>`}
+            </div>
+            <div class="trace-analytics-card">
+              <strong>最慢阶段 (Top Stages)</strong>
+              ${cp.slowestStages.slice(0, 5).map(st =>
+                `<div class="item-box-row"><span class="mono">${esc(st.stage)}</span><span class="num">${elapsed(st.totalMs)}</span></div>`
+              ).join("") || `<div class="meta-text">暂无阶段统计</div>`}
+            </div>
+          </div>`;
+        return;
+      }
+
+      if (mode === "compare") {
+        let candidates = archiveRows;
+        if (!candidates.length) {
+          const data = await read(path(null, "", { projectId, limit: 25 }));
+          candidates = data.traces || [];
+        }
+        const others = candidates.filter(r => r.runId !== runId);
+        const defaultRunA = previousRunId && others.some(r => r.runId === previousRunId)
+          ? previousRunId
+          : others[0]?.runId;
+        if (!defaultRunA) {
+          box.innerHTML = `<div class="trace-bar"><strong>跨运行对比 (Run Diff)</strong></div><div class="meta-text">当前工厂/项目下暂无其他运行可供对比。</div>`;
+          return;
+        }
+        await renderCompareResult(box, defaultRunA, runId, projectId, others);
+      }
+    } catch (err) {
+      box.innerHTML = `<div class="error-text">分析失败: ${esc(err.message)}</div>`;
+    }
+  }
+
+  async function renderCompareResult(box, runA, runB, projectId, others) {
+    const diff = await read(path(null, "/compare", { runA, runB, projectId }));
+    if (analyticsMode !== "compare") return;
+    const options = others.map(r =>
+      `<option value="${esc(r.runId)}" ${r.runId === runA ? "selected" : ""}>${esc(r.runId)} (${esc(statusName(r.status))})</option>`
+    ).join("");
+    box.innerHTML = `
+      <div class="trace-bar">
+        <strong>跨运行对比 (Run Diff)</strong>
+        <div class="action-group">
+          <label class="meta-text">基准 Run A:
+            <select id="trace-compare-run-a" class="select-sm">${options}</select>
+          </label>
+          <span class="meta-text mono">vs 当前 Run B: ${esc(runB)}</span>
+        </div>
+      </div>
+      <div class="trace-analytics-grid">
+        <div class="trace-analytics-card">
+          <strong>状态与耗时变化</strong>
+          <div>结果: ${badge(diff.statusTransition.from)} → ${badge(diff.statusTransition.to)}</div>
+          <div class="num">总耗时变化: ${esc(fmtDeltaMs(diff.durationDeltaMs))} (A: ${elapsed(diff.durationMsA)} / B: ${elapsed(diff.durationMsB)})</div>
+          <div class="num">已知费用: A ${esc(fmtCostHonest(diff.knownCostUsdA))} · B ${esc(fmtCostHonest(diff.knownCostUsdB))} · 差值 ${diff.knownCostDeltaUsd == null ? "未上报" : `$${diff.knownCostDeltaUsd.toFixed(4)}`}</div>
+        </div>
+        <div class="trace-analytics-card">
+          <strong>首个分歧点 &amp; 路由变化</strong>
+          ${diff.firstDivergence
+            ? `<div>分歧 Span: <button type="button" class="trace-text" data-span="${esc(diff.firstDivergence.spanId)}">${esc(diff.firstDivergence.spanId)}</button> (${esc(diff.firstDivergence.reason)})</div>`
+            : `<div class="meta-text">未检测到分歧点</div>`}
+          ${diff.routeDeltas.map(rd => `<div class="mono">${esc(rd.role || rd.spanIdB || rd.spanIdA)}: ${esc(rd.providerFrom)}/${esc(rd.modelFrom)} → ${esc(rd.providerTo)}/${esc(rd.modelTo)}</div>`).join("") || `<div class="meta-text">模型与路由无变化</div>`}
+        </div>
+        <div class="trace-analytics-card">
+          <strong>验证项变化 (${diff.checkDiffs.length})</strong>
+          ${diff.checkDiffs.map(cd => `<div class="item-box-row"><span class="mono">${esc(cd.nodeId || cd.key)}</span><span class="pill ${cd.outcome === "fixed" ? "pill-ok" : cd.outcome === "regressed" ? "pill-err" : "pill-muted"}">${esc(cd.outcome)}</span></div>`).join("") || `<div class="meta-text">无验证项差异</div>`}
+        </div>
+      </div>`;
+
+    document.getElementById("trace-compare-run-a")?.addEventListener("change", (e) => {
+      void renderCompareResult(box, e.target.value, runB, projectId, others);
+    });
+  }
+
+  $("btn-compare")?.addEventListener("click", () => void toggleAnalytics("compare"));
+  $("btn-critical")?.addEventListener("click", () => void toggleAnalytics("critical"));
+  $("btn-diagnose")?.addEventListener("click", () => void toggleAnalytics("diagnose"));
   $("range").addEventListener("click", () => {
     $("coverage").hidden = !$("coverage").hidden;
     $("range").setAttribute("aria-expanded", String(!$("coverage").hidden));

@@ -1,5 +1,31 @@
+import {
+  getDaemonStatus,
+  readDaemonDescriptor,
+  restartDaemon,
+  startDaemonDetached,
+  stopDaemon,
+  type RestartDaemonOptions,
+  type StartDaemonDetachedOptions,
+} from "../daemon/lifecycle.js";
+import { inspectDaemonLock } from "../daemon/lock.js";
+import {
+  computeBuildFingerprint,
+  inspectVersionCoherence,
+  planUpgradeOrRollback,
+  readVersionHistory,
+  recordVersionSnapshot,
+  rollbackVersion,
+  type InspectVersionCoherenceOptions,
+  type VersionSnapshot,
+} from "../daemon/version.js";
+import {
+  listQueuedWorkOrders,
+  markQueuedWorkOrderDispatched,
+} from "../delivery/decompose.js";
 import { createDeliveryApi } from "../delivery/api.js";
 import { decorateNodes } from "../delivery/nodes.js";
+import { createParallelApi } from "../parallel/service.js";
+import { createOptimizationApi } from "../optimization/service.js";
 import { createTraceApi } from "../trace/api.js";
 import { freezeLegacyBeforeMutation } from "../trace/store.js";
 import { closeTraceWait, traceReceipt, waitSpanId } from "../trace/runtime.js";
@@ -31,7 +57,7 @@ import type { DeliveryTree, OnboardOptions } from "../onboarding/model.js";
 import { updateProgress } from "../state/progress.js";
 import { dispatchSignal, pendingSignals, type SessionSignal, type SignalHost, type SignalResult } from "../state/signals.js";
 import { staleChecks } from "../engine/inputs.js";
-import { loadRunState, saveRunState, writeRunReceipt } from "../engine/gate.js";
+import { loadRunState, saveRunState, writeJsonAtomic, writeRunReceipt } from "../engine/gate.js";
 import { checkRunId, prepareResume, runWorkOrder } from "../engine/orchestrator.js";
 import { executeDecisionGate } from "../decision/engine.js";
 import type { DecisionQuestionTransport } from "../decision/protocols.js";
@@ -107,6 +133,27 @@ import type {
   WorkOrder,
   WorkspaceRecord,
 } from "../types.js";
+import {
+  ExceptionCenter,
+  type ResolveExceptionOptions,
+  type WatchdogAlertLike,
+} from "../runtime/exceptions.js";
+import { QuietNotifier } from "../runtime/notifier.js";
+import { GlobalPoolRuntime } from "../runtime/pool-runtime.js";
+import {
+  AutonomousScheduler,
+  readSchedulerLockHolder,
+  resolveSchedulerLockPath,
+  type AutonomousSchedulerOptions,
+  type SchedulerStatus,
+  type SchedulerTickSummary,
+} from "../runtime/scheduler.js";
+import {
+  RECONCILIATION_FILENAME,
+  reconcileOnStartup,
+  reconcileRun,
+  type ReconcileStartupOptions,
+} from "../runtime/recovery.js";
 import { removeWorktree } from "../workspace/git-worktree.js";
 import {
   FactoryEventBus,
@@ -289,6 +336,14 @@ function sanitizeProvidersForView(
 export class SoftwareFactoryKernel {
   readonly registry: FactoryRegistryStore;
   readonly eventBus: FactoryEventBus;
+  readonly pool: GlobalPoolRuntime;
+  readonly exceptions: ExceptionCenter;
+  readonly notifications: QuietNotifier;
+  private watchdogAlertsProvider?: () => WatchdogAlertLike[];
+  private schedulerProvider?: {
+    getStatus: () => SchedulerStatus;
+    tickOnce: (opts?: { waitForInFlight?: boolean }) => Promise<SchedulerTickSummary>;
+  };
   private readonly activeSessions = new Map<string, ActiveSessionHandle>();
 
   constructor(opts?: FactoryKernelOptions) {
@@ -298,6 +353,61 @@ export class SoftwareFactoryKernel {
       defaultConfigPath: opts?.defaultConfigPath,
     });
     this.eventBus = new FactoryEventBus();
+    this.pool = new GlobalPoolRuntime({ homeDir: this.homeDir });
+    this.exceptions = new ExceptionCenter({
+      kernel: this,
+      homeDir: this.homeDir,
+      getPoolSnapshot: () => this.pool.getSnapshot(),
+      getWatchdogAlerts: () => this.watchdogAlertsProvider?.() ?? [],
+    });
+    this.notifications = new QuietNotifier({
+      homeDir: this.homeDir,
+      kernel: this,
+      autoStart: false,
+    });
+  }
+
+  getWatchdogAlerts(): WatchdogAlertLike[] {
+    return this.watchdogAlertsProvider?.() ?? [];
+  }
+
+  setWatchdogAlertsProvider(provider?: () => WatchdogAlertLike[]): void {
+    this.watchdogAlertsProvider = provider;
+  }
+
+  setSchedulerProvider(provider?: {
+    getStatus: () => SchedulerStatus;
+    tickOnce: (opts?: { waitForInFlight?: boolean }) => Promise<SchedulerTickSummary>;
+  }): void {
+    this.schedulerProvider = provider;
+  }
+
+  getSchedulerStatus(): SchedulerStatus {
+    if (this.schedulerProvider) {
+      return this.schedulerProvider.getStatus();
+    }
+    const lockPath = resolveSchedulerLockPath(this.homeDir);
+    return {
+      running: false,
+      holderPid: readSchedulerLockHolder(lockPath),
+      lockPath,
+      lastTickAt: null,
+      ticks: 0,
+      dispatchedCount: 0,
+      deferredCount: 0,
+      activeFactories: this.factories
+        .list()
+        .filter((f) => f.enabled && f.valid)
+        .map((f) => f.id),
+    };
+  }
+
+  async tickScheduler(opts?: { waitForInFlight?: boolean }): Promise<SchedulerTickSummary> {
+    if (this.schedulerProvider) {
+      return this.schedulerProvider.tickOnce(opts);
+    }
+    const scheduler = createConfiguredScheduler(this);
+    return scheduler.tickOnce(opts);
   }
 
   get homeDir(): string {
@@ -2012,6 +2122,8 @@ export class SoftwareFactoryKernel {
   readonly workflows = this.delivery.workflows;
   readonly nodes = this.delivery.nodes;
   readonly approvals = this.delivery.approvals;
+  readonly parallel = createParallelApi(this);
+  readonly optimization = createOptimizationApi(this);
 
   private buildScopeContext(factoryId?: string, projectId?: string): ScopePathContext {
     if (!factoryId) {
@@ -2314,10 +2426,345 @@ export class SoftwareFactoryKernel {
     },
   };
 
+  readonly daemon = {
+    descriptor: () => readDaemonDescriptor(this.homeDir),
+    lock: () => inspectDaemonLock(this.homeDir),
+    status: (opts?: {
+      includeCoherence?: boolean;
+      timeoutMs?: number;
+      probeRemotePeers?: boolean;
+      packageRoot?: string;
+    }) => getDaemonStatus(this.homeDir, opts),
+    start: (opts?: Omit<StartDaemonDetachedOptions, "homeDir">) =>
+      startDaemonDetached({ ...opts, homeDir: this.homeDir }),
+    stop: (opts?: { timeoutMs?: number; forceKillOnTimeout?: boolean }) =>
+      stopDaemon(this.homeDir, opts),
+    restart: (opts?: Omit<RestartDaemonOptions, "homeDir">) =>
+      restartDaemon({ ...opts, homeDir: this.homeDir }),
+  };
+
+  readonly version = {
+    fingerprint: (packageRoot?: string, webDirOverride?: string) =>
+      computeBuildFingerprint(packageRoot, webDirOverride),
+    check: (opts?: Omit<InspectVersionCoherenceOptions, "homeDir">) =>
+      inspectVersionCoherence({ ...opts, homeDir: this.homeDir }),
+    history: () => readVersionHistory(this.homeDir),
+    record: (opts?: { packageRoot?: string; note?: string; source?: VersionSnapshot["source"] }) =>
+      recordVersionSnapshot({ ...opts, homeDir: this.homeDir }),
+    plan: (opts?: {
+      packageRoot?: string;
+      action?: "upgrade" | "rollback";
+      targetVersion?: string;
+      targetId?: string;
+      daemonRunning?: boolean;
+    }) => planUpgradeOrRollback({ ...opts, homeDir: this.homeDir }),
+    rollback: (opts?: {
+      packageRoot?: string;
+      targetId?: string;
+      targetVersion?: string;
+      dryRun?: boolean;
+    }) => rollbackVersion({ ...opts, homeDir: this.homeDir }),
+  };
+
   readonly events = {
     subscribe: (filter: EventSubscriptionFilter, listener: FactoryEventListener): (() => void) => {
       return this.eventBus.subscribe(filter, listener);
     },
+  };
+
+  readonly recovery = {
+    reconcileAll: (opts?: ReconcileStartupOptions) => reconcileOnStartup(this, opts),
+    reconcileRun: async (
+      runId: string,
+      factoryId?: string,
+      opts?: { dryRun?: boolean; now?: () => Date }
+    ) => {
+      const loc = this.findSessionLocation(runId, factoryId);
+      const dirs = this.getFactoryDirs(loc.entry);
+      return reconcileRun({
+        runDir: loc.runDir,
+        factoryId: loc.entry.id,
+        config: loc.config,
+        projectsDir: dirs.projectsDir,
+        pipelinesDir: dirs.pipelinesDir,
+        activeRunIds: this.getActiveRunIds(loc.entry.id),
+        now: opts?.now,
+        dryRun: opts?.dryRun,
+      });
+    },
+  };
+}
+
+export async function resolveKernelException(
+  kernel: SoftwareFactoryKernel,
+  id: string,
+  action: string,
+  opts?: Pick<ResolveExceptionOptions, "note" | "replanHint">
+) {
+  return kernel.exceptions.resolve(id, action, {
+    ...opts,
+    onResetCircuit: (circuitKey) => {
+      kernel.pool.resetCircuit(circuitKey);
+    },
+    onCancelRun: async (runId, factoryId) => {
+      await kernel.sessions.cancel(runId, factoryId === "_global" ? undefined : factoryId);
+    },
+    onDiscardReconciliation: (item) => {
+      if (!item.runId || !item.factoryId || item.factoryId === "_global") return;
+      try {
+        const factory = kernel.factories.get(item.factoryId);
+        const recPath = path.join(factory.runsDir, item.runId, RECONCILIATION_FILENAME);
+        if (fs.existsSync(recPath)) {
+          const parsed = JSON.parse(fs.readFileSync(recPath, "utf8")) as Record<string, unknown>;
+          writeJsonAtomic(recPath, { ...parsed, status: "discarded", discardedAt: new Date().toISOString() });
+        }
+      } catch {
+        // Ignore if run directory or reconciliation file no longer exists
+      }
+    },
+    onReplanHint: () => undefined,
+  });
+}
+
+export function createConfiguredScheduler(
+  kernel: SoftwareFactoryKernel,
+  opts?: Partial<Omit<AutonomousSchedulerOptions, "kernel">>
+): AutonomousScheduler {
+  return new AutonomousScheduler({
+    kernel,
+    poolCheck: ({ factoryId }) => {
+      try {
+        const entry = kernel.registry.getEntry(factoryId);
+        if (!entry) return { available: true };
+        const cfg = loadFactoryConfig(entry.configPath, { homeDir: kernel.homeDir });
+        const keys = new Set<string>();
+        for (const role of Object.values(cfg.roles)) {
+          const targets = [role.primary, ...(role.fallback ?? [])];
+          for (const t of targets) {
+            const providerId = typeof t === "string" ? t : t.provider;
+            const prov = cfg.providers[providerId];
+            const model =
+              (typeof t === "string" ? role.model : t.model ?? role.model) ??
+              (prov && "model" in prov ? prov.model : undefined);
+            keys.add(model ? `${providerId}::${model}` : providerId);
+          }
+        }
+        if (keys.size === 0) return { available: true };
+        for (const key of keys) {
+          if (kernel.pool.isAvailable(key).available) {
+            return { available: true };
+          }
+        }
+        return {
+          available: false,
+          reason: `All provider circuits open for factory '${factoryId}'`,
+        };
+      } catch {
+        return { available: true };
+      }
+    },
+    listQueuedCandidates: (factoryId) => {
+      const factory = kernel.factories.get(factoryId);
+      const records = listQueuedWorkOrders(factory.runsDir, {
+        factoryId,
+        status: "queued",
+      });
+      return records.map((r) => ({
+        id: `${r.requirementId}:${r.specId}`,
+        factoryId: r.factoryId,
+        specPath: r.specPath,
+        specId: r.specId,
+        projectId: r.projectId,
+        status: "queued",
+      }));
+    },
+    onDispatch: (result) => {
+      if (result.kind === "queued_spec" && result.outcome === "dispatched" && result.specId) {
+        try {
+          const factory = kernel.factories.get(result.factoryId);
+          markQueuedWorkOrderDispatched(
+            factory.runsDir,
+            { specId: result.specId },
+            result.runId
+          );
+        } catch {
+          // Best-effort queue status update
+        }
+      }
+    },
+    ...opts,
+  });
+}
+
+export async function buildGlobalOverview(
+  kernel: SoftwareFactoryKernel,
+  opts?: {
+    probeRemotePeers?: boolean;
+    probeVersionCli?: boolean;
+    autonomyEnabled?: boolean;
+    watchdogStatus?: unknown;
+  }
+) {
+  const factories = kernel.factories.list();
+  const sessions = kernel.sessions.list();
+  const byStatus: Record<string, number> = {};
+  let active = 0;
+  let waitingInputs = 0;
+  let pausedForApproval = 0;
+  let passed = 0;
+  let failed = 0;
+  for (const s of sessions) {
+    byStatus[s.status] = (byStatus[s.status] ?? 0) + 1;
+    if (s.live || s.status === "running") active += 1;
+    if (s.status === "waiting_inputs") waitingInputs += 1;
+    if (s.status === "paused_for_approval") pausedForApproval += 1;
+    if (s.status === "passed") passed += 1;
+    if (s.status.startsWith("failed_") || s.status === "blocked_red_gate") failed += 1;
+  }
+
+  const poolSnapshot = kernel.pool.status();
+  const schedulerStatus = kernel.getSchedulerStatus();
+  const watchdogAlerts = kernel.getWatchdogAlerts();
+  const openExceptions = kernel.exceptions.list();
+  const unreadNotifications = kernel.notifications.list({ unreadOnly: true });
+  const parallelPlans = kernel.parallel.list();
+
+  let versionCoherence: {
+    coherent: boolean;
+    checkedAt: string;
+    localVersion: string;
+    localBuildHash: string;
+    mismatchesCount: number;
+    mismatches: unknown[];
+    targets: unknown[];
+  } | null = null;
+  try {
+    const coherence = await inspectVersionCoherence({
+      homeDir: kernel.homeDir,
+      probeRemotePeers: false,
+      probeGlobalCli: opts?.probeVersionCli
+        ? undefined
+        : async () => ({ found: false, detail: "skipped in overview" }),
+    });
+    versionCoherence = {
+      coherent: coherence.coherent,
+      checkedAt: coherence.checkedAt,
+      localVersion: coherence.localVersion,
+      localBuildHash: coherence.localBuildHash,
+      mismatchesCount: coherence.mismatches.length,
+      mismatches: coherence.mismatches,
+      targets: coherence.targets,
+    };
+  } catch {
+    versionCoherence = null;
+  }
+
+  let costCoverage: ReturnType<typeof kernel.traces.costCoverage> | null = null;
+  try {
+    costCoverage = kernel.traces.costCoverage();
+  } catch {
+    costCoverage = null;
+  }
+
+  let peersInfo: {
+    configured: boolean;
+    online: boolean;
+    peers: unknown[];
+    reason?: string;
+  } = { configured: false, online: false, peers: [] };
+  const probePeers = opts?.probeRemotePeers !== false;
+  let hubCfg: FactoryConfig["aetherHub"];
+  let hasHubTransport = false;
+  for (const f of factories) {
+    if (!f.valid || !f.enabled) continue;
+    try {
+      const cfg = loadFactoryConfig(f.configPath, { homeDir: kernel.homeDir });
+      if (cfg.runtime.transportMode !== "local-only") {
+        hasHubTransport = true;
+      }
+      if (!hubCfg && cfg.aetherHub) {
+        hubCfg = cfg.aetherHub;
+      }
+    } catch {
+      // Ignore broken factory config
+    }
+  }
+  if (probePeers && (hasHubTransport || hubCfg)) {
+    const { loadAetherHubDescriptor } = await import("../aether/hub-client.js");
+    const { descriptor } = loadAetherHubDescriptor(hubCfg);
+    if (!descriptor) {
+      peersInfo = {
+        configured: Boolean(hubCfg),
+        online: false,
+        peers: [],
+        reason: "AetherDesk Hub descriptor not found",
+      };
+    } else {
+      const hub = new AetherHubClient(hubCfg);
+      const health = await hub.checkHealth();
+      if (!health.online) {
+        peersInfo = {
+          configured: true,
+          online: false,
+          peers: [],
+          reason: health.error ?? "AetherDesk Hub offline",
+        };
+      } else {
+        try {
+          const discovered = await hub.discoverPeers(3);
+          peersInfo = {
+            configured: true,
+            online: true,
+            peers: discovered,
+          };
+        } catch (err) {
+          peersInfo = {
+            configured: true,
+            online: true,
+            peers: [],
+            reason: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
+    }
+  } else if (!probePeers) {
+    peersInfo = { configured: hasHubTransport, online: false, peers: [], reason: "skipped" };
+  }
+
+  return {
+    ts: new Date().toISOString(),
+    homeDir: kernel.homeDir,
+    ...(opts?.autonomyEnabled !== undefined ? { autonomyEnabled: opts.autonomyEnabled } : {}),
+    factories,
+    sessions: {
+      total: sessions.length,
+      active,
+      waitingInputs,
+      pausedForApproval,
+      passed,
+      failed,
+      byStatus,
+    },
+    pool: poolSnapshot,
+    scheduler: schedulerStatus,
+    watchdog: {
+      ...(opts?.watchdogStatus !== undefined ? { status: opts.watchdogStatus } : {}),
+      alerts: watchdogAlerts,
+    },
+    exceptions: {
+      openCount: openExceptions.length,
+      criticalCount: openExceptions.filter((e) => e.severity === "critical").length,
+      warningCount: openExceptions.filter((e) => e.severity === "warning").length,
+      items: openExceptions,
+    },
+    notifications: {
+      unreadCount: unreadNotifications.length,
+      recent: unreadNotifications.slice(0, 10),
+    },
+    parallelPlans,
+    peers: peersInfo,
+    ...(versionCoherence ? { versionCoherence } : {}),
+    ...(costCoverage ? { costCoverage } : {}),
   };
 }
 

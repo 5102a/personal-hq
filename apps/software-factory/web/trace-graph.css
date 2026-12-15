@@ -116,3 +116,57 @@
   .tg-actions { margin-inline-start: 0; }
   .tg-button { min-height: 34px; }
 }
+
+/* Parallel DAG Swimlane Visualization (v0.8) */
+.pg-shell {
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+.pg-viewport {
+  height: clamp(220px, 32vh, 360px);
+}
+.pg-edge { --wire: var(--accent); }
+.pg-edge-overlap_serialized { --wire: var(--warn); --dash: 6 3; }
+.pg-edge-merge_gate { --wire: var(--ok); }
+.pg-edge-rolled_back { --wire: var(--err); --dash: 4 4; }
+.pg-badge {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.pg-card.pg-critical {
+  box-shadow: inset 3px 0 var(--accent), var(--shadow-sm);
+}
+.pg-gate-card {
+  border-style: dashed;
+}
+.pg-rb-btn {
+  min-height: 22px;
+  padding: 1px 6px;
+  font-size: 11px;
+}
+.pg-timeline {
+  padding: 8px 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--surface-subtle);
+}
+.pg-tl-item {
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border-left: 3px solid var(--warn);
+  background: var(--surface);
+}
+.pg-tl-conflict { border-left-color: var(--err); color: var(--err); }
+.pg-tl-rollback { border-left-color: var(--warn); }

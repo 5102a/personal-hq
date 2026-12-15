@@ -7,8 +7,21 @@ import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
 import { resolveRunsDirForConfig } from "../kernel/session-store.js";
 import { digest } from "../state/actions.js";
 import type { RunReceipt, RunState } from "../types.js";
+import type { GitExecContext } from "../workspace/git-worktree.js";
+import {
+  analyzeCriticalPath,
+  compareRuns,
+  diagnoseTrace,
+  summarizeCostAndCoverage,
+  type CostAndCoverageSummary,
+  type CriticalPathAnalysis,
+  type RunComparison,
+  type TraceDiagnosis,
+} from "./analytics.js";
+import { PersistentTraceIndex } from "./index-store.js";
 import { traceStatuses, type TraceCoverage, type TraceEvent, type TraceInput, type TraceStatus } from "./model.js";
 import { projectTrace, type TraceProjection } from "./project.js";
+import { prepareSandboxReplay, type SandboxReplayHandle } from "./sandbox.js";
 import { readTrace, recordTrace, recoverTrace, safeTraceId, traceStamp } from "./store.js";
 
 type Liveness = "owner_present" | "unconfirmed";
@@ -209,19 +222,24 @@ function detail(run: Run, query: Query): TraceDetail {
   return { summary, projection, events: events.slice(0, query.limit), coverage };
 }
 
-function indexRun(run: Run, stamp?: string) {
-  const { summary, events } = detail(run, {});
-  const names = new Set<string>();
-  let timeout = false;
-  for (const e of events) {
-    for (const value of [e.providerId, e.role, e.taskId, e.nodeId, e.model, e.stage, e.type, e.reason,
-      e.tool, e.spanId, e.source, e.status, e.eventId, ...(e.evidenceRefs ?? [])]) {
-      if (value) names.add(value);
-    }
-    if (/timeout|timed_out/i.test(e.type + " " + e.reason)) timeout = true;
-  }
-  const text = [...Object.values(summary).filter(v => typeof v === "string"), ...names].join("\n").toLowerCase();
-  return { stamp, summary, text, timeout };
+export interface TraceCostCoverageFilter {
+  factoryId?: string;
+  projectId?: string;
+  requirementId?: string;
+  q?: string;
+  status?: string;
+  from?: string;
+  to?: string;
+  limit?: number;
+}
+
+export interface TraceSandboxReplayOptions {
+  authorized: boolean;
+  projectId?: string;
+  targetRepo?: string;
+  baseSha?: string;
+  tempRootDir?: string;
+  gitContext?: GitExecContext;
 }
 
 function runIds(root: Directory) {
@@ -231,49 +249,111 @@ function runIds(root: Directory) {
 }
 
 function reader<T extends Query>(directory: (query: T) => Directory) {
-  // Only reusable, sanitized summaries are cached. Never cache a partial write or an unstable journal.
-  const index = new Map<string, ReturnType<typeof indexRun>>();
+  // Persisted index keyed by runId + traceStamp; unstable journals bypass cache writes and liveness is always live.
+  const persistentIndex = new PersistentTraceIndex();
   function list(query: T): TraceSummary[] {
     validate(query);
     const root = directory(query);
+    const entries = persistentIndex.query(root.runsDir, {
+      projectId: query.projectId,
+      q: query.q,
+      status: query.status,
+      from: query.from,
+      to: query.to,
+    });
     const result: TraceSummary[] = [];
-    const term = query.q?.trim().toLowerCase();
-    for (const runId of runIds(root)) {
-      const run = resolveRun(root, runId, query.projectId);
+    for (const entry of entries) {
+      const run = resolveRun(root, entry.runId, query.projectId);
       if (!run) continue;
-      const start = Date.parse(run.state.startedAt);
-      if ((query.from && !(start >= Date.parse(query.from))) || (query.to && !(start <= Date.parse(query.to)))) continue;
-      const key = JSON.stringify([run.dir, run.factoryId, run.state.projectId, root.configPath]);
-      const stamp = traceStamp(run.dir);
-      let row = index.get(key);
-      if (!row || stamp === undefined || row.stamp !== stamp) {
-        index.delete(key);
-        row = indexRun(run, stamp);
-        if (stamp !== undefined && stamp === traceStamp(run.dir) && row.text.length <= 65536) {
-          if (index.size >= 256) index.delete(index.keys().next().value!);
-          index.set(key, row);
-        }
-      }
-      const { summary } = row;
-      if (query.status === "gap" ? summary.coverage.complete :
-          query.status === "timeout" ? !row.timeout : query.status && query.status !== summary.status) continue;
-      if (!term || row.text.includes(term)) {
-        const owner = liveness(run, summary.status);
-        result.push(owner ? { ...summary, liveness: owner, coverage: { ...summary.coverage, liveness: owner } } : summary);
-      }
+      const summary = run.state.factoryId
+        ? entry.summary
+        : { ...entry.summary, factoryId: run.factoryId };
+      const owner = liveness(run, summary.status);
+      result.push(owner ? { ...summary, liveness: owner, coverage: { ...summary.coverage, liveness: owner } } : summary);
     }
     result.sort((a, b) => b.startedAt.localeCompare(a.startedAt) || a.runId.localeCompare(b.runId));
     const offset = query.offset ?? 0;
     return structuredClone(result.slice(offset, query.limit === undefined ? undefined : offset + query.limit));
   }
   const get = (runId: string, query: T) => detail(boundRun(directory(query), runId, query), query);
-  return { list, get, replay: get };
+  const compare = (runIdA: string, runIdB: string, scope: T): RunComparison => {
+    const scopeQuery = { factoryId: scope.factoryId, projectId: scope.projectId } as T;
+    return compareRuns(get(runIdA, scopeQuery), get(runIdB, scopeQuery));
+  };
+  const criticalPath = (
+    runIdOrIds: string | readonly string[],
+    scope: T & { topN?: number },
+  ): CriticalPathAnalysis => {
+    if (scope.topN !== undefined && (!Number.isSafeInteger(scope.topN) || scope.topN < 1)) {
+      throw new Error("Invalid trace topN");
+    }
+    const scopeQuery = { factoryId: scope.factoryId, projectId: scope.projectId } as T;
+    validate(scopeQuery);
+    directory(scopeQuery);
+    const details = Array.isArray(runIdOrIds)
+      ? runIdOrIds.map(id => get(id, scopeQuery))
+      : [get(runIdOrIds as string, scopeQuery)];
+    return analyzeCriticalPath(details, { topN: scope.topN });
+  };
+  const diagnose = (runId: string, scope: T): TraceDiagnosis => {
+    const scopeQuery = { factoryId: scope.factoryId, projectId: scope.projectId } as T;
+    return diagnoseTrace(get(runId, scopeQuery));
+  };
+  const sandboxReplay = async (
+    runId: string,
+    opts: T & TraceSandboxReplayOptions,
+  ): Promise<SandboxReplayHandle> => {
+    if (opts?.authorized !== true) {
+      throw new Error(
+        "Unauthorized sandbox replay: explicit { authorized: true } is required; default replay is read-only.",
+      );
+    }
+    const scopeQuery = { factoryId: opts.factoryId, projectId: opts.projectId } as T;
+    const run = boundRun(directory(scopeQuery), runId, scopeQuery);
+    return prepareSandboxReplay({
+      runDir: run.dir,
+      authorized: opts.authorized,
+      targetRepo: opts.targetRepo,
+      baseSha: opts.baseSha,
+      tempRootDir: opts.tempRootDir,
+      gitContext: opts.gitContext,
+    });
+  };
+  return { list, get, replay: get, compare, criticalPath, diagnose, sandboxReplay, index: persistentIndex };
 }
 
 export function configuredTraces(configPath: string) {
   const file = path.resolve(configPath);
   const runsDir = resolveRunsDirForConfig(loadFactoryConfig(file), file);
-  return reader<Query>(query => ({ configPath: file, runsDir, factoryId: query.factoryId }));
+  const base = reader<Query>(query => ({ configPath: file, runsDir, factoryId: query.factoryId }));
+  return {
+    ...base,
+    costCoverage(filter: Omit<TraceCostCoverageFilter, "factoryId"> & { factoryId?: string } = {}): CostAndCoverageSummary {
+      if (filter.requirementId !== undefined && !validId(filter.requirementId)) {
+        throw new Error("Invalid trace requirement");
+      }
+      const listQuery: Query = {
+        ...(filter.factoryId !== undefined ? { factoryId: filter.factoryId } : {}),
+        ...(filter.projectId !== undefined ? { projectId: filter.projectId } : {}),
+        ...(filter.q !== undefined ? { q: filter.q } : {}),
+        ...(filter.status !== undefined ? { status: filter.status } : {}),
+        ...(filter.from !== undefined ? { from: filter.from } : {}),
+        ...(filter.to !== undefined ? { to: filter.to } : {}),
+      };
+      let summaries = base.list(listQuery);
+      if (filter.requirementId !== undefined) {
+        summaries = summaries.filter(s => s.requirementId === filter.requirementId);
+      }
+      if (filter.limit !== undefined) {
+        if (!Number.isSafeInteger(filter.limit) || filter.limit < 1) throw new Error("Invalid trace limit");
+        summaries = summaries.slice(0, filter.limit);
+      }
+      const details = summaries.map(s =>
+        base.get(s.runId, { factoryId: filter.factoryId, projectId: s.projectId }),
+      );
+      return summarizeCostAndCoverage(details);
+    },
+  };
 }
 
 const toolFields = new Set([
@@ -293,10 +373,55 @@ export function createTraceApi(kernel: SoftwareFactoryKernel) {
       runsDir: resolveRunsDirForConfig(config, entry.configPath, entry.runsDir),
     };
   }
+  const base = reader<TraceQuery>(directory);
   const recovered = new Map<string, string>();
   let cursor = 0;
   return {
-    ...reader<TraceQuery>(directory),
+    ...base,
+    costCoverage(filter: TraceCostCoverageFilter = {}): CostAndCoverageSummary {
+      if (filter.projectId !== undefined && !validId(filter.projectId)) throw new Error("Invalid trace project");
+      if (filter.requirementId !== undefined && !validId(filter.requirementId)) throw new Error("Invalid trace requirement");
+      if (filter.limit !== undefined && (!Number.isSafeInteger(filter.limit) || filter.limit < 1)) {
+        throw new Error("Invalid trace limit");
+      }
+      const collectFactory = (factoryId: string): TraceDetail[] => {
+        let summaries = base.list({
+          factoryId,
+          ...(filter.projectId !== undefined ? { projectId: filter.projectId } : {}),
+          ...(filter.q !== undefined ? { q: filter.q } : {}),
+          ...(filter.status !== undefined ? { status: filter.status } : {}),
+          ...(filter.from !== undefined ? { from: filter.from } : {}),
+          ...(filter.to !== undefined ? { to: filter.to } : {}),
+        });
+        if (filter.requirementId !== undefined) {
+          summaries = summaries.filter(s => s.requirementId === filter.requirementId);
+        }
+        return summaries.map(s => base.get(s.runId, { factoryId, projectId: s.projectId }));
+      };
+
+      let details: TraceDetail[] = [];
+      if (filter.factoryId !== undefined) {
+        directory({ factoryId: filter.factoryId });
+        details = collectFactory(filter.factoryId);
+      } else if (fs.existsSync(kernel.registry.registryPath)) {
+        for (const entry of kernel.registry.listEntries()) {
+          if (entry.enabled === false) continue;
+          try {
+            details.push(...collectFactory(entry.id));
+          } catch {
+            // Skip invalid/unreadable factory configs during global aggregation
+          }
+        }
+        details.sort((a, b) =>
+          b.summary.startedAt.localeCompare(a.summary.startedAt) ||
+          a.summary.runId.localeCompare(b.summary.runId),
+        );
+      }
+      if (filter.limit !== undefined) {
+        details = details.slice(0, filter.limit);
+      }
+      return summarizeCostAndCoverage(details);
+    },
     stamp(runId: string, scope: TraceScope): string | undefined {
       const run = boundRun(directory(scope), runId, scope);
       const stamp = traceStamp(run.dir);

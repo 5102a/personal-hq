@@ -25,8 +25,13 @@ import {
   appendScopeLedger,
   hydrateContextBundle,
   recordRoleInvocation,
+  syncRoleCooldown,
   updateScopeState,
+  type ScopePathContext,
 } from "../state/scoped-store.js";
+import { GlobalPoolRuntime, providerModelKey } from "../runtime/pool-runtime.js";
+import { resolveEngineDynamicRouting } from "../optimization/service.js";
+import { writeRunHeartbeat } from "../runtime/watchdog.js";
 import {
   recordSideEffect,
   updateWorkspaceStatus,
@@ -154,6 +159,12 @@ async function runWithProviderFallback<T extends { model?: string; approved?: bo
     trace: EngineTrace;
     route?: Route;
     checkExecution: () => void;
+    pool: GlobalPoolRuntime;
+    scopeCtx: ScopePathContext;
+    roleId: string;
+    factoryId: string;
+    runId: string;
+    stepTimeoutSec?: number;
   },
   fn: (
     target: ResolvedRoleTarget,
@@ -188,11 +199,51 @@ async function runWithProviderFallback<T extends { model?: string; approved?: bo
     };
     const label = formatTargetLabel(target, execution);
     const provider = config.providers[target.provider];
-    const attempt = onStart(target.provider, execution.model ?? (provider && "model" in provider ? provider.model : undefined), route);
-    onStatus?.(target, execution, `▶ Invoking ${label}...`);
+    const resolvedModel = execution.model ?? (provider && "model" in provider ? provider.model : undefined);
+    const poolKey = providerModelKey(target.provider, resolvedModel);
+
+    let isProbe = false;
+    const avail = stageCtx.pool.isAvailable(poolKey);
+    if (!avail.available) {
+      const skipMsg = `Circuit breaker '${poolKey}' unavailable (${avail.reason ?? avail.state}${avail.cooldownUntil ? `, cooldownUntil=${avail.cooldownUntil}` : ""})`;
+      lastError ??= new Error(skipMsg);
+      onStatus?.(target, execution, `⏭ Skipping ${label}: ${skipMsg}`);
+      continue;
+    }
+    if (avail.state === "open" || avail.state === "half_open") {
+      const probe = stageCtx.pool.tryAcquireProbe(poolKey);
+      if (!probe.acquired) {
+        const skipMsg = `Circuit breaker '${poolKey}' probe unavailable (${probe.reason ?? probe.state})`;
+        lastError ??= new Error(skipMsg);
+        onStatus?.(target, execution, `⏭ Skipping ${label}: ${skipMsg}`);
+        continue;
+      }
+      isProbe = true;
+    }
+
+    const leaseRes = stageCtx.pool.acquireLease({
+      key: poolKey,
+      factoryId: stageCtx.factoryId,
+      runId: stageCtx.runId,
+      isProbe,
+      ttlMs: Math.max(120_000, (stageCtx.stepTimeoutSec ?? 120) * 1000),
+    });
+    if (!leaseRes.acquired) {
+      const capMsg =
+        leaseRes.reason === "concurrency_limit_reached"
+          ? `Pool capacity limit reached for '${poolKey}' (${leaseRes.activeCount}/${leaseRes.maxConcurrency})`
+          : `Pool lease unavailable for '${poolKey}': ${leaseRes.reason}`;
+      lastError = new Error(capMsg);
+      onStatus?.(target, execution, `⏭ Skipping ${label}: ${capMsg}`);
+      continue;
+    }
+
+    let attempt: Attempt | undefined;
     let sent = false;
     let result: T;
     try {
+      attempt = onStart(target.provider, resolvedModel, route);
+      onStatus?.(target, execution, `▶ Invoking ${label}...`);
       stageCtx.checkExecution();
       const adapter = createAdapter(target.provider, config, configDir);
       attempt.send();
@@ -206,8 +257,16 @@ async function runWithProviderFallback<T extends { model?: string; approved?: bo
       // no writes occurred. Only the adapter can attest to a safe fallback.
       const retrySafe = !sent || failure?.retrySafe === true;
       const reason = cancelled ? "operator_cancelled" : failure?.reason ?? (sent ? "provider_unconfirmed" : "provider_unavailable");
-      const spanId = attempt.finish(cancelled ? "cancelled" : retrySafe ? "failed" : "unknown",
-        reason, failure?.evidenceRefs);
+      const spanId = attempt
+        ? attempt.finish(cancelled ? "cancelled" : retrySafe ? "failed" : "unknown", reason, failure?.evidenceRefs)
+        : "unstarted";
+      if (!cancelled) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const circuit = stageCtx.pool.recordFailure(poolKey, msg);
+        if (circuit.state === "open" || circuit.cooldownUntil) {
+          syncRoleCooldown(stageCtx.scopeCtx, stageCtx.roleId, target.provider, resolvedModel, circuit.cooldownUntil, msg);
+        }
+      }
       if (cancelled) throw err;
       stageCtx.checkExecution();
       if (!retrySafe || targets[i + 1]) {
@@ -236,22 +295,30 @@ async function runWithProviderFallback<T extends { model?: string; approved?: bo
           : `✖ ${label} failed (${msg.slice(0, 240)}).`
       );
       continue;
+    } finally {
+      stageCtx.pool.releaseLease(leaseRes.lease.leaseId);
     }
+    stageCtx.pool.recordSuccess(poolKey);
+    syncRoleCooldown(stageCtx.scopeCtx, stageCtx.roleId, target.provider, resolvedModel, null, null);
     const rejected = result.approved === false;
     const spanId = attempt.finish(rejected ? "rejected" : "passed", rejected ? "review_rejected" : undefined, undefined, result);
     return { result, providerId: target.provider, target, execution, index: i, spanId };
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(lastError ? String(lastError) : `No available provider targets for role '${stageCtx.roleId}'`);
 }
 
 function createOutputForwarder(
   emit: (type: FactoryEventType, payload: Record<string, unknown>) => void,
-  logsDir: string
+  logsDir: string,
+  onFlush?: (chunk: AgentOutputChunk, totalBytesOut: number) => void
 ): { push: (chunk: AgentOutputChunk) => void; flush: () => void } {
   const streamLogFile = path.join(logsDir, "agent-stream.log");
   let pendingKey = "";
   let pendingChunk: AgentOutputChunk | null = null;
   let timer: NodeJS.Timeout | null = null;
+  let totalBytesOut = 0;
 
   const flush = () => {
     if (timer) {
@@ -263,6 +330,7 @@ function createOutputForwarder(
     pendingChunk = null;
     pendingKey = "";
     const text = chunk.text.length > 16_000 ? chunk.text.slice(0, 16_000) + "\n… [truncated]" : chunk.text;
+    totalBytesOut += Buffer.byteLength(text, "utf8");
     emit("agent.output", {
       stage: chunk.stage,
       ...(chunk.role ? { role: chunk.role } : {}),
@@ -273,6 +341,11 @@ function createOutputForwarder(
       text,
       ...(chunk.final ? { final: true } : {}),
     });
+    try {
+      onFlush?.(chunk, totalBytesOut);
+    } catch {
+      // Never fail pipeline on heartbeat callback
+    }
     try {
       fs.appendFileSync(
         streamLogFile,
@@ -533,7 +606,24 @@ async function executePipeline(
   };
   const logsDir = path.join(runDir, "logs");
   fs.mkdirSync(logsDir, { recursive: true });
-  const outputForwarder = createOutputForwarder(emit, logsDir);
+  const pool = new GlobalPoolRuntime({ homeDir: effectiveHomeDir });
+  const touchHeartbeat = (stage: string, nodeId?: string, bytesOut?: number) => {
+    try {
+      if (fs.existsSync(runDir)) {
+        writeRunHeartbeat(runDir, {
+          stage,
+          ...(nodeId ? { nodeId } : {}),
+          pid: process.pid,
+          ...(bytesOut !== undefined ? { bytesOut } : {}),
+        });
+      }
+    } catch {
+      // Heartbeat updates must never interrupt pipeline execution
+    }
+  };
+  const outputForwarder = createOutputForwarder(emit, logsDir, (chunk, bytesOut) => {
+    touchHeartbeat(chunk.stage, undefined, bytesOut);
+  });
 
   const holdoutBaseDir = path.resolve(configDir, "holdout");
   const ledgerPath = resolveLedgerPath(config, configDir);
@@ -587,9 +677,85 @@ async function executePipeline(
     const reviewerTargets = reviewerDef.targets;
     const specView = toSanitizedSpecView(spec);
 
+    const selectDynamicTargets = (opts: {
+      roleId: string;
+      stage: "plan" | "build" | "repair" | "review";
+      nodeId: string;
+      targets: ResolvedRoleTarget[];
+    }): ResolvedRoleTarget[] => {
+      const routed = resolveEngineDynamicRouting({
+        homeDir: effectiveHomeDir,
+        runsDir: path.dirname(runDir),
+        currentRunId: state.runId,
+        roleId: opts.roleId,
+        taskType: state.pipelineId ?? "default",
+        targets: opts.targets,
+        poolSnapshot: pool.getSnapshot(),
+        config,
+      });
+      if (!routed.result || !routed.policyId || !routed.policyMode) {
+        return routed.effectiveTargets;
+      }
+      const eventType =
+        routed.policyMode === "shadow" || routed.result.readinessBlocked
+          ? "routing.shadow"
+          : "routing.active";
+      const reason = routed.result.readinessBlocked
+        ? "cold_start_blocked"
+        : routed.policyMode === "shadow"
+          ? (routed.result.shadowDiff.wouldChange ? "shadow_would_change" : "shadow_unchanged")
+          : (routed.result.changed ? "active_reordered" : "active_unchanged");
+      const routingPayload = {
+        policyId: routed.policyId,
+        mode: routed.policyMode,
+        role: opts.roleId,
+        stage: opts.stage,
+        nodeId: opts.nodeId,
+        taskType: routed.result.taskType,
+        changed: routed.result.changed,
+        readinessBlocked: routed.result.readinessBlocked,
+        fallbackReason: routed.result.fallbackReason,
+        shadowDiff: routed.result.shadowDiff,
+        scores: routed.result.scores,
+        excluded: routed.result.excluded.map((e) => ({ key: e.key, reason: e.reason })),
+        recordedAt: new Date().toISOString(),
+      };
+      writeJsonAtomic(path.join(runDir, "decisions", `routing-${opts.nodeId}.json`), routingPayload);
+      trace.emit({
+        kind: "decision",
+        type: eventType,
+        spanId: `decision:routing:${opts.nodeId}`,
+        parentSpanId: `stage:${opts.nodeId}`,
+        stage: opts.stage,
+        nodeId: opts.nodeId,
+        role: opts.roleId,
+        status: "confirmed",
+        reason,
+        outputDigest: digest(routed.result.shadowDiff),
+        evidenceRefs: [
+          `policy:${routed.policyId}`,
+          `recommended:${routed.result.shadowDiff.recommendedOrder.join(",")}`,
+        ],
+      });
+      emit(eventType, {
+        stage: opts.stage,
+        nodeId: opts.nodeId,
+        role: opts.roleId,
+        policyId: routed.policyId,
+        mode: routed.policyMode,
+        changed: routed.result.changed,
+        readinessBlocked: routed.result.readinessBlocked,
+        wouldChange: routed.result.shadowDiff.wouldChange,
+        originalOrder: routed.result.shadowDiff.originalOrder,
+        recommendedOrder: routed.result.shadowDiff.recommendedOrder,
+      });
+      return routed.effectiveTargets;
+    };
+
     // Stage 1: INTAKE
     if (state.currentStage === "intake") {
       trace.startStage("intake", "intake");
+      touchHeartbeat("intake", "intake");
       checkExecution();
       upsertNodeState(state, { nodeId: "intake", stage: "intake", kind: "shell", status: "running" });
       emit("stage.changed", { stage: "intake", status: state.status });
@@ -700,6 +866,7 @@ async function executePipeline(
       state.currentStage = "plan";
       saveRunState(runDir, state);
       trace.finishStage("passed");
+      touchHeartbeat("intake", "intake");
     }
 
     if (!dryRunPlanOnly) {
@@ -720,6 +887,7 @@ async function executePipeline(
     // Stage 2: PLAN
     if (state.currentStage === "plan") {
       trace.startStage("plan", "plan", prerequisites);
+      touchHeartbeat("plan", "plan");
       checkExecution();
       upsertNodeState(state, { nodeId: "plan", stage: "plan", kind: "agent", roleId: plannerRole, status: "running" });
       emit("stage.changed", { stage: "plan", status: state.status });
@@ -756,12 +924,29 @@ async function executePipeline(
       }
       const planAttemptNum = ++roleAttemptCounter;
       const planStarted = Date.now();
+      const activePlannerTargets = selectDynamicTargets({
+        roleId: plannerRole,
+        stage: "plan",
+        nodeId: "plan",
+        targets: plannerTargets,
+      });
       const planned = await runWithProviderFallback<ExecutionPlan>(
-        plannerTargets,
+        activePlannerTargets,
         0,
         config,
         configDir,
-        { riskLevel: spec.metadata.riskLevel, stage: "plan", trace, checkExecution },
+        {
+          riskLevel: spec.metadata.riskLevel,
+          stage: "plan",
+          trace,
+          checkExecution,
+          pool,
+          scopeCtx,
+          roleId: plannerRole,
+          factoryId,
+          runId: state.runId,
+          stepTimeoutSec,
+        },
         (target, execution, adapter, context) =>
           adapter.plan({
             providerId: target.provider,
@@ -847,6 +1032,7 @@ async function executePipeline(
       });
 
       trace.finishStage("passed", undefined, ["plan:" + digest(state.plan)]);
+      touchHeartbeat("plan", "plan");
       state.currentStage = "build";
       if (dryRunPlanOnly) return pause("dry_run_plan_only");
     }
@@ -962,6 +1148,8 @@ async function executePipeline(
 
     let repairFeedback: string | undefined;
     let repairRoute: Route | undefined;
+    let activeBuilderTargets = builderTargets;
+    let builderTargetsResolved = false;
 
     // Stages 3-5: BUILD -> VERIFY -> REPAIR loop
     while (true) {
@@ -972,6 +1160,7 @@ async function executePipeline(
       const buildNodeId = state.repairRound === 0 ? "build" : `repair-${roundNumber}`;
       state.currentStage = state.repairRound === 0 ? "build" : "repair";
       trace.startStage(buildNodeId, state.currentStage);
+      touchHeartbeat(state.currentStage, buildNodeId);
       upsertNodeState(state, {
         nodeId: buildNodeId,
         stage: state.currentStage,
@@ -1005,10 +1194,19 @@ async function executePipeline(
           content: buildBundle.renderedPromptPrefix,
         });
       }
-      const startBuilderIdx = Math.min(state.builderRouteIndex, builderTargets.length - 1);
+      if (!builderTargetsResolved) {
+        activeBuilderTargets = selectDynamicTargets({
+          roleId: builderRole,
+          stage: state.currentStage as "build" | "repair",
+          nodeId: buildNodeId,
+          targets: builderTargets,
+        });
+        builderTargetsResolved = true;
+      }
+      const startBuilderIdx = Math.min(state.builderRouteIndex, activeBuilderTargets.length - 1);
       const buildAttemptNum = ++roleAttemptCounter;
       const built = await runWithProviderFallback<BuildOutcome>(
-        builderTargets,
+        activeBuilderTargets,
         startBuilderIdx,
         config,
         configDir,
@@ -1016,7 +1214,15 @@ async function executePipeline(
           riskLevel: spec.metadata.riskLevel,
           stage: state.repairRound === 0 ? "build" : "repair",
           round: roundNumber,
-          trace, checkExecution, route: repairRoute,
+          trace,
+          checkExecution,
+          route: repairRoute,
+          pool,
+          scopeCtx,
+          roleId: builderRole,
+          factoryId,
+          runId: state.runId,
+          stepTimeoutSec,
         },
         (target, execution, adapter, context) =>
           adapter.build({
@@ -1117,10 +1323,12 @@ async function executePipeline(
         durationMs: built.result.durationMs,
       });
       trace.finishStage("passed", undefined, ["result:" + digest(built.result)]);
+      touchHeartbeat(state.currentStage, buildNodeId);
       checkExecution();
       state.currentStage = "verify";
       const verifyNodeId = `verify-r${roundNumber}`;
       const verificationSpan = trace.startStage(verifyNodeId, "verify", [built.spanId]);
+      touchHeartbeat("verify", verifyNodeId);
       trace.waitForChecks(roundNumber, verificationSpan);
       upsertNodeState(state, { nodeId: verifyNodeId, stage: "verify", kind: "shell", status: "running" });
       saveRunState(runDir, state);
@@ -1153,6 +1361,7 @@ async function executePipeline(
         status: verification.allPassed && verification.scopePassed ? "passed" : "failed" });
       changedFiles = verification.changedFiles;
       scopeViolations = verification.scopeViolations;
+      touchHeartbeat("verify", verifyNodeId);
       emit("check.completed", {
         round: roundNumber,
         allPassed: verification.allPassed,
@@ -1183,6 +1392,7 @@ async function executePipeline(
       if (verification.allPassed && reviewEnabled) {
         const reviewNodeId = `review-r${roundNumber}`;
         trace.startStage(reviewNodeId, "review");
+        touchHeartbeat("verify", reviewNodeId);
         upsertNodeState(state, {
           nodeId: reviewNodeId,
           stage: "verify",
@@ -1209,12 +1419,30 @@ async function executePipeline(
           queryText: `${spec.metadata.title} ${changedFiles.join(" ")}`,
         });
         const reviewAttemptNum = ++roleAttemptCounter;
+        const activeReviewerTargets = selectDynamicTargets({
+          roleId: reviewerRole,
+          stage: "review",
+          nodeId: reviewNodeId,
+          targets: reviewerTargets,
+        });
         const reviewed = await runWithProviderFallback<ReviewOutcome>(
-          reviewerTargets,
+          activeReviewerTargets,
           0,
           config,
           configDir,
-          { riskLevel: spec.metadata.riskLevel, stage: "review", round: roundNumber, trace, checkExecution },
+          {
+            riskLevel: spec.metadata.riskLevel,
+            stage: "review",
+            round: roundNumber,
+            trace,
+            checkExecution,
+            pool,
+            scopeCtx,
+            roleId: reviewerRole,
+            factoryId,
+            runId: state.runId,
+            stepTimeoutSec,
+          },
           (target, execution, adapter, context) =>
             adapter.review({
               providerId: target.provider,
@@ -1308,6 +1536,7 @@ async function executePipeline(
         });
         trace.finishStage(reviewed.result.approved ? "passed" : "rejected",
           reviewed.result.approved ? undefined : "review_rejected", ["result:" + digest(reviewed.result)]);
+        touchHeartbeat("verify", reviewNodeId);
         if (requireApprove && !reviewed.result.approved) {
           reviewApproved = false;
           reviewFeedback = [
@@ -1321,6 +1550,7 @@ async function executePipeline(
         // Stage 6: GATE & COMMIT
         checkExecution();
         trace.startStage("gate", "gate");
+        touchHeartbeat("gate", "gate");
         trace.gateStatus("running", "requirements_met");
         upsertNodeState(state, { nodeId: "gate", stage: "gate", kind: "shell", status: "running" });
         saveRunState(runDir, state);
@@ -1415,6 +1645,7 @@ async function executePipeline(
         });
 
         trace.finishStage("passed");
+        touchHeartbeat("gate", "gate");
         trace.gateStatus("passed", "local_verified", ["checks:" + digest(state.lastChecks),
           ...(state.lastReview ? ["review:" + digest(state.lastReview)] : [])]);
         const receipt = finish(writeRunReceipt(runDir, state, spec, changedFiles, [], ledgerPath));
@@ -1443,11 +1674,11 @@ async function executePipeline(
 
       if (
         state.consecutiveSameCauseFailures >= escalateAfterSameCause &&
-        state.builderRouteIndex + 1 < builderTargets.length
+        state.builderRouteIndex + 1 < activeBuilderTargets.length
       ) {
         state.builderRouteIndex += 1;
         state.consecutiveSameCauseFailures = 0;
-        const nextTarget = builderTargets[state.builderRouteIndex]!;
+        const nextTarget = activeBuilderTargets[state.builderRouteIndex]!;
         const nextLabel = nextTarget.model
           ? `${nextTarget.provider} (${nextTarget.model})`
           : nextTarget.provider;
@@ -1502,6 +1733,7 @@ async function executePipeline(
     return receipt;
   } finally {
     lease?.release();
+    pool.releaseRunLeases(state.runId);
   }
 }
 

@@ -1,11 +1,29 @@
 import { traceError, traceIdParam, traceQuery } from "../trace/http.js";
-import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
+import type { DecomposeTaskInput } from "../delivery/decompose.js";
+import {
+  buildGlobalOverview,
+  resolveKernelException,
+  type SoftwareFactoryKernel,
+} from "../kernel/kernel.js";
+import type {
+  ExperienceKind,
+  ExperienceStatus,
+  ExperienceTargetType,
+  OptimizationPolicy,
+  ParallelFailurePolicy,
+  ParallelTaskInput,
+  PolicyLifecycleMode,
+  ScopeOverlapPolicy,
+} from "../kernel/index.js";
 import { getPackageVersion } from "../kernel/registry.js";
 import type { CompiledStage } from "../profiles/compiler.js";
+import type { ExceptionCategory, ExceptionSeverity } from "../runtime/exceptions.js";
+import type { NotificationCategory } from "../runtime/notifier.js";
 import type {
   AdrAutonomyRule,
   AdrScope,
   DecisionGateConfig,
+  DeterministicCheck,
   ExecutionNode,
   PersistenceScope,
   ReasoningEffort,
@@ -307,6 +325,68 @@ export const MCP_TOOLS = [
     },
   })),
   {
+    name: "sf_trace_compare",
+    description: "Compare two runs across aligned spans, route/model deltas, first divergence, check diffs, and honest timing/cost deltas.",
+    inputSchema: {
+      type: "object",
+      required: ["factoryId", "runIdA", "runIdB"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        runIdA: { type: "string" },
+        runIdB: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_trace_diagnose",
+    description: "Run automated fault diagnosis on a trace: first failure span, retry/fallback chain, blast radius, failure mode, and remediation hints.",
+    inputSchema: {
+      type: "object",
+      required: ["factoryId", "runId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        runId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_trace_critical_path",
+    description: "Analyze active execution vs waiting time, critical path spans, bottleneck spans, and slowest nodes/stages for a run.",
+    inputSchema: {
+      type: "object",
+      required: ["factoryId", "runId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        runId: { type: "string" },
+        topN: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
+    name: "sf_trace_cost_coverage",
+    description: "Summarize known token/cost accounting (explicitly tracking unreported runs) and adapter tool-span coverage.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        requirementId: { type: "string" },
+        q: { type: "string" },
+        status: { type: "string" },
+        from: { type: "string" },
+        to: { type: "string" },
+        limit: { type: "integer", minimum: 1 },
+      },
+    },
+  },
+  {
     name: "sf_list_sessions",
     description: "List historical and active sessions across all factories or filtered by factoryId / projectId / status.",
     inputSchema: {
@@ -503,6 +583,363 @@ export const MCP_TOOLS = [
         roleId: { type: "string" },
         kind: { type: "string" },
         limit: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "sf_daemon_status",
+    description: "Read-only inspection of the local Software Factory daemon status (PID, lock state, health endpoint, and version coherence).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        includeCoherence: { type: "boolean", description: "Include multi-end version coherence inspection (default true)." },
+        probeRemotePeers: { type: "boolean", description: "Probe remote AetherDesk peers (default false)." },
+      },
+    },
+  },
+  {
+    name: "sf_version_check",
+    description: "Read-only multi-end version coherence check across local package, running daemon, web static assets, global sf CLI, and remote AetherDesk peers.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        probeRemotePeers: { type: "boolean", description: "Probe remote AetherDesk peers via AetherHubClient (default true)." },
+      },
+    },
+  },
+  {
+    name: "sf_global_overview",
+    description: "Read aggregated global control-plane overview across factories, sessions, pool breakers, scheduler, watchdog alerts, open exceptions, unread notifications, and optional peers.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        probeRemotePeers: { type: "boolean", description: "Probe remote AetherDesk peers (default false)." },
+      },
+    },
+  },
+  {
+    name: "sf_pool_status",
+    description: "Inspect global runtime agent pool circuit breakers and active concurrency leases.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "sf_pool_reset_breaker",
+    description: "Manually reset a circuit breaker key in the global runtime pool back to closed.",
+    inputSchema: {
+      type: "object",
+      required: ["key"],
+      additionalProperties: false,
+      properties: {
+        key: { type: "string", description: "Canonical provider or provider::model key." },
+      },
+    },
+  },
+  {
+    name: "sf_scheduler_status",
+    description: "Inspect AutonomousScheduler lock, running state, tick counts, and active factories.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "sf_scheduler_tick",
+    description: "Trigger a single AutonomousScheduler evaluation tick across waiting_inputs and queued green WorkOrders.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        waitForInFlight: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_exceptions_list",
+    description: "List prioritized exception items from ExceptionCenter across enabled factories, pool breakers, and watchdog alerts.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        requirementId: { type: "string" },
+        specId: { type: "string" },
+        runId: { type: "string" },
+        category: {
+          type: "string",
+          enum: [
+            "approval_required",
+            "needs_reconciliation",
+            "watchdog_stall",
+            "circuit_open",
+            "run_failed",
+            "blocked_wait",
+          ],
+        },
+        severity: { type: "string", enum: ["critical", "warning", "info"] },
+        includeResolved: { type: "boolean" },
+        acknowledged: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_exception_resolve",
+    description: "Acknowledge or resolve an exception item in ExceptionCenter (never bypasses human approval gates).",
+    inputSchema: {
+      type: "object",
+      required: ["id", "action"],
+      additionalProperties: false,
+      properties: {
+        id: { type: "string" },
+        action: { type: "string" },
+        note: { type: "string" },
+        replanHint: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_notifications_list",
+    description: "List low-noise QuietNotifier notifications (human intervention, critical failures, delivery completions).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        unreadOnly: { type: "boolean" },
+        limit: { type: "number" },
+        category: {
+          type: "string",
+          enum: ["human_intervention_required", "critical_failure", "delivery_completed"],
+        },
+        factoryId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_requirement_decompose",
+    description: "Decompose a requirement into risk-gated WorkOrders (auto-enqueuing green tasks and holding yellow/red candidates for approval).",
+    inputSchema: {
+      type: "object",
+      required: ["projectId", "requirementId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        requirementId: { type: "string" },
+        riskLevel: { type: "string", enum: ["green", "yellow", "red"] },
+        tasks: { type: "array", items: { type: "object" } },
+        autoEnqueue: { type: "boolean" },
+        overwrite: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_parallel_plan",
+    description: "Create and persist a parallel task DAG plan after validating acyclicity and detecting/resolving static write-scope overlaps.",
+    inputSchema: {
+      type: "object",
+      required: ["projectId", "requirementId", "nodes"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        planId: { type: "string" },
+        projectId: { type: "string" },
+        requirementId: { type: "string" },
+        repoPath: { type: "string" },
+        baseSha: { type: "string" },
+        integrationBranch: { type: "string" },
+        failurePolicy: { type: "string", enum: ["isolate", "fail_fast"] },
+        overlapPolicy: { type: "string", enum: ["auto_serialize", "shared_lock"] },
+        nodes: { type: "array", items: { type: "object" } },
+      },
+    },
+  },
+  {
+    name: "sf_parallel_list",
+    description: "List persisted parallel DAG plans across factories or filtered by factoryId / projectId.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_parallel_status",
+    description: "Inspect the current state, task statuses, critical path, conflict record, and integration receipt of a parallel plan.",
+    inputSchema: {
+      type: "object",
+      required: ["planId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        planId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_parallel_integrate",
+    description: "Integrate passed parallel child branches into an isolated sf/integrate/... worktree and run post-integration QA (escalating high-risk conflicts to humans without auto-merging).",
+    inputSchema: {
+      type: "object",
+      required: ["planId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        planId: { type: "string" },
+        branchPrefix: { type: "string" },
+        prepareFresh: { type: "boolean" },
+        forbiddenPaths: { type: "array", items: { type: "string" } },
+        highRiskPaths: { type: "array", items: { type: "string" } },
+        mechanicalFileThreshold: { type: "number" },
+        deterministicChecks: { type: "array", items: { type: "object" } },
+      },
+    },
+  },
+  {
+    name: "sf_parallel_rollback",
+    description: "Selectively roll back a failed parallel branch and its transitive dependents while preserving passed sibling branches and worktrees.",
+    inputSchema: {
+      type: "object",
+      required: ["planId", "failedTaskId"],
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        planId: { type: "string" },
+        failedTaskId: { type: "string" },
+        preserveWorktrees: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_readiness",
+    description: "Evaluate Cold-Start Data Readiness Gate across verified non-synthetic historical traces.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        limit: { type: "number" },
+        minSamplesPerBucket: { type: "number" },
+        minTotalValidSamples: { type: "number" },
+        minCoverageRate: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_profiles",
+    description: "Read or refresh per-(provider, model, role, taskType) capability profiles with P50/P95 latency and honest cost accounting.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        limit: { type: "number" },
+        refresh: { type: "boolean" },
+        excludeSynthetic: { type: "boolean" },
+        excludeIncomplete: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_evaluate",
+    description: "Run offline policy replay simulation comparing candidate policy against static baseline.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        policyId: { type: "string" },
+        candidatePolicy: { type: "object" },
+        baselinePolicy: { type: "object" },
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        limit: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_policy_mode",
+    description: "Switch an optimization policy lifecycle mode (disabled, shadow, active, rolled_back). Enforces data readiness and explicit confirm=true for active.",
+    inputSchema: {
+      type: "object",
+      required: ["policyId", "mode"],
+      additionalProperties: false,
+      properties: {
+        policyId: { type: "string" },
+        mode: { type: "string", enum: ["disabled", "shadow", "active", "rolled_back"] },
+        confirm: { type: "boolean" },
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        policy: { type: "object" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_experience_list",
+    description: "List governed ExperienceStore candidates (or extract new pending_review candidates from verified traces).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        status: { type: "string", enum: ["pending_review", "approved", "rejected", "rolled_back"] },
+        kind: { type: "string", enum: ["lesson", "anti_pattern"] },
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        roleId: { type: "string" },
+        extract: { type: "boolean" },
+        minSuccessRepeats: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_experience_decide",
+    description: "Approve, reject, or roll back a governed ExperienceStore candidate.",
+    inputSchema: {
+      type: "object",
+      required: ["id", "decision"],
+      additionalProperties: false,
+      properties: {
+        id: { type: "string" },
+        decision: { type: "string", enum: ["approve", "reject", "rollback"] },
+        reason: { type: "string" },
+        targetType: { type: "string", enum: ["memory", "adr"] },
+        scope: { type: "string", enum: ["global", "factory", "project", "pipeline", "role"] },
+        scopeId: { type: "string" },
+        adrTitle: { type: "string" },
+        category: { type: "string" },
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_calibrate",
+    description: "Compute System One decision gate calibration metrics (FPR, FNR, confidence buckets, recommended minConfidence).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        limit: { type: "number" },
+        currentMinConfidence: { type: "number" },
+      },
+    },
+  },
+  {
+    name: "sf_opt_workflow_advice",
+    description: "Analyze Trace critical paths and rework metrics to produce workflow optimization advice (never auto-activates workflows).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        factoryId: { type: "string" },
+        projectId: { type: "string" },
+        pipelineId: { type: "string" },
+        topN: { type: "number" },
       },
     },
   },
@@ -809,6 +1246,66 @@ async function callMcpTool(
         throw new Error(traceError(err));
       }
     }
+    case "sf_trace_compare": {
+      try {
+        const factoryId = traceIdParam(args.factoryId);
+        const runIdA = traceIdParam(args.runIdA ?? args.runA);
+        const runIdB = traceIdParam(args.runIdB ?? args.runB);
+        const projectId = args.projectId !== undefined ? traceIdParam(args.projectId) : undefined;
+        return textResult(kernel.traces.compare(runIdA, runIdB, { factoryId, projectId }));
+      } catch (err) {
+        throw new Error(traceError(err));
+      }
+    }
+    case "sf_trace_diagnose": {
+      try {
+        const factoryId = traceIdParam(args.factoryId);
+        const runId = traceIdParam(args.runId);
+        const projectId = args.projectId !== undefined ? traceIdParam(args.projectId) : undefined;
+        return textResult(kernel.traces.diagnose(runId, { factoryId, projectId }));
+      } catch (err) {
+        throw new Error(traceError(err));
+      }
+    }
+    case "sf_trace_critical_path": {
+      try {
+        const factoryId = traceIdParam(args.factoryId);
+        const runId = traceIdParam(args.runId);
+        const projectId = args.projectId !== undefined ? traceIdParam(args.projectId) : undefined;
+        const topN = num("topN");
+        if (args.topN !== undefined && (topN === undefined || !Number.isSafeInteger(topN) || topN < 1)) {
+          throw new Error("Invalid trace topN");
+        }
+        return textResult(kernel.traces.criticalPath(runId, { factoryId, projectId, topN }));
+      } catch (err) {
+        throw new Error(traceError(err));
+      }
+    }
+    case "sf_trace_cost_coverage": {
+      try {
+        const factoryId = args.factoryId !== undefined ? traceIdParam(args.factoryId) : undefined;
+        const projectId = args.projectId !== undefined ? traceIdParam(args.projectId) : undefined;
+        const requirementId = args.requirementId !== undefined ? traceIdParam(args.requirementId) : undefined;
+        const limit = num("limit");
+        if (args.limit !== undefined && (limit === undefined || !Number.isSafeInteger(limit) || limit < 1)) {
+          throw new Error("Invalid trace limit");
+        }
+        return textResult(
+          kernel.traces.costCoverage({
+            factoryId,
+            projectId,
+            requirementId,
+            q: str("q"),
+            status: str("status"),
+            from: str("from"),
+            to: str("to"),
+            limit,
+          })
+        );
+      } catch (err) {
+        throw new Error(traceError(err));
+      }
+    }
     case "sf_list_sessions":
       return textResult({
         sessions: kernel.sessions.list({
@@ -935,6 +1432,268 @@ async function callMcpTool(
           limit: num("limit"),
         }),
       });
+    case "sf_daemon_status":
+      return textResult(
+        await kernel.daemon.status({
+          includeCoherence: bool("includeCoherence") ?? true,
+          probeRemotePeers: bool("probeRemotePeers") ?? false,
+        })
+      );
+    case "sf_version_check":
+      return textResult(
+        await kernel.version.check({
+          probeRemotePeers: bool("probeRemotePeers") ?? true,
+        })
+      );
+    case "sf_global_overview":
+      return textResult(
+        await buildGlobalOverview(kernel, {
+          probeRemotePeers: bool("probeRemotePeers") ?? false,
+        })
+      );
+    case "sf_pool_status":
+      return textResult(kernel.pool.status());
+    case "sf_pool_reset_breaker": {
+      const key = String(args.key ?? "");
+      return textResult({
+        reset: true,
+        key,
+        circuit: kernel.pool.reset(key),
+      });
+    }
+    case "sf_scheduler_status":
+      return textResult(kernel.getSchedulerStatus());
+    case "sf_scheduler_tick":
+      return textResult(
+        await kernel.tickScheduler({
+          waitForInFlight: bool("waitForInFlight") ?? true,
+        })
+      );
+    case "sf_exceptions_list": {
+      const items = kernel.exceptions.list({
+        factoryId: str("factoryId"),
+        projectId: str("projectId"),
+        requirementId: str("requirementId"),
+        specId: str("specId"),
+        runId: str("runId"),
+        category: str("category") as ExceptionCategory | undefined,
+        severity: str("severity") as ExceptionSeverity | undefined,
+        includeResolved: bool("includeResolved"),
+        acknowledged: bool("acknowledged"),
+      });
+      return textResult({ count: items.length, exceptions: items });
+    }
+    case "sf_exception_resolve":
+      return textResult(
+        await resolveKernelException(
+          kernel,
+          String(args.id ?? ""),
+          String(args.action ?? ""),
+          {
+            note: str("note"),
+            replanHint: str("replanHint"),
+          }
+        )
+      );
+    case "sf_notifications_list": {
+      const notifications = kernel.notifications.list({
+        unreadOnly: bool("unreadOnly"),
+        limit: num("limit"),
+        category: str("category") as NotificationCategory | undefined,
+        factoryId: str("factoryId"),
+      });
+      const unreadCount = kernel.notifications.list({ unreadOnly: true }).length;
+      return textResult({
+        unreadCount,
+        count: notifications.length,
+        notifications,
+      });
+    }
+    case "sf_requirement_decompose":
+      return textResult(
+        await kernel.requirements.decompose({
+          factoryId: str("factoryId"),
+          projectId: String(args.projectId ?? ""),
+          requirementId: String(args.requirementId ?? ""),
+          riskLevel: str("riskLevel") as RiskLevel | undefined,
+          tasks: Array.isArray(args.tasks) ? (args.tasks as DecomposeTaskInput[]) : undefined,
+          autoEnqueue: bool("autoEnqueue"),
+          overwrite: bool("overwrite"),
+        })
+      );
+    case "sf_parallel_plan":
+      return textResult(
+        await kernel.parallel.plan({
+          factoryId: str("factoryId"),
+          planId: str("planId"),
+          projectId: String(args.projectId ?? ""),
+          requirementId: String(args.requirementId ?? ""),
+          repoPath: str("repoPath"),
+          baseSha: str("baseSha"),
+          integrationBranch: str("integrationBranch"),
+          failurePolicy: str("failurePolicy") as ParallelFailurePolicy | undefined,
+          overlapPolicy: str("overlapPolicy") as ScopeOverlapPolicy | undefined,
+          nodes: Array.isArray(args.nodes) ? (args.nodes as ParallelTaskInput[]) : [],
+        })
+      );
+    case "sf_parallel_list": {
+      const plans = kernel.parallel.list(str("factoryId"), str("projectId"));
+      return textResult({ count: plans.length, plans });
+    }
+    case "sf_parallel_status":
+      return textResult(kernel.parallel.get(String(args.planId ?? ""), str("factoryId")));
+    case "sf_parallel_integrate":
+      return textResult(
+        await kernel.parallel.integrate(String(args.planId ?? ""), str("factoryId"), {
+          branchPrefix: str("branchPrefix"),
+          prepareFresh: bool("prepareFresh"),
+          forbiddenPaths: strArr("forbiddenPaths"),
+          highRiskPaths: strArr("highRiskPaths"),
+          mechanicalFileThreshold: num("mechanicalFileThreshold"),
+          deterministicChecks: Array.isArray(args.deterministicChecks)
+            ? (args.deterministicChecks as DeterministicCheck[])
+            : undefined,
+        })
+      );
+    case "sf_parallel_rollback":
+      return textResult(
+        await kernel.parallel.rollback(
+          String(args.planId ?? ""),
+          String(args.failedTaskId ?? ""),
+          str("factoryId"),
+          {
+            preserveWorktrees: bool("preserveWorktrees") ?? true,
+          }
+        )
+      );
+    case "sf_opt_readiness":
+      return textResult(
+        kernel.optimization.readiness({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          limit: num("limit"),
+          minSamplesPerBucket: num("minSamplesPerBucket"),
+          minTotalValidSamples: num("minTotalValidSamples"),
+          minCoverageRate: num("minCoverageRate"),
+        })
+      );
+    case "sf_opt_profiles": {
+      const opts = {
+        factoryId: str("factoryId"),
+        projectId: str("projectId"),
+        limit: num("limit"),
+        excludeSynthetic: bool("excludeSynthetic"),
+        excludeIncomplete: bool("excludeIncomplete"),
+      };
+      return textResult(
+        bool("refresh")
+          ? kernel.optimization.profiles({ ...opts, persist: true })
+          : kernel.optimization.getProfiles(opts)
+      );
+    }
+    case "sf_opt_evaluate":
+      return textResult(
+        await kernel.optimization.evaluatePolicy({
+          policyId: str("policyId"),
+          candidatePolicy:
+            args.candidatePolicy && typeof args.candidatePolicy === "object"
+              ? (args.candidatePolicy as OptimizationPolicy)
+              : undefined,
+          baselinePolicy:
+            args.baselinePolicy && typeof args.baselinePolicy === "object"
+              ? (args.baselinePolicy as OptimizationPolicy)
+              : undefined,
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          limit: num("limit"),
+        })
+      );
+    case "sf_opt_policy_mode":
+      return textResult(
+        kernel.optimization.setPolicyMode(
+          String(args.policyId ?? ""),
+          String(args.mode ?? "disabled") as PolicyLifecycleMode,
+          {
+            confirm: bool("confirm"),
+            factoryId: str("factoryId"),
+            projectId: str("projectId"),
+            policy:
+              args.policy && typeof args.policy === "object"
+                ? (args.policy as OptimizationPolicy)
+                : undefined,
+          }
+        )
+      );
+    case "sf_opt_experience_list": {
+      if (bool("extract")) {
+        const added = kernel.optimization.extractExperiences({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          minSuccessRepeats: num("minSuccessRepeats"),
+        });
+        return textResult({
+          extractedCount: added.length,
+          added,
+          experiences: kernel.optimization.experiences({
+            status: str("status") as ExperienceStatus | undefined,
+            kind: str("kind") as ExperienceKind | undefined,
+            factoryId: str("factoryId"),
+            projectId: str("projectId"),
+            roleId: str("roleId"),
+          }),
+        });
+      }
+      const experiences = kernel.optimization.experiences({
+        status: str("status") as ExperienceStatus | undefined,
+        kind: str("kind") as ExperienceKind | undefined,
+        factoryId: str("factoryId"),
+        projectId: str("projectId"),
+        roleId: str("roleId"),
+      });
+      return textResult({ count: experiences.length, experiences });
+    }
+    case "sf_opt_experience_decide": {
+      const id = String(args.id ?? "");
+      const decision = String(args.decision ?? "");
+      if (decision === "approve") {
+        return textResult(
+          kernel.optimization.approveExperience(id, {
+            targetType: str("targetType") as ExperienceTargetType | undefined,
+            scope: str("scope") as PersistenceScope | undefined,
+            scopeId: str("scopeId"),
+            adrTitle: str("adrTitle"),
+            category: str("category"),
+            factoryId: str("factoryId"),
+            projectId: str("projectId"),
+          })
+        );
+      }
+      if (decision === "reject") {
+        return textResult(kernel.optimization.rejectExperience(id, str("reason")));
+      }
+      if (decision === "rollback") {
+        return textResult(kernel.optimization.rollbackExperience(id));
+      }
+      throw new Error(`Invalid experience decision '${decision}'. Expected approve|reject|rollback.`);
+    }
+    case "sf_opt_calibrate":
+      return textResult(
+        await kernel.optimization.calibrate({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          limit: num("limit"),
+          currentMinConfidence: num("currentMinConfidence"),
+        })
+      );
+    case "sf_opt_workflow_advice":
+      return textResult(
+        await kernel.optimization.workflowAdvice({
+          factoryId: str("factoryId"),
+          projectId: str("projectId"),
+          pipelineId: str("pipelineId"),
+          topN: num("topN"),
+        })
+      );
     default:
       throw new Error(`Unknown MCP tool: ${name}`);
   }

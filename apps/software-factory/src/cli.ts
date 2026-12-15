@@ -9,8 +9,38 @@ import { AetherHubClient } from "./aether/hub-client.js";
 import {
   loadFactoryConfig, loadProjectConfig, loadWorkOrder, parseStructuredFile, validateProjectConfig, VALID_REASONING_EFFORTS,
 } from "./config/loader.js";
+import {
+  getDaemonStatus,
+  readDaemonDescriptor,
+  restartDaemon,
+  startDaemonDetached,
+  stopDaemon,
+} from "./daemon/lifecycle.js";
+import {
+  computeBuildFingerprint,
+  inspectVersionCoherence,
+  planUpgradeOrRollback,
+  readVersionHistory,
+  recordVersionSnapshot,
+  rollbackVersion,
+} from "./daemon/version.js";
+import type { DecomposeTaskInput } from "./delivery/decompose.js";
 import { checkRunId, resumeRun, runWorkOrder } from "./engine/orchestrator.js";
-import { createFactoryKernel, type SoftwareFactoryKernel } from "./kernel/kernel.js";
+import {
+  createFactoryKernel,
+  resolveKernelException,
+  type ExperienceKind,
+  type ExperienceStatus,
+  type ExperienceTargetType,
+  type OptimizationPolicy,
+  type ParallelFailurePolicy,
+  type ParallelTaskInput,
+  type PolicyLifecycleMode,
+  type ScopeOverlapPolicy,
+  type SoftwareFactoryKernel,
+} from "./kernel/index.js";
+import type { ExceptionCategory, ExceptionSeverity } from "./runtime/exceptions.js";
+import type { NotificationCategory } from "./runtime/notifier.js";
 import { localMappingAgent } from "./onboarding/agent.js";
 import { checkProject } from "./onboarding/check.js";
 import { inside } from "./onboarding/trial.js";
@@ -159,6 +189,11 @@ Usage:
     sf trace list (--factory <id> | --config <file>) [--project <id>] [--q <text>] [--status <status>] [--from <iso>] [--to <iso>] [--offset <n>] [--limit <n>]
     sf trace get <run-id> (--factory <id> | --config <file>) [--project <id>] [--after-seq <n>] [--limit <n>]
     sf trace replay <run-id> (--factory <id> | --config <file>) [--project <id>] [--at-seq <n>] [--after-seq <n>] [--limit <n>]
+    sf trace compare <run-a> <run-b> (--factory <id> | --config <file>) [--project <id>]
+    sf trace diagnose <run-id> (--factory <id> | --config <file>) [--project <id>]
+    sf trace critical-path <run-id> (--factory <id> | --config <file>) [--project <id>] [--top <n>]
+    sf trace cost-coverage [--factory <id> | --config <file>] [--project <id>] [--requirement <id>] [--q <text>] [--status <status>] [--from <iso>] [--to <iso>] [--limit <n>]
+    sf trace sandbox-replay <run-id> (--factory <id> | --config <file>) [--project <id>] --authorized [--target-repo <dir>] [--base-sha <sha>] [--temp-root <dir>]
     sf session list [--factory <id>] [--project <project-id>] [--status <status>] [--limit <n>]
     sf session show <session-id> [--factory <id>]
     sf session events <session-id> [--after <seq>]
@@ -167,7 +202,32 @@ Usage:
 
   Service & Protocol Interfaces:
     sf serve [--host 127.0.0.1] [--port 18920] [--home <dir>]
+    sf daemon status|start|stop|restart [--host 127.0.0.1] [--port 18920] [--home <dir>] [--json]
+    sf version check|history|rollback [--id <snapshot-id>] [--version <ver>] [--dry-run] [--home <dir>] [--json]
     sf mcp [--home <dir>]
+    sf --version [--json]
+
+  Autonomous Runtime & Requirement Decomposition:
+    sf scheduler status|tick [--home <dir>]
+    sf pool status|reset <key> [--home <dir>]
+    sf exceptions list|ack <id>|resolve <id> --action <action> [--factory <id>] [--project <id>] [--category <cat>] [--severity <sev>] [--all] [--note <text>] [--replan-hint <text>]
+    sf notifications list|read <id>|read-all [--unread] [--limit <n>] [--category <cat>] [--factory <id>]
+    sf requirement decompose <req-id> --project <id> [--factory <id>] [--risk green|yellow|red] [--no-enqueue] [--overwrite] [--goal <text>] [--tasks <json>]
+    sf parallel plan --project <id> --requirement <id> (--nodes <json> | --file <path>) [--plan-id <id>] [--failure-policy isolate|fail_fast] [--overlap-policy auto_serialize|shared_lock] [--base-sha <sha>] [--factory <id>]
+    sf parallel list [--factory <id>] [--project <id>]
+    sf parallel status <plan-id> [--factory <id>]
+    sf parallel run <plan-id> [--factory <id>] [--step] [--max-concurrency <n>] [--approve] [--integrate]
+    sf parallel integrate <plan-id> [--factory <id>] [--branch-prefix <prefix>] [--checks <json>]
+    sf parallel rollback <plan-id> --task <task-id> [--factory <id>] [--no-preserve-worktrees]
+
+  Self-Learning & Optimization (v0.9):
+    sf opt readiness [--factory <id>] [--project <id>] [--min-samples <n>] [--min-total <n>]
+    sf opt profiles [--factory <id>] [--project <id>] [--cached] [--exclude-synthetic] [--exclude-incomplete]
+    sf opt evaluate <policy-id> [--factory <id>] [--project <id>] [--min-confidence <n>] [--max-repair-rounds <n>] [--skip-nodes a,b]
+    sf opt policy list|register <id>|mode <id> <disabled|shadow|active|rolled_back>|activate <id>|shadow <id>|disable <id>|rollback [<id>] [--confirm] [--factory <id>] [--project <id>]
+    sf opt experience list|extract|approve <id>|reject <id>|rollback <id> [--factory <id>] [--project <id>] [--status <status>] [--target memory|adr] [--scope <scope>] [--reason <text>]
+    sf opt calibrate [--factory <id>] [--project <id>] [--min-confidence <n>]
+    sf opt workflow-advice [--factory <id>] [--project <id>] [--pipeline <id>] [--top <n>]
 `);
 }
 
@@ -555,33 +615,212 @@ async function handlePipelineCommand(
   }
 }
 
-function handleTraceCommand(parsed: ParsedArgs, homeDir?: string): void {
-  const [op, id] = parsed.positionals;
-  if ((op !== "list" && op !== "get" && op !== "replay") || parsed.positionals.length !== (op === "list" ? 1 : 2)) {
-    throw new Error("Use sf trace list|get <run-id>|replay <run-id>");
-  }
+async function handleTraceCommand(parsed: ParsedArgs, homeDir?: string): Promise<void> {
+  const [op, id, id2] = parsed.positionals;
   const { config, factory, home, ...flags } = parsed.flags;
-  if ((config === undefined) === (factory === undefined)) throw new Error("Specify either --factory or --config");
   if (home !== undefined && !homeDir) throw new Error("Missing --home value");
-  const names = new Map([["project", "projectId"], ["after-seq", "afterSeq"], ["at-seq", "atSeq"]]);
-  const filters = Object.fromEntries(Object.entries(flags).map(([key, value]) => [names.get(key) ?? key, value]));
-  if (Object.keys(filters).length !== Object.keys(flags).length) throw new Error("Repeated trace filter");
-  const query = traceFilters(op, filters);
-  try {
-    if (config !== undefined) {
-      if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
-      const api = configuredTraces(path.resolve(config));
-      const result = op === "list" ? { traces: api.list(query) } : api[op](traceIdParam(id), query);
-      console.log(JSON.stringify(result, null, 2));
-      return;
-    }
-    const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
-    const options = { ...query, factoryId: traceIdParam(factory) };
-    const result = op === "list" ? { traces: kernel.traces.list(options) } : kernel.traces[op](traceIdParam(id), options);
-    console.log(JSON.stringify(result, null, 2));
-  } catch (err) {
-    throw new Error(traceError(err));
+  if (op !== "cost-coverage" && (config === undefined) === (factory === undefined)) {
+    throw new Error("Specify either --factory or --config");
   }
+  if (op === "cost-coverage" && config !== undefined && factory !== undefined) {
+    throw new Error("Specify either --factory or --config");
+  }
+
+  if (op === "list" || op === "get" || op === "replay") {
+    if (parsed.positionals.length !== (op === "list" ? 1 : 2)) {
+      throw new Error("Use sf trace list|get <run-id>|replay <run-id>");
+    }
+    const names = new Map([["project", "projectId"], ["after-seq", "afterSeq"], ["at-seq", "atSeq"]]);
+    const filters = Object.fromEntries(Object.entries(flags).map(([key, value]) => [names.get(key) ?? key, value]));
+    if (Object.keys(filters).length !== Object.keys(flags).length) throw new Error("Repeated trace filter");
+    const query = traceFilters(op, filters);
+    try {
+      if (config !== undefined) {
+        if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
+        const api = configuredTraces(path.resolve(config));
+        const result = op === "list" ? { traces: api.list(query) } : api[op](traceIdParam(id), query);
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
+      const options = { ...query, factoryId: traceIdParam(factory) };
+      const result = op === "list" ? { traces: kernel.traces.list(options) } : kernel.traces[op](traceIdParam(id), options);
+      console.log(JSON.stringify(result, null, 2));
+    } catch (err) {
+      throw new Error(traceError(err));
+    }
+    return;
+  }
+
+  if (op === "compare") {
+    if (parsed.positionals.length !== 3 || !id || !id2) {
+      throw new Error("Use sf trace compare <run-a> <run-b> (--factory <id> | --config <file>)");
+    }
+    const projectRaw = flags.project ?? flags.projectId;
+    const projectId = projectRaw !== undefined ? traceIdParam(projectRaw) : undefined;
+    try {
+      const runA = traceIdParam(id);
+      const runB = traceIdParam(id2);
+      if (config !== undefined) {
+        if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
+        const api = configuredTraces(path.resolve(config));
+        console.log(JSON.stringify(api.compare(runA, runB, { projectId }), null, 2));
+        return;
+      }
+      const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
+      console.log(JSON.stringify(kernel.traces.compare(runA, runB, { factoryId: traceIdParam(factory), projectId }), null, 2));
+    } catch (err) {
+      throw new Error(traceError(err));
+    }
+    return;
+  }
+
+  if (op === "diagnose" || op === "critical-path") {
+    if (parsed.positionals.length !== 2 || !id) {
+      throw new Error(`Use sf trace ${op} <run-id> (--factory <id> | --config <file>)`);
+    }
+    const projectRaw = flags.project ?? flags.projectId;
+    const projectId = projectRaw !== undefined ? traceIdParam(projectRaw) : undefined;
+    const topRaw = flags.top ?? flags.topN;
+    let topN: number | undefined;
+    if (op === "critical-path" && topRaw !== undefined) {
+      const n = typeof topRaw === "string" && /^\d+$/.test(topRaw) ? Number(topRaw) : NaN;
+      if (!Number.isSafeInteger(n) || n < 1) throw new Error("Invalid trace topN");
+      topN = n;
+    }
+    try {
+      const runId = traceIdParam(id);
+      if (config !== undefined) {
+        if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
+        const api = configuredTraces(path.resolve(config));
+        const res = op === "diagnose"
+          ? api.diagnose(runId, { projectId })
+          : api.criticalPath(runId, { projectId, topN });
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
+      const scope = { factoryId: traceIdParam(factory), projectId };
+      const res = op === "diagnose"
+        ? kernel.traces.diagnose(runId, scope)
+        : kernel.traces.criticalPath(runId, { ...scope, topN });
+      console.log(JSON.stringify(res, null, 2));
+    } catch (err) {
+      throw new Error(traceError(err));
+    }
+    return;
+  }
+
+  if (op === "cost-coverage") {
+    if (parsed.positionals.length !== 1) {
+      throw new Error("Use sf trace cost-coverage [--factory <id> | --config <file>]");
+    }
+    const projectRaw = flags.project ?? flags.projectId;
+    const reqRaw = flags.requirement ?? flags.requirementId;
+    const limitRaw = flags.limit;
+    let limit: number | undefined;
+    if (limitRaw !== undefined) {
+      const n = typeof limitRaw === "string" && /^\d+$/.test(limitRaw) ? Number(limitRaw) : NaN;
+      if (!Number.isSafeInteger(n) || n < 1) throw new Error("Invalid trace limit");
+      limit = n;
+    }
+    try {
+      const filter = {
+        projectId: projectRaw !== undefined ? traceIdParam(projectRaw) : undefined,
+        requirementId: reqRaw !== undefined ? traceIdParam(reqRaw) : undefined,
+        q: typeof flags.q === "string" ? flags.q : undefined,
+        status: typeof flags.status === "string" ? flags.status : undefined,
+        from: typeof flags.from === "string" ? flags.from : undefined,
+        to: typeof flags.to === "string" ? flags.to : undefined,
+        limit,
+      };
+      if (config !== undefined) {
+        if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
+        const api = configuredTraces(path.resolve(config));
+        console.log(JSON.stringify(api.costCoverage(filter), null, 2));
+        return;
+      }
+      const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
+      console.log(
+        JSON.stringify(
+          kernel.traces.costCoverage({
+            ...(factory !== undefined ? { factoryId: traceIdParam(factory) } : {}),
+            ...filter,
+          }),
+          null,
+          2,
+        ),
+      );
+    } catch (err) {
+      throw new Error(traceError(err));
+    }
+    return;
+  }
+
+  if (op === "sandbox-replay") {
+    if (parsed.positionals.length !== 2 || !id) {
+      throw new Error("Use sf trace sandbox-replay <run-id> (--factory <id> | --config <file>) --authorized");
+    }
+    const authorized = flags.authorized === true;
+    if (!authorized) {
+      throw new Error(
+        "Unauthorized sandbox replay: pass --authorized to create an isolated verify-only worktree; default replay is read-only.",
+      );
+    }
+    const projectRaw = flags.project ?? flags.projectId;
+    const projectId = projectRaw !== undefined ? traceIdParam(projectRaw) : undefined;
+    const targetRepo = getStringFlag(flags, "target-repo");
+    const baseSha = getStringFlag(flags, "base-sha");
+    const tempRootDir = getStringFlag(flags, "temp-root");
+    try {
+      const runId = traceIdParam(id);
+      const handle = config !== undefined
+        ? await (() => {
+            if (typeof config !== "string" || !config.trim()) throw new Error("Invalid config");
+            return configuredTraces(path.resolve(config)).sandboxReplay(runId, {
+              projectId,
+              authorized: true,
+              targetRepo,
+              baseSha,
+              tempRootDir,
+            });
+          })()
+        : await createFactoryKernel({ homeDir, autoSeedDefaultFactory: false }).traces.sandboxReplay(runId, {
+            factoryId: traceIdParam(factory),
+            projectId,
+            authorized: true,
+            targetRepo,
+            baseSha,
+            tempRootDir,
+          });
+      console.log(
+        JSON.stringify(
+          {
+            sandbox: handle.sandbox,
+            authorized: handle.authorized,
+            sandboxDir: handle.sandboxDir,
+            runId: handle.runId,
+            baseSha: handle.baseSha,
+            targetRepo: handle.targetRepo,
+            commitMode: handle.commitMode,
+            externalSideEffectsBlocked: handle.externalSideEffectsBlocked,
+            blockedOperations: handle.blockedOperations,
+            createdAt: handle.createdAt,
+            cleanupNote: `Isolated verify-only worktree created. Clean up when finished: git -C "${handle.targetRepo}" worktree remove --force "${handle.sandboxDir}"`,
+          },
+          null,
+          2,
+        ),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/unauthorized/i.test(msg)) throw new Error(msg);
+      throw new Error(traceError(err));
+    }
+    return;
+  }
+
+  throw new Error("Use sf trace list|get <run-id>|replay <run-id>|compare <run-a> <run-b>|diagnose <run-id>|critical-path <run-id>|cost-coverage|sandbox-replay <run-id>");
 }
 
 async function handleSessionCommand(
@@ -851,6 +1090,507 @@ async function handleArtifactCommand(
   console.log(JSON.stringify({ count: artifacts.length, artifacts }, null, 2));
 }
 
+async function handleSchedulerCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "status";
+  if (sub !== "status" && sub !== "tick") {
+    throw new Error(`Unknown scheduler subcommand '${sub}'. Use status|tick.`);
+  }
+  const desc = readDaemonDescriptor(kernel.homeDir);
+  if (desc) {
+    try {
+      const endpoint = sub === "status" ? "/api/v1/scheduler/status" : "/api/v1/scheduler/tick";
+      const resp = await fetch(`${desc.url.replace(/\/+$/, "")}${endpoint}`, {
+        method: sub === "status" ? "GET" : "POST",
+        headers: {
+          ...(sub === "tick"
+            ? {
+                Authorization: `Bearer ${desc.token}`,
+                "Content-Type": "application/json",
+              }
+            : {}),
+        },
+        body: sub === "tick" ? JSON.stringify({ waitForInFlight: true }) : undefined,
+        signal: AbortSignal.timeout(5000),
+      });
+      if (resp.ok) {
+        console.log(JSON.stringify(await resp.json(), null, 2));
+        return;
+      }
+    } catch {
+      // Daemon unreachable; fall back to local kernel scheduler
+    }
+  }
+  if (sub === "status") {
+    console.log(JSON.stringify(kernel.getSchedulerStatus(), null, 2));
+    return;
+  }
+  console.log(JSON.stringify(await kernel.tickScheduler({ waitForInFlight: true }), null, 2));
+}
+
+async function handlePoolCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "status";
+  if (sub === "status") {
+    console.log(JSON.stringify(kernel.pool.status(), null, 2));
+    return;
+  }
+  if (sub === "reset") {
+    const key = parsed.positionals[1];
+    if (!key) throw new Error("Missing <key>");
+    const circuit = kernel.pool.reset(key);
+    console.log(JSON.stringify({ reset: true, key, circuit }, null, 2));
+    return;
+  }
+  throw new Error(`Unknown pool subcommand '${sub}'. Use status|reset <key>.`);
+}
+
+async function handleExceptionsCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "list";
+  if (sub === "list") {
+    const items = kernel.exceptions.list({
+      factoryId: getStringFlag(parsed.flags, "factory"),
+      projectId: getStringFlag(parsed.flags, "project"),
+      requirementId: getStringFlag(parsed.flags, "requirement"),
+      specId: getStringFlag(parsed.flags, "spec"),
+      runId: getStringFlag(parsed.flags, "run"),
+      category: getStringFlag(parsed.flags, "category") as ExceptionCategory | undefined,
+      severity: getStringFlag(parsed.flags, "severity") as ExceptionSeverity | undefined,
+      includeResolved: Boolean(parsed.flags.all),
+    });
+    console.log(JSON.stringify({ count: items.length, exceptions: items }, null, 2));
+    return;
+  }
+  if (sub === "ack") {
+    const id = parsed.positionals[1];
+    if (!id) throw new Error("Missing <exception-id>");
+    console.log(JSON.stringify(kernel.exceptions.acknowledge(id), null, 2));
+    return;
+  }
+  if (sub === "resolve") {
+    const id = parsed.positionals[1];
+    if (!id) throw new Error("Missing <exception-id>");
+    const action = getStringFlag(parsed.flags, "action") ?? parsed.positionals[2];
+    if (!action) throw new Error("Missing --action <action>");
+    const resolved = await resolveKernelException(kernel, id, action, {
+      note: getStringFlag(parsed.flags, "note"),
+      replanHint: getStringFlag(parsed.flags, "replan-hint"),
+    });
+    console.log(JSON.stringify(resolved, null, 2));
+    return;
+  }
+  throw new Error(`Unknown exceptions subcommand '${sub}'. Use list|ack|resolve <id>.`);
+}
+
+async function handleNotificationsCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "list";
+  if (sub === "list") {
+    const notifications = kernel.notifications.list({
+      unreadOnly: Boolean(parsed.flags.unread),
+      limit: parsed.flags.limit ? Number(parsed.flags.limit) : undefined,
+      category: getStringFlag(parsed.flags, "category") as NotificationCategory | undefined,
+      factoryId: getStringFlag(parsed.flags, "factory"),
+    });
+    const unreadCount = kernel.notifications.list({ unreadOnly: true }).length;
+    console.log(
+      JSON.stringify({ unreadCount, count: notifications.length, notifications }, null, 2)
+    );
+    return;
+  }
+  if (sub === "read-all") {
+    console.log(JSON.stringify({ ok: true, updatedCount: kernel.notifications.markAllRead() }, null, 2));
+    return;
+  }
+  if (sub === "read") {
+    const id = parsed.positionals[1];
+    if (!id) throw new Error("Missing <notification-id>");
+    if (id === "all") {
+      console.log(JSON.stringify({ ok: true, updatedCount: kernel.notifications.markAllRead() }, null, 2));
+      return;
+    }
+    const ok = kernel.notifications.markRead(id);
+    if (!ok) {
+      throw new Error(`Notification not found: ${id}`);
+    }
+    console.log(JSON.stringify({ ok: true, id, read: true }, null, 2));
+    return;
+  }
+  throw new Error(`Unknown notifications subcommand '${sub}'. Use list|read <id>|read-all.`);
+}
+
+async function handleRequirementCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0];
+  if (sub !== "decompose") {
+    throw new Error(`Unknown requirement subcommand '${sub ?? ""}'. Use decompose <reqId> --project <id>.`);
+  }
+  const requirementId = parsed.positionals[1];
+  if (!requirementId) throw new Error("Missing <requirement-id>");
+  const projectId = getStringFlag(parsed.flags, "project");
+  if (!projectId) throw new Error("Missing --project <project-id>");
+  const tasksJson = getStringFlag(parsed.flags, "tasks");
+  const goal = getStringFlag(parsed.flags, "goal");
+  let tasks: DecomposeTaskInput[] | undefined;
+  if (tasksJson) {
+    const parsedTasks = JSON.parse(tasksJson);
+    if (!Array.isArray(parsedTasks)) throw new Error("--tasks must be a JSON array");
+    tasks = parsedTasks as DecomposeTaskInput[];
+  } else if (goal) {
+    tasks = [{ goal }];
+  }
+  const plan = await kernel.requirements.decompose({
+    factoryId: getStringFlag(parsed.flags, "factory"),
+    projectId,
+    requirementId,
+    riskLevel: getStringFlag(parsed.flags, "risk") as RiskLevel | undefined,
+    tasks,
+    autoEnqueue: parsed.flags["no-enqueue"] ? false : undefined,
+    overwrite: Boolean(parsed.flags.overwrite),
+  });
+  console.log(JSON.stringify(plan, null, 2));
+}
+
+async function handleParallelCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "list";
+  const factoryId = getStringFlag(parsed.flags, "factory");
+
+  switch (sub) {
+    case "plan": {
+      const projectId = getStringFlag(parsed.flags, "project");
+      const requirementId = getStringFlag(parsed.flags, "requirement");
+      if (!projectId) throw new Error("Missing --project <project-id>");
+      if (!requirementId) throw new Error("Missing --requirement <requirement-id>");
+
+      const fileFlag = getStringFlag(parsed.flags, "file");
+      const nodesJson = getStringFlag(parsed.flags, "nodes");
+      let nodesRaw: unknown;
+      if (fileFlag) {
+        nodesRaw = JSON.parse(fs.readFileSync(path.resolve(fileFlag), "utf8"));
+      } else if (nodesJson) {
+        nodesRaw = JSON.parse(nodesJson);
+      } else {
+        throw new Error("Missing --nodes <json> or --file <path>");
+      }
+
+      const nodes = Array.isArray(nodesRaw)
+        ? (nodesRaw as ParallelTaskInput[])
+        : nodesRaw &&
+            typeof nodesRaw === "object" &&
+            Array.isArray((nodesRaw as { nodes?: unknown }).nodes)
+          ? ((nodesRaw as { nodes: ParallelTaskInput[] }).nodes)
+          : null;
+      if (!nodes) {
+        throw new Error("Parallel plan nodes must be a JSON array or an object with a nodes array");
+      }
+
+      const res = await kernel.parallel.plan({
+        factoryId,
+        planId: getStringFlag(parsed.flags, "plan-id"),
+        projectId,
+        requirementId,
+        repoPath: getStringFlag(parsed.flags, "repo"),
+        baseSha: getStringFlag(parsed.flags, "base-sha"),
+        failurePolicy: getStringFlag(parsed.flags, "failure-policy") as ParallelFailurePolicy | undefined,
+        overlapPolicy: getStringFlag(parsed.flags, "overlap-policy") as ScopeOverlapPolicy | undefined,
+        nodes,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    case "list": {
+      const projectId = getStringFlag(parsed.flags, "project");
+      const plans = kernel.parallel.list(factoryId, projectId);
+      console.log(JSON.stringify({ count: plans.length, plans }, null, 2));
+      return;
+    }
+    case "status": {
+      const planId = parsed.positionals[1];
+      if (!planId) throw new Error("Missing <plan-id>");
+      console.log(JSON.stringify(kernel.parallel.get(planId, factoryId), null, 2));
+      return;
+    }
+    case "run": {
+      const planId = parsed.positionals[1];
+      if (!planId) throw new Error("Missing <plan-id>");
+      const maxConcurrencyRaw = getStringFlag(parsed.flags, "max-concurrency");
+      const maxConcurrency = maxConcurrencyRaw ? Number(maxConcurrencyRaw) : undefined;
+      const opts = {
+        maxConcurrency,
+        approve: Boolean(parsed.flags.approve),
+        retryFailedOrRolledBack: Boolean(parsed.flags.retry),
+        autoIntegrate: Boolean(parsed.flags.integrate),
+      };
+      const res = parsed.flags.step
+        ? await kernel.parallel.step(planId, factoryId, opts)
+        : await kernel.parallel.run(planId, factoryId, opts);
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    case "integrate": {
+      const planId = parsed.positionals[1];
+      if (!planId) throw new Error("Missing <plan-id>");
+      const checksRaw = getStringFlag(parsed.flags, "checks");
+      const deterministicChecks = checksRaw ? JSON.parse(checksRaw) : undefined;
+      const receipt = await kernel.parallel.integrate(planId, factoryId, {
+        branchPrefix: getStringFlag(parsed.flags, "branch-prefix"),
+        prepareFresh: Boolean(parsed.flags.fresh),
+        deterministicChecks,
+      });
+      console.log(JSON.stringify(receipt, null, 2));
+      return;
+    }
+    case "rollback": {
+      const planId = parsed.positionals[1];
+      if (!planId) throw new Error("Missing <plan-id>");
+      const failedTaskId = getStringFlag(parsed.flags, "task") ?? parsed.positionals[2];
+      if (!failedTaskId) throw new Error("Missing --task <task-id>");
+      const rb = await kernel.parallel.rollback(planId, failedTaskId, factoryId, {
+        preserveWorktrees: !parsed.flags["no-preserve-worktrees"],
+      });
+      console.log(JSON.stringify(rb, null, 2));
+      return;
+    }
+    default:
+      throw new Error(
+        `Unknown parallel subcommand '${sub}'. Use plan|list|status|run|integrate|rollback.`
+      );
+  }
+}
+
+async function handleOptCommand(
+  kernel: SoftwareFactoryKernel,
+  parsed: ParsedArgs
+): Promise<void> {
+  const sub = parsed.positionals[0] ?? "readiness";
+  const factoryId = getStringFlag(parsed.flags, "factory");
+  const projectId = getStringFlag(parsed.flags, "project");
+  const limitStr = getStringFlag(parsed.flags, "limit");
+  const limit = limitStr ? Number(limitStr) : undefined;
+
+  switch (sub) {
+    case "readiness": {
+      const minSamples = getStringFlag(parsed.flags, "min-samples");
+      const minTotal = getStringFlag(parsed.flags, "min-total");
+      const minCov = getStringFlag(parsed.flags, "min-coverage");
+      const report = kernel.optimization.readiness({
+        factoryId,
+        projectId,
+        limit,
+        minSamplesPerBucket: minSamples ? Number(minSamples) : undefined,
+        minTotalValidSamples: minTotal ? Number(minTotal) : undefined,
+        minCoverageRate: minCov ? Number(minCov) : undefined,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    case "profiles": {
+      const opts = {
+        factoryId,
+        projectId,
+        limit,
+        excludeSynthetic: Boolean(parsed.flags["exclude-synthetic"]),
+        excludeIncomplete: Boolean(parsed.flags["exclude-incomplete"]),
+      };
+      const snap = parsed.flags.cached
+        ? kernel.optimization.getProfiles(opts)
+        : kernel.optimization.profiles({ ...opts, persist: true });
+      console.log(JSON.stringify(snap, null, 2));
+      return;
+    }
+    case "evaluate": {
+      const policyId = parsed.positionals[1] ?? getStringFlag(parsed.flags, "policy-id") ?? "candidate";
+      const candidateRaw = getStringFlag(parsed.flags, "candidate");
+      const baselineRaw = getStringFlag(parsed.flags, "baseline");
+      const minConfRaw = getStringFlag(parsed.flags, "min-confidence");
+      const maxRepairRaw = getStringFlag(parsed.flags, "max-repair-rounds");
+      const skipNodes = splitCsv(getStringFlag(parsed.flags, "skip-nodes"));
+
+      let candidatePolicy: OptimizationPolicy | undefined;
+      if (candidateRaw) {
+        candidatePolicy = JSON.parse(candidateRaw) as OptimizationPolicy;
+      } else if (minConfRaw || maxRepairRaw || skipNodes) {
+        candidatePolicy = {
+          id: policyId,
+          ...(minConfRaw ? { minConfidence: Number(minConfRaw) } : {}),
+          ...(maxRepairRaw ? { maxRepairRounds: Number(maxRepairRaw) } : {}),
+          ...(skipNodes ? { skipNodes } : {}),
+        };
+      }
+      const baselinePolicy = baselineRaw
+        ? (JSON.parse(baselineRaw) as OptimizationPolicy)
+        : undefined;
+      const report = await kernel.optimization.evaluatePolicy({
+        policyId,
+        candidatePolicy,
+        baselinePolicy,
+        factoryId,
+        projectId,
+        limit,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    case "policy": {
+      const action = parsed.positionals[1] ?? "list";
+      if (action === "list") {
+        const state = kernel.optimization.policyState();
+        console.log(
+          JSON.stringify(
+            {
+              activePolicyId: state.activePolicyId,
+              updatedAt: state.updatedAt,
+              policies: kernel.optimization.policies(),
+            },
+            null,
+            2
+          )
+        );
+        return;
+      }
+      if (action === "register") {
+        const id = parsed.positionals[2];
+        if (!id) throw new Error("Missing <policy-id>");
+        const policyJson = getStringFlag(parsed.flags, "policy");
+        const parsedPolicy = policyJson
+          ? ({ ...(JSON.parse(policyJson) as OptimizationPolicy), id })
+          : ({ id, name: getStringFlag(parsed.flags, "name") } as OptimizationPolicy);
+        console.log(JSON.stringify(kernel.optimization.registerPolicy(parsedPolicy), null, 2));
+        return;
+      }
+      if (action === "rollback") {
+        const id = parsed.positionals[2];
+        console.log(JSON.stringify(kernel.optimization.rollbackPolicy(id), null, 2));
+        return;
+      }
+      let policyId = parsed.positionals[2];
+      let mode: PolicyLifecycleMode | undefined;
+      if (action === "mode") {
+        mode = parsed.positionals[3] as PolicyLifecycleMode | undefined;
+      } else if (action === "activate") {
+        mode = "active";
+      } else if (action === "shadow") {
+        mode = "shadow";
+      } else if (action === "disable") {
+        mode = "disabled";
+      } else {
+        throw new Error(
+          `Unknown opt policy action '${action}'. Use list|register|mode|activate|shadow|disable|rollback.`
+        );
+      }
+      if (!policyId) throw new Error("Missing <policy-id>");
+      if (!mode || !["disabled", "shadow", "active", "rolled_back"].includes(mode)) {
+        throw new Error("Invalid policy mode. Expected disabled|shadow|active|rolled_back.");
+      }
+      const policyJson = getStringFlag(parsed.flags, "policy");
+      const policy = policyJson ? (JSON.parse(policyJson) as OptimizationPolicy) : undefined;
+      const updated = kernel.optimization.setPolicyMode(policyId, mode, {
+        confirm: Boolean(parsed.flags.confirm),
+        factoryId,
+        projectId,
+        policy,
+      });
+      console.log(JSON.stringify(updated, null, 2));
+      return;
+    }
+    case "experience": {
+      const action = parsed.positionals[1] ?? "list";
+      if (action === "list") {
+        const items = kernel.optimization.experiences({
+          status: getStringFlag(parsed.flags, "status") as ExperienceStatus | undefined,
+          kind: getStringFlag(parsed.flags, "kind") as ExperienceKind | undefined,
+          factoryId,
+          projectId,
+          roleId: getStringFlag(parsed.flags, "role"),
+        });
+        console.log(JSON.stringify({ count: items.length, experiences: items }, null, 2));
+        return;
+      }
+      if (action === "extract") {
+        const minRep = getStringFlag(parsed.flags, "min-repeats");
+        const added = kernel.optimization.extractExperiences({
+          factoryId,
+          projectId,
+          limit,
+          minSuccessRepeats: minRep ? Number(minRep) : undefined,
+        });
+        console.log(JSON.stringify({ count: added.length, added }, null, 2));
+        return;
+      }
+      const expId = parsed.positionals[2];
+      if (!expId) throw new Error("Missing <experience-id>");
+      if (action === "approve") {
+        const approved = kernel.optimization.approveExperience(expId, {
+          targetType: getStringFlag(parsed.flags, "target") as ExperienceTargetType | undefined,
+          scope: getStringFlag(parsed.flags, "scope") as PersistenceScope | undefined,
+          scopeId: getStringFlag(parsed.flags, "scope-id"),
+          adrTitle: getStringFlag(parsed.flags, "title"),
+          category: getStringFlag(parsed.flags, "category"),
+          factoryId,
+          projectId,
+        });
+        console.log(JSON.stringify(approved, null, 2));
+        return;
+      }
+      if (action === "reject") {
+        const rejected = kernel.optimization.rejectExperience(
+          expId,
+          getStringFlag(parsed.flags, "reason")
+        );
+        console.log(JSON.stringify(rejected, null, 2));
+        return;
+      }
+      if (action === "rollback") {
+        console.log(JSON.stringify(kernel.optimization.rollbackExperience(expId), null, 2));
+        return;
+      }
+      throw new Error(
+        `Unknown opt experience action '${action}'. Use list|extract|approve|reject|rollback.`
+      );
+    }
+    case "calibrate": {
+      const minConf = getStringFlag(parsed.flags, "min-confidence");
+      const report = await kernel.optimization.calibrate({
+        factoryId,
+        projectId,
+        limit,
+        currentMinConfidence: minConf ? Number(minConf) : undefined,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    case "workflow-advice": {
+      const topRaw = getStringFlag(parsed.flags, "top");
+      const report = await kernel.optimization.workflowAdvice({
+        factoryId,
+        projectId,
+        pipelineId: getStringFlag(parsed.flags, "pipeline"),
+        topN: topRaw ? Number(topRaw) : undefined,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    default:
+      throw new Error(
+        `Unknown opt subcommand '${sub}'. Use readiness|profiles|evaluate|policy|experience|calibrate|workflow-advice.`
+      );
+  }
+}
+
 async function handleServeCommand(
   kernel: SoftwareFactoryKernel,
   parsed: ParsedArgs
@@ -861,10 +1601,16 @@ async function handleServeCommand(
     throw new Error(`Invalid port: ${String(parsed.flags.port)}`);
   }
 
+  let resolveWait!: () => void;
+  const waitUntilClosed = new Promise<void>((resolve) => {
+    resolveWait = resolve;
+  });
+
   const running = await startFactoryServer({
     kernel,
     host,
     port,
+    onShutdown: resolveWait,
   });
 
   console.log(
@@ -883,13 +1629,123 @@ async function handleServeCommand(
     )
   );
 
-  await new Promise<void>((resolve) => {
-    const shutdown = () => {
-      void running.close().finally(() => resolve());
-    };
-    process.once("SIGINT", shutdown);
-    process.once("SIGTERM", shutdown);
-  });
+  const shutdown = () => {
+    void running.close().finally(() => resolveWait());
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
+  await waitUntilClosed;
+}
+
+async function handleDaemonCommand(parsed: ParsedArgs, homeDir?: string): Promise<void> {
+  const sub = parsed.positionals[0] ?? "status";
+  switch (sub) {
+    case "status": {
+      const status = await getDaemonStatus(homeDir, {
+        includeCoherence: parsed.flags["no-coherence"] !== true,
+        probeRemotePeers: Boolean(parsed.flags.peers),
+      });
+      console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+    case "start": {
+      const host = getStringFlag(parsed.flags, "host", "127.0.0.1")!;
+      const port = Number(getStringFlag(parsed.flags, "port", "18920"));
+      if (!Number.isInteger(port) || port < 0 || port > 65535) {
+        throw new Error(`Invalid port: ${String(parsed.flags.port)}`);
+      }
+      const waitReadyMs = parsed.flags["wait-ms"] ? Number(parsed.flags["wait-ms"]) : undefined;
+      const status = await startDaemonDetached({
+        homeDir,
+        host,
+        port,
+        waitReadyMs,
+      });
+      console.log(JSON.stringify(status, null, 2));
+      return;
+    }
+    case "stop": {
+      const timeoutMs = parsed.flags.timeout ? Number(parsed.flags.timeout) : undefined;
+      const res = await stopDaemon(homeDir, { timeoutMs });
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.stopped) process.exitCode = 1;
+      return;
+    }
+    case "restart": {
+      const host = getStringFlag(parsed.flags, "host");
+      const portFlag = getStringFlag(parsed.flags, "port");
+      const port = portFlag !== undefined ? Number(portFlag) : undefined;
+      if (port !== undefined && (!Number.isInteger(port) || port < 0 || port > 65535)) {
+        throw new Error(`Invalid port: ${String(parsed.flags.port)}`);
+      }
+      const stopTimeoutMs = parsed.flags.timeout ? Number(parsed.flags.timeout) : undefined;
+      const res = await restartDaemon({
+        homeDir,
+        host,
+        port,
+        stopTimeoutMs,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    default:
+      throw new Error(`Unknown daemon subcommand '${sub}'. Use status|start|stop|restart.`);
+  }
+}
+
+async function handleVersionCommand(parsed: ParsedArgs, homeDir?: string): Promise<void> {
+  const sub = parsed.positionals[0] ?? "check";
+  switch (sub) {
+    case "check": {
+      const report = await inspectVersionCoherence({
+        homeDir,
+        probeRemotePeers: parsed.flags["no-peers"] !== true,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      return;
+    }
+    case "history": {
+      if (parsed.flags.record) {
+        const recorded = recordVersionSnapshot({
+          homeDir,
+          note: getStringFlag(parsed.flags, "note"),
+          source: "manual",
+        });
+        console.log(JSON.stringify(recorded, null, 2));
+        return;
+      }
+      console.log(JSON.stringify(readVersionHistory(homeDir), null, 2));
+      return;
+    }
+    case "plan": {
+      const action = getStringFlag(parsed.flags, "action") === "rollback" ? "rollback" : "upgrade";
+      const coherence = await inspectVersionCoherence({
+        homeDir,
+        probeRemotePeers: false,
+      });
+      const plan = planUpgradeOrRollback({
+        homeDir,
+        action,
+        targetVersion: getStringFlag(parsed.flags, "version"),
+        targetId: getStringFlag(parsed.flags, "id"),
+        coherence,
+      });
+      console.log(JSON.stringify({ coherence, plan }, null, 2));
+      return;
+    }
+    case "rollback": {
+      const res = rollbackVersion({
+        homeDir,
+        targetId: getStringFlag(parsed.flags, "id"),
+        targetVersion: getStringFlag(parsed.flags, "version"),
+        dryRun: Boolean(parsed.flags["dry-run"]),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    default:
+      throw new Error(`Unknown version subcommand '${sub}'. Use check|history|rollback.`);
+  }
 }
 
 async function runOnboarding(parsed: ParsedArgs) {
@@ -969,7 +1825,30 @@ async function main(): Promise<void> {
   const parsed = parseCliArgs(process.argv.slice(2));
   const homeDir = getStringFlag(parsed.flags, "home");
 
-  if (parsed.command === "trace") return handleTraceCommand(parsed, homeDir);
+  if (parsed.command === "--version" || parsed.command === "-v") {
+    const fp = computeBuildFingerprint(APP_ROOT);
+    if (parsed.flags.json) {
+      console.log(JSON.stringify({ version: fp.version, buildHash: fp.buildHash, webVersion: fp.webVersion }, null, 2));
+    } else {
+      console.log(fp.version);
+    }
+    return;
+  }
+
+  if (parsed.command === "daemon") {
+    await handleDaemonCommand(parsed, homeDir);
+    return;
+  }
+
+  if (parsed.command === "version") {
+    await handleVersionCommand(parsed, homeDir);
+    return;
+  }
+
+  if (parsed.command === "trace") {
+    await handleTraceCommand(parsed, homeDir);
+    return;
+  }
 
   // Offline onboarding must not initialize a registry or seed a factory.
   if (parsed.command === "project" && ["onboard", "replay", "check"].includes(parsed.positionals[0] ?? "")) {
@@ -1083,6 +1962,41 @@ async function main(): Promise<void> {
 
   if (parsed.command === "serve") {
     await handleServeCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "scheduler") {
+    await handleSchedulerCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "pool") {
+    await handlePoolCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "exceptions") {
+    await handleExceptionsCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "notifications") {
+    await handleNotificationsCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "requirement" || parsed.command === "requirements") {
+    await handleRequirementCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "parallel") {
+    await handleParallelCommand(kernel, parsed);
+    return;
+  }
+
+  if (parsed.command === "opt") {
+    await handleOptCommand(kernel, parsed);
     return;
   }
 

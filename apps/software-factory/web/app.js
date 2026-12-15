@@ -1,5 +1,6 @@
 import { createTraceBoard } from "./trace.js";
 import { createDeliveryBoard } from "./delivery.js";
+import { createGlobalConsole } from "./global.js";
 
 const DAEMON_TOKEN =
   document.querySelector('meta[name="sf-daemon-token"]')?.getAttribute("content") ?? "";
@@ -57,10 +58,10 @@ function showToast(msg) {
   showToast._timer = setTimeout(() => el.classList.add("hidden"), 3200);
 }
 
-async function api(method, pathname, body) {
+async function api(method, pathname, body, opts = {}) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if ((method !== "GET" || pathname === "/api/v1/factories?discover=1") && DAEMON_TOKEN) {
+  if ((method !== "GET" || pathname === "/api/v1/factories?discover=1" || opts.sendAuthOnGet) && DAEMON_TOKEN) {
     headers.Authorization = `Bearer ${DAEMON_TOKEN}`;
   }
   const resp = await fetch(pathname, {
@@ -2100,7 +2101,9 @@ function switchMainTab(name, runId, projectId) {
     p.classList.toggle("active", p.id === `panel-${name}`);
   });
   trace.toggle(name === "trace", runId, projectId);
-  if (name === "delivery") {
+  if (name === "global") {
+    void globalConsole.refresh();
+  } else if (name === "delivery") {
     void delivery.load();
   } else if (name === "memory") {
     void refreshMemoryAndAdrs();
@@ -2129,6 +2132,7 @@ function connectWebSocket() {
       if (msg.type === "event" && msg.event) {
         const evt = msg.event;
         void refreshHealth();
+        globalConsole.onWsEvent(evt);
         if (
           evt.type === "factory.registered" ||
           evt.type === "factory.unregistered" ||
@@ -2271,6 +2275,7 @@ function initEventBindings() {
   document.getElementById("btn-refresh-all").addEventListener("click", () => {
     void refreshHealth();
     void loadFactories();
+    void globalConsole.refresh();
   });
 
   document.getElementById("btn-set-default")?.addEventListener("click", async () => {
@@ -2584,8 +2589,20 @@ function initEventBindings() {
   });
 }
 
-const trace = createTraceBoard({ token: DAEMON_TOKEN, esc });
+const trace = createTraceBoard({
+  token: DAEMON_TOKEN,
+  esc,
+  onDrillChange(patch) {
+    globalConsole.setDrill(patch);
+  },
+});
 function openTrace(runId, projectId) {
+  globalConsole.setDrill({
+    ...(state.selectedFactoryId ? { factoryId: state.selectedFactoryId } : {}),
+    ...(projectId ? { projectId } : {}),
+    runId,
+    traceId: runId,
+  });
   switchMainTab("trace", runId, projectId);
 }
 
@@ -2593,9 +2610,45 @@ const delivery = createDeliveryBoard({
   openTrace,
   api, esc, fmtTime, showToast, openCreateSpecModal,
   openSession(runId, projectId) {
+    globalConsole.setDrill({
+      ...(state.selectedFactoryId ? { factoryId: state.selectedFactoryId } : {}),
+      ...(projectId ? { projectId } : {}),
+      runId,
+    });
     switchMainTab("sessions");
     void selectSession(runId, projectId);
   },
+});
+
+const globalConsole = createGlobalConsole({
+  api,
+  esc,
+  fmtTime,
+  showToast,
+  switchMainTab,
+  selectFactory,
+  openProjectDelivery(projectId) {
+    switchMainTab("delivery");
+    delivery.openProject(projectId);
+  },
+  openRequirementDelivery(projectId, requirementId) {
+    switchMainTab("delivery");
+    delivery.openProject(projectId, requirementId);
+  },
+  openSession(runId, projectId) {
+    switchMainTab("sessions");
+    void selectSession(runId, projectId);
+  },
+  openTrace,
+  filterSessions(status) {
+    state.statusFilter = status || "";
+    const sel = document.getElementById("session-status-filter");
+    if (sel) sel.value = state.statusFilter;
+    switchMainTab("sessions");
+    void loadSessions();
+  },
+  getSelectedFactoryId: () => state.selectedFactoryId,
+  refreshFactories: loadFactories,
 });
 
 initEventBindings();
@@ -2603,3 +2656,4 @@ connectWebSocket();
 void loadPresets();
 void refreshHealth();
 void loadFactories();
+void globalConsole.refresh();

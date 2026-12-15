@@ -1174,7 +1174,17 @@ export type FactoryEventType =
   | "decision.completed"
   | "adr.recorded"
   | "scope.updated"
-  | "workspace.pruned";
+  | "workspace.pruned"
+  | "parallel.planned"
+  | "parallel.task_updated"
+  | "parallel.integrated"
+  | "parallel.conflict_escalated"
+  | "parallel.rolled_back"
+  | "routing.shadow"
+  | "routing.active"
+  | "optimization.policy_changed"
+  | "optimization.experience_extracted"
+  | "optimization.experience_decided";
 
 export interface FactoryEvent {
   seq: number;
@@ -1267,4 +1277,81 @@ export interface DaemonDescriptor {
   token: string;
   startedAt: string;
   homeDir: string;
+  version?: string;
+  buildHash?: string;
+  packageRoot?: string;
+  entryPath?: string;
+}
+
+export type VersionTargetKind =
+  | "local_package"
+  | "running_daemon"
+  | "web_assets"
+  | "global_cli"
+  | "remote_peer";
+
+export type VersionTargetState =
+  | "coherent"
+  | "mismatch"
+  | "offline"
+  | "unknown"
+  | "not_installed";
+
+export interface VersionTargetStatus {
+  id: string;
+  kind: VersionTargetKind;
+  label: string;
+  status: VersionTargetState;
+  version?: string | null;
+  buildHash?: string | null;
+  location?: string | null;
+  detail?: string;
+  reachable?: boolean;
+}
+
+export interface VersionMismatch {
+  targetId: string;
+  kind: VersionTargetKind;
+  expectedVersion: string;
+  expectedBuildHash?: string;
+  actualVersion?: string | null;
+  actualBuildHash?: string | null;
+  reason: string;
+}
+
+export interface VersionCoherenceReport {
+  checkedAt: string;
+  coherent: boolean;
+  localVersion: string;
+  localBuildHash: string;
+  localWebVersion: string;
+  packageRoot: string;
+  mismatches: VersionMismatch[];
+  targets: VersionTargetStatus[];
+}
+
+export interface DaemonStatusView {
+  running: boolean;
+  healthy: boolean;
+  homeDir: string;
+  descriptorPath: string;
+  lockPath: string;
+  pid: number | null;
+  pidAlive: boolean;
+  host?: string;
+  port?: number;
+  url?: string;
+  wsUrl?: string;
+  startedAt?: string;
+  version?: string;
+  buildHash?: string;
+  packageRoot?: string;
+  entryPath?: string;
+  lockPresent: boolean;
+  lockStale: boolean;
+  lockPid?: number;
+  lockNonce?: string;
+  health?: Record<string, unknown> | null;
+  coherence?: VersionCoherenceReport;
+  error?: string;
 }
