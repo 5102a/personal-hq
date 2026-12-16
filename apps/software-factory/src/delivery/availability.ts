@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { unitScope as scope } from "../state/authorization.js";
 import { digest } from "../state/actions.js";
 import type { RunReceipt, RunState, SessionSummary } from "../types.js";
 import { waitingRequests, matchesWaitingReceipt } from "./approvals.js";
@@ -9,12 +10,6 @@ export interface AvailableActions {
   nextAction: string;
   relatedRunId?: string;
   receiptDigest?: string;
-}
-
-type Scope = Pick<RunState, "factoryId" | "projectId" | "requirementId" | "specId" | "pipelineId" | "revision">;
-
-function scope(s: Scope): string {
-  return JSON.stringify([s.factoryId, s.projectId, s.requirementId, s.specId, s.pipelineId, s.revision?.unitId]);
 }
 
 // Only a comparison hint. A newer sibling (including a rerun) cannot retire this one.
@@ -50,7 +45,7 @@ export function resolveAvailableActions(
   return { kind: "approval", receiptDigest: request.receiptDigest, nextAction: receipt.nextAction };
 }
 
-type Pass = Scope & Pick<SessionSummary, "sessionId" | "startedAt" | "status">;
+type Pass = Parameters<typeof scope>[0] & Pick<SessionSummary, "sessionId" | "startedAt" | "status">;
 
 function newerPass(dir: string, state: RunState): Pass | undefined {
   if (state.wait?.reason !== "yellow_gate_approval" || !state.projectId || !state.requirementId) return;

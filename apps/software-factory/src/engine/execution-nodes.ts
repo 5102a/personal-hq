@@ -1,3 +1,5 @@
+import type { ApprovalRequest } from "../delivery/approvals.js";
+import { authorizationRequest, readAuthorization, validDecisionExpiry } from "../state/authorization.js";
 import fs from "node:fs";
 import path from "node:path";
 import { appendTrace } from "../trace/store.js";
@@ -132,13 +134,22 @@ export function dependencyRuns(
   return { runs, missing };
 }
 
+export function validBuildGrant(state: RunState, dir: string, grant: ApprovalRequest) {
+  if (grant.status !== "approved" || (grant.expiresAt !== undefined && !validDecisionExpiry(grant.expiresAt))) return false;
+  const proof = grant.authorization;
+  if (!proof) return state.approvalProvenance !== "strict";
+  const active = readAuthorization(dir, proof.requestDigest);
+  return active?.grantRef === proof.grantRef && !active.revokedAt && validDecisionExpiry(active.expiresAt) &&
+    authorizationRequest(state, grant).requestDigest === proof.requestDigest;
+}
+
 // Intake approval has already been consumed by planning. Only unconsumed build grants
 // need to survive subsequent node waits, resource contention and host restarts.
-export function expiredBuildGrant(state: RunState) {
+export function expiredBuildGrant(state: RunState, dir: string) {
   const latest = new Map(state.approvalHistory?.filter(a => a.status === "approved")
     .map(a => [a.scope, a]));
   for (const grant of latest.values()) {
-    if (grant.expiresAt === undefined || Date.parse(grant.expiresAt) > Date.now()) continue;
+    if (validBuildGrant(state, dir, grant)) continue;
     if (grant.reason === "yellow_gate_approval" && state.approved) return grant;
     if (grant.reason === "node_review" && grant.nodeId &&
         state.confirmations?.[grant.nodeId]?.status === "confirmed") return grant;

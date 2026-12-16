@@ -184,7 +184,7 @@ Usage:
     sf plan <spec-path-or-id> [--effort <level>] [--factory <id> | --config <factory.yaml>]
     sf verify-revision <spec-path-or-id> --base-sha <sha> --head-sha <sha> [--unit <id>] [--project <id>] [--factory <id> | --config <factory.yaml>]
     sf run <spec-path-or-id> [--previous-run <run-id>] [--effort <level>] [--factory <id> | --config <factory.yaml>] [--approve] [--dry-run]
-    sf resume <run-id> [--continue-plan | --approve [--compared-run <id>]] [--approval-id <id>] [--effort <level>] [--factory <id> | --config <factory.yaml>]
+    sf resume <run-id> [--continue-plan | --approve [--compared-run <id>]] [--approval-id <id>] [--grant <ref>] [--effort <level>] [--factory <id> | --config <factory.yaml>]
     sf signals --factory <id>  (foreground, one input-readiness event per JSON line on stdin)
     sf status [run-id] [--factory <id> | --config <factory.yaml>]
     sf clean <run-id> [--factory <id> | --config <factory.yaml>] [--delete-branch]
@@ -202,7 +202,8 @@ Usage:
     sf session list [--factory <id>] [--project <project-id>] [--status <status>] [--limit <n>]
     sf session show <session-id> [--factory <id>]
     sf session events <session-id> [--after <seq>]
-    sf session approve <session-id> [--approval-id <id>] [--reject] [--comment <text>]
+    sf session approval-audit [--factory <id>] [--project <project-id>]
+    sf session approve <session-id> [--approval-id <id>] [--grant <ref>] [--reject] [--comment <text>]
     sf session cancel <session-id>
 
   Service & Protocol Interfaces:
@@ -843,12 +844,16 @@ async function handleSessionCommand(
       );
       return;
     }
+    case "approval-audit":
+      console.log(JSON.stringify(await kernel.approvals.audit({ factoryId, projectId: getStringFlag(parsed.flags, "project") }), null, 2));
+      return;
     case "approve": {
       const sid = parsed.positionals[1];
       if (!sid) throw new Error("Missing <session-id>");
       const res = await kernel.sessions.approve(sid, {
         factoryId,
         approvalId: getStringFlag(parsed.flags, "approval-id"),
+        grantRef: getStringFlag(parsed.flags, "grant"),
         decision: parsed.flags.reject ? "reject" : "approve",
         comment: getStringFlag(parsed.flags, "comment"),
         wait: true,
@@ -863,7 +868,7 @@ async function handleSessionCommand(
       return;
     }
     default:
-      throw new Error(`Unknown session subcommand '${sub}'. Use list|show|events|approve|cancel.`);
+      throw new Error(`Unknown session subcommand '${sub}'. Use list|show|events|approval-audit|approve|cancel.`);
   }
 }
 
@@ -2144,6 +2149,7 @@ async function main(): Promise<void> {
         const res = await kernel.sessions.resume(runId, {
           factoryId: target.factoryId,
           approvalId: getStringFlag(parsed.flags, "approval-id"),
+          grantRef: getStringFlag(parsed.flags, "grant"),
           continuePlan: parsed.flags["continue-plan"] === true,
           comparedRunId: getStringFlag(parsed.flags, "compared-run"),
           approve: parsed.flags.approve === true || parsed.flags.approve === "true",
@@ -2158,6 +2164,7 @@ async function main(): Promise<void> {
           configPath: target.configPath ?? DEFAULT_CONFIG,
           homeDir: kernel.homeDir,
           approvalId: getStringFlag(parsed.flags, "approval-id"),
+          grantRef: getStringFlag(parsed.flags, "grant"),
           continuePlan: parsed.flags["continue-plan"] === true,
           comparedRunId: getStringFlag(parsed.flags, "compared-run"),
           approve: parsed.flags.approve === true || parsed.flags.approve === "true",

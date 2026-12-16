@@ -1,9 +1,11 @@
 import crypto from "node:crypto";
 import { withTimeout } from "../exec/deadline.js";
 import { checkoutRevision, inspectRevision, revisionRequest } from "../workspace/revision.js";
+import { slugifyFactoryId } from "../kernel/registry.js";
 import { waitingActions } from "../delivery/availability.js";
 import { pinWorkflow } from "../delivery/workflows.js";
-import { matchesWaitingReceipt, recordApprovalRequest, recordApprovalDecision, traceApproval } from "../delivery/approvals.js";
+import { claimApproval, currentReceipt, isApprovalReplay, strictApproval } from "../state/authorization.js";
+import { matchesWaitingReceipt, preapproval, recordApprovalRequest, recordApprovalDecision, traceApproval } from "../delivery/approvals.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -21,8 +23,8 @@ import {
   resolveEffectiveWorkOrder,
 } from "../config/loader.js";
 import { executeDecisionGate } from "../decision/engine.js";
-import { claim, digest } from "../state/actions.js";
-import { confirmExecutionNode, nodeDecisionSpanId, dependencyRuns, expiredBuildGrant, matchingResources, nodePolicyDigest, reserveResource } from "./execution-nodes.js";
+import { digest } from "../state/actions.js";
+import { confirmExecutionNode, nodeDecisionSpanId, dependencyRuns, expiredBuildGrant, validBuildGrant, matchingResources, nodePolicyDigest, reserveResource } from "./execution-nodes.js";
 import { effectiveRoles, runSnapshot } from "./snapshot.js";
 import { resolveInputs } from "./inputs.js";
 import { recallAdrs } from "../state/adr-store.js";
@@ -100,6 +102,7 @@ export interface RunWorkOrderOptions {
 }
 
 export interface ResumeRunOptions {
+  grantRef?: string;
   continuePlan?: boolean;
   comparedRunId?: string;
   expectedReceiptDigest?: string;
@@ -645,7 +648,7 @@ async function executePipeline(
     state.approved = false;
     state.wait = { reason, nodeId, gaps, since: new Date().toISOString() };
     if (state.status === "paused_for_approval" &&
-        (state.executionNodes?.length || reason === "decision_gate_escalation" || state.approvalHistory?.length)) {
+        (state.approvalProvenance === "strict" || state.executionNodes?.length || reason === "decision_gate_escalation" || state.approvalHistory?.length)) {
       state.wait.approvalId = crypto.randomUUID();
     }
     state.inputDigest = runSnapshot(state, spec, config, runtimeMeta?.pipeline);
@@ -1074,7 +1077,7 @@ async function executePipeline(
       return pause("verifier_environment", [{ owner: "environment", inputs: ["aap recipe run"] }]);
     }
     const renewExpiredGrant = () => {
-      const grant = expiredBuildGrant(state);
+      const grant = expiredBuildGrant(state, runDir);
       if (!grant) return;
       if (!grant.nodeId) return pause("yellow_gate_approval");
       const confirmation = state.confirmations![grant.nodeId]!;
@@ -1117,6 +1120,7 @@ async function executePipeline(
     }
     if (spec.metadata.riskLevel === "yellow" && state.approved && !state.operatorActions?.length) {
       state.operatorActions = ["approve"];
+      (state.approvalHistory ??= []).push(preapproval(state));
       trace.emit({ kind: "approval", type: "approval.preapproved", spanId: "approval:initial",
         parentSpanId: "run", status: "confirmed", reason: "yellow_gate_approval" });
       prerequisites.push("approval:initial");
@@ -1821,6 +1825,9 @@ async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionReques
   const configDir = path.dirname(absConfigPath);
   const config = loadFactoryConfig(absConfigPath, { homeDir: opts.homeDir });
 
+  if (!opts.factoryId && config.runtime.approvalProvenance === "strict") {
+    opts = { ...opts, factoryId: slugifyFactoryId(config.metadata.name) };
+  }
   const absSpecPath = path.resolve(opts.specPath);
   const specDir = path.dirname(absSpecPath);
   const projectsDir = opts.projectsDir ?? path.join(configDir, "projects");
@@ -1893,7 +1900,8 @@ async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionReques
     configPath: absConfigPath,
     status: "running",
     currentStage: "intake",
-    approved: opts.approve === true,
+    approvalProvenance: config.runtime.approvalProvenance ?? "audit",
+    approved: opts.approve === true && config.runtime.approvalProvenance !== "strict",
     startedAt: now,
     updatedAt: now,
     targetRepo,
@@ -1955,6 +1963,24 @@ async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionReques
 
 export class StillWaiting extends Error {}
 
+export async function checkApprovalSnapshot(dir: string, state: RunState, config: FactoryConfig,
+  { spec, project, pipeline }: { spec: WorkOrder; project?: ProjectConfig; pipeline?: PipelineConfig }) {
+  const base = await resolveBase(state.targetRepo, state.baseBranch, config.runtime);
+  if (base !== state.baseSha || spec.metadata.riskLevel === "red" ||
+      resolveTargetRepo(spec, path.dirname(state.specPath)) !== state.targetRepo ||
+      runSnapshot(state, spec, config, pipeline) !== state.inputDigest) {
+    throw new Error("Run inputs, permissions or Git base changed. Replan as a new run.");
+  }
+  const { versions, gaps } = resolveInputs(spec, project);
+  if (Object.entries(state.inputVersions ?? {}).some(([id, version]) => versions[id] !== version)) {
+    throw new Error("External input version changed. Replan as a new run.");
+  }
+  if (state.plan && digest(JSON.parse(fs.readFileSync(path.join(dir, "plan.json"), "utf8"))) !== digest(state.plan)) {
+    throw new Error("Plan changed. Replan as a new run.");
+  }
+  return { gaps };
+}
+
 export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promise<RunReceipt>> {
   checkRunId(opts.runId);
   const absConfigPath = path.resolve(opts.configPath);
@@ -1963,9 +1989,21 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
   const runsDir = opts.runsDir ? path.resolve(opts.runsDir) : resolveRunsDir(config, configDir);
   const runDir = path.join(runsDir, opts.runId);
   if (!fs.existsSync(runDir)) throw new Error("Unknown run");
-  const release = claim(path.join(runDir, "resume.lock"));
+  const release = claimApproval(runDir);
   try {
     const state = loadRunState(runDir);
+    const savedVersion = digest(state);
+    if (state.runId !== opts.runId || state.configPath !== absConfigPath ||
+        (opts.factoryId && state.factoryId !== opts.factoryId)) throw new Error("Run identity changed");
+    if (strictApproval(state, config)) state.approvalProvenance = "strict";
+    if (opts.grantRef !== undefined) {
+      if (opts.approve !== true || opts.continuePlan) throw new Error("Authorization requires an explicit approval");
+      if (isApprovalReplay(state, "approve", opts)) {
+        const receipt = currentReceipt(runDir, state);
+        return async () => receipt;
+      }
+      if (state.status !== "paused_for_approval" || state.wait?.reason === "dry_run_plan_only") throw new Error("Invalid authorization target");
+    }
     if (opts.expectedReceiptDigest !== undefined &&
         digest(JSON.parse(fs.readFileSync(path.join(runDir, "receipt.json"), "utf8"))) !== opts.expectedReceiptDigest) {
       throw new Error("Stale waiting receipt");
@@ -1985,8 +2023,9 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
     const preview = state.status === "paused_for_approval" && state.wait.reason === "dry_run_plan_only";
     if (opts.continuePlan && (!preview || opts.approve)) throw new Error("Expected an unapproved plan preview");
     if (state.status === "paused_for_approval" && !preview && opts.approve !== true) throw new Error("Explicit approval required");
-    if (state.runId !== opts.runId || state.configPath !== absConfigPath ||
-        (opts.factoryId && state.factoryId !== opts.factoryId)) throw new Error("Run identity changed");
+    if (state.approvalProvenance === "strict" && opts.reasoningEffort && opts.reasoningEffort !== state.reasoningEffortOverride) {
+      throw new Error("Run permissions changed. Replan as a new run.");
+    }
     const projectsDir = opts.projectsDir ?? path.join(configDir, "projects");
     const pipelinesDir = opts.pipelinesDir ?? path.join(configDir, "pipelines");
     const { spec, project, pipeline } = resolveEffectiveWorkOrder(state.specPath, config, { projectsDir, pipelinesDir });
@@ -1994,24 +2033,15 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
       throw new Error("Revision repository changed. Replan as a new run.");
     }
     // Legacy low-level yellow previews may advance to a separate yellow wait, never to execution.
-    if (preview && !opts.continuePlan && !(opts.approve && spec.metadata.riskLevel === "yellow")) {
+    if (preview && !opts.continuePlan && !(state.approvalProvenance !== "strict" && opts.approve && spec.metadata.riskLevel === "yellow")) {
       throw new Error("Plan preview requires explicit --continue-plan");
     }
-    const base = await resolveBase(state.targetRepo, state.baseBranch, config.runtime);
-    if (base !== state.baseSha || spec.metadata.riskLevel === "red" ||
-        resolveTargetRepo(spec, path.dirname(state.specPath)) !== state.targetRepo ||
-        runSnapshot(state, spec, config, pipeline) !== state.inputDigest) {
-      throw new Error("Run inputs, permissions or Git base changed. Replan as a new run.");
-    }
+    const { gaps } = await checkApprovalSnapshot(runDir, state, config, { spec, project, pipeline });
     const deps = checkDependencies(runDir, state, config, projectsDir, pipelinesDir);
     if (deps.missing.length) throw new StillWaiting("Upstream work orders are not ready");
     const resource = spec.executionNodes?.find(n => n.kind === "resource");
     if (resource && state.wait.reason === "resources" && !matchingResources(config, resource.capabilities).length) {
       throw new StillWaiting("No matching resource");
-    }
-    const { versions, gaps } = resolveInputs(spec, project);
-    if (Object.entries(state.inputVersions ?? {}).some(([id, version]) => versions[id] !== version)) {
-      throw new Error("External input version changed. Replan as a new run.");
     }
     if (state.wait.reason === "external_inputs" && gaps.length) throw new StillWaiting("External inputs still missing");
     const verifierReady = state.wait.reason === "verifier_environment";
@@ -2022,9 +2052,6 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
           fs.existsSync(path.join(runDir, "trace", "events.jsonl"))
             ? { runDir, parentSpanId: waitSpanId(state.wait), nodeId: "verifier" } : undefined)) {
       throw new StillWaiting("Verifier environment still unavailable");
-    }
-    if (state.plan && digest(JSON.parse(fs.readFileSync(path.join(runDir, "plan.json"), "utf8"))) !== digest(state.plan)) {
-      throw new Error("Plan changed. Replan as a new run.");
     }
     const wait = state.wait;
     const priorWaitingMs = state.waitingMs ?? 0;
@@ -2039,6 +2066,10 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
     }
     // Only a yellow-gate approval authorizes that transition. Intake review and previews have narrower scope.
     state.approved = approved && state.wait.reason === "yellow_gate_approval";
+    if (state.wait.reason === "resources" && !state.worktreeCreated) {
+      const prior = state.approvalHistory?.findLast(row => row.reason === "yellow_gate_approval");
+      if (prior?.authorization && validBuildGrant(state, runDir, prior)) state.approved = true;
+    }
     if (approved && state.wait.reason === "decision_gate_escalation") {
       upsertNodeState(state, { nodeId: "decision:intake", stage: "intake", kind: "decision", status: "passed" });
     }
@@ -2048,7 +2079,7 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
     }
     if (opts.reasoningEffort) state.reasoningEffortOverride = opts.reasoningEffort;
     const latestState = loadRunState(runDir);
-    if (latestState.status !== state.status || latestState.updatedAt !== state.updatedAt) throw new Error("Run state changed");
+    if (digest(latestState) !== savedVersion) throw new Error("Run state changed");
     if (approved || preview) {
       const receipt: RunReceipt = JSON.parse(fs.readFileSync(path.join(runDir, "receipt.json"), "utf8"));
       const expectedReceiptDigest = digest(receipt);
@@ -2062,7 +2093,7 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
         throw new Error("Compare newer run before approving. Use --compared-run " + actions.relatedRunId);
       }
       if (opts.comparedRunId !== undefined && actions.relatedRunId !== opts.comparedRunId) throw new Error("Stale comparison");
-      if (approved) recordApprovalDecision(state, "approve", { ...opts, expectedReceiptDigest });
+      if (approved) recordApprovalDecision(state, "approve", { ...opts, expectedReceiptDigest }, runDir);
     }
     const releaseOwner = claimTraceOwner(runDir);
     try {

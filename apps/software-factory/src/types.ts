@@ -611,6 +611,7 @@ export interface FactoryConfig {
     worktreesDir?: string;
     resources?: Record<string, { capabilities: string[]; enabled?: boolean; expiresAt?: string }>;
     commitMode?: "verify-only" | "commit";
+    approvalProvenance?: "audit" | "strict";
     ledgerPath?: string;
     /** Enforces a single unified execution track so local agents are never duplicated across direct CLI + AetherDesk Hub. */
     transportMode?: TransportMode;
@@ -981,6 +982,7 @@ export interface NodeInstance {
 export interface RunState extends WorkItemExecution {
   previousRunId?: string;
   workflowVersion?: string;
+  approvalProvenance?: "audit" | "strict";
   approvalHistory?: import("./delivery/approvals.js").ApprovalRequest[];
   executionTimings?: Record<string, { startedAt: string; finishedAt: string }>;
   nodePolicyDigest?: string;
@@ -1296,6 +1298,7 @@ export interface RunProgress {
   observations: Array<{
     event: NodeObservation; confirmation?: NodeConfirmation; startedAt?: string; finishedAt?: string;
     reviewedAt?: string; reviewBasis?: string; reviewExpiresAt?: string;
+    authorization?: import("./state/authorization.js").Authorization;
   }>;
   interventionCount: number;
   interventions: Intervention[];

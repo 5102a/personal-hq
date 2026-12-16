@@ -78,6 +78,9 @@ export function computeNextAction(state: RunState, spec: WorkOrder): string {
       if (state.wait?.reason === "dry_run_plan_only") {
         return `Plan preview only. To request execution use sf resume ${state.runId} --continue-plan${state.wait.approvalId ? " --approval-id " + state.wait.approvalId : ""}. A green order may start immediately. Yellow approval remains separate.`;
       }
+      if (state.approvalProvenance === "strict") {
+        return `Trusted approval required for ${state.wait?.reason}. Use sf resume ${state.runId} --approve --approval-id ${state.wait?.approvalId} --grant <ref>`;
+      }
       return `Review ${state.wait?.nodeId ?? state.wait?.reason ?? "approval"} before ${state.currentStage}. Run sf resume ${state.runId} --approve${state.wait?.approvalId ? " --approval-id " + state.wait.approvalId : ""}`;
     case "waiting_inputs":
       return `Resolve ${state.wait?.reason}: ${state.wait?.gaps.map(g => g.owner + " (" + g.inputs.join(", ") + ")").join(", ")}. Run sf resume ${state.runId}`;

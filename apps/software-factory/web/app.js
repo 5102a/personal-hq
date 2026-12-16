@@ -1257,6 +1257,10 @@ function renderSessionDetail(detail) {
   }
   const actions = ['<button class="btn btn-sm" type="button" id="act-trace">执行追踪</button>'];
   const available = summary.actions;
+  const strict = st.approvalProvenance === "strict";
+  const last = st.approvalHistory?.findLast(row => ["approved", "rejected"].includes(row.status));
+  if (last) document.getElementById("sd-meta").textContent += last.authorization
+    ? ` · 已核验授权 ${last.authorization.actorRef} · ${last.scope}` : " · 审批依据不详";
   if (available?.kind === "preview" && available.receiptDigest) {
     actions.push(`<button class="btn btn-primary btn-sm" id="act-continue-plan" type="button">申请进入执行</button>`);
   }
@@ -1264,6 +1268,7 @@ function renderSessionDetail(detail) {
     actions.push(`<button class="btn btn-sm" id="act-related" type="button">查看关联运行</button>`);
   }
   if (available?.kind === "approval") {
+    if (strict) actions.push(`<input id="act-grant" class="mono" aria-label="受信宿主授权引用" placeholder="受信宿主授权引用" required pattern="[a-f0-9]{64}" autocomplete="off">`);
     actions.push(`<button class="btn btn-ok btn-sm" id="act-approve" type="button">批准继续</button>`);
     actions.push(`<button class="btn btn-danger btn-sm" id="act-reject" type="button">拒绝</button>`);
   }
@@ -1283,8 +1288,14 @@ function renderSessionDetail(detail) {
         expectedReceiptDigest: available.receiptDigest, wait: false });
     }
   });
-  actBox.querySelector("#act-approve")?.addEventListener("click", () => handleSessionAction("approve", { approvalId: st.wait?.approvalId, expectedReceiptDigest: available.receiptDigest, decision: "approve", wait: false }));
-  actBox.querySelector("#act-reject")?.addEventListener("click", () => handleSessionAction("approve", { approvalId: st.wait?.approvalId, expectedReceiptDigest: available.receiptDigest, decision: "reject", wait: true }));
+  for (const decision of ["approve", "reject"]) {
+    actBox.querySelector("#act-" + decision)?.addEventListener("click", () => {
+      const grant = actBox.querySelector("#act-grant");
+      if (strict && !grant?.reportValidity()) return;
+      void handleSessionAction("approve", { approvalId: st.wait?.approvalId, expectedReceiptDigest: available.receiptDigest,
+        decision, grantRef: grant?.value.trim(), wait: decision === "reject" });
+    });
+  }
   actBox.querySelector("#act-cancel")?.addEventListener("click", () => handleSessionAction("cancel", {}));
   actBox.querySelector("#act-resume")?.addEventListener("click", () => handleSessionAction("resume", { wait: false }));
 

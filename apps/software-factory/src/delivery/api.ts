@@ -2,7 +2,7 @@ import path from "node:path";
 import type { SoftwareFactoryKernel, StartSessionResult } from "../kernel/kernel.js";
 import type { ProjectCheckOptions } from "../onboarding/check.js";
 import type { DeliveryTree } from "../onboarding/model.js";
-import { approvalRequests, validateApprovalDecision, type ApprovalDecision } from "./approvals.js";
+import { approvalRequests, sameBinding, validateApprovalDecision, type ApprovalDecision } from "./approvals.js";
 import {
   decomposeRequirement,
   type DecomposeRequirementInput,
@@ -107,8 +107,17 @@ export function createDeliveryApi(kernel: SoftwareFactoryKernel) {
       if (!decision.projectId || !decision.factoryId || !decision.runId) throw new Error("Missing approval scope");
       const { factory } = scope(decision.projectId, decision.factoryId);
       const session = await detail(decision.runId, decision.projectId, factory.id);
-      const request = approvalRequests(session)
-        .find(it => it.status === "pending" && it.approvalId === decision.approvalId);
+      const rows = approvalRequests(session);
+      const consumed = decision.grantRef && rows.find(row => row.authorization?.grantRef === decision.grantRef);
+      if (consumed) {
+        if (!sameBinding(consumed, decision) || !["approve", "reject"].includes(decision.decision) ||
+            (decision.requestDigest !== undefined && decision.requestDigest !== consumed.authorization?.requestDigest) ||
+            consumed.status !== (decision.decision === "approve" ? "approved" : "rejected")) {
+          throw new Error("Conflicting authorization replay");
+        }
+        return { sessionId: decision.runId, factoryId: factory.id, status: session.state.status };
+      }
+      const request = rows.find(it => it.status === "pending" && it.approvalId === decision.approvalId);
       if (!request) throw new Error("Missing or stale approval request");
       validateApprovalDecision(request, decision);
       if (request.reason === "observation_review") {
@@ -120,7 +129,7 @@ export function createDeliveryApi(kernel: SoftwareFactoryKernel) {
       return kernel.sessions.approve(decision.runId, {
         factoryId: factory.id, approvalId: decision.approvalId, decision: decision.decision,
         expectedReceiptDigest: decision.receiptDigest, approvalExpiresAt: decision.expiresAt,
-        comment: decision.basis, wait: false, recordAdr: false,
+        grantRef: decision.grantRef, comment: decision.grantRef ? undefined : decision.basis, wait: false, recordAdr: false,
       });
     },
   };

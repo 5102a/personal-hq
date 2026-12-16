@@ -1,4 +1,7 @@
 import fs from "node:fs";
+import { readTrace } from "../trace/store.js";
+import { preapproval } from "../delivery/approvals.js";
+import { readAuthorization, strictApproval, type Authorization } from "../state/authorization.js";
 import { latestPasses, waitingActions } from "../delivery/availability.js";
 import { inspectRunHealth } from "../runtime/watchdog.js";
 import { readRounds, sha256 } from "../verifier/evidence.js";
@@ -146,6 +149,7 @@ export async function loadSessionDetail(opts: {
     throw new Error(`Session state not found in ${opts.runDir}`);
   }
   const state = JSON.parse(fs.readFileSync(statePath, "utf8")) as RunState;
+  if (strictApproval(state, opts.config)) state.approvalProvenance = "strict";
   const receiptPath = path.join(opts.runDir, "receipt.json");
   const receipt = fs.existsSync(receiptPath)
     ? (JSON.parse(fs.readFileSync(receiptPath, "utf8")) as RunReceipt)
@@ -172,6 +176,24 @@ export async function loadSessionDetail(opts: {
   }
 
   const progress = runProgress(opts.runDir, state, receipt);
+  if (state.approved && receipt?.riskLevel === "yellow" && !state.approvalHistory?.some(row => row.scope === "resume:yellow-gate") &&
+      readTrace(opts.runDir).events.some(e => e.type === "approval.preapproved" && e.source === "engine")) {
+    (state.approvalHistory ??= []).push(preapproval(state));
+  }
+  const verifyRecord = (row: { authorization?: Authorization }) => {
+    if (!row.authorization) return;
+    try {
+      const current = readAuthorization(opts.runDir, row.authorization.requestDigest);
+      row.authorization = current?.grantRef === row.authorization.grantRef ? current : undefined;
+    } catch {
+      delete row.authorization;
+    }
+  };
+  for (const row of state.approvalHistory ?? []) {
+    verifyRecord(row);
+    if (row.status === "approved" || row.status === "rejected") row.provenance = row.authorization ? "verified" : "unverified";
+  }
+  for (const row of progress.observations) verifyRecord(row);
   const summary: SessionSummary = {
     interventionCount: progress.interventionCount,
     sessionId: state.runId,

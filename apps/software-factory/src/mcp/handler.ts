@@ -447,6 +447,7 @@ export const MCP_TOOLS = [
         sessionId: { type: "string" },
         factoryId: { type: "string" },
         approvalId: { type: "string" },
+        grantRef: { type: "string", description: "Opaque reference issued by the trusted local host for this exact wait." },
         continuePlan: { type: "boolean", description: "Request execution of a preview. Green can start immediately, yellow still waits." },
         comparedRunId: { type: "string", description: "The later local pass explicitly compared before acting on an older yellow wait." },
         expectedReceiptDigest: { type: "string" },
@@ -1353,6 +1354,7 @@ async function callMcpTool(
       return textResult(
         await kernel.sessions.resume(String(args.sessionId ?? ""), {
           approvalId: str("approvalId"),
+          grantRef: str("grantRef"),
           continuePlan: bool("continuePlan"),
           comparedRunId: str("comparedRunId"),
           expectedReceiptDigest: str("expectedReceiptDigest"),
