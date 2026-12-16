@@ -9,6 +9,7 @@ import type {
 } from "../types.js";
 import { ToolCall, tracedPatch } from "./trace.js";
 import { buildBuildPrompt, buildPlanPrompt, buildReviewPrompt } from "./prompts.js";
+import { sha256 } from "../verifier/evidence.js";
 import type { AgentAdapter, BuildRequest, PlanRequest, ReviewRequest } from "./types.js";
 
 export interface MockScenario {
@@ -146,7 +147,12 @@ export class MockAgentAdapter implements AgentAdapter {
 
   async review(req: ReviewRequest): Promise<ReviewOutcome> {
     const started = Date.now();
-    const scenario = this.scenario(req, buildReviewPrompt(req));
+    const prompt = buildReviewPrompt(req);
+    const scenario = this.scenario(req, prompt);
+    const isolation = req.runtime.reviewIsolation;
+    if (isolation) isolation.dispatched = true;
+    if (isolation && sha256(prompt) === isolation.promptDigest) isolation.confirmed = "artifact";
+    const evidence = req.evidence?.references.find(ref => ref.source === "diff");
 
     const allChecksPassed = req.checks.every((c) => c.passed);
     const { approved = allChecksPassed } = scenario.review ?? {};
@@ -165,7 +171,8 @@ export class MockAgentAdapter implements AgentAdapter {
       providerId: this.providerId,
       approved,
       summary,
-      blockers: scenario.review?.blockers ?? (approved ? [] : ["Verification checks did not pass"]),
+      blockers: scenario.review?.blockers ?? (approved ? [] :
+        [evidence ? "CODE [" + evidence.id + "] Mock implementation incomplete" : "Verification checks did not pass"]),
       suggestions: scenario.review?.suggestions ?? [],
       durationMs: Date.now() - started,
     };

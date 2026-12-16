@@ -86,7 +86,14 @@ test("a pinned review sees all 17 committed changes, never the dirty working cop
   assert.match(result.revision!.changeDigest!, /^[a-f0-9]{64}$/);
   assert.equal(result.revision?.headSha, f.opts.headSha);
   const dir = f.dir(result.runId);
-  const [round] = readRounds(dir, loadRunState(dir));
+  const state = loadRunState(dir);
+  const { requireReviewProof } = await import("../src/engine/review-evidence.js");
+  for (const change of [{ factoryId: "other" }, { projectId: "other" }, { inputDigest: "wrong" },
+    { baseSha: "a".repeat(40) }, { revision: { ...state.revision!, headSha: "b".repeat(40) } },
+    { revision: { ...state.revision!, changeDigest: "c".repeat(64) } }]) {
+    assert.throws(() => requireReviewProof(dir, { ...state, ...change }, 1, state.lastReview), /invalid_proof/);
+  }
+  const [round] = readRounds(dir, state);
   assert.equal(round?.changeDigest, result.revision?.changeDigest);
   const prompt = fs.readFileSync(path.join(dir, "logs/mock-prompts.jsonl"), "utf8");
   assert.match(prompt, /change-16/);

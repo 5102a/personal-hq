@@ -25,6 +25,7 @@ const diagnostics = new Map(Object.entries({
 }));
 const diagnostic = value => diagnostics.get(value) || value;
 const reasons = new Map(Object.entries({
+  review_evidence_invalid: "评审证据或隔离证明待独立核证，未派修复",
   yellow_gate_approval: "黄灯门禁，需要人工审批", decision_gate_escalation: "决策升级，需要人工裁定",
   blocked_red_gate: "红灯门禁阻止继续执行", node_review: "等待人工复核节点",
   dry_run_plan_only: "仅预览计划，尚未执行", external_inputs: "等待外部输入",

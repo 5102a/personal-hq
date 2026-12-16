@@ -217,7 +217,15 @@ if (prompt.includes("You are the PLANNER")) {
       );
 
       const receipt = await runWorkOrder({ specPath, configPath });
-      assert.equal(receipt.status, "passed");
+      if (process.platform === "darwin" || (process.platform === "linux" && fs.existsSync("/usr/bin/bwrap"))) {
+        assert.equal(receipt.status, "passed");
+        assert.equal(receipt.reviewProof?.status, "approved");
+      } else {
+        assert.equal(receipt.status, "failed_error");
+        assert.equal(receipt.reviewProof?.reason, "isolation_unavailable");
+        assert.equal(receipt.review, null);
+        assert.equal(receipt.workspace.commitSha, null);
+      }
       assert.deepEqual(receipt.workspace.changedFiles, ["src/ok.mjs"]);
     } finally {
       fs.rmSync(repoDir, { recursive: true, force: true });

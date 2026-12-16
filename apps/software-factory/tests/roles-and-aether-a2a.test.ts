@@ -1,3 +1,4 @@
+import { sha256 } from "../src/verifier/evidence.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -256,6 +257,7 @@ describe("Role Skill Injection, Directory Intersection & AetherDesk A2A Hub", ()
     const seenPaths: string[] = [];
     const seenCaller: string[] = [];
     const seenRoleMeta: unknown[] = [];
+    let attest = true;
 
     const server = http.createServer((req, res) => {
       if (req.method === "GET" && req.url === "/health") {
@@ -366,6 +368,10 @@ describe("Role Skill Injection, Directory Intersection & AetherDesk A2A Hub", ()
               result: {
                 id: "task-remote-1",
                 contextId: "ctx-1",
+                metadata: attest && rpc.params.message.metadata?.reviewIsolation ? { reviewIsolation: {
+                  mode: "artifact-only", promptDigest: sha256(promptText), resultDigest: sha256(JSON.stringify(payload)),
+                  deniedReads: 0,
+                } } : undefined,
                 status: {
                   state: "completed",
                   timestamp: new Date().toISOString(),
@@ -474,9 +480,17 @@ describe("Role Skill Injection, Directory Intersection & AetherDesk A2A Hub", ()
       const receipt = await runWorkOrder({ specPath, configPath });
       assert.equal(receipt.status, "passed");
       assert.equal(seenPaths.length, 3);
+      assert.equal(receipt.reviewProof?.status, "approved");
+      assert.equal((seenRoleMeta[2] as { reviewIsolation: { mode: string } }).reviewIsolation.mode, "artifact-only");
       assert.ok(seenCaller.every((c) => c === "software-factory"));
       assert.equal((seenRoleMeta[1] as Record<string, unknown>)?.roleName, "builder");
       assert.deepEqual(receipt.workspace.changedFiles, ["src/math.mjs"]);
+      attest = false;
+      const untrusted = await runWorkOrder({ specPath, configPath });
+      assert.equal(untrusted.status, "failed_error");
+      assert.equal(untrusted.review, null);
+      assert.equal(untrusted.reviewProof?.reason, "hub_proof_invalid");
+      assert.equal(untrusted.repairRounds, 0);
     } finally {
       server.close();
       fs.rmSync(repoDir, { recursive: true, force: true });

@@ -1,3 +1,4 @@
+import { sha256 } from "../src/verifier/evidence.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -303,6 +304,10 @@ test("AetherA2a fallback chain degrades automatically on primary failure and for
         result: {
           id: "t-1",
           contextId: "ctx-1",
+          metadata: stage === "review" ? { reviewIsolation: {
+            mode: "artifact-only", promptDigest: sha256(body.params.message.parts[0].text),
+            resultDigest: sha256(responsePayload), deniedReads: 0,
+          } } : undefined,
           status: {
             state: "completed",
             timestamp: new Date().toISOString(),

@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import path from "node:path";
+import { snapshotFile } from "../workspace/snapshot-file.js";
 import type { ResolvedRoleContext, WorkOrder } from "../types.js";
 import type { BuildRequest, PlanRequest, ReviewRequest, SanitizedWorkOrderView } from "./types.js";
 
@@ -29,12 +29,10 @@ export function loadContextSnippets(
 ): Array<{ path: string; content: string }> {
   if (!contextFiles || contextFiles.length === 0) return [];
   const snippets: Array<{ path: string; content: string }> = [];
-  const rootResolved = path.resolve(worktreePath);
   for (const rel of contextFiles) {
-    const full = path.resolve(rootResolved, rel);
-    if (!full.startsWith(rootResolved + path.sep)) continue;
-    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) continue;
-    let content = fs.readFileSync(full, "utf8");
+    const source = snapshotFile(worktreePath, rel.replace(/^\.\//, ""));
+    if (!source) continue;
+    let { content } = source;
     if (content.length > maxCharsPerFile) {
       content = `${content.slice(0, maxCharsPerFile)}\n... [truncated]`;
     }
@@ -201,6 +199,16 @@ export function buildReviewPrompt(req: ReviewRequest): string {
     "Requirements:",
     ...req.specView.intent.requirements.map((r) => `- ${r}`),
     "",
+    ...(req.evidence ? [
+      "Use only this current attempt. No history, tools, shared paths or prior rounds.",
+      "Start each code blocker with CODE [id] citing the changed file or diff. Use PROCESS [id] for other refusals.",
+      "Copy the exact reference id from the table. Never invent references. Decline if proof is insufficient.",
+      "Scope: " + JSON.stringify(req.specView.scope),
+      "Non-goals: " + JSON.stringify(req.specView.intent.nonGoals ?? []),
+      "Review binding: " + JSON.stringify(req.evidence.binding),
+      "Evidence table: " + JSON.stringify(req.evidence.references),
+      "Snapshot files: " + JSON.stringify(req.evidence.files),
+    ] : []),
     `Changed Files: ${req.changedFiles.join(", ") || "(none)"}`,
     "",
     "Verification Results:",

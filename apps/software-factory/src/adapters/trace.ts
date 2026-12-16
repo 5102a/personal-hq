@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
+import { reviewCommand } from "../exec/review.js";
 import { readOnlyCommand } from "../exec/read-only.js";
 import { cliUsage } from "./cli-usage.js";
-import { InvalidReviewDecision, invalidReviewDiagnostic } from "./review.js";
+import { ReviewEvidenceError, InvalidReviewDecision, invalidReviewDiagnostic } from "./review.js";
 import { execSilent, type SilentExecOptions, type SilentExecResult } from "../exec/silent-exec.js";
 import type { TraceInput, TraceStatus } from "../trace/model.js";
 import { appendTrace } from "../trace/store.js";
@@ -22,6 +23,9 @@ class AdapterFailure extends Error {
 }
 
 export function adapterFailure(error: unknown): Failure | undefined {
+  if (error instanceof ReviewEvidenceError) {
+    return { retrySafe: false, reason: "review_evidence_invalid", evidenceRefs: error.proofDigest ? ["proof:" + error.proofDigest] : [] };
+  }
   if (error instanceof InvalidReviewDecision) {
     return { retrySafe: false, reason: "review_invalid_decision", evidenceRefs: [] };
   }
@@ -134,6 +138,10 @@ export class ToolCall {
     if (result.timedOut || result.exitCode === 124) return this.fail(error, "provider_timeout");
     if ([137, 143].includes(result.exitCode)) return this.fail(error, "provider_interrupted");
     const diagnostic = error instanceof Error ? error.message : result.stderr;
+    if (this.context.runtime.reviewIsolation && /permission denied or provider rejected/.test(diagnostic)) {
+      this.context.runtime.reviewIsolation.denied = "provider_denied";
+      return this.fail(new ReviewEvidenceError("provider_denied"), "review_evidence_invalid");
+    }
     if (this.context.stage === "verify" && (error instanceof InvalidReviewDecision || invalidReviewDiagnostic(diagnostic))) {
       return this.fail(new InvalidReviewDecision(), "review_invalid_decision");
     }
@@ -169,13 +177,31 @@ export async function tracedExec(
     forward?.(text);
   };
   try {
+    const { readOnlyScratch, reviewIsolation } = context.runtime;
+    if (reviewIsolation && options.stdin !== prompt && !options.args?.some(arg => arg.includes(prompt))) {
+      throw new ReviewEvidenceError("missing_packet");
+    }
+    const command = reviewIsolation ? reviewCommand(options, readOnlyScratch!)
+      : readOnlyScratch ? readOnlyCommand(options, readOnlyScratch) : options;
     const result = await execSilent({
-      ...(context.runtime.readOnlyScratch ? readOnlyCommand(options, context.runtime.readOnlyScratch) : options),
+      ...command,
       killProcessGroup: true, signal: context.runtime.signal, onStdout: observe(options.onStdout), onStderr: observe(options.onStderr),
     });
     call.recordProcess(result);
+    if (reviewIsolation) {
+      reviewIsolation.dispatched = !result.spawnFailed;
+      if (/(?:operation not permitted|permission denied|\bEACCES\b|\bEPERM\b|sandbox-exec:|bwrap:)/i.test(result.stderr)) {
+        reviewIsolation.denied = "read_denied";
+      }
+      if (result.exitCode === 0 && !result.stoppedBy && !result.timedOut &&
+          digest(prompt) === "sha256:" + reviewIsolation.promptDigest) reviewIsolation.confirmed = "sandbox";
+    }
     return { result, call };
   } catch (error) {
+    if (error instanceof ReviewEvidenceError) {
+      call.fail(error, "review_evidence_invalid");
+      throw error;
+    }
     throw call.fail(error);
   }
 }

@@ -37,6 +37,7 @@ export interface AgentOutputChunk {
 
 export interface AdapterRuntimeContext {
   readOnlyScratch?: string;
+  reviewIsolation?: { promptDigest: string; dispatched?: boolean; confirmed?: "sandbox" | "artifact" | "hub"; denied?: string };
   signal?: AbortSignal;
   traceSpanId?: string;
   traceAttempt?: number;
@@ -78,6 +79,10 @@ export interface ReviewRequest {
   role?: ResolvedRoleContext;
   specView: SanitizedWorkOrderView;
   plan: ExecutionPlan;
+  evidence?: { binding: object; references: Array<{
+    id: string; source: "order" | "diff" | "change" | "context" | "check"; digest: string; path?: string; checkIndex?: number;
+  }>;
+    files: Array<{ path: string; content: string }> };
   diff: string;
   changedFiles: string[];
   checks: CheckResult[];

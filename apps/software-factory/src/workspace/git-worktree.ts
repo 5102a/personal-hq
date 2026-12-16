@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { ReviewEvidenceError } from "../adapters/review.js";
+import { snapshotFile } from "./snapshot-file.js";
 import { execSilent } from "../exec/silent-exec.js";
 import type { SilentExecMode } from "../types.js";
 import { normalizePosixPath } from "./scope.js";
@@ -91,48 +93,30 @@ export async function removeWorktree(
 }
 
 export async function getChangedFiles(worktreePath: string, ctx?: GitExecContext): Promise<string[]> {
-  const statusRes = await runGit(["status", "--porcelain", "-uall"], worktreePath, ctx);
-  if (statusRes.exitCode !== 0) {
-    throw new Error(`git status failed: ${statusRes.stderr}`);
-  }
-  const files = new Set<string>();
-  for (const line of statusRes.stdout.split(/\r?\n/)) {
-    if (line.length < 4) continue;
-    const rawPath = line.slice(3).trim();
-    const arrowIdx = rawPath.indexOf(" -> ");
-    const target = arrowIdx >= 0 ? rawPath.slice(arrowIdx + 4) : rawPath;
-    const cleaned = target.replace(/^"|"$/g, "");
-    if (cleaned) {
-      files.add(normalizePosixPath(cleaned));
-    }
-  }
-  return Array.from(files).sort();
+  const statusRes = await runGit(["status", "--porcelain=v1", "--no-renames", "-z", "-uall"], worktreePath, ctx);
+  if (statusRes.exitCode !== 0 || statusRes.stoppedBy) throw new Error("Unable to read worktree status");
+  const files = statusRes.stdout.split("\0").filter(Boolean).map(line => {
+    const file = line.slice(3);
+    if (!file || /[\\\x00-\x1f\x7f\ufffd]/.test(file)) throw new Error("Ambiguous Git file name");
+    return file;
+  });
+  return [...new Set(files)].sort();
 }
 
-export async function getWorktreeDiff(worktreePath: string, maxChars = 24000, ctx?: GitExecContext): Promise<string> {
-  const tracked = await runGit(["diff", "HEAD"], worktreePath, ctx);
-  const changed = await getChangedFiles(worktreePath, ctx);
-  const untrackedRes = await runGit(["ls-files", "--others", "--exclude-standard"], worktreePath, ctx);
-  const untracked = untrackedRes.stdout
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  const sections: string[] = [];
-  if (tracked.stdout.trim()) {
-    sections.push(tracked.stdout.trim());
+export async function getWorktreeDiff(worktreePath: string, maxChars = 24000, ctx?: GitExecContext, scope?: string[]): Promise<string> {
+  if (scope && !scope.length) return "";
+  const paths = scope?.map(file => ":(literal)" + file) ?? [];
+  const tracked = await runGit(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", "--full-index", "HEAD", "--", ...paths], worktreePath, ctx);
+  const untracked = await runGit(["ls-files", "-z", "--others", "--exclude-standard"], worktreePath, ctx);
+  if (tracked.exitCode || tracked.stoppedBy || untracked.exitCode || untracked.stoppedBy) throw new Error("Incomplete worktree diff");
+  const sections = tracked.stdout ? [tracked.stdout] : [];
+  for (const rel of untracked.stdout.split("\0").filter(Boolean)) {
+    if (scope && !scope.includes(rel)) throw new ReviewEvidenceError("stale_snapshot");
+    const data = snapshotFile(worktreePath, rel);
+    if (!data) throw new Error("Missing untracked file");
+    sections.push(`--- /dev/null\n+++ b/${rel}\n${data.content}`);
   }
-  for (const rel of untracked) {
-    const full = path.join(worktreePath, rel);
-    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-      const content = fs.readFileSync(full, "utf8");
-      sections.push(`--- /dev/null\n+++ b/${normalizePosixPath(rel)}\n${content}`);
-    }
-  }
-  const combined =
-    sections.length > 0
-      ? sections.join("\n\n")
-      : `Changed files (${changed.length}): ${changed.join(", ")}`;
+  const combined = sections.join("\n\n");
   if (combined.length > maxChars) {
     return `${combined.slice(0, maxChars)}\n... [truncated ${combined.length - maxChars} chars]`;
   }
@@ -169,11 +153,11 @@ export async function getCommittedChangedFiles(
   baseBranch: string,
   ctx?: GitExecContext
 ): Promise<string[]> {
-  const res = await runGit(["diff", "--name-only", `${baseBranch}...HEAD`], worktreePath, ctx);
+  const res = await runGit(["diff", "--name-only", "-z", "--no-renames", `${baseBranch}...HEAD`], worktreePath, ctx);
   if (res.exitCode !== 0) return [];
   return res.stdout
-    .split(/\r?\n/)
-    .map((s) => normalizePosixPath(s.trim()))
+    .split("\0")
+    .map(normalizePosixPath)
     .filter(Boolean)
     .sort();
 }

@@ -146,6 +146,7 @@ export function writeRunReceipt(
       scopeViolations,
     },
     checks: state.lastChecks,
+    reviewProof: state.reviewProof,
     review: state.lastReview,
     repairRounds: state.repairRound,
     providersUsed: Array.from(new Set(state.providersUsed)),

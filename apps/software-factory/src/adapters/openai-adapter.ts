@@ -1,3 +1,4 @@
+import { sha256 } from "../verifier/evidence.js";
 import { roleLogPath, writeRoleLog } from "./logs.js";
 import { withTimeout } from "../exec/deadline.js";
 import fs from "node:fs";
@@ -97,6 +98,7 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       const resp = await fetch(url, {
         method: "POST", headers, body: payload, signal: withTimeout(req.runtime.signal, timeoutMs),
       });
+      if (req.runtime.reviewIsolation) req.runtime.reviewIsolation.dispatched = true;
       if (!resp.ok) {
         rejected = [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(resp.status);
         const errText = await resp.text().catch(() => "");
@@ -229,6 +231,8 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       text: raw,
       final: true,
     });
+    const isolation = req.runtime.reviewIsolation;
+    if (isolation && sha256(prompt) === isolation.promptDigest) isolation.confirmed = "artifact";
     writeRoleLog(roleLogPath(req.runtime, `review-${this.providerId}.txt`), raw);
     return {
       providerId: this.providerId,

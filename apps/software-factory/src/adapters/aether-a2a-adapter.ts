@@ -1,5 +1,6 @@
+import { sha256 } from "../verifier/evidence.js";
 import { roleLogPath, writeRoleLog } from "./logs.js";
-import { parseReviewDecision } from "./review.js";
+import { parseReviewDecision, ReviewEvidenceError } from "./review.js";
 import { AetherHttpError, AetherHubClient, extractTextFromA2aTask, type A2aTask } from "../aether/hub-client.js";
 import { buildA2aRoleMetadata } from "../profiles/compiler.js";
 import type {
@@ -80,6 +81,7 @@ export class AetherA2aAdapter implements AgentAdapter {
         signal: runtime.signal,
         metadata: opts.metadata,
         onDispatch: (method) => {
+          if (runtime.reviewIsolation) runtime.reviewIsolation.dispatched = true;
           // The hub retries only an explicitly unsupported streaming method.
           const previous = call?.unsupported();
           call = new ToolCall({
@@ -113,7 +115,7 @@ export class AetherA2aAdapter implements AgentAdapter {
       if (task.status.state !== "completed") {
         throw new Error("AetherDesk task has no completion receipt");
       }
-      text = extractTextFromA2aTask(task);
+      text = extractTextFromA2aTask(runtime.reviewIsolation ? { ...task, history: undefined } : task);
       call?.done(text);
     } catch (error) {
       if (!call) throw beforeDispatchFailure(error);
@@ -241,6 +243,8 @@ export class AetherA2aAdapter implements AgentAdapter {
   async review(req: ReviewRequest): Promise<ReviewOutcome> {
     const started = Date.now();
     const prompt = buildReviewPrompt(req);
+    const isolation = req.runtime.reviewIsolation;
+    if (isolation && (this.config.remoteMode ?? "patch") !== "patch") throw new ReviewEvidenceError("isolation_unavailable");
     const execMeta = this.resolveExecution(req.execution);
     const metadata = req.role
       ? buildA2aRoleMetadata(req.role, "review", execMeta)
@@ -250,12 +254,19 @@ export class AetherA2aAdapter implements AgentAdapter {
     const { task, text } = await this.invokeA2a("verify", req.role?.roleName ?? "reviewer", req.runtime, {
       text: prompt,
       timeoutSec: this.config.timeoutSec ?? 300,
-      metadata,
+      metadata: isolation ? { ...metadata, reviewIsolation: { mode: "artifact-only", promptDigest: isolation.promptDigest } } : metadata,
       execution: execMeta,
     });
+    if (isolation) {
+      const proof = task.metadata?.reviewIsolation as Record<string, unknown> | undefined;
+      if (!task.history?.length && proof?.mode === "artifact-only" && proof.promptDigest === isolation.promptDigest &&
+          proof.promptDigest === sha256(prompt) && proof.resultDigest === sha256(text) && proof.deniedReads === 0) {
+        isolation.confirmed = "hub";
+      } else isolation.denied = "hub_proof_invalid";
+    }
     writeRoleLog(
       roleLogPath(req.runtime, `aether-review-${this.providerId}.json`),
-      JSON.stringify({ target: this.targetLabel(), execution: execMeta ?? null, task, extractedText: text }, null, 2)
+      JSON.stringify({ execution: execMeta ?? null, resultDigest: sha256(text) })
     );
 
     return {

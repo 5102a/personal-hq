@@ -48,3 +48,9 @@ export function parseReviewDecision(raw: string): Decision {
   }
   return { approved, summary, blockers, suggestions };
 }
+
+export class ReviewEvidenceError extends Error {
+  constructor(readonly reason: string, readonly proofDigest?: string) {
+    super("review_evidence_invalid (" + reason + "). Independent verification required. No repair dispatched.");
+  }
+}

@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { withTimeout } from "../exec/deadline.js";
-import { checkoutRevision, inspectRevision, revisionDiff, revisionRequest } from "../workspace/revision.js";
+import { checkoutRevision, inspectRevision, revisionRequest } from "../workspace/revision.js";
 import { waitingActions } from "../delivery/availability.js";
 import { pinWorkflow } from "../delivery/workflows.js";
 import { matchesWaitingReceipt, recordApprovalRequest, recordApprovalDecision, traceApproval } from "../delivery/approvals.js";
@@ -11,7 +11,8 @@ import { loadContextSnippets, toSanitizedSpecView } from "../adapters/prompts.js
 import { createAdapter } from "../adapters/registry.js";
 import type { AdapterRuntimeContext, AgentOutputChunk } from "../adapters/types.js";
 import { adapterFailure } from "../adapters/trace.js";
-import { InvalidReviewDecision } from "../adapters/review.js";
+import { reviewChange, reviewWithEvidence, requireReviewProof } from "./review-evidence.js";
+import { InvalidReviewDecision, ReviewEvidenceError } from "../adapters/review.js";
 import { freezeLegacyBeforeMutation } from "../trace/store.js";
 import { claimTraceOwner, closeTraceWait, emitEngine, EngineTrace, waitSpanId } from "../trace/runtime.js";
 import {
@@ -70,7 +71,6 @@ import {
   createWorktree,
   getChangedFiles,
   getCommittedChangedFiles,
-  getWorktreeDiff,
   inspectRepo,
   removeWorktree,
   resolveBase,
@@ -274,7 +274,7 @@ async function runWithProviderFallback<T extends { model?: string; approved?: bo
       const spanId = attempt
         ? attempt.finish(cancelled ? "cancelled" : retrySafe ? "failed" : "unknown", reason, failure?.evidenceRefs)
         : "unstarted";
-      if (!cancelled && !stageCtx.signal.aborted) {
+      if (!cancelled && !stageCtx.signal.aborted && !(err instanceof ReviewEvidenceError)) {
         const msg = err instanceof Error ? err.message : String(err);
         const circuit = stageCtx.pool.recordFailure(poolKey, msg);
         if (circuit.state === "open" || circuit.cooldownUntil) {
@@ -284,7 +284,7 @@ async function runWithProviderFallback<T extends { model?: string; approved?: bo
       stageCtx.checkExecution();
       if (cancelled) throw err;
       if (!retrySafe || targets[i + 1]) {
-        route = stageCtx.trace.route(spanId, retrySafe ? reason : "effects_unconfirmed",
+        route = stageCtx.trace.route(spanId, retrySafe || err instanceof ReviewEvidenceError ? reason : "effects_unconfirmed",
           retrySafe, [], failure?.evidenceRefs);
       }
       if (!retrySafe) throw err;
@@ -1375,7 +1375,10 @@ async function executePipeline(
       emit("stage.changed", { stage: "verify", round: roundNumber });
 
       if (resource) assertFresh(state.inputDigest, versions);
+      const reviewEnabled = spec.gates.review?.enabled !== false;
       const verification = await runVerificationSuite({
+        captureChange: reviewEnabled && !revision
+          ? async files => reviewChange(state, files, specView, reviewerDef.roleContext) : undefined,
         revision: subject && checkout ? { ...subject, scratch: checkout.scratch } : undefined,
         onEvidence: ref => { verifyNode.verificationRef = ref; },
         trace: { runDir, parentSpanId: verificationSpan, nodeId: verifyNodeId, attempt: roundNumber, links: [candidateSpan] },
@@ -1430,7 +1433,6 @@ async function executePipeline(
       let reviewFeedback = "";
 
       // Independent Read-Only Review when deterministic & holdout checks pass
-      const reviewEnabled = spec.gates.review?.enabled !== false;
       const requireApprove = spec.gates.review?.requireApprove !== false;
 
       if (verification.allPassed && reviewEnabled) {
@@ -1446,23 +1448,8 @@ async function executePipeline(
           worktreeId: workspaceId,
         });
         if (!revision) updateWorkspaceStatus(configDir, workspaceId, { ownerRole: reviewerRole });
-        const diff = revision ? await revisionDiff(state.worktreePath, revision, executionSignal)
-          : await getWorktreeDiff(state.worktreePath, 24000, gitCtx);
-        const reviewBundle = revision ? { revision, renderedPromptPrefix: state.plan!.summary } : hydrateContextBundle({
-          homeDir: effectiveHomeDir,
-          factoryRoot: configDir,
-          factoryId,
-          projectId: state.projectId,
-          projectRepo: state.targetRepo,
-          projectIntegrationMode: runtimeMeta?.project?.metadata.integrationMode,
-          projectAgentsGuide: runtimeMeta?.project?.target.agentsGuide,
-          pipelineId: state.pipelineId,
-          roleId: reviewerRole,
-          runId: state.runId,
-          nodeId: reviewNodeId,
-          stage: "review",
-          queryText: `${spec.metadata.title} ${changedFiles.join(" ")}`,
-        });
+        state.lastReview = null;
+        delete state.reviewProof;
         const reviewAttemptNum = ++roleAttemptCounter;
         const activeReviewerTargets = selectDynamicTargets({
           roleId: reviewerRole,
@@ -1494,19 +1481,10 @@ async function executePipeline(
             signal: executionSignal,
           },
           (target, execution, adapter, context) =>
-            adapter.review({
-              providerId: target.provider,
-              execution,
-              role: reviewerDef.roleContext,
-              specView,
-              plan: state.plan!,
-              diff: reviewBundle.renderedPromptPrefix
-                ? `${reviewBundle.renderedPromptPrefix}\n\n---\n\n${diff}`
-                : diff,
-              changedFiles,
-              checks: verification.checks,
-              runtime: { ...worktreeRuntime, ...context },
-            }),
+            reviewWithEvidence(state, factoryId, roundNumber, verifyNode.verificationRef, adapter, {
+              providerId: target.provider, execution, role: reviewerDef.roleContext,
+              specView, plan: state.plan!, changedFiles, runtime: { ...worktreeRuntime, ...context },
+            }, gitCtx),
           trackInvocation(reviewNodeId),
           (target, execution, text) =>
             outputForwarder.push({
@@ -1521,6 +1499,7 @@ async function executePipeline(
         );
         outputForwarder.flush();
         await checkout?.assertClean();
+        const proof = requireReviewProof(runDir, state, roundNumber, reviewed.result);
         state.lastReview = {
           ...reviewed.result,
           ...(reviewed.execution.model && !reviewed.result.model ? { model: reviewed.execution.model } : {}),
@@ -1530,7 +1509,7 @@ async function executePipeline(
         };
         state.providersUsed.push(reviewed.providerId);
         const reviewArtDir = writeRoleAttemptArtifacts(runDir, reviewerRole, reviewAttemptNum, {
-          contextBundle: reviewBundle,
+          contextBundle: { proof },
           result: state.lastReview,
           sideEffects: { changedFiles, approved: state.lastReview.approved },
         });
@@ -1586,9 +1565,14 @@ async function executePipeline(
           durationMs: reviewed.result.durationMs,
         });
         trace.finishStage(reviewed.result.approved ? "passed" : "rejected",
-          reviewed.result.approved ? undefined : "review_rejected", ["result:" + digest(reviewed.result)]);
+          reviewed.result.approved ? undefined : "review_rejected", ["result:" + digest(reviewed.result),
+            "proof:" + proof.digest]);
         touchHeartbeat("verify", reviewNodeId);
+        if (proof.status === "needs_verification") {
+          throw new ReviewEvidenceError("review_rejected_" + proof.reason, proof.digest);
+        }
         if (requireApprove && !reviewed.result.approved) {
+          requireReviewProof(runDir, state, roundNumber, state.lastReview, verifyNode.verificationRef);
           reviewApproved = false;
           reviewFeedback = [
             `Independent review rejected changes (${reviewed.result.providerId}): ${reviewed.result.summary}`,
@@ -1613,6 +1597,14 @@ async function executePipeline(
         } else if (await resolveBase(state.worktreePath, "HEAD", gitCtx) !== state.baseSha) {
           throw new Error("Unexpected Git commit in worktree");
         }
+        if (reviewEnabled && !revision) {
+          const current = await getChangedFiles(state.worktreePath, gitCtx);
+          if (digest(current) !== digest(changedFiles) ||
+              reviewChange(state, current, specView, reviewerDef.roleContext) !== verification.changeDigest) {
+            throw new ReviewEvidenceError("stale_snapshot");
+          }
+        }
+        if (reviewEnabled) requireReviewProof(runDir, state, roundNumber, state.lastReview, verifyNode.verificationRef);
         assertFresh(state.inputDigest, versions);
         checkExecution();
         if (!revision && config.runtime.commitMode === "commit") {
@@ -1771,6 +1763,11 @@ async function executePipeline(
       ? "budget_exceeded" : err instanceof Error && err.message === "Work order deadline expired" ? "deadline_exceeded"
       : err instanceof Error && err.message === "Approval expired" ? "approval_expired"
       : adapterFailure(err)?.reason ?? "execution_error";
+    if (err instanceof ReviewEvidenceError && state.reviewProof?.round === state.repairRound + 1 &&
+        ["approved", "code_defect"].includes(state.reviewProof.status)) {
+      state.reviewProof.invalidatedBy = err.reason;
+      if (state.lastReview?.approved) state.lastReview = null;
+    }
     trace.abort(isCancelled, reason);
     for (const node of state.nodes) {
       if (node.status === "running") {
