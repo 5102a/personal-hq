@@ -95,6 +95,7 @@ export interface VerifyOptions {
   signal?: AbortSignal;
   trace?: VerifyTrace;
   revision?: { changeDigest: string; changedFiles: string[]; scratch: string };
+  captureChange?: (files: string[]) => Promise<string>;
   onEvidence?: (ref: string) => void;
   spec: WorkOrder;
   runId: string;
@@ -112,6 +113,7 @@ export interface VerifyOptions {
 }
 
 export interface VerificationSummary {
+  changeDigest?: string;
   traceLinks?: string[];
   allPassed: boolean;
   scopePassed: boolean;
@@ -189,9 +191,13 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
   const trace = verificationTrace(opts);
   const checks: CheckResult[] = [];
   let complete = false;
+  let changeDigest = opts.revision?.changeDigest;
   try {
-    const result = await verify(opts, trace, checks);
+    const result = await verify(opts, trace, checks, async files => {
+      if (opts.captureChange) changeDigest = await opts.captureChange(files);
+    });
     complete = true;
+    result.changeDigest = changeDigest;
     if (opts.trace) result.traceLinks = trace.traceLinks;
     return result;
   } catch (error) {
@@ -200,12 +206,13 @@ export async function runVerificationSuite(opts: VerifyOptions): Promise<Verific
     throw error;
   } finally {
     const ref = saveRound(opts.trace?.runDir ?? path.dirname(opts.logsDir), opts.runId,
-      opts.trace?.attempt ?? 1, checks, complete, opts.revision?.changeDigest);
+      opts.trace?.attempt ?? 1, checks, complete, changeDigest);
     opts.onEvidence?.(ref);
   }
 }
 
-async function verify(opts: VerifyOptions, trace: ReturnType<typeof verificationTrace>, checks: CheckResult[]): Promise<VerificationSummary> {
+async function verify(opts: VerifyOptions, trace: ReturnType<typeof verificationTrace>, checks: CheckResult[],
+    capture: (files: string[]) => Promise<void>): Promise<VerificationSummary> {
   function seal(layer: "holdout" | "deterministic", index: number, name: string, res: SilentExecResult) {
     const evidence = saveCheckLog(opts.logsDir, opts.trace?.attempt ?? 1, index + 1, layer, res);
     if (opts.signal?.aborted || res.stoppedBy) {
@@ -262,6 +269,7 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
     };
   }
 
+  await capture(changedFiles);
   const command = (line: string, cwd: string, timeoutSec: number, root: string) => {
     const args = { cwd, env, signal: opts.signal, timeoutSec, mode: opts.silentExecMode, pythonwPath: opts.pythonwPath };
     if (!opts.revision) return execShellSilent(line, args);

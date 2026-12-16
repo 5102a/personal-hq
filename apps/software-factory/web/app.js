@@ -986,8 +986,20 @@ function buildAgentSummaryItems(detail, outputEntries) {
 
   // 4. REVIEW (Independent code review)
   const rev = receipt?.review ?? st.lastReview;
+  const proof = receipt?.reviewProof ?? st.reviewProof;
+  if (proof && !rev) {
+    items.push({ id: "review", stage: "REVIEW", status: "warn", metric: "待独立核证",
+      text: "评审材料或隔离证明未通过校验，未采信结论。", ts: receipt?.finishedAt || st.updatedAt,
+      bodyHtml: `<div>验证第 ${esc(proof.round)} 轮 · 评审第 ${esc(proof.attempt)} 次 · ${esc(proof.invalidatedBy || proof.reason)}</div>` });
+  }
   if (rev) {
     const bodyParts = [`<div>${esc(rev.summary || "(无摘要)")}</div>`];
+    if (proof) {
+      const outcome = proof.invalidatedBy || proof.status === "needs_verification" ? "保留拒绝，待独立核证，未派修复" :
+        proof.status === "code_defect" ? "本轮代码问题" : "已核对本轮材料";
+      bodyParts.push(`<div class="meta-text">验证第 ${esc(proof.round)} 轮 · 评审第 ${esc(proof.attempt)} 次 · ${outcome}</div>
+        <div class="meta-text mono check-evidence">SHA-256 ${esc(proof.digest)}</div>`);
+    }
     if (rev.blockers?.length) {
       bodyParts.push(`<div class="error-text"><strong>Blockers：</strong><ul>${rev.blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul></div>`);
     }
@@ -999,7 +1011,7 @@ function buildAgentSummaryItems(detail, outputEntries) {
       stage: "REVIEW",
       agent: [rev.providerId, rev.model, rev.reasoningEffort ? `effort:${rev.reasoningEffort}` : ""].filter(Boolean).join(" · "),
       status: rev.approved ? "ok" : "err",
-      metric: `${rev.approved ? "APPROVED" : "REJECTED"} · ${rev.durationMs}ms`,
+      metric: proof?.invalidatedBy || proof?.status === "needs_verification" ? "拒绝 · 待独立核证" : `${rev.approved ? "APPROVED" : "REJECTED"} · ${rev.durationMs}ms`,
       text: rev.summary || (rev.approved ? "独立代码评审通过" : "独立代码评审未通过"),
       ts: receipt?.finishedAt || st.updatedAt,
       bodyHtml: bodyParts.join(""),

@@ -88,8 +88,14 @@ test("an invalid review stops before fallback, repair and commit", async t => {
   const receipt = await runWorkOrder(options);
   const events = journal(receipt.runId);
   assert.equal(receipt.status, "failed_error");
-  assert.equal(events.at(-1)?.reason, "review_invalid_decision");
-  assert.ok(events.some(e => e.type === "dispatch.blocked" && e.reason === "effects_unconfirmed"));
+  if (process.platform === "darwin" || (process.platform === "linux" && fs.existsSync("/usr/bin/bwrap"))) {
+    assert.equal(events.at(-1)?.reason, "review_invalid_decision");
+    assert.ok(events.some(e => e.type === "dispatch.blocked" && e.reason === "effects_unconfirmed"));
+  } else {
+    assert.equal(receipt.reviewProof?.reason, "isolation_unavailable");
+    assert.equal(events.at(-1)?.reason, "review_evidence_invalid");
+    assert.ok(events.some(e => e.type === "dispatch.blocked" && e.reason === "review_evidence_invalid"));
+  }
   assert.equal(events.filter(e => e.type === "dispatch.sent" && e.role === "reviewer").length, 1);
   assert.ok(!events.some(e => e.providerId === "second" || e.stage === "repair" || e.type === "gate.passed"));
   assert.equal(execFileSync("git", ["rev-list", "--count", "HEAD"], {
@@ -318,4 +324,194 @@ test("operator cancellation stops the active CLI and leaves no provider cooldown
   const pool = JSON.parse(fs.readFileSync(path.join(options.homeDir, "pool-runtime.json"), "utf8"));
   assert.equal(pool.leases.length, 0);
   assert.ok(Object.values<{consecutiveFailures: number}>(pool.circuits).every(c => c.consecutiveFailures === 0));
+});
+
+function changedText(content: string) {
+  return { builds: { default: { operations: [{ action: "write", path: "src/result.txt", content }] } } };
+}
+
+test("parallel reviewers see only their complete snapshot, caller and private scratch", {
+  skip: process.platform !== "darwin" && !fs.existsSync("/usr/bin/bwrap"),
+}, async t => {
+  const tasks = ["YES", "NO"].map(value => fixture(t, changedText("x".repeat(26_000) + "$&{{worktree}}" + value)));
+  const runs = tasks.map(({ options }, index) => {
+    const { configPath, specPath, homeDir } = options;
+    const other = tasks[1 - index]!.options.homeDir;
+    const result = index ? "NO" : "YES";
+    const outside = path.join(homeDir, "outside");
+    fs.writeFileSync(outside, "private-hidden");
+    const repo = path.join(homeDir, "repo");
+    fs.writeFileSync(path.join(repo, "caller.txt"), "caller-" + result);
+    fs.writeFileSync(path.join(repo, "unlisted"), "private-hidden");
+    for (const args of [["add", "."], ["-c", "user.name=Tester", "-c", "user.email=test@example.invalid", "commit", "-m", "context"]]) {
+      execFileSync("git", args, { cwd: repo, windowsHide: true, stdio: "ignore" });
+    }
+    const spec = JSON.parse(fs.readFileSync(specPath, "utf8"));
+    spec.intent.contextFiles = ["caller.txt"];
+    fs.writeFileSync(specPath, JSON.stringify(spec));
+    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    config.providers.guard = { kind: "cli-agent", command: process.execPath, stdinPrompt: true, args: ["-e", `
+      const fs = require("fs"), assert = require("assert/strict");
+      const prompt = fs.readFileSync(0, "utf8"), expected = "${result}";
+      assert(prompt.endsWith("$&{{" + "worktree}}" + expected));
+      assert(!prompt.includes("private-hidden"));
+      assert.equal(fs.readFileSync("caller.txt", "utf8"), "caller-" + expected);
+      assert(fs.readFileSync("src/result.txt", "utf8").endsWith(expected));
+      for (const file of ${JSON.stringify([outside, path.join(other, "outside"), "unlisted", ".git", "../other"])}) {
+        assert.throws(() => fs.readFileSync(file));
+      }
+      assert.throws(() => fs.writeFileSync("caller.txt", "changed"));
+      fs.writeFileSync(process.env.TMPDIR + "/result.txt", expected, {flag:"wx"});
+      console.log(JSON.stringify({approved:expected==="YES",summary:expected,
+        blockers:expected==="YES"?[]:["PROCESS [E00] conflicting basis"],suggestions:[]}));
+    `] };
+    config.roles.reviewer = { primary: "guard", fallback: ["second"],
+      capabilities: { skills: [{ name: "hidden", path: outside }] } };
+    fs.writeFileSync(configPath, JSON.stringify(config));
+    return runWorkOrder({ ...options, factoryId: "test" });
+  });
+  const [yes, no] = await Promise.all(runs);
+  assert.equal(yes!.status, "passed", yes!.nextAction);
+  assert.equal(yes!.review?.summary, "YES");
+  assert.equal(no!.status, "failed_error");
+  assert.equal(no!.review?.summary, "NO", no!.nextAction);
+  assert.deepEqual(no!.review?.blockers, ["PROCESS [E00] conflicting basis"]);
+  assert.equal(no!.reviewProof?.status, "needs_verification");
+  assert.equal(no!.repairRounds, 0);
+  const proofs = [yes!, no!].map(({ runId, reviewProof }, i) => {
+    const proof = JSON.parse(fs.readFileSync(path.join(tasks[i]!.options.homeDir, "runs", runId, reviewProof!.ref), "utf8"));
+    assert.equal(proof.binding.runId, runId);
+    assert.equal(proof.confirmed, "sandbox");
+    assert(!JSON.stringify(proof).includes("private-hidden"));
+    return proof;
+  });
+  assert.notEqual(proofs[0].supplied[1].id, proofs[1].supplied[1].id);
+});
+
+test("a copied citation cannot authorize another run or a later round, even on an advisory gate", async t => {
+  const { options, journal } = fixture(t, { ...changedText("same"), review: { approved: false } });
+  const dir = path.join(options.homeDir, "runs", "bound-review");
+  const scenario = path.join(options.homeDir, "primary.json");
+  const first = await runWorkOrder({ ...options, runId: "bound-review", onEvent(type) {
+    if (type !== "review.completed" || !fs.existsSync(path.join(dir, "reviews"))) return;
+    const proof = fs.readdirSync(path.join(dir, "reviews")).find(name => name.startsWith("r1-"))!;
+    const record = JSON.parse(fs.readFileSync(path.join(dir, "reviews", proof), "utf8"));
+    fs.writeFileSync(scenario, JSON.stringify({ ...changedText("same"),
+      review: { approved: false, blockers: ["CODE [" + record.cited[0] + "] wrong attempt"] } }));
+  } });
+  assert.equal(first.repairRounds, 1);
+  assert.equal(first.reviewProof?.reason, "unknown_reference", first.nextAction);
+  assert.equal(first.review?.approved, false);
+  assert.equal(journal(first.runId).at(-1)?.reason, "review_evidence_invalid");
+  const spec = JSON.parse(fs.readFileSync(options.specPath, "utf8"));
+  spec.gates.review = { requireApprove: false };
+  fs.writeFileSync(options.specPath, JSON.stringify(spec));
+  const next = await runWorkOrder(options);
+  assert.equal(next.reviewProof?.reason, "unknown_reference");
+  assert.equal(next.repairRounds, 0);
+  assert.equal(next.status, "failed_error");
+  fs.writeFileSync(scenario, JSON.stringify({ review: { approved: true, summary: "Checked [E05] from /tmp/latest_native" } }));
+  const fake = await runWorkOrder(options);
+  assert.equal(fake.status, "failed_error");
+  assert.equal(fake.review, null);
+  assert.equal(fake.reviewProof?.status, "unconfirmed");
+});
+
+test("same-size check log tampering and post-check changes invalidate a review before dispatch", async t => {
+  for (const change of ["log", "source"]) {
+    const { options, journal } = fixture(t, changedText("before"));
+    const spec = JSON.parse(fs.readFileSync(options.specPath, "utf8"));
+    spec.gates.deterministic = [{ name: "check", command: 'node -e "console.log(1)"' }];
+    fs.writeFileSync(options.specPath, JSON.stringify(spec));
+    const dir = path.join(options.homeDir, "runs", "altered");
+    const result = await runWorkOrder({ ...options, runId: "altered", onEvent(type) {
+      if (type !== "check.completed") return;
+      const logs = path.join(dir, "logs");
+      const state = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+      const file = change === "log" ? path.join(logs, fs.readdirSync(logs).find(n => n.startsWith("det-"))!)
+        : path.join(state.worktreePath, "src/result.txt");
+      fs.writeFileSync(file, "x".repeat(fs.statSync(file).size));
+    } });
+    assert.equal(result.status, "failed_error");
+    assert.equal(result.reviewProof?.reason, "stale_checks", result.nextAction);
+    assert.equal(result.workspace.commitSha, null);
+    assert(!journal(result.runId).some(e => e.kind === "tool" && e.nodeId === "review-r1"));
+  }
+});
+
+test("symlinks, incomplete context and an unisolated fallback never deliver an approval", async t => {
+  for (const problem of ["symlink", "missing", "fallback"]) {
+    if (problem === "symlink" && process.platform === "win32") continue;
+    const { options, journal } = fixture(t, changedText("source"));
+    const config = JSON.parse(fs.readFileSync(options.configPath, "utf8"));
+    if (problem === "fallback") {
+      config.providers.absent = { kind: "mock", scenarioPath: "./missing.json" };
+      config.providers.insecure = { kind: "cli-agent", command: "nonexistent-isolation-provider", args: ["{{prompt}}"] };
+      config.roles.reviewer = { primary: "absent", fallback: ["insecure", "second"] };
+      fs.writeFileSync(options.configPath, JSON.stringify(config));
+    } else if (problem === "missing") {
+      const spec = JSON.parse(fs.readFileSync(options.specPath, "utf8"));
+      spec.intent.contextFiles = ["caller.missing"];
+      fs.writeFileSync(options.specPath, JSON.stringify(spec));
+    }
+    const dir = path.join(options.homeDir, "runs", "isolation");
+    const run = await runWorkOrder({ ...options, runId: "isolation", onEvent(type, data) {
+      if (problem !== "symlink" || type !== "stage.changed" || data?.stage !== "verify") return;
+      const state = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+      fs.symlinkSync(options.configPath, path.join(state.worktreePath, "src/link"));
+    } });
+    assert.equal(run.status, "failed_error", problem + " " + run.nextAction);
+    assert.equal(run.repairRounds, 0);
+    assert.equal(run.review, null);
+    assert.equal(journal(run.runId).at(-1)?.reason, "review_evidence_invalid");
+    if (problem === "fallback") {
+      assert.equal(run.reviewProof?.attempt, 2);
+      assert.equal(run.reviewProof?.reason, "isolation_unavailable");
+      assert.equal(fs.readdirSync(path.join(dir, "reviews")).length, 2);
+    }
+  }
+});
+
+test("gate and repair both re-read proof after the reviewer returns", async t => {
+  for (const approved of [true, false]) {
+    const { options, journal } = fixture(t, { ...changedText("candidate"), review: { approved } });
+    const dir = path.join(options.homeDir, "runs", "proof-swap");
+    const result = await runWorkOrder({ ...options, runId: "proof-swap", onEvent(type) {
+      if (type !== "review.completed") return;
+      const folder = path.join(dir, approved ? "checks" : "reviews");
+      const sealed = path.join(folder, fs.readdirSync(folder)[0]!);
+      fs.writeFileSync(sealed, "{}");
+    } });
+    assert.equal(result.status, "failed_error", result.nextAction);
+    assert.equal(result.reviewProof?.invalidatedBy, approved ? "stale_checks" : "invalid_proof");
+    if (approved) assert.equal(result.review, null);
+    else assert.equal(result.review?.approved, false);
+    assert.equal(result.repairRounds, 0);
+    assert(!journal(result.runId).some(event => event.type === "gate.passed" || event.stage === "repair"));
+  }
+});
+
+test("a CLI cannot report a denied read and silently approve through a fallback", {
+  skip: process.platform !== "darwin" && !fs.existsSync("/usr/bin/bwrap"),
+}, async t => {
+  const { options, journal } = fixture(t, changedText("scoped"));
+  const config = JSON.parse(fs.readFileSync(options.configPath, "utf8"));
+  config.providers.restricted = { kind: "cli-agent", command: process.execPath, stdinPrompt: true, args: ["-e", `
+    require("fs").readFileSync(0);
+    try {require("fs").readFileSync(${JSON.stringify(options.configPath)})}
+    catch (error) {console.error("permission denied",error.code)}
+    console.log(JSON.stringify({approved:true,summary:"approved",blockers:[],suggestions:[]}));
+  `] };
+  config.roles.reviewer = { primary: "restricted", fallback: ["second"] };
+  fs.writeFileSync(options.configPath, JSON.stringify(config));
+  const result = await runWorkOrder(options);
+  assert.equal(result.status, "failed_error");
+  assert.equal(result.review, null);
+  assert.equal(result.reviewProof?.reason, "read_denied", result.nextAction);
+  assert.equal(result.reviewProof?.attempt, 1);
+  const file = path.join(options.homeDir, "runs", result.runId, result.reviewProof!.ref);
+  const raw = fs.readFileSync(file, "utf8");
+  assert.equal(JSON.parse(raw).denied, "read_denied");
+  assert(!raw.includes(options.homeDir));
+  assert(!journal(result.runId).some(e => e.stage === "repair" || e.providerId === "second"));
 });

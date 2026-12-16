@@ -101,7 +101,7 @@ export class LocalCliAdapter implements AgentAdapter {
       compiled.outputFilePath = next;
     }
     const args = compiled.args.map((a) =>
-      a.replace(/\{\{prompt\}\}/g, prompt).replace(/\{\{worktree\}\}/g, runtime.worktreePath)
+      a.replace(/\{\{(prompt|worktree)\}\}/g, (_, key) => key === "prompt" ? prompt : runtime.worktreePath)
     );
     const stdin = compiled.stdinPrompt ? prompt : undefined;
 
@@ -178,7 +178,7 @@ export class LocalCliAdapter implements AgentAdapter {
         [
           `preset: ${this.config.preset}`,
           `command: ${compiled.command}`,
-          `args: ${JSON.stringify(args)}`,
+          runtime.reviewIsolation ? "args: isolated review" : `args: ${JSON.stringify(args)}`,
           `mappings: ${compiled.appliedMappings.join(", ")}`,
           `exitCode: ${result.exitCode}`,
           `timedOut: ${result.timedOut}`,

@@ -94,6 +94,20 @@
     },
     "checks": { "type": "array" },
     "review": { "type": ["object", "null"] },
+    "reviewProof": {
+      "type": "object",
+      "required": ["ref", "digest", "round", "attempt", "status"],
+      "additionalProperties": false,
+      "properties": {
+        "ref": { "type": "string", "pattern": "^reviews/r[1-9][0-9]*-a[1-9][0-9]*-[0-9a-f]{64}[.]json$" },
+        "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "round": { "type": "integer", "minimum": 1 },
+        "attempt": { "type": "integer", "minimum": 1 },
+        "status": { "enum": ["approved", "code_defect", "needs_verification", "unconfirmed"] },
+        "reason": { "type": "string" },
+        "invalidatedBy": { "type": "string" }
+      }
+    },
     "repairRounds": { "type": "integer" },
     "providersUsed": { "type": "array", "items": { "type": "string" } },
     "warnings": { "type": "array", "items": { "type": "string" } },

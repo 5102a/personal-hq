@@ -302,13 +302,24 @@ const { project, report } = await checkProject(tree, {
 
 旧版 v1 配置仍可加载。升级时请先核对以下行为变化。
 
-- 独立评审应返回单个 JSON 对象，`approved` 必须是布尔值。`summary` 为字符串，`blockers` 和 `suggestions` 为字符串数组。旧调用方省略这三个说明字段时仍使用空值。明确的 `false` 按原有策略进入修复或拒绝流程。`"false"` 等字符串、重复字段、额外字段、批准与阻塞项并存或多个矛盾结果都会使运行以 `review_invalid_decision` 停止。请先核对执行影响和适配器输出，再发起独立评审。
+- 独立评审应返回单个 JSON 对象，`approved` 必须是布尔值。`summary` 为字符串，`blockers` 和 `suggestions` 为字符串数组。旧调用方省略这三个说明字段时仍使用空值。明确的 `false` 会保留原始拒绝。只有本轮引用有效的代码阻塞项才可按开发工单的预算派修复。`"false"` 等字符串、重复字段、额外字段、批准与阻塞项并存或多个矛盾结果都会使运行以 `review_invalid_decision` 停止。请先核对执行影响和适配器输出，再发起独立评审。
 - 工厂默认使用 `runtime.commitMode: verify-only`。本地验证通过后保留工作树，即使 `cleanupWorktreeOnPass: true` 也不会清理未提交的改动。宿主在工厂的 `factory.yaml` 显式配置 `runtime.commitMode: commit` 才允许引擎在隔离分支提交，使用 Git 当前身份和 hooks。该设置适用于整个工厂，请只给可信项目启用。工单批准不授予提交权限。外部 CLI、Agent 和检查命令自身的权限仍由宿主隔离。
 - `runtime.worktreesDir` 可指定工作树根目录。相对路径基于工厂配置目录，子目录名为 runId。缺省保留原来的 `runs/<runId>/worktree`。已有目录会阻止创建。
 - 可给不同工单设置相同的 `metadata.requirementId`，或在 `sf init` 时传入 `--requirement demo-1`。未指定时使用工单 ID。调用本地 SDK 的 `kernel.sessions.byRequirement("demo-1")` 按工厂、项目和工单查看各次运行。
-- 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者按 `summary.actions` 选择操作，真实待批项使用 `sf resume <runId> --approve`，若回执含 `wait.approvalId` 还需加 `--approval-id <id>`，后者补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，追踪补录不会自动恢复这些任务。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单若缺少快照，须重新规划。
+- 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者按 `summary.actions` 选择操作，真实待批项使用 `sf resume <runId> --approve`，若回执含 `wait.approvalId` 还需加 `--approval-id <id>`，严格模式还需 `--grant <ref>`。后者补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，追踪补录不会自动恢复这些任务。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单若缺少快照，须重新规划。
 - 恢复会核对当前工单、计划、有效角色、工厂配置、目标与 Git 基线。已绑定的输入版本变化时须重新规划。审批和执行时限分别使用 `governance.approvalExpiresAt` 和 `limits.deadlineAt`，均填写带时区的 ISO 时间，继承时取最早值。执行预算 `maxTotalMinutes` 排除审批等已记录的暂停时间，并约束正在运行的执行者和检查命令。模型调用取剩余预算、工单截止时间、有效审批期限、步骤和供应方超时中的最短时限。检查命令保留显式超时，未指定时使用步骤时限。回执保留总耗时 `durationMs`、累计等待 `waitingMs` 和执行耗时 `executionMs`。
 - `aap-recipe` 在构建前探测 `aap recipe --help`。缺少明确的 run 子命令时进入 `waiting_inputs`，不触发修复。若宿主使用其他适配器，请在项目中声明受支持的 `type: command` 检查，变更契约后重新规划。
+
+### 独立评审的材料范围
+
+- 宿主按工厂、项目、运行、评审节点、验证轮次和本次调用封装材料。检查前固定变更摘要，评审前后及门禁前检查现场与检查原件。评审收到工单目标与范围、完整差异、变更文件、`intent.contextFiles` 指定的必要调用方、检查结论及本轮引用表。请逐个列出必需文件。评审不加载角色记忆、技能文件、过往对话、私人检查脚本或日志。
+- 评审不使用会话页的差异预览上限。源码快照和差异各限 8 MiB，缺文件、链接、无法完整表示的文件或超限都会阻断自动采信。只读任务沿用固定提交间的 `changeDigest`。普通任务在检查前后对比路径、文件内容及可执行位。
+- 代码阻塞项写成 `CODE [本次引用ID] 缺陷说明`，只允许使用表中的 `change` 或 `diff` 引用。其他拒绝写成 `PROCESS [本次引用ID] 原因`。不同运行、轮次和尝试的标识不可互用。证据不匹配时保留拒绝，停止采信并提示独立核证。引用校验只能确认材料和结构化结论，无法证明自然语言分析正确。
+- 模型仍只返回原有四个字段。宿主将 `reviewProof` 单独写入状态与回执，`reviews/` 内每次调用独立保存绑定、材料摘要、实际派发、引用、可观测的拒绝原因和结论摘要。`invalidatedBy` 表示返回后的复核发现证据已变化。拒读记录来自宿主检查、隔离运行器和适配器报告，未上报的进程内部错误不可逐次统计。
+
+本地 CLI 只在支持进程隔离的主机运行。macOS 使用 `sandbox-exec`，Linux 需要能够启用命名空间的 `bwrap`。仅开放必要的系统运行库、入口程序、本次只读快照和独立的 HOME 与临时目录。禁止网络和继承宿主认证环境。无法隔离时请使用已获准的无工具文本接口或独立核证。Windows 暂无本地 CLI 评审隔离实现。备用路线执行同样的校验。
+
+开发单的 Aether A2A 评审仅支持 `patch` 模式。受信 Hub 需在 `task.metadata.reviewIsolation` 独立返回 `mode: "artifact-only"`、实际提示与原始回复文本的 SHA-256（`promptDigest` 和 `resultDigest`）以及 `deniedReads: 0`，且不携带历史。缺失证明或仅在模型文本中声称已隔离都会阻断采信。宿主必须独立保证该元数据的来源。现有 Hub 未实现该约定时应先切换评审路线。固定提交核验仍排除 A2A。
 
 ### 核验两个已提交的版本
 

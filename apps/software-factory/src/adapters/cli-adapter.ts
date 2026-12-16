@@ -36,9 +36,7 @@ export class CliAgentAdapter implements AgentAdapter {
   ) {
     const usesPlaceholder = this.config.args.some((a) => a.includes("{{prompt}}"));
     const resolvedArgs = this.config.args.map((a) =>
-      a
-        .replace(/\{\{prompt\}\}/g, prompt)
-        .replace(/\{\{worktree\}\}/g, runtime.worktreePath)
+      a.replace(/\{\{(prompt|worktree)\}\}/g, (_, key) => key === "prompt" ? prompt : runtime.worktreePath)
     );
     const stdin = this.config.stdinPrompt || !usesPlaceholder ? prompt : undefined;
 

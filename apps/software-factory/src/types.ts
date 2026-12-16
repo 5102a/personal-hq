@@ -920,6 +920,16 @@ export interface CheckResult {
   interrupted?: boolean;
 }
 
+export interface ReviewProof {
+  invalidatedBy?: string;
+  ref: string;
+  digest: string;
+  round: number;
+  attempt: number;
+  status: "approved" | "code_defect" | "needs_verification" | "unconfirmed";
+  reason?: string;
+}
+
 export interface ReviewOutcome {
   providerId: string;
   model?: string;
@@ -1007,6 +1017,7 @@ export interface RunState extends WorkItemExecution {
   reasoningEffortOverride?: ReasoningEffort;
   providersUsed: string[];
   lastChecks: CheckResult[];
+  reviewProof?: ReviewProof;
   lastReview: ReviewOutcome | null;
   commitSha: string | null;
   warnings: string[];
@@ -1048,6 +1059,7 @@ export interface RunReceipt extends WorkItemExecution {
     scopeViolations: string[];
   };
   checks: CheckResult[];
+  reviewProof?: ReviewProof;
   review: ReviewOutcome | null;
   repairRounds: number;
   providersUsed: string[];
