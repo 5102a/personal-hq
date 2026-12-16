@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import type { DeliveryEvidence } from "./target.js";
 import path from "node:path";
 import { writeJsonAtomic } from "../engine/gate.js";
 import { digest } from "../state/actions.js";
@@ -11,9 +12,12 @@ export interface RequirementInput {
   acceptance: string[];
   /** Expected work orders, including those that have not run yet. */
   specIds?: string[];
+  /** Explicit membership for a split or a replacement. References never transfer evidence to a new run. */
+  requiredRunIds?: string[];
 }
 
 interface DeliverySummary {
+  pipeline: DeliveryEvidence["pipeline"];
   local: "passed" | "pending" | "failed" | "unknown";
   delivery: RunProgress["delivery"];
   live: RunProgress["live"];
@@ -27,6 +31,9 @@ interface DeliverySummary {
 export interface RequirementRun extends DeliverySummary,
   Pick<SessionSummary, "specId" | "status" | "currentStage" | "startedAt" | "updatedAt" | "health" | "actions" | "revision"> {
   runId: string;
+  previousRunId?: string;
+  selected?: boolean;
+  deliveryEvidence?: DeliveryEvidence;
   workflowVersion: string | null;
   wait?: RunWait;
   nextAction: string;
@@ -35,6 +42,7 @@ export interface RequirementRun extends DeliverySummary,
 
 export interface Requirement extends RequirementInput, DeliverySummary {
   factoryId: string;
+  verifiedStages: Pick<DeliveryEvidence, "local" | "pipeline" | "delivery" | "live">;
   workOrders: Array<{ specId: string; runs: RequirementRun[] }>;
 }
 
@@ -45,7 +53,9 @@ function requiredText(value: string): string {
 
 function normalize(input: RequirementInput): RequirementInput {
   if (!Array.isArray(input?.acceptance) || !input.acceptance.length ||
-      (input.specIds !== undefined && !Array.isArray(input.specIds))) {
+      (input.specIds !== undefined && !Array.isArray(input.specIds)) ||
+      (input.requiredRunIds !== undefined && (!Array.isArray(input.requiredRunIds) || !input.requiredRunIds.length ||
+        input.requiredRunIds.some(id => typeof id !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}$/.test(id))))) {
     throw new Error("Expected requirement acceptance criteria and optional work order IDs");
   }
   return {
@@ -54,6 +64,7 @@ function normalize(input: RequirementInput): RequirementInput {
     title: requiredText(input.title),
     acceptance: input.acceptance.map(requiredText),
     ...(input.specIds && { specIds: [...new Set(input.specIds.map(requiredText))] }),
+    ...(input.requiredRunIds && { requiredRunIds: [...new Set(input.requiredRunIds)] }),
   };
 }
 
@@ -95,7 +106,7 @@ function total(values: Array<number | null | undefined>): number | null {
   return sum;
 }
 
-function projectRun({ summary, state, receipt, progress, staleChecks, evidenceStale }: SessionDetail): RequirementRun {
+function projectRun({ summary, state, receipt, progress, staleChecks, evidenceStale, deliveryEvidence }: SessionDetail): RequirementRun {
   const { sessionId, specId, status, currentStage, startedAt, updatedAt } = summary;
   const stale = Boolean(evidenceStale || staleChecks?.length);
   // During resume the previous receipt can still exist until a new gate is reached.
@@ -115,6 +126,7 @@ function projectRun({ summary, state, receipt, progress, staleChecks, evidenceSt
       : status === "running" ? "Monitor execution." : "Inspect run state.");
   return {
     runId: sessionId, specId, status, currentStage, startedAt, updatedAt, stale,
+    previousRunId: state.previousRunId, deliveryEvidence, pipeline: deliveryEvidence?.pipeline ?? "unknown",
     health: summary.health, actions: summary.actions, revision: summary.revision,
     workflowVersion: state.workflowVersion ?? null,
     wait,
@@ -128,21 +140,58 @@ function projectRun({ summary, state, receipt, progress, staleChecks, evidenceSt
   };
 }
 
-function summarize(orders: Requirement["workOrders"]): DeliverySummary {
+function aggregate<T extends string>(values: Array<T | undefined>, success: T, unknown: T, failures: T[]): T {
+  return failures.find(status => values.includes(status)) ??
+    (values.length && values.every(value => value === success) ? success : unknown);
+}
+
+function summarize(orders: Requirement["workOrders"], input: RequirementInput) {
   const history = orders.flatMap(order => order.runs);
-  const latest = orders.map(order => order.runs[0]);
-  const local = latest.map(run => run?.local);
-  const delivery = latest.map(run => run?.delivery);
-  const live = latest.map(run => run?.live);
+  const selected: Array<RequirementRun | undefined> = [];
+  if (input.requiredRunIds) {
+    for (const id of input.requiredRunIds) {
+      selected.push(history.find(run => run.runId === id && run.actions?.kind !== "superseded"));
+    }
+    for (const specId of input.specIds ?? []) {
+      if (!selected.some(run => run?.specId === specId)) selected.push(undefined);
+    }
+  } else {
+    for (const { runs } of orders) {
+      const current = runs.filter(run => run.actions?.kind !== "superseded");
+      if (!current.some(run => run.revision)) {
+        selected.push(current[0]);
+        continue;
+      }
+      const units = new Set<string>();
+      for (const run of current) {
+        const revision = run.revision;
+        const group = revision?.unitId ? digest([revision.unitId, revision.baseSha, revision.headSha,
+          run.deliveryEvidence?.environment]) : run.runId;
+        if (units.has(group)) continue;
+        units.add(group);
+        selected.push(run);
+      }
+    }
+  }
+  const members = new Set(selected);
+  for (const run of history) run.selected = members.has(run);
+  const bound = selected.map(run => run?.deliveryEvidence?.target === "verified" ? run.deliveryEvidence : undefined);
+  const verifiedStages: Requirement["verifiedStages"] = {
+    local: aggregate(selected.map((run, i) => run?.local === "failed" || run?.local === "pending" ? run.local : bound[i]?.local),
+      "passed", "unknown", ["failed", "pending"]),
+    pipeline: aggregate(bound.map(row => row?.pipeline), "confirmed", "unknown", ["rolled_back", "failed", "review", "pending"]),
+    delivery: aggregate(bound.map(row => row?.delivery), "confirmed", "unknown", ["failed", "review", "pending"]),
+    live: aggregate(bound.map(row => row?.live), "confirmed", "unknown", ["rolled_back", "failed", "review"]),
+  };
+  const versioned = !!input.requiredRunIds || history.some(row => row.revision);
   return {
-    local: local.includes("failed") ? "failed" : local.includes("pending") ? "pending"
-      : local.length && local.every(value => value === "passed") ? "passed" : "unknown",
-    delivery: delivery.includes("failed") ? "failed" : delivery.includes("review") ? "review"
-      : delivery.includes("pending") ? "pending"
-      : delivery.length && delivery.every(value => value === "confirmed") ? "confirmed" : "unknown",
-    live: live.includes("rolled_back") ? "rolled_back" : live.includes("failed") ? "failed"
-      : live.includes("review") ? "review"
-      : live.length && live.every(value => value === "confirmed") ? "confirmed" : "unknown",
+    verifiedStages,
+    local: aggregate(selected.map(run => run?.local), "passed", "unknown", ["failed", "pending"]),
+    pipeline: verifiedStages.pipeline,
+    delivery: versioned ? verifiedStages.delivery :
+      aggregate(selected.map(run => run?.delivery), "confirmed", "unknown", ["failed", "review", "pending"]),
+    live: versioned ? verifiedStages.live :
+      aggregate(selected.map(run => run?.live), "confirmed", "unknown", ["rolled_back", "failed", "review"]),
     interventionCount: history.reduce((sum, run) => sum + run.interventionCount, 0),
     executionMs: total(history.map(run => run.executionMs)),
     waitingMs: total(history.map(run => run.waitingMs)),
@@ -190,6 +239,6 @@ export function buildRequirements(
       specId,
       runs: runs.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt) || b.runId.localeCompare(a.runId)),
     }));
-    return { factoryId, ...input, workOrders, ...summarize(workOrders) };
+    return { factoryId, ...input, workOrders, ...summarize(workOrders, input) };
   });
 }

@@ -25,6 +25,7 @@ import {
   markQueuedWorkOrderDispatched,
 } from "../delivery/decompose.js";
 import { createDeliveryApi } from "../delivery/api.js";
+import { decorateDelivery } from "../delivery/target.js";
 import { decorateNodes } from "../delivery/nodes.js";
 import { createParallelApi } from "../parallel/service.js";
 import { createOptimizationApi } from "../optimization/service.js";
@@ -1679,6 +1680,11 @@ export class SoftwareFactoryKernel {
     },
   };
 
+  private targetContext(entry: FactoryRegistryEntry) {
+    const { projectsDir, pipelinesDir } = this.getFactoryDirs(entry);
+    return { factoryId: entry.id, configPath: entry.configPath, homeDir: this.homeDir, projectsDir, pipelinesDir };
+  }
+
   private async checkEvidence(sessionId: string, factoryId: string) {
     if ((await this.sessions.get(sessionId, factoryId, { skipExtras: true })).evidenceStale) {
       throw new Error("Stale verification evidence. Recheck the affected inputs.");
@@ -1791,7 +1797,7 @@ export class SoftwareFactoryKernel {
       const signal = structuredClone(input);
       const loc = this.findSessionLocation(signal.runId, signal.factoryId);
       if (signal.trigger === "observation") await this.checkEvidence(signal.runId, loc.entry.id);
-      const result = await dispatchSignal(loc.runDir, loc.config, signal, host, opts => this.sessions.resume(signal.runId, opts));
+      const result = await dispatchSignal(loc.runDir, loc.config, signal, host, opts => this.sessions.resume(signal.runId, opts), this.targetContext(loc.entry));
       if (result.outcome !== "duplicate") {
         this.eventBus.emit({ factoryId: loc.entry.id, sessionId: signal.runId, runDir: loc.runDir, type: "session.signal",
           payload: { eventId: signal.eventId, trigger: signal.trigger, ...result } });
@@ -1814,7 +1820,7 @@ export class SoftwareFactoryKernel {
       await this.checkEvidence(sessionId, loc.entry.id);
       const observation = await query();
       await this.checkEvidence(sessionId, loc.entry.id);
-      await updateProgress(loc.runDir, loc.config, { observation });
+      await updateProgress(loc.runDir, loc.config, { observation }, this.targetContext(loc.entry));
       return (await this.sessions.get(sessionId, loc.entry.id)).progress!;
     },
 
@@ -1823,7 +1829,7 @@ export class SoftwareFactoryKernel {
     ) => {
       const loc = this.findSessionLocation(sessionId, factoryId);
       await this.checkEvidence(sessionId, loc.entry.id);
-      await updateProgress(loc.runDir, loc.config, { review: { eventId, decision, approval } });
+      await updateProgress(loc.runDir, loc.config, { review: { eventId, decision, approval } }, this.targetContext(loc.entry));
       return (await this.sessions.get(sessionId, loc.entry.id)).progress!;
     },
 
@@ -1902,6 +1908,7 @@ export class SoftwareFactoryKernel {
         detail.staleChecks = staleChecks(lastChecks, project).map(({ layer, name }) => ({ layer, name }));
       }
       await decorateNodes(detail, loc.runDir, loc.config, loc.entry.projectsDir, loc.entry.pipelinesDir);
+      await decorateDelivery(detail, loc.runDir, this.targetContext(loc.entry));
       return detail;
     },
 

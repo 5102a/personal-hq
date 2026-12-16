@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { loadRunState, writeJsonAtomic } from "../engine/gate.js";
 import { captureAuthorization } from "../delivery/approval-host.js";
 import { strictApproval, type AuthorizationRequest, type HostApproval } from "./authorization.js";
+import { assertDeliveryTarget, type TargetContext } from "../delivery/target.js";
 import { approvalScope, matchesWaitingReceipt, validDecisionExpiry } from "../delivery/approvals.js";
 import { StillWaiting } from "../engine/orchestrator.js";
 import type { ResumeSessionOptions, StartSessionResult } from "../kernel/kernel.js";
@@ -38,6 +39,7 @@ export interface ApprovalBinding {
 }
 
 export interface NodeQuery {
+  verifiedTarget?: { baseSha: string; headSha: string; changeDigest: string; unitId?: string; subjectDigest: string };
   factoryId: string;
   projectId?: string;
   runId: string;
@@ -116,7 +118,7 @@ function validateSignal(signal: SessionSignal) {
 }
 
 async function advanceNodes(dir: string, config: FactoryConfig, signal: SessionSignal, receipt: RunReceipt,
-  query: SignalHost["queryNode"], signalSpanId: string): Promise<SignalResult> {
+  query: SignalHost["queryNode"], signalSpanId: string, context?: TargetContext): Promise<SignalResult> {
   const state = loadRunState(dir);
   const { runId, receiptDigest, factoryId } = signal;
   const nodes = receipt.executionNodes ?? [];
@@ -124,7 +126,7 @@ async function advanceNodes(dir: string, config: FactoryConfig, signal: SessionS
   if (!target || (target.kind !== "pipeline" && target.kind !== "delivery")) throw new Error("Invalid signal node");
   const chain = target.kind === "delivery" ? [target] : nodes.filter(n => n.kind === "pipeline");
   let priorRevision = 0;
-  let refresh = false;
+  let refresh = !!receipt.targetProof;
   for (const node of chain) {
     const rows = runProgress(dir, state, receipt).observations.filter(o => o.event.receiptDigest === receiptDigest);
     const prior = rows.findLast(o => o.event.nodeId === node.id);
@@ -139,6 +141,10 @@ async function advanceNodes(dir: string, config: FactoryConfig, signal: SessionS
     if (!recorded) {
       const startedAt = new Date().toISOString();
       const observed = await query({ runId, factoryId, projectId: state.projectId, receiptDigest,
+        ...(receipt.targetProof && receipt.revision?.changeDigest && { verifiedTarget: {
+          baseSha: receipt.revision.baseSha, headSha: receipt.revision.headSha, changeDigest: receipt.revision.changeDigest,
+          unitId: receipt.revision.unitId, subjectDigest: receipt.targetProof.subjectDigest,
+        } }),
         node: structuredClone(node), revision, eventId });
       if (!observed) return held;
       if (observed.nodeId !== node.id || observed.eventId !== eventId || observed.revision !== revision ||
@@ -150,7 +156,7 @@ async function advanceNodes(dir: string, config: FactoryConfig, signal: SessionS
         priorRevision = prior.event.revision;
         continue;
       }
-      await updateProgress(dir, config, { observation: observed, startedAt, signalSpanId });
+      await updateProgress(dir, config, { observation: observed, startedAt, signalSpanId }, context);
     }
     const latest = runProgress(dir, state, receipt).observations.findLast(o => o.event.nodeId === node.id);
     if (latest?.event.eventId !== eventId || latest.confirmation?.status !== "confirmed" ||
@@ -162,7 +168,7 @@ async function advanceNodes(dir: string, config: FactoryConfig, signal: SessionS
 
 // Accept signals only from a trusted local host. Payloads never carry decisions or commands.
 export async function dispatchSignal(dir: string, config: FactoryConfig, signal: SessionSignal, host: SignalHost,
-  resume: (opts: ResumeSessionOptions) => Promise<StartSessionResult>): Promise<SignalResult> {
+  resume: (opts: ResumeSessionOptions) => Promise<StartSessionResult>, context?: TargetContext): Promise<SignalResult> {
   validateSignal(signal);
   const { eventId, factoryId, runId, receiptDigest, trigger } = signal;
   const release = claim(path.join(dir, "signals.lock"));
@@ -206,6 +212,7 @@ export async function dispatchSignal(dir: string, config: FactoryConfig, signal:
     }
     if (trigger === "observation") {
       if (state.status !== "passed") throw new Error("Local verification not complete");
+      await assertDeliveryTarget(dir, state, receipt, context);
       if (!receipt.executionNodes?.some(n => n.id === signal.nodeId && (n.kind === "pipeline" || n.kind === "delivery"))) {
         throw new Error("Invalid signal node");
       }
@@ -222,7 +229,7 @@ export async function dispatchSignal(dir: string, config: FactoryConfig, signal:
       });
     }
     processing = true;
-    if (trigger === "observation") return finish(await advanceNodes(dir, config, signal, receipt, host.queryNode, spanId));
+    if (trigger === "observation") return finish(await advanceNodes(dir, config, signal, receipt, host.queryNode, spanId, context));
     const opts: ResumeSessionOptions = { factoryId, expectedReceiptDigest: receiptDigest };
     let evidenceRef: string | undefined;
     if (trigger === "approval" && strictApproval(state, config)) {

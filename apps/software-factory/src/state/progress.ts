@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { assertDeliveryTarget, type TargetContext } from "../delivery/target.js";
 import { confirmExecutionNode, nodePolicyDigest } from "../engine/execution-nodes.js";
 import { loadRunState, writeJsonAtomic } from "../engine/gate.js";
 import type {
@@ -66,30 +67,45 @@ export function flushTrace(dir: string, box: TraceOutbox, state: RunState, commi
 
 export function history(dir: string): History {
   const file = path.join(dir, "progress.json");
-  return fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { observations: [], interventions: [] };
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!stat) return { observations: [], interventions: [] };
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error("Untrusted observation history");
+  const data = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (!Array.isArray(data?.observations) || !Array.isArray(data.interventions) ||
+      data.observations.some((row: History["observations"][number]) => !row?.event)) throw new Error("Invalid observation history");
+  return data;
 }
 
-export function interventionCount(dir: string, state: RunState, data = history(dir)): number {
+// Corrupt progress cannot hide a running owner or free its slot. Mutations always read strict history.
+function visibleHistory(dir: string): History {
+  try { return history(dir); }
+  catch { return { observations: [], interventions: [] }; }
+}
+
+export function interventionCount(dir: string, state: RunState, data = visibleHistory(dir)): number {
   return (state.operatorActions?.length ?? 0) + data.interventions.length +
     data.observations.filter(o => o.confirmation?.source === "human" && o.confirmation.status !== "review").length;
 }
 
 export function runProgress(dir: string, state: RunState, receipt: RunReceipt | null): RunProgress {
-  return projectProgress(dir, state, receipt, history(dir));
+  return projectProgress(dir, state, receipt, visibleHistory(dir));
 }
 
 function projectProgress(dir: string, state: RunState, receipt: RunReceipt | null, data: History): RunProgress {
   const receiptDigest = receipt ? digest(receipt) : undefined;
-  const latest = new Map(data.observations.filter(o => o.event.receiptDigest === receiptDigest)
+  const latest = new Map(data.observations.filter(o => o.event.receiptDigest === receiptDigest && o.event.runId === state.runId)
     .map(o => [o.event.nodeId, o]));
   const nodes = state.executionNodes ?? [];
-  const delivery = nodes.filter(n => n.kind === "delivery").map(n => latest.get(n.id));
+  const delivery = nodes.filter(n => n.kind === "delivery").map(n => {
+    const row = latest.get(n.id);
+    return row?.event.kind === "delivery" && row.event.target === n.target ? row : undefined;
+  });
   const progress: RunProgress = {
     observations: data.observations, interventions: data.interventions, receiptDigest, interventionCount: interventionCount(dir, state, data),
     delivery: !delivery.length ? "unknown"
       : delivery.some(o => o?.event.status === "failed" || o?.confirmation?.status === "rejected") ? "failed"
       : delivery.some(o => o?.confirmation?.status === "review") ? "review"
-      : delivery.every(o => o?.confirmation?.status === "confirmed") ? "confirmed" : "pending",
+      : delivery.every(o => o?.event.status === "delivered" && o.confirmation?.status === "confirmed") ? "confirmed" : "pending",
     live: "unknown",
   };
   let previous = 0;
@@ -97,21 +113,25 @@ function projectProgress(dir: string, state: RunState, receipt: RunReceipt | nul
   for (const node of nodes.filter(n => n.kind === "pipeline")) {
     const pipeline = progress.pipeline ??= [];
     const record = latest.get(node.id);
-    if (blocked || !record || record.event.revision <= previous) {
+    if (blocked || !record || record.event.revision <= previous || record.event.kind !== "pipeline" ||
+        record.event.version !== node.version || record.event.environment !== node.environment ||
+        (record.event.status === "live" && !node.live)) {
       pipeline.push({ nodeId: node.id, status: blocked ? "blocked" : "waiting" });
       blocked = true;
       continue;
     }
     const { event, confirmation } = record;
+    const missing = !confirmation && (event.status === "succeeded" || event.status === "live");
     pipeline.push({ nodeId: node.id, evidenceRef: event.evidenceRef,
-      status: confirmation && confirmation.status !== "confirmed" ? confirmation.status : event.status });
+      status: missing ? "unknown" : confirmation && confirmation.status !== "confirmed" ? confirmation.status : event.status });
     if (event.status === "failed" || confirmation?.status === "rejected") progress.live = "failed";
     if (event.status === "rolled_back") progress.live = "rolled_back";
     if (confirmation?.status === "review") progress.live = "review";
-    if (confirmation?.status !== "confirmed") { blocked = true; continue; }
+    if (confirmation?.status !== "confirmed" || !["succeeded", "live"].includes(event.status)) { blocked = true; continue; }
     if (node.live && event.status === "live") progress.live = "confirmed";
     previous = event.revision;
   }
+  if (receipt?.targetProof && !nodes.some(node => node.kind === "pipeline" && node.live)) progress.live = "unknown";
   return progress;
 }
 
@@ -130,7 +150,7 @@ function traceProgress(
   const { nodeId, revision, evidenceRef, receiptDigest } = event;
   const spanId = observationSpan(event);
   const approvalId = "approval:" + spanId;
-  const binding = { nodeId, revision, evidenceRefs: [evidenceRef], inputDigest: receiptDigest };
+  const binding = { nodeId, revision, evidenceRefs: [evidenceRef], inputDigest: receiptDigest, outputDigest: digest(row) };
   // Per-node revision orders evidence, not the aggregate snapshot across nodes.
   // Both counts are monotonic in the committed history protected by progress.lock.
   const summary = {
@@ -196,7 +216,7 @@ export type ProgressUpdate =
   | { intervention: Intervention }
   | { review: { eventId: string; decision: "confirm" | "reject"; approval?: ApprovalDecision } };
 
-export async function updateProgress(dir: string, config: FactoryConfig, update: ProgressUpdate) {
+export async function updateProgress(dir: string, config: FactoryConfig, update: ProgressUpdate, context?: TargetContext) {
   const unlock = "review" in update ? claimApproval(dir, "progress") : claim(path.join(dir, "progress.lock"));
   try {
     const state = loadRunState(dir);
@@ -223,6 +243,7 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
       if (state.status !== "passed" || receipt.status !== "passed" || receipt.runId !== state.runId) {
         throw new Error("A completed local run is required");
       }
+      await assertDeliveryTarget(dir, state, receipt, context);
       const before = projectProgress(dir, state, receipt, data);
       const hash = digest(receipt);
       let changed: RunProgress["observations"][number];
@@ -302,6 +323,7 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
                 runDir: dir, parentSpanId: spanId, nodeId: e.nodeId, attempt: e.revision,
               });
         }
+        if (node.decisionGate) await assertDeliveryTarget(dir, state, receipt, context);
         changed = { event: e, confirmation, startedAt, finishedAt: new Date().toISOString() };
         data.observations.push(changed);
       }

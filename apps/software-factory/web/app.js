@@ -1251,7 +1251,8 @@ function renderSessionDetail(detail) {
   delivery.sessionNodes(detail);
   // Action buttons
   if (detail.progress) {
-    const { interventionCount, delivery, live } = detail.progress;
+    const { interventionCount } = detail.progress;
+    const { delivery, live } = detail.deliveryEvidence ?? detail.progress;
     document.getElementById("sd-meta").textContent +=
       ` · 人工干预 ${interventionCount} 次 · 投递 ${delivery} · 生效 ${live}`;
   }
@@ -1310,11 +1311,12 @@ function renderSessionDetail(detail) {
   const external = document.getElementById("sd-external");
   if (external) {
     const pipeline = detail.progress?.pipeline ?? [];
-    external.classList.toggle("hidden", !pipeline.length);
-    external.innerHTML = pipeline.length ? `<h4>外部节点</h4>` + pipeline.map(node =>
+    const facts = delivery.evidencePanel(detail.deliveryEvidence, st.revision);
+    external.classList.toggle("hidden", !pipeline.length && !facts);
+    external.innerHTML = facts + (pipeline.length ? `<h4>${detail.deliveryEvidence?.target === "verified" ? "原生节点" : "原生节点历史"}</h4>` + pipeline.map(node =>
       `<div class="item-box-row"><span class="mono">${esc(node.nodeId)}</span>
         <span class="meta-text">${esc(node.evidenceRef || "")}</span>
-        <span class="pill ${statusPillClass(node.status)}">${esc(node.status)}</span></div>`).join("") : "";
+        <span class="pill ${statusPillClass(node.status)}">${esc(node.status)}</span></div>`).join("") : "");
   }
 
   // Alerts: surface error & warnings prominently at top of Overview

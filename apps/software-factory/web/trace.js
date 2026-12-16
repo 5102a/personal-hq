@@ -371,7 +371,8 @@ export function createTraceBoard({ token, esc, onDrillChange }) {
       <div class="meta-text">${esc(factoryId)} / ${esc(s.projectId || "无项目")} · 需求 ${esc(s.requirementId || "未知")} · 运行 ${esc(shortId(s.runId))}</div>
       <details class="trace-tech" ${expanded ? "open" : ""}><summary>流程 ${esc(shortId(s.workflowVersion))} · Trace ${esc(shortId(s.traceId))}</summary>
         <div>运行 ID ${esc(s.runId)}</div><div>流程版本 ${esc(s.workflowVersion || "未知")}</div><div>Trace ID ${esc(s.traceId)}</div></details>`;
-    $("outcomes").innerHTML = `本地验证 ${badge(projection.local)} 交付 ${badge(projection.delivery)} 线上生效 ${badge(projection.live)}`;
+    $("outcomes").innerHTML = `回执记录 · 本地验证 ${badge(projection.local)} 投递 ${badge(projection.delivery)} 生效 ${badge(projection.live)}
+      <div class="meta-text">这里保留当时的记录，当前版本与证据有效性请看会话详情。</div>`;
     if (projection.deliveryActivity?.length) {
       const actions = projection.deliveryActivity.map(a =>
         `<span class="tag">${esc(a.tool)} · ${esc(statusName(a.status))}${a.failures ? ` · ${esc(a.failures)} 次失败` : ""}</span>`);

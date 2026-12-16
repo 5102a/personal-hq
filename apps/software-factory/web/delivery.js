@@ -176,12 +176,42 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
     }
   }
 
+  function evidencePanel(evidence, revision) {
+    if (!evidence) return "";
+    const reasons = {
+      local_incomplete: "本地核验尚未通过", target_unverified: "目标未核实", target_mismatch: "目标不匹配",
+      repository_mismatch: "仓库不匹配", revision_unavailable: "提交不可读取", change_mismatch: "变更内容不匹配",
+      inputs_stale: "输入已失效", inputs_unavailable: "输入不可用", policy_or_target_changed: "规则或目标已变化",
+      observations_unverified: "外部观测与追踪记录不符",
+      checks_unverified: "检查或评审原件不可核实", receipt_unverified: "原始回执不匹配", snapshot_changed: "核对期间现场变化",
+      pipeline_undeclared: "未声明流水线", pipeline_incomplete: "流水线待核验", delivery_undeclared: "未声明投递目标",
+      delivery_unconfirmed: "缺少投递确认", live_undeclared: "未声明生效节点", live_unconfirmed: "缺少独立生效确认",
+    };
+    const identity = revision ? [revision.unitId || "按运行区分", revision.baseSha, "→", revision.headSha].join(" ") : "";
+    const activity = evidence.hostActivity?.map(a => a.tool + " · " + label(a.status)).join("，");
+    const registrations = evidence.artifacts?.map(a => a.kind + " · " + a.id).join("，");
+    return `<div class="delivery-evidence">
+      ${meta([evidence.target === "verified" ? "目标已核实" : "目标未核实", identity, evidence.environment].filter(Boolean).join(" · "))}
+      <div class="delivery-metrics">
+        <div>本地核验 ${pill(evidence.local)}</div><div>流水线 / PPE ${pill(evidence.pipeline)}</div>
+        <div>投递 ${pill(evidence.delivery)}</div><div>生效 ${pill(evidence.live)}</div>
+      </div>
+      ${evidence.firstBlocker ? meta("首个阻塞节点 · " + evidence.firstBlocker) : ""}
+      ${evidence.gaps?.length ? meta(evidence.gaps.map(g => reasons[g] || g).join(" · ")) : ""}
+      ${activity ? meta("宿主活动 · " + activity) : ""}
+      ${registrations ? meta("制品登记 · " + registrations) : ""}
+      ${activity || registrations ? meta("活动和登记仅供对照，投递与生效按原生节点回执确认。") : ""}
+    </div>`;
+  }
+
   function metrics(r) {
     const cost = r.costUsd == null ? "未记录" : `${r.costUsd} USD`;
-    return `<div class="delivery-metrics">
-        <div>本地验证 ${pill(r.local)}</div><div>交付 ${pill(r.delivery)}</div>
-        <div>线上生效 ${pill(r.live)}</div><div>人工干预 <strong>${esc(r.interventionCount)} 次</strong></div>
-      </div>${meta(`执行 ${duration(r.executionMs)} · 已结束的等待 ${duration(r.waitingMs)} · 决策费用 ${cost}`)}`;
+    const stages = r.verifiedStages ?? r;
+    const status = r.deliveryEvidence ? evidencePanel(r.deliveryEvidence, r.revision) : `<div class="delivery-metrics">
+        <div>本地核验 ${pill(stages.local)}</div><div>流水线 / PPE ${pill(stages.pipeline)}</div>
+        <div>投递 ${pill(stages.delivery)}</div><div>生效 ${pill(stages.live)}</div>
+      </div>`;
+    return status + meta(`人工干预 ${r.interventionCount} 次 · 执行 ${duration(r.executionMs)} · 已结束的等待 ${duration(r.waitingMs)} · 决策费用 ${cost}`);
   }
 
   function requirement(r) {
@@ -209,7 +239,8 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
     const wait = run.wait;
     return `<details class="delivery-run" data-run="${esc(run.runId)}">
       <summary>${pill(sessionLabel(run))} <strong>${esc(label(run.currentStage))}</strong> · ${time(run.startedAt)}
-        ${meta(run.runId)}
+        ${meta([run.runId, run.revision?.unitId, run.revision?.headSha?.slice(0, 12), run.selected === false ? "历史" : "计入汇总"].filter(Boolean).join(" · "))}
+        ${run.previousRunId ? meta("前次运行 · " + run.previousRunId) : ""}
         ${run.stale ? `<div class="delivery-wait">上游输入已变更，需重新核验证据。</div>` : ""}
         ${wait ? `<div class="delivery-wait">${esc(label(wait.reason))} ${esc(wait.nodeId)}
           ${wait.gaps.map(g => `<div>${esc(g.owner)} · ${esc(g.inputs.join("、"))}</div>`).join("")}</div>` : ""}
@@ -495,5 +526,5 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
     }
     switchView("requirements", requirementId);
   }
-  return { load, reset, setProjects, sessionNodes, openProject };
+  return { load, reset, setProjects, sessionNodes, evidencePanel, openProject };
 }

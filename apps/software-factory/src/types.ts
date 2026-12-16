@@ -1033,6 +1033,7 @@ export interface RunState extends WorkItemExecution {
 }
 
 export interface RunReceipt extends WorkItemExecution {
+  targetProof?: import("./delivery/target.js").TargetProof;
   workflowVersion?: string;
   executionMs?: number;
   waitingMs?: number;
@@ -1314,6 +1315,7 @@ export interface VerificationRound {
 }
 
 export interface SessionDetail {
+  deliveryEvidence?: import("./delivery/target.js").DeliveryEvidence;
   verificationRounds?: VerificationRound[];
   nodeInstances?: NodeInstance[];
   evidenceStale?: boolean;

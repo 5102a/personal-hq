@@ -12,7 +12,7 @@ import { readRounds } from "../src/verifier/evidence.js";
 import { fileURLToPath } from "node:url";
 import { handleMcpJsonRpc } from "../src/mcp/handler.js";
 import { startFactoryServer } from "../src/server/index.js";
-import { createFactoryKernel, createRemoteFactoryClient } from "../src/kernel/index.js";
+import { bindVerifiedRun, createFactoryKernel, createRemoteFactoryClient, type ExecutionNode, type SignalHost } from "../src/kernel/index.js";
 
 function fixture(t: TestContext, riskLevel = "green") {
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-revision-"));
@@ -300,4 +300,269 @@ test("changing a private check invalidates the waiting verification before check
   await assert.rejects(f.kernel.sessions.approve(paused.runId, { decision: "approve" }), /changed/);
   assert.equal(loadRunState(f.dir(paused.runId)).status, "paused_for_approval");
   f.assertReadOnly(paused.runId);
+});
+
+function deliveryFixture(t: TestContext, env = "ppe-a") {
+  const f = fixture(t);
+  const projectId = "sample", requirementId = "change";
+  const { homeDir, factoryId, headSha, baseSha, unitId } = f.opts;
+  const projectPath = path.join(homeDir, "projects", "sample.json");
+  fs.mkdirSync(path.dirname(projectPath));
+  const project = { apiVersion: f.spec.apiVersion, kind: "ProjectConfig", metadata: { id: projectId, name: "Sample" },
+    target: f.spec.target, externalInputs: { data: { owner: "host", version: "version-1" } } };
+  f.write(projectPath, project);
+  const nodes = [
+    { id: "ci", kind: "pipeline", version: headSha, environment: env },
+    { id: "release", kind: "pipeline", version: headSha, environment: env, ...(env === "production" && { live: true }) },
+    { id: "send", kind: "delivery", target: "inbox" },
+  ] satisfies ExecutionNode[];
+  const order = { ...f.spec, project: projectId, executionNodes: nodes };
+  f.write(f.opts.specPath, order);
+  const verify = (overrides = {}) => f.kernel.sessions.verifyRevision({ ...f.opts, projectId, wait: true, ...overrides });
+  const prepare = async (overrides = {}) => {
+    const result = await verify(overrides);
+    assert.equal(result.status, "passed", result.receipt?.nextAction);
+    const runId = result.sessionId;
+    const detail = () => f.kernel.sessions.get(runId, factoryId);
+    const before = await detail();
+    assert.equal(before.deliveryEvidence?.target, "verified", before.deliveryEvidence?.reason);
+    const receiptDigest = before.progress!.receiptDigest!;
+    const binding = { factoryId, projectId, requirementId, unitId, baseSha, headSha, runId, nodes };
+    const signal = (eventId: string, nodeId: string) => ({ factoryId, runId, receiptDigest, trigger: "observation" as const, eventId, nodeId });
+    const connect = (host: SignalHost) => bindVerifiedRun(f.kernel, binding, async () => ({
+      recover: () => f.kernel.sessions.recoverSignals(runId, factoryId, host),
+      onEvent: event => f.kernel.sessions.signal(signal(event.eventId, event.nodeId), host),
+    }));
+    return { result, runId, detail, binding, signal, connect, receiptDigest };
+  };
+  return { ...f, verify, prepare, nodes, order, project, projectId, projectPath, requirementId };
+}
+
+function readback(options: { rollback?: boolean; wrongEnv?: boolean; live?: boolean; calls?: string[] } = {}): SignalHost {
+  return { queryNode: async ({ node, runId, receiptDigest, eventId, revision }) => {
+    options.calls?.push(node.id);
+    const base = { runId, receiptDigest, eventId, revision, nodeId: node.id, evidenceRef: node.id + "-proof" };
+    if (node.kind === "delivery") return { ...base, kind: "delivery", target: node.target, status: "delivered" };
+    return { ...base, kind: "pipeline", version: node.version, environment: options.wrongEnv ? "other" : node.environment,
+      status: node.id === "ci" && options.rollback ? "rolled_back" : node.live && options.live ? "live" : "succeeded" };
+  } };
+}
+
+test("current Git proof separates pipeline, delivery, live, registered artifacts and host activity", async t => {
+  const f = deliveryFixture(t);
+  const { runId, result, detail, connect, binding } = await f.prepare();
+  const original = fs.readFileSync(path.join(f.dir(runId), "receipt.json"));
+  assert.match(result.receipt!.targetProof!.subjectDigest, /^[0-9a-f]{64}$/);
+  const parent = f.journal(runId).find(e => e.type === "agent.passed")!;
+  f.kernel.traces.recordTool(runId, binding, { parentSpanId: parent.spanId, spanId: "host:1",
+    tool: "mr.draft", status: "passed", sourceEventId: "host:1:done" });
+  const { recordSideEffect } = await import("../src/state/workspace-ledger.js");
+  recordSideEffect(f.opts.homeDir, f.dir(runId), { factoryId: binding.factoryId, projectId: f.projectId,
+    runId, kind: "build_artifact", summary: "Registration only", path: "private-path" });
+  const initial = (await detail()).deliveryEvidence!;
+  assert.equal(initial.hostActivity.at(0)?.tool, "mr.draft");
+  assert.equal(initial.artifacts.length, 1);
+  assert(!JSON.stringify(initial).includes("private-path"));
+  assert.deepEqual([initial.pipeline, initial.delivery, initial.live, initial.firstBlocker], ["pending", "pending", "unknown", "ci"]);
+  let adapterCalls = 0;
+  for (const change of [{ projectId: "other" }, { headSha: "1".repeat(40) }, { baseSha: "2".repeat(40) },
+    { unitId: "other" }, { requirementId: "wrong" }, { nodes: binding.nodes.slice(1) }]) {
+    await assert.rejects(bindVerifiedRun(f.kernel, { ...binding, ...change }, async () => { adapterCalls++; throw new Error(); }), /binding/);
+  }
+  assert.equal(adapterCalls, 0);
+  const options = { calls: [] as string[], rollback: false };
+  const host = await connect(readback(options));
+  await assert.rejects(host.onEvent({ eventId: "noise", nodeId: "ci", text: "passed" } as never), /notification/);
+  const ready = { eventId: "ready", nodeId: "release" };
+  assert.equal((await host.onEvent(ready)).outcome, "advanced");
+  assert.deepEqual(options.calls, ["ci", "release"]);
+  assert.equal((await host.onEvent(ready)).outcome, "duplicate");
+  assert.equal(options.calls.length, 2);
+  const valid = (await detail()).deliveryEvidence!;
+  assert.deepEqual([valid.pipeline, valid.delivery, valid.live], ["confirmed", "pending", "unknown"]);
+  await host.onEvent({ eventId: "sent", nodeId: "send" });
+  assert.equal((await detail()).deliveryEvidence?.delivery, "confirmed");
+  options.rollback = true;
+  await host.onEvent({ eventId: "refresh", nodeId: "release" });
+  assert.equal(options.calls.at(-1), "ci");
+  const rolled = await detail();
+  assert.equal(rolled.deliveryEvidence?.pipeline, "rolled_back");
+  assert.equal(rolled.deliveryEvidence?.firstBlocker, "ci");
+  assert.equal(rolled.deliveryEvidence?.live, "unknown");
+  assert.equal(rolled.progress!.pipeline?.at(-1)?.status, "blocked");
+  assert.equal(rolled.progress!.observations.length, 4);
+  assert.deepEqual(fs.readFileSync(path.join(f.dir(runId), "receipt.json")), original);
+  assert.equal(f.journal(runId).filter(e => e.stage === "build" || e.stage === "repair").length, 0);
+});
+
+test("no Git target can be inferred from a self-consistent remote SHA or an old local success", async t => {
+  const f = deliveryFixture(t);
+  const fake = "b".repeat(40);
+  const nodes = f.nodes.map(n => n.kind === "pipeline" ? { ...n, version: fake } : n);
+  f.write(f.opts.specPath, { ...f.order, executionNodes: nodes });
+  f.write(f.opts.configPath, { ...f.config, runtime: { ...f.config.runtime, commitMode: "verify-only" } });
+  const { sessionId, receipt } = await f.kernel.sessions.start({ factoryId: "demo", specPath: f.opts.specPath, wait: true });
+  assert.equal(receipt?.status, "passed");
+  assert(!receipt.targetProof);
+  const detail = await f.kernel.sessions.get(sessionId);
+  assert.equal(detail.deliveryEvidence?.target, "unverified");
+  assert.equal(detail.deliveryEvidence?.local, "passed");
+  assert.equal(detail.deliveryEvidence?.pipeline, "unknown");
+  const calls: string[] = [];
+  await assert.rejects(f.kernel.sessions.signal({ factoryId: "demo", runId: sessionId, receiptDigest: detail.progress!.receiptDigest!,
+    eventId: "external", nodeId: "release", trigger: "observation" }, readback({ calls })), /stale/i);
+  assert.deepEqual(calls, []);
+  const missing = await f.verify({ headSha: fake });
+  assert.equal(missing.status, "failed_error");
+  assert(!missing.receipt?.targetProof);
+  assert.equal(fs.existsSync(path.join(f.dir(sessionId), "progress.json")), false);
+});
+
+test("late binding creates a new pinned run, handles interrupted reads and an independently declared live endpoint", async t => {
+  const f = deliveryFixture(t, "production");
+  const earlier = path.join(f.opts.homeDir, "old.json");
+  f.write(earlier, { ...f.spec, project: f.projectId });
+  const first = await f.kernel.sessions.verifyRevision({ ...f.opts, projectId: f.projectId, specPath: earlier, wait: true });
+  assert.equal(first.status, "passed");
+  const before = fs.readFileSync(path.join(f.dir(first.sessionId), "receipt.json"));
+  const { runId, connect, detail, result } = await f.prepare({ previousRunId: first.sessionId });
+  assert.notEqual(first.sessionId, runId);
+  assert.notEqual(result.receipt!.targetProof!.subjectDigest, first.receipt!.targetProof!.subjectDigest);
+  const interrupted = await connect({ queryNode: async () => { throw new Error("offline"); } });
+  await assert.rejects(interrupted.onEvent({ eventId: "retry", nodeId: "release" }), /offline/);
+  const options = { live: false };
+  const next = await connect(readback(options));
+  assert.equal(next.recovered.length, 1);
+  assert.equal(next.recovered[0]?.outcome, "waiting");
+  assert.equal((await detail()).deliveryEvidence?.live, "unknown");
+  options.live = true;
+  await next.onEvent({ eventId: "live", nodeId: "release" });
+  assert.equal((await detail()).deliveryEvidence?.live, "confirmed");
+  const wrong = await connect(readback({ wrongEnv: true }));
+  await assert.rejects(wrong.onEvent({ eventId: "cross-env", nodeId: "ci" }), /environment/);
+  assert.deepEqual(fs.readFileSync(path.join(f.dir(first.sessionId), "receipt.json")), before);
+  const earlierDetail = await f.kernel.sessions.get(first.sessionId);
+  assert.equal(earlierDetail.deliveryEvidence?.live, "unknown");
+  assert.equal(earlierDetail.progress!.observations.length, 0);
+  const { factoryId, homeDir, configPath } = f.opts;
+  const server = await startFactoryServer({ kernel: f.kernel, port: 0, writeDescriptor: false, enableAutonomy: false });
+  t.after(() => server.close());
+  const remote = createRemoteFactoryClient({ baseUrl: server.url, token: server.token });
+  const remoteEvidence = (await remote.sessions.get(runId)).deliveryEvidence;
+  assert.deepEqual(remoteEvidence, (await detail()).deliveryEvidence);
+  for (const args of [["--config", configPath], ["--factory", factoryId]]) {
+    const status = JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL("../src/cli.js", import.meta.url)),
+      "status", runId, "--home", homeDir, ...args], { encoding: "utf8", windowsHide: true }));
+    assert.deepEqual(status.deliveryEvidence, remoteEvidence);
+  }
+});
+
+test("a changed repository, check, or deployment binding cannot inherit a previous confirmation", async t => {
+  const f = deliveryFixture(t);
+  const { runId, detail, connect } = await f.prepare();
+  const observer = await connect(readback());
+  await observer.onEvent({ eventId: "ready", nodeId: "ci" });
+  const file = path.join(f.dir(runId), "progress.json");
+  const before = fs.readFileSync(file);
+  const stale = async (reason: string) => {
+    const current = await detail();
+    assert.equal(current.deliveryEvidence?.reason, reason);
+    assert.equal(current.deliveryEvidence?.target, "stale");
+    assert.equal(current.deliveryEvidence?.pipeline, "unknown");
+    assert.equal(current.progress!.pipeline![0]?.status, "blocked");
+    assert.equal(current.progress!.observations.length, 2);
+    await assert.rejects(observer.onEvent({ eventId: "changed", nodeId: "ci" }), /stale/i);
+    assert.deepEqual(fs.readFileSync(file), before);
+  };
+  f.write(f.projectPath, { ...f.project, target: { ...f.project.target, repo: f.opts.homeDir } });
+  await stale("repository_mismatch");
+  f.write(f.projectPath, f.project);
+  f.write(f.opts.specPath, { ...f.order, executionNodes: f.nodes.map(n => n.kind === "pipeline" ? { ...n, environment: "ppe-b" } : n) });
+  await stale("policy_or_target_changed");
+  f.write(f.opts.specPath, f.order);
+  const ref = (await detail()).state.nodes!.find(n => n.nodeId === "verify-r1")!.verificationRef!;
+  fs.writeFileSync(path.join(f.dir(runId), ref), "{}");
+  await stale("checks_unverified");
+});
+
+test("external inputs must be current and checked under enforced isolation", async t => {
+  const f = deliveryFixture(t);
+  const order = { ...f.order, gates: { ...f.order.gates,
+    deterministic: [{ name: "input", command: "node --version", inputs: ["data"] }] } };
+  f.write(f.opts.specPath, order);
+  if (process.platform !== "darwin" && !fs.existsSync("/usr/bin/bwrap")) {
+    const blocked = await f.verify();
+    assert.equal(blocked.status, "failed_error");
+    assert.match(blocked.receipt!.nextAction, /isolation unavailable/);
+    assert(!blocked.receipt?.targetProof);
+    return;
+  }
+  const first = await f.prepare();
+  const host = await first.connect(readback());
+  await host.onEvent({ eventId: "ready", nodeId: "ci" });
+  assert.equal((await first.detail()).deliveryEvidence?.pipeline, "confirmed");
+  f.write(f.projectPath, { ...f.project, externalInputs: { data: { owner: "host", version: "version-2" } } });
+  assert.equal((await first.detail()).deliveryEvidence?.reason, "inputs_stale");
+  await assert.rejects(host.onEvent({ eventId: "late", nodeId: "release" }), /stale/i);
+  f.write(f.projectPath, { ...f.project, externalInputs: { data: { owner: "host", version: "version-1",
+    expiresAt: new Date(0).toISOString() } } });
+  assert.equal((await first.detail()).deliveryEvidence?.reason, "inputs_stale");
+});
+
+test("a missing pinned object and a same-tree new commit do not inherit readback", async t => {
+  const f = deliveryFixture(t);
+  const { headSha, baseSha } = f.opts;
+  const order = f.order;
+  const first = await f.prepare();
+  const host = await first.connect(readback());
+  await host.onEvent({ eventId: "ready", nodeId: "ci" });
+  assert.equal((await first.detail()).deliveryEvidence?.pipeline, "confirmed");
+  f.git("commit", "--allow-empty", "-qm", "same tree, separate target");
+  const newHead = f.git("rev-parse", "HEAD");
+  assert.notEqual(newHead, headSha);
+  const nextPath = path.join(f.opts.homeDir, "new-target.json");
+  f.write(nextPath, { ...order, executionNodes: order.executionNodes.map(n => n.kind === "pipeline" ? { ...n, version: newHead } : n) });
+  const newer = await f.prepare({ headSha: newHead, baseSha, specPath: nextPath });
+  assert.equal(newer.result.receipt?.revision?.changeDigest, first.result.receipt?.revision?.changeDigest);
+  assert.notEqual(newer.result.receipt?.targetProof?.subjectDigest, first.result.receipt?.targetProof?.subjectDigest);
+  assert.equal((await newer.detail()).deliveryEvidence?.pipeline, "pending");
+  assert.equal((await first.detail()).deliveryEvidence?.pipeline, "confirmed");
+  const object = path.join(f.repo, ".git", "objects", headSha.slice(0, 2), headSha.slice(2));
+  const away = object + ".offline";
+  fs.renameSync(object, away);
+  try {
+    assert.equal((await first.detail()).deliveryEvidence?.reason, "revision_unavailable");
+    assert.equal((await first.detail()).deliveryEvidence?.pipeline, "unknown");
+  } finally { fs.renameSync(away, object); }
+});
+
+test("a changed, reordered, missing or malformed observation cannot inherit an accepted receipt", async t => {
+  const f = deliveryFixture(t, "production");
+  const { runId, detail, connect } = await f.prepare();
+  const host = await connect(readback({ live: true }));
+  await host.onEvent({ eventId: "ready", nodeId: "release" });
+  await host.onEvent({ eventId: "delivered", nodeId: "send" });
+  const file = path.join(f.dir(runId), "progress.json");
+  const raw = fs.readFileSync(file, "utf8");
+  for (const kind of ["wrongEnvironment", "wrongTarget", "unconfirmed", "drop", "reorder", "malformed"]) {
+    const data = JSON.parse(raw);
+    if (kind === "wrongEnvironment") data.observations[1].event.environment = "other";
+    if (kind === "wrongTarget") data.observations[2].event.target = "wrong";
+    if (kind === "unconfirmed") delete data.observations[1].confirmation;
+    if (kind === "drop") data.observations.pop();
+    if (kind === "reorder") data.observations.reverse();
+    const text = kind === "malformed" ? "{" : JSON.stringify(data);
+    fs.writeFileSync(file, text);
+    const current = await detail();
+    assert.equal(current.deliveryEvidence?.reason, "observations_unverified", kind);
+    assert.equal(current.deliveryEvidence?.live, "unknown");
+    assert.equal(current.deliveryEvidence?.delivery, "unknown");
+    assert.equal(current.progress?.pipeline?.at(-1)?.status, "blocked");
+    assert(f.kernel.sessions.list().some(s => s.sessionId === runId));
+    await assert.rejects(host.onEvent({ eventId: "next", nodeId: "ci" }));
+    assert.equal(fs.readFileSync(file, "utf8"), text);
+  }
+  fs.writeFileSync(file, raw);
+  assert.equal((await detail()).deliveryEvidence?.live, "confirmed");
+  assert.equal((await detail()).deliveryEvidence?.delivery, "confirmed");
 });

@@ -338,6 +338,16 @@ sf session show "$RUN_ID" --factory personal-dev
 
 普通 `sf run` 即使配置 `runtime.commitMode: verify-only` 也可能调用 builder。允许首次开发、失败后禁止修复时设置 `limits.maxRepairRounds: 0`。明确排除 build 的阶段列表不能作为普通开发单执行。自然语言中的「只读」不会替代专用核验入口。
 
+### 固定版本的交付证据
+
+在工单中预先声明 `executionNodes`。同一条流水线的版本必须等于 `headSha`，环境相同，仅最后一个节点可以声明 `live: true`。投递使用单独的 `delivery` 节点，绑定具体的 `target`。提交或部署信息后到时，保留原工单和回执，另存一份工单并用 `previousRunId` 关联后续核验。
+
+本地检查和独立评审通过后，`receipt.targetProof` 固定仓库变更、基线、提交、输入版本、检查、评审和节点清单。读回使用这份回执的摘要，后续事件不会修改原件。Git 对象缺失、仓库或输入改变、证据原件不符时，保留历史，撤销当前确认。旧运行可以查看原始进度，未绑定提交时只显示原本的本地结果。看起来像 Git 提交的版本必须有本地证明才能继续观测。
+
+受信 SDK 宿主用 `bindVerifiedRun(kernel, binding, connect)` 连接自己的只读适配器。`binding` 包含 `factoryId`、`projectId`、`requirementId`、`runId`、`baseSha`、`headSha`、可选 `unitId` 和按声明顺序排列的全部外部 `nodes`。工厂和项目内的目标必须完全匹配。`connect` 返回实现 `recover()` 和 `onEvent({ eventId, nodeId })` 的观察器。先恢复待处理事件，再接受通知。通知只携带标识。宿主通过 `sessions.signal` 的 `queryNode` 按 `verifiedTarget` 和节点回查，重复事件去重，上游回滚或证据更新会使旧下游失效。
+
+会话的 `deliveryEvidence` 分开给出 `local`、`pipeline`、`delivery` 和 `live`，以及 `firstBlocker` 和 `gaps`。宿主工具活动与制品登记只供对照。预发布检查成功不能替代投递回执或独立的生效读回。需求的 `verifiedStages` 只汇总所选的已核验证据，按工单、交付单元、提交对与环境分组，缺少单元标识的固定版本逐次列出。重拆时可以用 `requiredRunIds` 明确选择一组必需运行。缺失或被替代的运行不能贡献成功。`specIds` 中列出的工单仍须全部覆盖。
+
 ### 分轮证据与会话状态
 
 - `sessions.get` 完整详情的 `verificationRounds` 按轮展示检查清单、首错、是否完整及原件引用。末轮仍由 `lastChecks` 和回执 `checks` 提供。检查索引在运行目录 `checks/` 下，日志按轮、序号和调用区分。读取确定性日志时校验实际保存字节的 SHA-256，再应用展示长度限制。旧单文件按原样读取，旧名在新运行中只解析到末轮的唯一匹配项。无法重建已被覆盖的历史原件。
