@@ -167,6 +167,34 @@ describe("v0.7-M1: Single-Instance Daemon, Graceful Restart & Multi-End Version 
     }
   });
 
+  it("fingerprints nested runtime modules and served assets even when both entry points stay unchanged", t => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sf-build-id-"));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const root = createFakePackageRoot(tmp, "0.9.0", "cli", "shell");
+    const modules = path.join(root, "dist", "src", "trace");
+    fs.mkdirSync(modules);
+    const baseline = computeBuildFingerprint(root);
+    fs.writeFileSync(path.join(modules, "analytics.js"), "first");
+    const runtime = computeBuildFingerprint(root);
+    assert.notEqual(runtime.buildHash, baseline.buildHash);
+    assert.equal(runtime.webVersion, baseline.webVersion);
+    fs.writeFileSync(path.join(modules, "analytics.js.map"), "source paths are not runtime files");
+    assert.equal(computeBuildFingerprint(root).buildHash, runtime.buildHash);
+    fs.writeFileSync(path.join(modules, "project.js"), "shared");
+    const shared = computeBuildFingerprint(root);
+    assert.notEqual(shared.webVersion, runtime.webVersion);
+    fs.writeFileSync(path.join(root, "web", "trace.js"), "new");
+    const ui = computeBuildFingerprint(root);
+    assert.notEqual(ui.webVersion, shared.webVersion);
+    assert.notEqual(ui.buildHash, shared.buildHash);
+    fs.writeFileSync(path.join(root, "web", "trace.js"), "alt");
+    const changed = computeBuildFingerprint(root);
+    assert.notEqual(changed.webVersion, ui.webVersion);
+    const moved = path.join(tmp, "relocated");
+    fs.renameSync(root, moved);
+    assert.equal(computeBuildFingerprint(moved).buildHash, changed.buildHash);
+  });
+
   it("computes deterministic build fingerprints and detects version mismatches across daemon/web/cli/peers", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sf-m1-coherence-"));
     const homeDir = path.join(tmp, "sf-home");

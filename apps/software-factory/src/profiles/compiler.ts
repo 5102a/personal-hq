@@ -246,6 +246,7 @@ export function compileRoleForLocalCli(opts: {
       "-s",
       sandbox,
       "--ephemeral",
+      ...(!provider.extraArgs?.includes("--json") ? ["--json"] : []),
       "--skip-git-repo-check",
       "-o",
       outFile,

@@ -74,9 +74,10 @@ function verificationTrace(opts: VerifyOptions) {
       const command = commandResult(result);
       const status = command && (command.timedOut || command.exitCode !== 0) ? "failed" : "passed";
       const durationMs = command?.durationMs ?? Math.max(0, Date.now() - started);
-      const reason = command?.timedOut ? "timeout" : command?.error ? "execution_error"
-        : status === "failed" ? "nonzero_exit" : undefined;
-      emit({ ...common, type: "tool." + status, status, durationMs, reason });
+      const reason = command?.stoppedBy ?? (command?.timedOut ? "timeout" : command?.error ? "execution_error"
+        : status === "failed" ? "nonzero_exit" : undefined);
+      emit({ ...common, type: "tool." + status, status, durationMs, reason,
+        peakProcesses: command?.peakProcesses, processExited: command?.processExited });
       return result;
     } catch (error) {
       emit({ ...common, type: "tool.failed", status: "failed", reason: "execution_error",
@@ -88,6 +89,7 @@ function verificationTrace(opts: VerifyOptions) {
 }
 
 export interface VerifyOptions {
+  signal?: AbortSignal;
   trace?: VerifyTrace;
   spec: WorkOrder;
   runId: string;
@@ -259,6 +261,7 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
     const res = await trace.tool("shell", () => execShellSilent(det.command, {
       cwd: checkCwd,
       env,
+      signal: opts.signal,
       timeoutSec: det.timeoutSec ?? opts.defaultTimeoutSec,
       mode: opts.silentExecMode,
       pythonwPath: opts.pythonwPath,
@@ -270,6 +273,8 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
       "utf8"
     );
 
+    opts.signal?.throwIfAborted();
+    if (res.stoppedBy) throw new Error("Verification process stopped: " + res.stoppedBy);
     const passed = !res.timedOut && res.exitCode === 0;
     if (passed) passedNames.add(det.name);
     record({
@@ -302,10 +307,11 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
       args.push("--json");
       executedLabel = `aap ${args.join(" ")}`;
       res = await trace.tool("aap-recipe", () => execSilent({
-        command: "aap",
+        command: "aap", killProcessGroup: true,
         args,
         cwd: fs.existsSync(opts.holdoutBaseDir) ? opts.holdoutBaseDir : path.dirname(opts.holdoutBaseDir),
         env,
+        signal: opts.signal,
         timeoutSec: h.timeoutSec ?? opts.defaultTimeoutSec,
         mode: opts.silentExecMode,
         pythonwPath: opts.pythonwPath,
@@ -324,6 +330,7 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
       res = await trace.tool("shell", () => execShellSilent(renderedCmd, {
         cwd: fs.existsSync(holdoutDir) ? holdoutDir : opts.holdoutBaseDir,
         env,
+        signal: opts.signal,
         timeoutSec: h.timeoutSec ?? opts.defaultTimeoutSec,
         mode: opts.silentExecMode,
         pythonwPath: opts.pythonwPath,
@@ -337,6 +344,8 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
       "utf8"
     );
 
+    opts.signal?.throwIfAborted();
+    if (res.stoppedBy) throw new Error("Verification process stopped: " + res.stoppedBy);
     const passed = !res.timedOut && res.exitCode === 0;
     const redact = h.redactOutputOnFailure !== false;
     const symptom = passed

@@ -5,13 +5,13 @@ import { digest } from "../state/actions.js";
 import { pendingBusinessTrace } from "../state/signals.js";
 import type { RunReceipt, RunState } from "../types.js";
 import type { TraceSummary } from "./api.js";
-import { identifiers, legacyEvents } from "./legacy.js";
+import { identifiers, legacyEvents, stopReason } from "./legacy.js";
 import { safeTraceId, traceStatuses, type TraceEvent, type TraceStatus } from "./model.js";
 import { projectTrace } from "./project.js";
 import { readTrace, traceStamp } from "./store.js";
 
 const INDEX_FILENAME = ".trace-index.json";
-const INDEX_VERSION = 1;
+const INDEX_VERSION = 2;
 const MAX_SEARCH_TEXT_LENGTH = 65536;
 
 export interface TraceIndexFilter {
@@ -209,10 +209,14 @@ function buildRecordFromDisk(runDir: string, runId: string, stamp?: string): {
       local: projection.local,
       delivery: projection.delivery,
       live: projection.live,
+      ...(projection.deliveryActivity && { deliveryActivity: projection.deliveryActivity }),
+      ...(projection.status === "failed" && {
+        stopReason: stopReason(state, events.findLast(e => e.kind === "run" && e.spanId === "run")),
+      }),
     };
 
     const searchText = buildSearchText(summary, events);
-    const hasTimeout = events.some(e => /timeout|timed_out/i.test(e.type + " " + (e.reason ?? "")));
+    const hasTimeout = /timeout|budget_exceeded|deadline_exceeded/.test(summary.stopReason ?? "") || events.some(e => /timeout|timed_out/i.test(e.type + " " + (e.reason ?? "")));
     const cacheable =
       stamp !== undefined &&
       stamp === traceStamp(runDir) &&

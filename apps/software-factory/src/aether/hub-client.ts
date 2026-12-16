@@ -1,3 +1,4 @@
+import { withTimeout } from "../exec/deadline.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -87,6 +88,7 @@ export interface A2aTask {
 }
 
 interface A2aObservations {
+  signal?: AbortSignal;
   onDispatch?: (method: "stream" | "send") => void;
   onTask?: (taskId?: string, state?: A2aTask["status"]["state"], timestamp?: string) => void;
 }
@@ -211,6 +213,7 @@ export class AetherHubClient {
       body?: unknown;
       auth?: boolean;
       timeoutSec?: number;
+      signal?: AbortSignal;
       headers?: Record<string, string>;
     } = {}
   ): Promise<T> {
@@ -229,7 +232,7 @@ export class AetherHubClient {
       method: opts.method ?? "GET",
       headers,
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
-      signal: AbortSignal.timeout(Math.ceil((opts.timeoutSec ?? 15) * 1000)),
+      signal: withTimeout(opts.signal, (opts.timeoutSec ?? 15) * 1000),
     });
     if (!resp.ok) {
       const txt = await resp.text();
@@ -338,7 +341,7 @@ export class AetherHubClient {
       method: "POST",
       headers,
       body: JSON.stringify(rpcBody),
-      signal: AbortSignal.timeout(Math.ceil((opts.timeoutSec ?? 600) * 1000)),
+      signal: withTimeout(opts.signal, (opts.timeoutSec ?? 600) * 1000),
     });
 
     if (!resp.ok) {
@@ -561,6 +564,7 @@ export class AetherHubClient {
       method: "POST",
       body: rpcBody,
       timeoutSec: opts.timeoutSec ?? 600,
+      signal: opts.signal,
       headers,
     });
 

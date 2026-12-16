@@ -68,7 +68,7 @@ export function closeTraceWait(
   });
 }
 
-export function traceReceipt(runDir: string, receipt: RunReceipt, override?: "rejected", links?: string[]) {
+export function traceReceipt(runDir: string, receipt: RunReceipt, override?: "rejected", links?: string[], failureReason?: string) {
   const status = override ?? (receipt.status === "blocked_red_gate" ? "blocked"
     : receipt.status === "paused_for_approval" || receipt.status === "waiting_inputs" ? "waiting"
     : receipt.status === "passed" || receipt.status === "cancelled" ? receipt.status : "failed");
@@ -80,7 +80,7 @@ export function traceReceipt(runDir: string, receipt: RunReceipt, override?: "re
   });
   emitEngine(runDir, {
     kind: "run", type: "run." + status, spanId: "run", sourceEventId: "run:" + hash,
-    status, reason: receipt.wait?.reason ?? receipt.status,
+    status, reason: failureReason ?? receipt.wait?.reason ?? receipt.status,
     durationMs: receipt.executionMs, waitingMs: receipt.waitingMs,
     local: receipt.evidence?.local, evidenceRefs: ["receipt:" + hash],
   });
@@ -99,6 +99,7 @@ export class EngineTrace {
   private gateStart?: number;
   private decision?: Scope;
   private last?: string;
+  private failureReason?: string;
 
   constructor(readonly runDir: string, resumedFrom?: string) {
     this.last = resumedFrom;
@@ -168,6 +169,7 @@ export class EngineTrace {
   }
 
   abort(cancelled: boolean, reason: string) {
+    this.failureReason = reason;
     const status = cancelled ? "cancelled" : "failed";
     if (this.decision) this.intakeDecision(status, reason);
     this.finishStage(status, reason);
@@ -175,7 +177,7 @@ export class EngineTrace {
   }
 
   receipt(receipt: RunReceipt) {
-    traceReceipt(this.runDir, receipt, undefined, this.last ? [this.last] : undefined);
+    traceReceipt(this.runDir, receipt, undefined, this.last ? [this.last] : undefined, this.failureReason);
   }
 
   attempt(nodeId: string, role: string | undefined, attempt: number, providerId: string, model?: string, route?: Route) {

@@ -17,6 +17,20 @@ export function identifiers({ state, factoryId }: { state: RunState; factoryId: 
   };
 }
 
+// Earlier engines stored the terminal reason only in state.json. Never expose the raw error.
+export function stopReason(state: RunState, root?: TraceEvent) {
+  if (state.status !== "failed_error" || root?.status !== "failed") return undefined;
+  if (root.reason && root.reason !== "failed_error" && root.reason !== "execution_error") return root.reason;
+  const message = state.error ?? "";
+  if (/^Exceeded maxTotalMinutes budget \([0-9.]+m\)$/.test(message)) return "budget_exceeded";
+  if (message === "Work order deadline expired") return "deadline_exceeded";
+  if (message === "Approval expired") return "approval_expired";
+  if (/^Local CLI provider .+ timed out after [0-9.]+s$/.test(message)) return "provider_timeout";
+  if (/Read-only CLI contract failed \(CLI execution exit (143|137)\)/.test(message)) return "provider_interrupted";
+  if (/Read-only CLI contract failed \(provider status\)/.test(message)) return "provider_rejected";
+  return undefined;
+}
+
 const milestones = new Map<string, [TraceKind, TraceStatus]>([
   ["session.created", ["run", "running"]], ["session.paused", ["run", "waiting"]],
   ["session.approved", ["approval", "confirmed"]], ["session.rejected", ["run", "rejected"]],

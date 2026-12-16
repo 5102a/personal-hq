@@ -8,6 +8,15 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-16
+
+### Fixed
+
+- Local CLI and verification tasks now propagate cancellation and enforce execution budgets during a call. POSIX runners track observed descendants across process groups, stop excessive process growth and verify cleanup before returning. The package includes the Windows background runner.
+- A failed CLI launch can use a configured fallback. The factory stops automatic redispatch when a command may have changed the workspace. Codex repair attempts use independent output files.
+- Trace diagnostics distinguish the first failure from the final stop reason, preserve delivery retries, and show when a host action still needs a matching receipt. Older approval reminders point to later local passes without deciding the approval.
+- Structured CLI usage reports now contribute to token and cost totals. Partial reports stay marked incomplete. Build fingerprints include nested runtime modules and served Web assets.
+
 ## [0.9.0] - 2026-12-15
 
 ### Added

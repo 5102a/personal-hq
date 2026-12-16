@@ -3,6 +3,8 @@ import type { TraceEvent, TraceKind, TraceStatus } from "./model.js";
 import type { TraceSpan } from "./project.js";
 
 export type FailureMode =
+  | "delivery_failed"
+  | "delivery_unconfirmed"
   | "provider_error"
   | "timeout"
   | "scope_violation"
@@ -198,6 +200,7 @@ export interface RetryChainStep {
 }
 
 export interface TraceDiagnosis {
+  stopReason?: string;
   runId: string;
   status: TraceStatus;
   healthy: boolean;
@@ -1159,7 +1162,9 @@ function classifyFailureMode(
 ): FailureMode {
   const combined = `${span?.reason ?? ""} ${span?.type ?? ""} ${detail.coverage.issues.join(" ")}`.toLowerCase();
 
-  if (/timeout|timed_out|deadline/.test(combined)) return "timeout";
+  if (/timeout|timed_out|deadline|budget_exceeded/.test(combined)) return "timeout";
+  if (span?.processExited === false || span?.reason === "cleanup_unconfirmed") return "crash_unconfirmed";
+  if (span?.reason === "process_limit" || span?.reason === "output_limit") return "resource_unavailable";
   if (
     /scope_violation|forbidden_path|outside_allowed|scope\.failed/.test(combined) ||
     (span?.kind === "check" && span.spanId.startsWith("check:scope:") && span.status === "failed")
@@ -1189,6 +1194,7 @@ function classifyFailureMode(
   }
   if (
     span?.kind === "check" ||
+    span?.source === "verifier" ||
     span?.kind === "gate" ||
     /check_failed|holdout|deterministic|verification/.test(combined)
   ) {
@@ -1326,8 +1332,14 @@ function buildRemediationHints(
 ): string[] {
   const hints: string[] = [];
   switch (mode) {
+    case "delivery_failed":
+      hints.push("Inspect target-side receipts before repeating any delivery action.");
+      break;
+    case "delivery_unconfirmed":
+      hints.push("Delivery activity needs a matching target-side receipt. Do not repeat external writes.");
+      break;
     case "timeout":
-      hints.push("Increase stepTimeoutSec or switch the role to a faster provider/model route.");
+      hints.push("Check the remaining execution budget, provider limit and process cleanup before retrying.");
       if (span?.nodeId) hints.push(`Inspect execution latency on node '${span.nodeId}' before retrying.`);
       break;
     case "provider_error":
@@ -1374,16 +1386,22 @@ function buildRemediationHints(
  */
 export function diagnoseTrace(detail: TraceDetail): TraceDiagnosis {
   const spans = detail.projection.spans.filter(s => !s.superseded);
-  const isHealthy =
-    detail.summary.status === "passed" &&
-    detail.coverage.liveness !== "unconfirmed" &&
-    !detail.coverage.issues.includes("receipt_mismatch");
+  const { status, delivery, live } = detail.summary;
+  const activity = detail.projection.deliveryActivity ?? [];
+  const incomplete = !detail.coverage.complete || detail.coverage.liveness === "unconfirmed" ||
+    detail.coverage.issues.length > 0 || detail.coverage.pending > 0 || detail.coverage.gaps.length > 0;
+  const deliveryFailed = delivery === "failed" || live === "failed" || live === "rolled_back" ||
+    (delivery !== "confirmed" && activity.some(a => a.status === "failed"));
+  const needsEvidence = delivery === "review" || live === "review" || delivery === "pending" ||
+    (delivery !== "confirmed" && activity.length > 0);
+  const isHealthy = status === "passed" && !incomplete && !deliveryFailed && !needsEvidence;
+  const awaitingApproval = status === "waiting" && spans.some(s => s.kind === "approval" && s.status === "waiting");
 
-  if (isHealthy) {
+  if (isHealthy || (awaitingApproval && !incomplete)) {
     return {
       runId: detail.summary.runId,
       status: detail.summary.status,
-      healthy: true,
+      healthy: isHealthy,
       firstFailureSpan: null,
       failureMode: null,
       retryChain: [],
@@ -1391,7 +1409,7 @@ export function diagnoseTrace(detail: TraceDetail): TraceDiagnosis {
       affectedNodeIds: [],
       affectedSpans: [],
       coverageIssues: [...detail.coverage.issues],
-      remediationHints: [],
+      remediationHints: awaitingApproval ? ["Await explicit approval. Do not replay or start a duplicate run."] : [],
     };
   }
 
@@ -1407,7 +1425,11 @@ export function diagnoseTrace(detail: TraceDetail): TraceDiagnosis {
 
   let origin: TraceSpan | null = terminalFailures[0] ?? null;
 
-  if (!origin) {
+  if (status === "passed") {
+    origin = terminalFailures.find(s => s.source === "host" && activity.some(a => a.tool === s.tool)) ??
+      terminalFailures.find(s => s.kind === "observation") ?? null;
+  }
+  if (!origin && status !== "passed") {
     // Crash or suspended failure while spans remained open (running/waiting/queued) or cancelled
     const activeOpen = spans
       .filter(s => s.status === "running" || s.status === "waiting" || s.status === "queued" || s.status === "cancelled")
@@ -1415,7 +1437,13 @@ export function diagnoseTrace(detail: TraceDetail): TraceDiagnosis {
     origin = activeOpen[0] ?? null;
   }
 
-  const failureMode = classifyFailureMode(origin, detail);
+  const root = spans.find(s => s.kind === "run" && s.spanId === "run");
+  const stopReason = detail.summary.stopReason ?? (root?.status === "failed" ? root.reason : undefined);
+  const failureMode = incomplete && (status === "passed" || detail.coverage.issues.includes("receipt_mismatch"))
+    ? "crash_unconfirmed" : status === "passed" && deliveryFailed ? "delivery_failed"
+    : status === "passed" && needsEvidence ? "delivery_unconfirmed"
+    : stopReason === "budget_exceeded" || stopReason === "deadline_exceeded" ? "timeout"
+    : stopReason === "approval_expired" ? "approval_expired" : classifyFailureMode(origin, detail);
   const retryChain = origin ? buildRetryChain(origin, spans) : [];
   const uniqueProvidersModels = new Set(
     retryChain.map(r => `${r.providerId ?? ""}/${r.model ?? ""}`).filter(v => v !== "/")
@@ -1423,11 +1451,17 @@ export function diagnoseTrace(detail: TraceDetail): TraceDiagnosis {
   const fallbackAttempted = retryChain.filter(r => r.kind !== "decision").length > 1 || uniqueProvidersModels.size > 1;
   const blast = origin ? computeBlastRadius(origin, spans) : { affectedSpans: [], affectedNodeIds: [] };
   const remediationHints = buildRemediationHints(failureMode, origin, retryChain, detail);
+  if (stopReason === "budget_exceeded") remediationHints.unshift("Execution reached maxTotalMinutes. Approval wait is excluded.");
+  if (stopReason === "provider_interrupted") remediationHints.unshift("The inner CLI was interrupted. Verify its exit signal and deadline.");
+  if (stopReason === "provider_rejected") remediationHints.unshift("The read-only provider rejected the request. Inspect its contract and permissions.");
+  if (spans.some(s => s.reason === "effects_unconfirmed")) remediationHints.unshift("Inspect unconfirmed effects before retrying.");
+  if (spans.some(s => s.processExited === false)) remediationHints.unshift("Process exit unconfirmed. Inspect owned descendants before retrying.");
 
   return {
     runId: detail.summary.runId,
     status: detail.summary.status,
     healthy: false,
+    ...(stopReason && { stopReason }),
     firstFailureSpan: origin
       ? {
           spanId: origin.spanId,
@@ -1470,7 +1504,12 @@ function emptyCostBucket(key: string): CostBucket {
   };
 }
 
-function accumulateSpanBucket(bucket: CostBucket, span: TraceSpan, hasChildToolReport: boolean): void {
+function isTransport(span: TraceSpan) {
+  return span.kind === "tool" && span.tool !== "workspace.patch" && span.status !== "rejected" &&
+    (span.source === "adapter" || !!span.providerId);
+}
+
+function accumulateSpanBucket(bucket: CostBucket, span: TraceSpan, expectsUsage: boolean): void {
   bucket.spanCount++;
   const cost = finiteNum(span.costUsd);
   const tIn = finiteNum(span.tokensIn);
@@ -1479,7 +1518,7 @@ function accumulateSpanBucket(bucket: CostBucket, span: TraceSpan, hasChildToolR
   if (cost !== undefined) {
     bucket.reportedCostSpans++;
     bucket.totalKnownCostUsd += cost;
-  } else if (!hasChildToolReport && (span.kind === "agent" || span.kind === "tool" || span.kind === "decision")) {
+  } else if (expectsUsage) {
     bucket.unreportedCostSpans++;
   }
 
@@ -1487,12 +1526,11 @@ function accumulateSpanBucket(bucket: CostBucket, span: TraceSpan, hasChildToolR
     bucket.reportedTokenSpans++;
     bucket.totalKnownTokensIn += tIn ?? 0;
     bucket.totalKnownTokensOut += tOut ?? 0;
-  } else if (!hasChildToolReport && (span.kind === "agent" || span.kind === "tool" || span.kind === "decision")) {
-    bucket.unreportedTokenSpans++;
   }
+  if (expectsUsage && (tIn === undefined || tOut === undefined)) bucket.unreportedTokenSpans++;
 
-  bucket.costComplete = bucket.unreportedCostSpans === 0;
-  bucket.tokensComplete = bucket.unreportedTokenSpans === 0;
+  bucket.costComplete &&= bucket.unreportedCostSpans === 0;
+  bucket.tokensComplete &&= bucket.unreportedTokenSpans === 0;
 }
 
 /**
@@ -1530,8 +1568,6 @@ export function summarizeCostAndCoverage(traces: TraceDetail[]): CostAndCoverage
 
   for (const trace of traces) {
     const spans = trace.projection.spans.filter(s => !s.superseded);
-    const children = spanChildrenMap(spans);
-
     let runHasCost = false;
     let runCost = 0;
     let runHasTokens = false;
@@ -1582,27 +1618,25 @@ export function summarizeCostAndCoverage(traces: TraceDetail[]): CostAndCoverage
         runTokensOut += tOut ?? 0;
       }
 
-      const descendantTools = children.get(span.spanId)?.filter(c => c.kind === "tool") ?? [];
-      const hasChildToolMetrics = descendantTools.some(
-        t => finiteNum(t.costUsd) !== undefined || finiteNum(t.tokensIn) !== undefined || finiteNum(t.tokensOut) !== undefined,
-      );
-
-      accumulateSpanBucket(reqBucket, span, hasChildToolMetrics);
+      // A local check is not a model call. Count a dispatch once, at its transport boundary.
+      const expectsUsage = span.kind === "agent" ? !toolChildrenByParent.get(span.spanId)?.some(isTransport)
+        : isTransport(span) || span.type === "decision.intake" || tIn !== undefined || tOut !== undefined;
+      accumulateSpanBucket(reqBucket, span, expectsUsage);
 
       if (span.role) {
         const bucket = byRole[span.role] ?? (byRole[span.role] = emptyCostBucket(span.role));
-        accumulateSpanBucket(bucket, span, hasChildToolMetrics);
+        accumulateSpanBucket(bucket, span, expectsUsage);
       }
       if (span.providerId || span.model) {
         const pmKey = span.providerId && span.model
           ? `${span.providerId}/${span.model}`
           : (span.providerId ?? span.model!);
         const bucket = byProviderModel[pmKey] ?? (byProviderModel[pmKey] = emptyCostBucket(pmKey));
-        accumulateSpanBucket(bucket, span, hasChildToolMetrics);
+        accumulateSpanBucket(bucket, span, expectsUsage);
       }
       if (span.nodeId) {
         const bucket = byNode[span.nodeId] ?? (byNode[span.nodeId] = emptyCostBucket(span.nodeId));
-        accumulateSpanBucket(bucket, span, hasChildToolMetrics);
+        accumulateSpanBucket(bucket, span, expectsUsage);
       }
 
       // Tool coverage per agent/dispatch unit
@@ -1641,7 +1675,8 @@ export function summarizeCostAndCoverage(traces: TraceDetail[]): CostAndCoverage
       unreportedRuns++;
       reqBucket.unreportedRuns++;
     }
-    reqBucket.costComplete = reqBucket.unreportedRuns === 0;
+    reqBucket.costComplete &&= reqBucket.unreportedRuns === 0 && trace.coverage.complete;
+    reqBucket.tokensComplete &&= runHasTokens && trace.coverage.complete;
 
     if (runHasTokens) {
       tokensReportedRuns++;
@@ -1673,11 +1708,11 @@ export function summarizeCostAndCoverage(traces: TraceDetail[]): CostAndCoverage
     totalRuns: traces.length,
     reportedRuns,
     unreportedRuns,
-    complete: unreportedRuns === 0,
+    complete: unreportedRuns === 0 && Object.values(byRequirement).every(b => b.costComplete),
     totalKnownCostUsd,
     tokensReportedRuns,
     tokensUnreportedRuns,
-    tokensComplete: tokensUnreportedRuns === 0,
+    tokensComplete: tokensUnreportedRuns === 0 && Object.values(byRequirement).every(b => b.tokensComplete),
     totalKnownTokensIn,
     totalKnownTokensOut,
     byRequirement,

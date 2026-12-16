@@ -677,6 +677,8 @@ export function createGlobalConsole({
           actions.push(
             `<button type="button" class="btn btn-sm" data-exc-parallel-plan="${esc(item.metadata.planId || "")}">定位并行泳道</button>`
           );
+        } else if (item.category === "approval_required" && item.metadata?.newerPassedRunId) {
+          actions.push(`<button type="button" class="btn btn-sm" data-exc-trace="${esc(item.metadata.newerPassedRunId)}" data-exc-factory="${esc(item.factoryId)}" data-exc-project="${esc(item.projectId || "")}">查看后续通过的运行</button>`);
         } else if (item.category === "approval_required" && item.runId) {
           actions.push(`<button type="button" class="btn btn-ok btn-sm" data-exc-approve="${esc(item.id)}" data-exc-run="${esc(item.runId)}" data-exc-factory="${esc(item.factoryId)}">审批决定</button>`);
         }
@@ -840,13 +842,13 @@ export function createGlobalConsole({
         costSub =
           cov.unreportedRuns > 0
             ? `已上报 ${cov.reportedRuns} 笔 · ${cov.unreportedRuns} 笔未上报`
-            : `全部 ${cov.reportedRuns} 笔已上报`;
+            : cov.complete ? `全部 ${cov.reportedRuns} 笔已上报` : "部分调用未上报费用";
       }
     }
 
     el.innerHTML = `
       <div class="footer-metric">
-        <span class="footer-metric-label">今日交付</span>
+        <span class="footer-metric-label">今日本地通过</span>
         <strong class="footer-metric-value">${deliveredToday}</strong>
         <span class="footer-metric-sub">今日已通过 Run</span>
       </div>
@@ -864,6 +866,7 @@ export function createGlobalConsole({
         <span class="footer-metric-label">已知成本</span>
         <strong class="footer-metric-value">${esc(costValue)}</strong>
         <span class="footer-metric-sub">${esc(costSub)}</span>
+        <span class="footer-metric-sub">${cov?.tokensReportedRuns ? `已知 Token 输入 ${esc(cov.totalKnownTokensIn)} · 输出 ${esc(cov.totalKnownTokensOut)}${cov.tokensComplete ? "" : "（部分上报）"}` : "Token 未上报"}</span>
       </div>
     `;
   }

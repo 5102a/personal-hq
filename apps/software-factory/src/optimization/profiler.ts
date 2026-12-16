@@ -276,7 +276,7 @@ function extractTraceSamples(
 
   // If the overall run failed at a check/gate span while the agent span itself was "passed",
   // record the downstream check/gate failure mode on the last matching agent sample for the role.
-  if (!diagnosis.healthy && diagnosis.failureMode && failSpan && failSpan.kind !== "agent" && failSpan.kind !== "dispatch") {
+  if (detail.summary.status !== "passed" && !diagnosis.healthy && diagnosis.failureMode && failSpan && failSpan.kind !== "agent" && failSpan.kind !== "dispatch") {
     const targetIdx = samples.findLastIndex(
       s => !failSpan.role || s.role === failSpan.role
     );

@@ -36,6 +36,10 @@ const reasons = new Map(Object.entries({
   invalid_approval: "审批无效或已过期", verification: "等待验证结果", review: "等待复核",
   work_order: "核对工单输入", waiting_inputs: "等待补充输入", paused_for_approval: "等待批准",
   retry: "重新尝试", fallback: "切换备用执行者", observation: "核对外部观测",
+  budget_exceeded: "总执行预算耗尽", deadline_exceeded: "工单截止时间已到", provider_interrupted: "执行进程受到中断",
+  provider_rejected: "执行器拒绝请求", process_limit: "进程数超过上限", output_limit: "命令输出超过上限",
+  cleanup_unconfirmed: "进程回收待核实", delivery_unconfirmed: "交付待核验", delivery_failed: "交付操作失败",
+  check_failed: "检查失败", provider_error: "执行者异常", crash_unconfirmed: "运行证据待核实",
   provider_failed: "执行者返回失败", invalid_output: "执行结果不符合约定",
 }));
 const reasonText = value => reasons.get(value) ?? statusName(value);
@@ -367,6 +371,11 @@ export function createTraceBoard({ token, esc, onDrillChange }) {
       <details class="trace-tech" ${expanded ? "open" : ""}><summary>流程 ${esc(shortId(s.workflowVersion))} · Trace ${esc(shortId(s.traceId))}</summary>
         <div>运行 ID ${esc(s.runId)}</div><div>流程版本 ${esc(s.workflowVersion || "未知")}</div><div>Trace ID ${esc(s.traceId)}</div></details>`;
     $("outcomes").innerHTML = `本地验证 ${badge(projection.local)} 交付 ${badge(projection.delivery)} 线上生效 ${badge(projection.live)}`;
+    if (projection.deliveryActivity?.length) {
+      const actions = projection.deliveryActivity.map(a =>
+        `<span class="tag">${esc(a.tool)} · ${esc(statusName(a.status))}${a.failures ? ` · ${esc(a.failures)} 次失败` : ""}</span>`);
+      $("outcomes").insertAdjacentHTML("beforeend", `<div class="meta-text">宿主上报的操作 · 交付和生效以独立回执为准</div><div class="action-group">${actions.join("")}</div>`);
+    }
     const issues = new Set(projection.issues.map(diagnostic));
     if (live && history.conflict) issues.add("事件标识冲突，已保留首次记录");
     const prefix = projection.gaps.map(g => `#${g.from}–${g.to}`).join("、");
@@ -506,6 +515,7 @@ export function createTraceBoard({ token, esc, onDrillChange }) {
           ...(span.kind === "agent" || span.tokensIn != null || span.tokensOut != null ?
             [["输入令牌", span.tokensIn], ["输出令牌", span.tokensOut]] : []),
           ...(span.bytes != null ? [["字节", span.bytes]] : []),
+          ...(span.peakProcesses != null ? [["采样进程峰值", span.peakProcesses], ["进程回收", span.processExited ? "已核对" : "待核对"]] : []),
           ["费用", span.costUsd == null ? "未知" : `${span.costUsd} USD`]])}`
       : `${info(brief)}
         ${attempts.length > 1 ? `<div class="action-group">${attempts.map(a =>
@@ -725,10 +735,11 @@ export function createTraceBoard({ token, esc, onDrillChange }) {
         box.innerHTML = `
           <div class="trace-bar">
             <strong>自动故障诊断 (Auto Diagnosis)</strong>
-            <span class="pill ${d.healthy ? "pill-ok" : "pill-err"}">${d.healthy ? "健康" : `异常: ${esc(d.failureMode || "unknown")}`}</span>
+            <span class="pill ${d.healthy ? "pill-ok" : d.failureMode ? "pill-err" : "pill-info"}">${d.healthy ? "通过" : esc(reasonText(d.stopReason || d.failureMode || d.status))}</span>
           </div>
           ${d.healthy
-            ? `<div class="meta-text">本次运行未检测到失败、阻塞或回执异常。</div>`
+            ? `<div class="meta-text">本地执行已通过，交付和线上状态请查看独立回执。</div>`
+            : !d.failureMode && d.status === "waiting" ? `<div class="meta-text">等待人工审批，请先核对同一需求的后续运行。</div>`
             : `<div class="trace-analytics-grid">
                 <div class="trace-analytics-card">
                   <strong>首个故障点</strong>

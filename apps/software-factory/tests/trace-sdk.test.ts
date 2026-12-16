@@ -277,3 +277,16 @@ test("busy journal recovery neither duplicates outbox evidence nor repeats the i
   assert.equal(events.length, 1);
   assert.ok(Date.parse(events[0]!.occurredAt) >= start && Date.parse(events[0]!.occurredAt) <= occurredBefore);
 });
+
+test("a historical terminal budget error is searchable without leaking it into earlier replay", t => {
+  const { traces, seed, scope } = fixture(t);
+  const dir = seed("slow", { status: "failed_error", error: "Exceeded maxTotalMinutes budget (25m)" });
+  recordTrace(dir, { kind: "run", spanId: "run", type: "run.created", status: "running" });
+  recordTrace(dir, { kind: "run", spanId: "run", type: "run.failed", status: "failed", reason: "failed_error" });
+  const original = fs.readFileSync(path.join(dir, "trace", "events.jsonl"));
+  assert.equal(traces.list({ ...scope, status: "timeout" })[0]?.stopReason, "budget_exceeded");
+  assert.equal(traces.get("slow", scope).summary.stopReason, "budget_exceeded");
+  assert.equal(traces.replay("slow", { ...scope, atSeq: 1 }).summary.stopReason, undefined);
+  assert.equal(traces.diagnose("slow", scope).failureMode, "timeout");
+  assert.deepEqual(fs.readFileSync(path.join(dir, "trace", "events.jsonl")), original);
+});

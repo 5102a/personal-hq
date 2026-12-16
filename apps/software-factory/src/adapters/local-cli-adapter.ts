@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { tracedExec } from "./trace.js";
 import { compileRoleForLocalCli, type CompiledStage } from "../profiles/compiler.js";
@@ -47,22 +48,13 @@ function fallbackRoleContext(roleName: string): ResolvedRoleContext {
 function unwrapCliTextOutput(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("{")) return trimmed;
-  try {
-    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-    if (typeof parsed.result === "string" && parsed.result.trim()) return parsed.result;
-    if (typeof parsed.response === "string") {
-      if (parsed.response.trim()) return parsed.response;
-      if (Array.isArray(parsed.denied_actions) && parsed.denied_actions.length > 0) {
-        throw new Error(
-          `CLI headless execution returned empty response due to denied_actions: ${JSON.stringify(parsed.denied_actions)}`
-        );
-      }
-    }
-    if (typeof parsed.text === "string" && parsed.text.trim()) return parsed.text;
-  } catch (err) {
-    if (err instanceof Error && err.message.includes("denied_actions")) {
-      throw err;
-    }
+  let parsed: Record<string, unknown>;
+  try { parsed = JSON.parse(trimmed); } catch { return trimmed; }
+  if (parsed.is_error === true || [parsed.denied_actions, parsed.permission_denials].some(
+    denied => Array.isArray(denied) && denied.length > 0
+  )) throw new Error("Read-only CLI contract failed (permission denied or provider rejected)");
+  for (const field of [parsed.result, parsed.response, parsed.text]) {
+    if (typeof field === "string" && field.trim()) return field;
   }
   return trimmed;
 }
@@ -96,6 +88,12 @@ export class LocalCliAdapter implements AgentAdapter {
       execution,
     });
 
+    // A repair or fallback must never consume another attempt's last-message file.
+    if (compiled.outputFilePath && fs.existsSync(compiled.outputFilePath)) {
+      const next = path.join(artifactsDir, `codex-${stage}-${randomUUID()}.txt`);
+      compiled.args[compiled.args.indexOf("-o") + 1] = next;
+      compiled.outputFilePath = next;
+    }
     const args = compiled.args.map((a) =>
       a.replace(/\{\{prompt\}\}/g, prompt).replace(/\{\{worktree\}\}/g, runtime.worktreePath)
     );
@@ -105,6 +103,7 @@ export class LocalCliAdapter implements AgentAdapter {
     let streamedAny = false;
     const { result, call } = await tracedExec({
       runtime, stage: outStage, providerId: this.providerId, role: role.roleName,
+      codex: this.config.preset === "codex",
       model: this.config.preset === "custom" ? undefined : execution?.model?.trim() || this.config.model,
     }, "local-cli", prompt, {
       command: compiled.command,
@@ -144,9 +143,13 @@ export class LocalCliAdapter implements AgentAdapter {
     });
     try {
       let extracted = result.stdout;
-      if (compiled.outputFilePath && fs.existsSync(compiled.outputFilePath)) {
-        const fileText = fs.readFileSync(compiled.outputFilePath, "utf8").trim();
-        if (fileText) extracted = fileText;
+      if (compiled.outputFilePath && result.exitCode === 0) {
+        const output = fs.lstatSync(compiled.outputFilePath, { throwIfNoEntry: false });
+        if (!output?.isFile() || output.nlink !== 1 || output.size > 16 * 1024 * 1024) {
+          throw new Error("Codex did not produce a valid last message");
+        }
+        extracted = fs.readFileSync(compiled.outputFilePath, "utf8").trim();
+        if (!extracted) throw new Error("Codex returned an empty last message");
       }
 
       const unwrapped = unwrapCliTextOutput(extracted);
@@ -185,15 +188,16 @@ export class LocalCliAdapter implements AgentAdapter {
         "utf8"
       );
 
+      if (result.stoppedBy) throw new Error("CLI process stopped: " + result.stoppedBy);
       if (result.timedOut) {
         throw new Error(
           `Local CLI provider '${this.providerId}' (${this.config.preset}) timed out after ${this.config.timeoutSec ?? 300}s`
         );
       }
       if (result.exitCode !== 0) {
-        throw new Error(
-          `Local CLI provider '${this.providerId}' (${this.config.preset}) exited ${result.exitCode}: ${(result.stderr || result.stdout).slice(0, 400)}`
-        );
+        const diagnostic = result.stderr || result.stdout;
+        const detail = stage === "review" ? diagnostic.slice(-400) : diagnostic.slice(0, 400);
+        throw new Error(`Local CLI provider '${this.providerId}' (${this.config.preset}) exited ${result.exitCode}: ${detail}`);
       }
       call.done(unwrapped);
       return {
@@ -203,7 +207,7 @@ export class LocalCliAdapter implements AgentAdapter {
         mappings: compiled.appliedMappings,
       };
     } catch (error) {
-      throw call.fail(error, result.timedOut ? "provider_timeout" : "provider_failed");
+      throw call.processFailure(error, result);
     }
   }
 

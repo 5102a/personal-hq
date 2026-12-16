@@ -163,3 +163,20 @@ test("a resumed work order binds its upstream run, verification and local gate w
   assert.ok(events.some(e => e.type === "gate.waiting" && e.seq < check.seq && e.spanId === gate.spanId));
   assert.doesNotMatch(JSON.stringify(events), /private-|node --version|sf-verify-trace-/);
 });
+
+test("verification cancels a running shell and stops before the next check", async t => {
+  const opts = await fixture(t);
+  const controller = new AbortController();
+  opts.signal = controller.signal;
+  opts.spec.gates.deterministic = [
+    { name: "slow", command: 'node -e "setTimeout(()=>{},8000)"' },
+    { name: "next", command: "node --version" },
+  ];
+  opts.checkExecution = () => { setTimeout(() => controller.abort(), 500); };
+  const start = Date.now();
+  await assert.rejects(runVerificationSuite(opts), { name: "AbortError" });
+  const events = readTrace(opts.trace.runDir).events;
+  assert.ok(Date.now() - start < 6500);
+  assert.equal(events.filter(e => e.tool === "shell" && e.type === "tool.started").length, 1);
+  assert.equal(events.at(-1)?.type, "check.cancelled");
+});

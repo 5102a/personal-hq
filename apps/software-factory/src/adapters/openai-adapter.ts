@@ -1,3 +1,4 @@
+import { withTimeout } from "../exec/deadline.js";
 import fs from "node:fs";
 import path from "node:path";
 import type {
@@ -92,7 +93,7 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
     let rejected = false;
     try {
       const resp = await fetch(url, {
-        method: "POST", headers, body: payload, signal: AbortSignal.timeout(timeoutMs),
+        method: "POST", headers, body: payload, signal: withTimeout(req.runtime.signal, timeoutMs),
       });
       if (!resp.ok) {
         rejected = [400, 401, 403, 404, 405, 413, 415, 422, 429].includes(resp.status);

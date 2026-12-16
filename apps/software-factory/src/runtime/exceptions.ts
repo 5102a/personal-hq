@@ -365,6 +365,14 @@ export class ExceptionCenter {
         });
       }
 
+      const passed = new Map<string, SessionSummary>();
+      const scope = (s: SessionSummary) => JSON.stringify([s.projectId, s.requirementId, s.specId, s.pipelineId]);
+      for (const s of sessions) {
+        if (s.status !== "passed" || !s.projectId || !s.requirementId) continue;
+        const key = scope(s);
+        const last = passed.get(key);
+        if (!last || Date.parse(s.startedAt) > Date.parse(last.startedAt)) passed.set(key, s);
+      }
       for (const session of sessions) {
         const rawStatus = session.status as string;
 
@@ -390,9 +398,12 @@ export class ExceptionCenter {
         }
 
         if (session.status === "paused_for_approval") {
+          const newer = passed.get(scope(session));
+          const newerPassedRunId = newer && session.wait?.reason === "yellow_gate_approval" &&
+            Date.parse(newer.startedAt) > Date.parse(session.startedAt) ? newer.sessionId : undefined;
           rawItems.push({
             id: `exc:approval:${factory.id}:${session.sessionId}`,
-            severity: "warning",
+            severity: newerPassedRunId ? "info" : "warning",
             category: "approval_required",
             factoryId: factory.id,
             ...(session.projectId ? { projectId: session.projectId } : {}),
@@ -400,12 +411,15 @@ export class ExceptionCenter {
             specId: session.specId,
             runId: session.sessionId,
             summary: `Run '${session.sessionId}' (${session.specId}) is paused for human approval (${session.wait?.reason ?? "approval"})`,
-            rootCauseHint: `Stage '${session.currentStage}' requires explicit human decision${session.wait?.nodeId ? ` for node '${session.wait.nodeId}'` : ""}.`,
-            suggestedActions: ["review_and_approve", "reject_run"],
+            rootCauseHint: newerPassedRunId ? `Newer run '${newerPassedRunId}' passed locally for this requirement and spec. Compare both before approving.` :
+              `Stage '${session.currentStage}' requires explicit human decision${session.wait?.nodeId ? ` for node '${session.wait.nodeId}'` : ""}.`,
+            suggestedActions: newerPassedRunId ? ["inspect_logs"] : ["review_and_approve", "reject_run"],
             createdAt: session.wait?.since ?? session.updatedAt ?? session.startedAt,
             acknowledged: false,
             resolved: false,
-            ...(session.wait?.approvalId ? { metadata: { approvalId: session.wait.approvalId, waitReason: session.wait.reason } } : {}),
+            ...(session.wait?.approvalId || newerPassedRunId ? { metadata: {
+              approvalId: session.wait?.approvalId, waitReason: session.wait?.reason, newerPassedRunId,
+            } } : {}),
           });
           continue;
         }

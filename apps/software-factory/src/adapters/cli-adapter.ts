@@ -97,6 +97,7 @@ export class CliAgentAdapter implements AgentAdapter {
       ].join("\n");
       fs.writeFileSync(logFile, combinedLog, "utf8");
 
+      if (result.stoppedBy) throw new Error("CLI process stopped: " + result.stoppedBy);
       if (result.timedOut) {
         throw new Error(`CLI provider '${this.providerId}' timed out after ${this.config.timeoutSec ?? 300}s`);
       }
@@ -108,7 +109,7 @@ export class CliAgentAdapter implements AgentAdapter {
       call.done(result.stdout);
       return result;
     } catch (error) {
-      throw call.fail(error, result.timedOut ? "provider_timeout" : "provider_failed");
+      throw call.processFailure(error, result);
     }
   }
 

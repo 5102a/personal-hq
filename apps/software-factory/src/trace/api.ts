@@ -1,5 +1,5 @@
 import { pendingBusinessTrace, recoverBusinessTrace } from "../state/signals.js";
-import { identifiers, legacyEvents } from "./legacy.js";
+import { identifiers, legacyEvents, stopReason } from "./legacy.js";
 import fs from "node:fs";
 import path from "node:path";
 import { loadFactoryConfig } from "../config/loader.js";
@@ -67,6 +67,8 @@ export interface TraceQuery extends TraceScope {
 }
 
 export interface TraceSummary extends TraceScope {
+  stopReason?: string;
+  deliveryActivity?: TraceProjection["deliveryActivity"];
   runId: string;
   traceId: string;
   specId: string;
@@ -217,6 +219,10 @@ function detail(run: Run, query: Query): TraceDetail {
     ...identifiers(run), traceId, coverage, ...(coverage.liveness && { liveness: coverage.liveness }), startedAt, updatedAt: projection.ts ?? startedAt,
     previousRunId: first?.relatedRunId, status: projection.status, local: projection.local,
     delivery: projection.delivery, live: projection.live,
+    ...(projection.deliveryActivity && { deliveryActivity: projection.deliveryActivity }),
+    ...(query.atSeq === undefined && projection.status === "failed" && {
+      stopReason: stopReason(run.state, events.findLast(e => e.kind === "run" && e.spanId === "run")),
+    }),
   };
   if (query.afterSeq !== undefined) events = events.filter(e => e.seq > query.afterSeq!);
   return { summary, projection, events: events.slice(0, query.limit), coverage };

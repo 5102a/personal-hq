@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { withTimeout } from "../exec/deadline.js";
 import { pinWorkflow } from "../delivery/workflows.js";
 import { matchesWaitingReceipt, recordApprovalRequest, recordApprovalDecision, traceApproval } from "../delivery/approvals.js";
 import fs from "node:fs";
@@ -164,13 +165,14 @@ async function runWithProviderFallback<T extends { model?: string; approved?: bo
     roleId: string;
     factoryId: string;
     runId: string;
-    stepTimeoutSec?: number;
+    stepTimeoutSec: number;
+    signal: AbortSignal;
   },
   fn: (
     target: ResolvedRoleTarget,
     execution: ExecutionTargetConfig,
     adapter: ReturnType<typeof createAdapter>,
-    context: Attempt["context"]
+    context: Attempt["context"] & { signal: AbortSignal }
   ) => Promise<T>,
   onStart: (providerId: string, model?: string, route?: Route) => Attempt,
   onStatus?: (target: ResolvedRoleTarget, execution: ExecutionTargetConfig, text: string) => void
@@ -226,7 +228,7 @@ async function runWithProviderFallback<T extends { model?: string; approved?: bo
       factoryId: stageCtx.factoryId,
       runId: stageCtx.runId,
       isProbe,
-      ttlMs: Math.max(120_000, (stageCtx.stepTimeoutSec ?? 120) * 1000),
+      ttlMs: Math.max(120_000, stageCtx.stepTimeoutSec * 1000 + 15_000),
     });
     if (!leaseRes.acquired) {
       const capMsg =
@@ -248,27 +250,31 @@ async function runWithProviderFallback<T extends { model?: string; approved?: bo
       const adapter = createAdapter(target.provider, config, configDir);
       attempt.send();
       sent = true;
-      result = await fn(target, execution, adapter, attempt.context);
+      const signal = withTimeout(stageCtx.signal, stageCtx.stepTimeoutSec * 1000);
+      result = await fn(target, execution, adapter, { ...attempt.context, signal });
+      signal.throwIfAborted();
     } catch (err) {
       lastError = err;
       const failure = adapterFailure(err);
-      const cancelled = err instanceof Error && err.name === "AbortError";
+      const cancelled = stageCtx.signal.aborted ? stageCtx.signal.reason?.name !== "TimeoutError"
+        : err instanceof Error && err.name === "AbortError";
       // An exception after dispatch is not proof that the task stopped or that
       // no writes occurred. Only the adapter can attest to a safe fallback.
       const retrySafe = !sent || failure?.retrySafe === true;
-      const reason = cancelled ? "operator_cancelled" : failure?.reason ?? (sent ? "provider_unconfirmed" : "provider_unavailable");
+      const reason = cancelled ? "operator_cancelled" : stageCtx.signal.aborted ? "execution_deadline"
+        : err instanceof Error && err.name === "TimeoutError" ? "provider_timeout" : failure?.reason ?? (sent ? "provider_unconfirmed" : "provider_unavailable");
       const spanId = attempt
         ? attempt.finish(cancelled ? "cancelled" : retrySafe ? "failed" : "unknown", reason, failure?.evidenceRefs)
         : "unstarted";
-      if (!cancelled) {
+      if (!cancelled && !stageCtx.signal.aborted) {
         const msg = err instanceof Error ? err.message : String(err);
         const circuit = stageCtx.pool.recordFailure(poolKey, msg);
         if (circuit.state === "open" || circuit.cooldownUntil) {
           syncRoleCooldown(stageCtx.scopeCtx, stageCtx.roleId, target.provider, resolvedModel, circuit.cooldownUntil, msg);
         }
       }
-      if (cancelled) throw err;
       stageCtx.checkExecution();
+      if (cancelled) throw err;
       if (!retrySafe || targets[i + 1]) {
         route = stageCtx.trace.route(spanId, retrySafe ? reason : "effects_unconfirmed",
           retrySafe, [], failure?.evidenceRefs);
@@ -592,6 +598,11 @@ async function executePipeline(
     }
   };
   const maxMinutes = spec.limits?.maxTotalMinutes ?? config.defaults.maxTotalMinutes;
+  const budgetEnd = Date.parse(state.startedAt) + (state.waitingMs ?? 0) + maxMinutes * 60_000;
+  const deadline = Math.min(budgetEnd,
+    spec.limits?.deadlineAt ? Date.parse(spec.limits.deadlineAt) : Infinity,
+    (state.approved || state.operatorActions?.includes("approve")) && spec.governance?.approvalExpiresAt ? Date.parse(spec.governance.approvalExpiresAt) : Infinity);
+  const executionSignal = withTimeout(signal, deadline - Date.now());
   const checkExecution = () => {
     if (signal?.aborted) {
       const err = new Error("Session cancelled by operator");
@@ -599,8 +610,7 @@ async function executePipeline(
       throw err;
     }
     assertTimeLimits(spec, state.approved || Boolean(state.operatorActions?.includes("approve")));
-    const elapsed = Date.now() - Date.parse(state.startedAt) - (state.waitingMs ?? 0);
-    if (!Number.isFinite(elapsed) || elapsed >= maxMinutes * 60_000) {
+    if (!Number.isFinite(deadline) || Date.now() >= budgetEnd || executionSignal.aborted) {
       throw new Error(`Exceeded maxTotalMinutes budget (${maxMinutes}m)`);
     }
   };
@@ -946,6 +956,7 @@ async function executePipeline(
           factoryId,
           runId: state.runId,
           stepTimeoutSec,
+          signal: executionSignal,
         },
         (target, execution, adapter, context) =>
           adapter.plan({
@@ -1223,6 +1234,7 @@ async function executePipeline(
           factoryId,
           runId: state.runId,
           stepTimeoutSec,
+          signal: executionSignal,
         },
         (target, execution, adapter, context) =>
           adapter.build({
@@ -1343,6 +1355,7 @@ async function executePipeline(
         holdoutBaseDir,
         logsDir,
         defaultTimeoutSec: stepTimeoutSec,
+        signal: executionSignal,
         inputVersions: versions,
         resourceId: state.resourceId,
         checkExecution,
@@ -1442,6 +1455,7 @@ async function executePipeline(
             factoryId,
             runId: state.runId,
             stepTimeoutSec,
+            signal: executionSignal,
           },
           (target, execution, adapter, context) =>
             adapter.review({
@@ -1706,8 +1720,15 @@ async function executePipeline(
     }
   } catch (err) {
     outputForwarder.flush();
+    if (executionSignal.aborted) {
+      try { checkExecution(); } catch (limit) { err = limit; }
+    }
     const isCancelled = (err instanceof Error && err.name === "AbortError") || Boolean(signal?.aborted);
-    trace.abort(isCancelled, isCancelled ? "operator_cancelled" : adapterFailure(err)?.reason ?? "execution_error");
+    const reason = isCancelled ? "operator_cancelled" : err instanceof Error && err.message.startsWith("Exceeded maxTotalMinutes budget (")
+      ? "budget_exceeded" : err instanceof Error && err.message === "Work order deadline expired" ? "deadline_exceeded"
+      : err instanceof Error && err.message === "Approval expired" ? "approval_expired"
+      : adapterFailure(err)?.reason ?? "execution_error";
+    trace.abort(isCancelled, reason);
     for (const node of state.nodes) {
       if (node.status === "running") {
         node.status = "failed";
