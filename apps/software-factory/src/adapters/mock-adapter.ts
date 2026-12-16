@@ -149,7 +149,7 @@ export class MockAgentAdapter implements AgentAdapter {
     const scenario = this.scenario(req, buildReviewPrompt(req));
 
     const allChecksPassed = req.checks.every((c) => c.passed);
-    const approved = scenario.review?.approved ?? allChecksPassed;
+    const { approved = allChecksPassed } = scenario.review ?? {};
     const summary =
       scenario.review?.summary ??
       (approved ? "Mock independent review approved." : "Mock independent review rejected.");

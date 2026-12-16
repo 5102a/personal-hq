@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { cliUsage } from "./cli-usage.js";
+import { InvalidReviewDecision, invalidReviewDiagnostic } from "./review.js";
 import { execSilent, type SilentExecOptions, type SilentExecResult } from "../exec/silent-exec.js";
 import type { TraceInput, TraceStatus } from "../trace/model.js";
 import { appendTrace } from "../trace/store.js";
@@ -20,6 +21,9 @@ class AdapterFailure extends Error {
 }
 
 export function adapterFailure(error: unknown): Failure | undefined {
+  if (error instanceof InvalidReviewDecision) {
+    return { retrySafe: false, reason: "review_invalid_decision", evidenceRefs: [] };
+  }
   return error instanceof AdapterFailure ? error.detail : undefined;
 }
 
@@ -129,6 +133,9 @@ export class ToolCall {
     if (result.timedOut || result.exitCode === 124) return this.fail(error, "provider_timeout");
     if ([137, 143].includes(result.exitCode)) return this.fail(error, "provider_interrupted");
     const diagnostic = error instanceof Error ? error.message : result.stderr;
+    if (this.context.stage === "verify" && (error instanceof InvalidReviewDecision || invalidReviewDiagnostic(diagnostic))) {
+      return this.fail(new InvalidReviewDecision(), "review_invalid_decision");
+    }
     const rejected = /Read-only CLI contract failed \((?:provider status|provider rejected|permission denied|invalid decision)|review_rejected\./.test(diagnostic);
     return this.fail(error, rejected ? "provider_rejected" : "provider_failed");
   }
@@ -141,7 +148,8 @@ export class ToolCall {
   }
 
   fail(error: unknown, reason?: string, retrySafe = false): Error {
-    reason ??= error instanceof Error && error.name === "TimeoutError" ? "provider_timeout"
+    reason ??= error instanceof InvalidReviewDecision ? "review_invalid_decision"
+      : error instanceof Error && error.name === "TimeoutError" ? "provider_timeout"
       : error instanceof Error && error.name === "AbortError" ? "provider_cancelled" : "provider_unconfirmed";
     const status = reason === "provider_cancelled" ? "cancelled"
       : reason === "provider_rejected" ? "rejected"

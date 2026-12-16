@@ -11,7 +11,7 @@ import { projectTrace } from "./project.js";
 import { readTrace, traceStamp } from "./store.js";
 
 const INDEX_FILENAME = ".trace-index.json";
-const INDEX_VERSION = 2;
+const INDEX_VERSION = 3;
 const MAX_SEARCH_TEXT_LENGTH = 65536;
 
 export interface TraceIndexFilter {

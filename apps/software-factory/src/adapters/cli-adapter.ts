@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { parseReviewDecision } from "./review.js";
 import { tracedExec } from "./trace.js";
 import type {
   BuildOutcome,
@@ -161,18 +162,9 @@ export class CliAgentAdapter implements AgentAdapter {
     const prompt = buildReviewPrompt(req);
     const logFile = path.join(req.runtime.logsDir, `cli-review-${this.providerId}.log`);
     const res = await this.runCli("verify", prompt, req.runtime.worktreePath, req.runtime, logFile);
-    const parsed = extractJsonObject<{
-      approved?: boolean;
-      summary?: string;
-      blockers?: string[];
-      suggestions?: string[];
-    }>(res.stdout);
     return {
       providerId: this.providerId,
-      approved: Boolean(parsed.approved),
-      summary: parsed.summary ?? "",
-      blockers: Array.isArray(parsed.blockers) ? parsed.blockers : [],
-      suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
+      ...parseReviewDecision(res.stdout),
       durationMs: res.durationMs,
     };
   }

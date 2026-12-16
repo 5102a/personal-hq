@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { invalidReviewDiagnostic } from "../adapters/review.js";
 import { getEventsFilePath, readSessionEvents } from "../kernel/event-bus.js";
 import type { RunState } from "../types.js";
 import type { TraceEvent, TraceKind, TraceStatus } from "./model.js";
@@ -20,6 +21,9 @@ export function identifiers({ state, factoryId }: { state: RunState; factoryId: 
 // Earlier engines stored the terminal reason only in state.json. Never expose the raw error.
 export function stopReason(state: RunState, root?: TraceEvent) {
   if (state.status !== "failed_error" || root?.status !== "failed") return undefined;
+  if (root.reason === "provider_failed" && state.currentStage === "verify" && invalidReviewDiagnostic(state.error ?? "")) {
+    return "review_invalid_decision";
+  }
   if (root.reason && root.reason !== "failed_error" && root.reason !== "execution_error") return root.reason;
   const message = state.error ?? "";
   if (/^Exceeded maxTotalMinutes budget \([0-9.]+m\)$/.test(message)) return "budget_exceeded";

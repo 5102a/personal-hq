@@ -9,6 +9,7 @@ import { loadContextSnippets, toSanitizedSpecView } from "../adapters/prompts.js
 import { createAdapter } from "../adapters/registry.js";
 import type { AdapterRuntimeContext, AgentOutputChunk } from "../adapters/types.js";
 import { adapterFailure } from "../adapters/trace.js";
+import { InvalidReviewDecision } from "../adapters/review.js";
 import { freezeLegacyBeforeMutation } from "../trace/store.js";
 import { claimTraceOwner, closeTraceWait, emitEngine, EngineTrace, waitSpanId } from "../trace/runtime.js";
 import {
@@ -253,6 +254,7 @@ async function runWithProviderFallback<T extends { model?: string; approved?: bo
       const signal = withTimeout(stageCtx.signal, stageCtx.stepTimeoutSec * 1000);
       result = await fn(target, execution, adapter, { ...attempt.context, signal });
       signal.throwIfAborted();
+      if (stageCtx.stage === "review" && typeof result.approved !== "boolean") throw new InvalidReviewDecision();
     } catch (err) {
       lastError = err;
       const failure = adapterFailure(err);

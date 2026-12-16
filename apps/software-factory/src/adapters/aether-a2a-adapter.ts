@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { parseReviewDecision } from "./review.js";
 import { AetherHttpError, AetherHubClient, extractTextFromA2aTask, type A2aTask } from "../aether/hub-client.js";
 import { buildA2aRoleMetadata } from "../profiles/compiler.js";
 import type {
@@ -261,21 +262,11 @@ export class AetherA2aAdapter implements AgentAdapter {
       "utf8"
     );
 
-    const parsed = extractJsonObject<{
-      approved?: boolean;
-      summary?: string;
-      blockers?: string[];
-      suggestions?: string[];
-    }>(text);
-
     return {
       providerId: this.providerId,
       ...(execMeta?.model ? { model: execMeta.model } : {}),
       ...(execMeta?.reasoningEffort ? { reasoningEffort: execMeta.reasoningEffort } : {}),
-      approved: Boolean(parsed.approved),
-      summary: parsed.summary ?? "",
-      blockers: Array.isArray(parsed.blockers) ? parsed.blockers : [],
-      suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
+      ...parseReviewDecision(text),
       durationMs: Date.now() - started,
     };
   }
