@@ -99,6 +99,13 @@ const session = await kernel.sessions.start({
 
 ### 只读查询
 
+### 执行保护和异常核对
+
+- 本地 CLI 与检查命令在 POSIX 下独立成组。执行器只采样进程关系和启动时间，单次调用采样超过 64 个进程，或 Node 执行器累计收到超过 16 MiB 输出时中止。取消、超时或主进程退出后核对原进程组及已观察到的独立子进程。短于采样间隔且已脱离父进程的独立进程可能无法追溯。Windows 使用隐藏窗口和进程树终止机制。
+- Trace 工具事件用 `peakProcesses` 表示采样峰值，`processExited` 表示已跟踪的进程是否退出。清理无法核实时停止改派。只有宿主确认未启动子进程时，CLI 才允许尝试已配置的备用执行者。旧审批若有同工厂、项目、需求、工单、流水线的后续通过记录，异常中心提示对照，保留原审批。
+- `firstFailureSpan` 保留首次异常，`stopReason` 标识最终停止原因。交付工具的尝试次数和末次结果见 `deliveryActivity`，确认交付和线上生效仍需独立业务回执。读取旧记录只识别固定原因码，历史快照不读取未来的错误信息。
+- CLI 从结构化供应方结果读取使用量。费用或令牌未完整上报时，汇总仅展示已知数值及不完整标记。工具覆盖率表示已看到的调用边界，无法替代子进程核对。
+
 以下用 `sample` 工厂中已存在的合成项目 `demo` 举例。使用同一版本的 CLI，从列表选取运行 ID，再从明细选取实际存在的序号。示例中的 `RUN_ID` 和 `12` 都需替换。列表可加 `--q` 检索标识，或用 `--status timeout` 查找含超时的运行、`--status gap` 查找记录不完整的运行。
 
 ```bash
@@ -299,7 +306,7 @@ const { project, report } = await checkProject(tree, {
 - `runtime.worktreesDir` 可指定工作树根目录。相对路径基于工厂配置目录，子目录名为 runId。缺省保留原来的 `runs/<runId>/worktree`。已有目录会阻止创建。
 - 可给不同工单设置相同的 `metadata.requirementId`，或在 `sf init` 时传入 `--requirement demo-1`。未指定时使用工单 ID。调用本地 SDK 的 `kernel.sessions.byRequirement("demo-1")` 按工厂、项目和工单查看各次运行。
 - 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者需要 `sf resume <runId> --approve`，若回执含 `wait.approvalId` 还需加 `--approval-id <id>`，后者补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，追踪补录不会自动恢复这些任务。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单若缺少快照，须重新规划。
-- 恢复会核对当前工单、计划、有效角色、工厂配置、目标与 Git 基线。已绑定的输入版本变化时须重新规划。审批和执行时限分别使用 `governance.approvalExpiresAt` 和 `limits.deadlineAt`，均填写带时区的 ISO 时间，继承时取最早值。执行预算 `maxTotalMinutes` 排除等待，按阶段及检查边界核验，单次调用仍由自身超时控制。回执保留总耗时 `durationMs`、累计等待 `waitingMs` 和执行耗时 `executionMs`。
+- 恢复会核对当前工单、计划、有效角色、工厂配置、目标与 Git 基线。已绑定的输入版本变化时须重新规划。审批和执行时限分别使用 `governance.approvalExpiresAt` 和 `limits.deadlineAt`，均填写带时区的 ISO 时间，继承时取最早值。执行预算 `maxTotalMinutes` 排除审批等已记录的暂停时间，并约束正在运行的执行者和检查命令。模型调用取剩余预算、工单截止时间、有效审批期限、步骤和供应方超时中的最短时限。检查命令保留显式超时，未指定时使用步骤时限。回执保留总耗时 `durationMs`、累计等待 `waitingMs` 和执行耗时 `executionMs`。
 - `aap-recipe` 在构建前探测 `aap recipe --help`。缺少明确的 run 子命令时进入 `waiting_inputs`，不触发修复。若宿主使用其他适配器，请在项目中声明受支持的 `type: command` 检查，变更契约后重新规划。
 
 ### 项目检查和外部输入

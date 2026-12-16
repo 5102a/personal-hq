@@ -1,3 +1,4 @@
+import { guardTree } from "./process-tree.js";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -36,9 +37,14 @@ export interface SilentExecOptions {
   onStderr?: (text: string) => void;
   /** Include package-manager children in POSIX timeout cleanup. */
   killProcessGroup?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface SilentExecResult {
+  processExited?: boolean;
+  spawnFailed?: boolean;
+  peakProcesses?: number;
+  stoppedBy?: "cancelled" | "process_limit" | "output_limit" | "cleanup_unconfirmed" | "stdin_error" | "output_error" | "monitor_unavailable";
   exitCode: number;
   stdout: string;
   stderr: string;
@@ -186,29 +192,32 @@ function execViaPythonw(opts: SilentExecOptions, pythonw: string): Promise<Silen
 
     const outerWatchdogMs = Math.ceil((timeoutSec + 15) * 1000);
     let settled = false;
-    const timer = setTimeout(() => {
+    const abort = () => {
       if (settled) return;
       settled = true;
-      try {
-        child.kill();
-      } catch {
-        // ignore
-      }
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", abort);
+      if (child.pid) killTreeHidden(child.pid);
       cleanup();
+      const cancelled = opts.signal?.aborted && opts.signal.reason?.name !== "TimeoutError";
       resolve({
-        exitCode: 124,
+        exitCode: cancelled ? 130 : 124,
+        stoppedBy: cancelled ? "cancelled" : undefined,
         stdout: "",
-        stderr: `Outer watchdog timed out after ${timeoutSec}s`,
-        timedOut: true,
+        stderr: cancelled ? "Cancelled" : `Outer watchdog timed out after ${timeoutSec}s`,
+        timedOut: !cancelled,
         durationMs: Date.now() - started,
         modeUsed: "pythonw",
       });
-    }, outerWatchdogMs);
+    };
+    const timer = setTimeout(abort, outerWatchdogMs);
+    opts.signal?.addEventListener("abort", abort, { once: true });
 
     child.on("error", (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", abort);
       cleanup();
       resolve({
         exitCode: 127,
@@ -225,6 +234,7 @@ function execViaPythonw(opts: SilentExecOptions, pythonw: string): Promise<Silen
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", abort);
       try {
         if (fs.existsSync(outFile)) {
           const parsed = JSON.parse(fs.readFileSync(outFile, "utf8")) as Omit<SilentExecResult, "modeUsed">;
@@ -290,63 +300,88 @@ function execViaNodeHidden(opts: SilentExecOptions): Promise<SilentExecResult> {
     const outChunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
     let timedOut = false;
-    let settled = false;
+    let stoppedBy: SilentExecResult["stoppedBy"];
+    let bytes = 0;
+    let brokenInput = false;
+    let completed = false;
+    let cleanup: Promise<{ processExited: boolean; peakProcesses: number }> | undefined;
+    let drain: NodeJS.Timeout | undefined;
+    const tree = group && child.pid ? guardTree(child.pid, stop) : undefined;
+    const timer = setTimeout(() => stop(), timeoutMs);
+    const abort = () => stop(opts.signal?.reason?.name === "TimeoutError" ? undefined : "cancelled");
+    opts.signal?.addEventListener("abort", abort, { once: true });
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      if (child.pid) {
-        killTreeHidden(group ? -child.pid : child.pid);
-      } else {
-        child.kill();
-      }
-    }, timeoutMs);
-
-    child.stdout?.on("data", (d: Buffer) => {
-      outChunks.push(d);
-      opts.onStdout?.(d.toString("utf8"));
-    });
-    child.stderr?.on("data", (d: Buffer) => {
-      errChunks.push(d);
-      opts.onStderr?.(d.toString("utf8"));
-    });
-
-    if (opts.stdin !== undefined) {
-      child.stdin?.write(opts.stdin, "utf8");
+    function cleanupTree(terminate: boolean) {
+      if (tree) cleanup ??= tree(terminate);
+      else if (terminate && child.pid && child.exitCode === null && child.signalCode === null) killTreeHidden(child.pid);
+      // A descendant can inherit pipes and outlive the leader. Never wait for EOF forever.
+      drain ??= setTimeout(() => {
+        if (completed) return;
+        stoppedBy ??= "cleanup_unconfirmed";
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.stdin?.destroy();
+        child.unref();
+        void finish(1);
+      }, 3000);
     }
-    child.stdin?.end();
 
-    child.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        exitCode: 127,
-        stdout: Buffer.concat(outChunks).toString("utf8"),
-        stderr: err.message,
-        timedOut,
-        durationMs: Date.now() - started,
-        error: err.message,
-        modeUsed: "node-hidden",
-      });
-    });
+    function stop(reason?: SilentExecResult["stoppedBy"]) {
+      if (completed || stoppedBy || timedOut) return;
+      timedOut = !reason;
+      stoppedBy = reason;
+      cleanupTree(true);
+    }
 
-    child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
+    function capture(chunks: Buffer[], forward?: (text: string) => void) {
+      return (data: Buffer) => {
+        bytes += data.length;
+        if (opts.killProcessGroup && bytes > 16 * 1024 * 1024) return stop("output_limit");
+        chunks.push(data);
+        try { forward?.(data.toString("utf8")); }
+        catch { stop("output_error"); }
+      };
+    }
+
+    async function finish(code: number | null, error?: string) {
+      if (completed) return;
+      completed = true;
       clearTimeout(timer);
+      clearTimeout(drain);
+      opts.signal?.removeEventListener("abort", abort);
+      const observation = await cleanup;
+      if (brokenInput && code === 0 && !timedOut) stoppedBy ??= "stdin_error";
+      if (observation?.processExited === false) stoppedBy ??= "cleanup_unconfirmed";
       resolve({
-        exitCode: timedOut ? 124 : code ?? 1,
+        ...observation,
+        ...(error && !child.pid && { spawnFailed: true }),
+        stoppedBy,
+        exitCode: timedOut ? 124 : stoppedBy === "cancelled" ? 130 : stoppedBy && !code ? 1 : code ?? 1,
         stdout: Buffer.concat(outChunks).toString("utf8"),
-        stderr: Buffer.concat(errChunks).toString("utf8"),
-        timedOut,
-        durationMs: Date.now() - started,
-        modeUsed: "node-hidden",
+        stderr: error ?? Buffer.concat(errChunks).toString("utf8"),
+        timedOut, durationMs: Date.now() - started,
+        error: error ?? stoppedBy, modeUsed: "node-hidden",
       });
+    }
+
+    child.stdout?.on("data", capture(outChunks, opts.onStdout));
+    child.stderr?.on("data", capture(errChunks, opts.onStderr));
+    child.once("error", err => {
+      if (!child.pid) void finish(127, err.message);
+      else stop("cleanup_unconfirmed");
     });
+    child.once("exit", () => { if (!completed && tree) cleanupTree(false); });
+    child.once("close", code => { void finish(code); });
+    child.stdin?.on("error", err => {
+      if ((err as NodeJS.ErrnoException).code === "EPIPE") brokenInput = true;
+      else stop("stdin_error");
+    });
+    child.stdin?.end(opts.stdin);
   });
 }
 
 export async function execSilent(opts: SilentExecOptions): Promise<SilentExecResult> {
+  opts.signal?.throwIfAborted();
   const pythonw = findPythonw(opts.pythonwPath);
   if (shouldUsePythonw(opts, pythonw) && pythonw) {
     return execViaPythonw(opts, pythonw);
@@ -362,6 +397,7 @@ export async function execShellSilent(
   opts: Omit<SilentExecOptions, "command" | "args" | "shell"> = {}
 ): Promise<SilentExecResult> {
   return execSilent({
+    killProcessGroup: true,
     ...opts,
     command: commandLine,
     args: [],

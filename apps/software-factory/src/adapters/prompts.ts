@@ -131,6 +131,7 @@ export function buildBuildPrompt(req: BuildRequest, structuredPatchProtocol: boo
     ...renderRoleSection(req.role),
     `You are the BUILDER in a declarative Software Factory (round ${req.round}).`,
     "Implement the WorkOrder cleanly, strictly inside allowedPaths and never touching forbiddenPaths.",
+    "Use project test entry points with bounded workers and single-run mode. Never launch a forking test runner through node -e or patch network probes to bypass sandbox errors. Report blocked checks.",
     "",
     `WorkOrder ID: ${req.specView.id}`,
     `Title: ${req.specView.title}`,

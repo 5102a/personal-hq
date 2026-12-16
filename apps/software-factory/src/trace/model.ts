@@ -48,6 +48,8 @@ export interface TraceInput {
   tokensIn?: number;
   tokensOut?: number;
   bytes?: number;
+  peakProcesses?: number;
+  processExited?: boolean;
 }
 
 export interface TraceEvent extends TraceInput {

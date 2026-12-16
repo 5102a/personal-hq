@@ -234,3 +234,59 @@ test("resume freezes a v0.5 waiting snapshot without an event bus or a second pl
   await assert.rejects(resumeRun({ ...request, approve: true }), /not waiting/);
   assert.deepEqual(readTrace(dir).events, events);
 });
+
+test("the total execution budget interrupts an in-flight CLI without a second dispatch", async t => {
+  const { options, journal } = fixture(t);
+  const config = JSON.parse(fs.readFileSync(options.configPath, "utf8"));
+  config.providers.first = {
+    kind: "local-cli", preset: "custom", command: process.execPath, timeoutSec: 12,
+    args: ["-e", "setTimeout(()=>console.log('slow'), 7500)"],
+  };
+  config.roles.planner.fallback = ["second"];
+  config.defaults = { maxTotalMinutes: 0.04 };
+  fs.writeFileSync(options.configPath, JSON.stringify(config));
+  const receipt = await runWorkOrder(options);
+  const events = journal(receipt.runId);
+  assert.equal(receipt.status, "failed_error");
+  assert.match(receipt.nextAction, /maxTotalMinutes/);
+  assert.equal(events.at(-1)?.reason, "budget_exceeded");
+  assert.ok(events.some(e => e.type === "tool.unknown" && e.reason === "provider_timeout"));
+  assert.equal(events.filter(e => e.type === "dispatch.sent").length, 1);
+  assert.ok(receipt.durationMs < 7000);
+});
+
+test("an unavailable local executable can use a configured fallback without replaying a completed write", async t => {
+  const { options, journal } = fixture(t);
+  const config = JSON.parse(fs.readFileSync(options.configPath, "utf8"));
+  config.providers.unavailable = { kind: "local-cli", preset: "custom",
+    command: path.join(options.homeDir, "missing-executable"), args: [] };
+  config.roles.builder.primary = "unavailable";
+  fs.writeFileSync(options.configPath, JSON.stringify(config));
+  const result = await runWorkOrder(options);
+  assert.equal(result.status, "passed", result.nextAction);
+  const events = journal(result.runId);
+  assert.equal(events.filter(e => e.type === "dispatch.retry" && e.reason === "provider_unavailable").length, 1);
+  assert.equal(events.filter(e => e.type === "agent.started" && e.providerId === "second").length, 1);
+});
+
+test("operator cancellation stops the active CLI and leaves no provider cooldown or fallback", async t => {
+  const { options, journal } = fixture(t);
+  const controller = new AbortController();
+  const config = JSON.parse(fs.readFileSync(options.configPath, "utf8"));
+  config.providers.first = {
+    kind: "local-cli", preset: "custom", command: process.execPath, timeoutSec: 10,
+    args: ["-e", "console.log('started');setTimeout(()=>{},8000)"],
+  };
+  config.roles.planner.fallback = ["second"];
+  fs.writeFileSync(options.configPath, JSON.stringify(config));
+  const receipt = await runWorkOrder({ ...options, signal: controller.signal, onEvent(type, payload) {
+    if (type === "agent.output" && payload.stream === "stdout") controller.abort();
+  } });
+  assert.equal(receipt.status, "cancelled");
+  const events = journal(receipt.runId);
+  assert.equal(events.filter(e => e.type === "dispatch.sent").length, 1);
+  assert.ok(events.some(e => e.type === "tool.cancelled"));
+  const pool = JSON.parse(fs.readFileSync(path.join(options.homeDir, "pool-runtime.json"), "utf8"));
+  assert.equal(pool.leases.length, 0);
+  assert.ok(Object.values<{consecutiveFailures: number}>(pool.circuits).every(c => c.consecutiveFailures === 0));
+});

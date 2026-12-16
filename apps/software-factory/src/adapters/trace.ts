@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { execSilent, type SilentExecOptions } from "../exec/silent-exec.js";
+import { cliUsage } from "./cli-usage.js";
+import { execSilent, type SilentExecOptions, type SilentExecResult } from "../exec/silent-exec.js";
 import type { TraceInput, TraceStatus } from "../trace/model.js";
 import { appendTrace } from "../trace/store.js";
 import { applyFileOperations, type ApplyOperationsOptions } from "../workspace/patch-applier.js";
@@ -37,6 +38,7 @@ interface ToolContext {
   stage: "plan" | "build" | "verify";
   role?: string;
   model?: string;
+  codex?: boolean;
 }
 
 type Metrics = Pick<TraceInput, "tokensIn" | "tokensOut" | "costUsd">;
@@ -51,6 +53,7 @@ export class ToolCall {
   private waited?: number;
   private taskId?: string;
   private state?: string;
+  private metrics?: Metrics & Pick<TraceInput, "processExited" | "peakProcesses">;
 
   constructor(
     private readonly context: ToolContext,
@@ -111,20 +114,39 @@ export class ToolCall {
     return this.spanId;
   }
 
+  recordProcess(result: SilentExecResult) {
+    this.metrics = {
+      ...cliUsage(result.stdout, this.context.codex),
+      processExited: result.processExited, peakProcesses: result.peakProcesses,
+    };
+  }
+
+  processFailure(error: unknown, result: SilentExecResult) {
+    // A child can emit any message or exit code. Only a failed spawn proves no dispatch.
+    if (result.spawnFailed) return this.fail(error, "provider_unavailable", true);
+    if (result.stoppedBy === "cancelled") return this.fail(error, "provider_cancelled");
+    if (result.stoppedBy) return this.fail(error, result.stoppedBy);
+    if (result.timedOut || result.exitCode === 124) return this.fail(error, "provider_timeout");
+    if ([137, 143].includes(result.exitCode)) return this.fail(error, "provider_interrupted");
+    const diagnostic = error instanceof Error ? error.message : result.stderr;
+    const rejected = /Read-only CLI contract failed \((?:provider status|provider rejected|permission denied|invalid decision)|review_rejected\./.test(diagnostic);
+    return this.fail(error, rejected ? "provider_rejected" : "provider_failed");
+  }
+
   done(text: string, metrics?: Metrics): void {
     this.emit("tool.completed", "passed", {
       outputDigest: digest(text), bytes: Buffer.byteLength(text),
-      ...this.timing(), ...metrics,
+      ...this.timing(), ...this.metrics, ...metrics,
     });
   }
 
   fail(error: unknown, reason?: string, retrySafe = false): Error {
-    reason ??= error instanceof Error && error.name === "TimeoutError"
-      ? "provider_timeout" : "provider_unconfirmed";
+    reason ??= error instanceof Error && error.name === "TimeoutError" ? "provider_timeout"
+      : error instanceof Error && error.name === "AbortError" ? "provider_cancelled" : "provider_unconfirmed";
     const status = reason === "provider_cancelled" ? "cancelled"
       : reason === "provider_rejected" ? "rejected"
       : reason === "provider_unconfirmed" || reason === "provider_timeout" ? "unknown" : "failed";
-    this.emit("tool." + status, status, { reason, ...this.timing() });
+    this.emit("tool." + status, status, { reason, ...this.timing(), ...this.metrics });
     return new AdapterFailure(error, { reason, retrySafe, evidenceRefs: [this.spanId] });
   }
 }
@@ -139,8 +161,9 @@ export async function tracedExec(
   };
   try {
     const result = await execSilent({
-      ...options, onStdout: observe(options.onStdout), onStderr: observe(options.onStderr),
+      ...options, killProcessGroup: true, signal: context.runtime.signal, onStdout: observe(options.onStdout), onStderr: observe(options.onStderr),
     });
+    call.recordProcess(result);
     return { result, call };
   } catch (error) {
     throw call.fail(error);

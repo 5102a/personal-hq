@@ -214,3 +214,95 @@ test("a conflicting task receipt prevents both method negotiation and automatic 
   assert.equal(attempts, 1);
   assert.equal(events().at(-1)?.status, "unknown");
 });
+
+test("CLI usage uses only structured terminal envelopes, including explicit free calls", async t => {
+  const { req, events } = fixture(t);
+  const envelope = { result: JSON.stringify({ summary: "plan", usage: { input_tokens: 9999 } }),
+    usage: { input_tokens: 23, output_tokens: 8 }, total_cost_usd: 0 };
+  const adapter = new LocalCliAdapter("adapter", {
+    kind: "local-cli", preset: "custom", command: process.execPath,
+    args: ["-e", "console.log(" + JSON.stringify(JSON.stringify(envelope)) + ")"],
+  });
+  assert.equal((await adapter.plan(req)).summary, "plan");
+  const end = events().at(-1)!;
+  assert.deepEqual([end.tokensIn, end.tokensOut, end.costUsd], [23, 8, 0]);
+  if (process.platform !== "win32") {
+    assert.equal(end.processExited, true);
+    assert.ok(end.peakProcesses! >= 1);
+  }
+});
+
+test("only a proven failed spawn is safe to fall back from, never an arbitrary child exit", async t => {
+  const { req, dir, events } = fixture(t);
+  req.runtime.silentExecMode = "node-hidden";
+  for (const [command, args, safe, reason] of [
+    [path.join(dir, "missing"), [], true, "provider_unavailable"],
+    [process.execPath, ["-e", "process.exit(127)"], false, "provider_failed"],
+    [process.execPath, ["-e", "process.exit(124)"], false, "provider_timeout"],
+    [process.execPath, ["-e", 'console.error("Read-only CLI contract failed (provider status)");process.exit(1)'], false, "provider_rejected"],
+  ] as const) {
+    const adapter = new LocalCliAdapter("adapter", { kind: "local-cli", preset: "custom", command, args: [...args] });
+    await assert.rejects(adapter.plan(req), error => adapterFailure(error)?.retrySafe === safe);
+    assert.equal(events().at(-1)?.reason, reason);
+  }
+});
+
+test("Codex usage is read from the terminal turn, not nested tool messages or estimates", async () => {
+  const { cliUsage } = await import("../src/adapters/cli-usage.js");
+  const embedded = JSON.stringify({ type: "item.completed", usage: { input_tokens: 999 } });
+  assert.deepEqual(cliUsage(embedded, true), {});
+  const final = JSON.stringify({ type: "turn.completed", usage: { input_tokens: 123, cached_input_tokens: 60, output_tokens: 11 } });
+  assert.deepEqual(cliUsage(embedded + "\n" + final, true), { tokensIn: 123, tokensOut: 11, costUsd: undefined });
+  assert.deepEqual(cliUsage('{"result":"text","usage":{"input_tokens":-1,"output_tokens":"9"},"total_cost_usd":-1}'),
+    { tokensIn: undefined, tokensOut: undefined, costUsd: undefined });
+  assert.deepEqual(cliUsage('{"summary":"usage","usage":{"input_tokens":99}}'), {});
+});
+
+test("a denied CLI envelope cannot supply a successful plan or be replayed", async t => {
+  const { req, events } = fixture(t);
+  const raw = JSON.stringify({ response: "misleading", denied_actions: ["private-denial"] });
+  const adapter = new LocalCliAdapter("adapter", { kind: "local-cli", preset: "custom",
+    command: process.execPath, args: ["-e", "console.log(" + JSON.stringify(raw) + ")"] });
+  await assert.rejects(adapter.plan(req), error => adapterFailure(error)?.retrySafe === false);
+  assert.equal(events().at(-1)?.reason, "provider_rejected");
+});
+
+test("a Codex repair cannot reuse an earlier output file and retains real turn counts", {
+  skip: process.platform === "win32",
+}, async t => {
+  const { build, dir, events } = fixture(t);
+  const command = path.join(dir, "fixture-cli");
+  fs.writeFileSync(command, `#!/usr/bin/env node
+const fs = require("node:fs");
+if (!process.argv.includes("--json")) process.exit(3);
+if (!fs.existsSync("second")) {
+  fs.writeFileSync(process.argv[process.argv.indexOf("-o")+1], "first");
+  fs.writeFileSync("second", "");
+}
+console.log(JSON.stringify({type:"turn.completed", usage:{input_tokens:11,output_tokens:2}}));
+`, { mode: 0o700 });
+  const adapter = new LocalCliAdapter("adapter", { kind: "local-cli", preset: "codex", command });
+  assert.equal((await adapter.build(build)).summary, "first");
+  assert.equal(events().at(-1)?.tokensIn, 11);
+  await assert.rejects(adapter.build({ ...build, round: 2 }), /valid last message/);
+  assert.equal(events().at(-1)?.status, "failed");
+});
+
+test("cancellation reaches remote fetches and prevents a retry after dispatch", async t => {
+  const { build, events, aether, dir } = fixture(t);
+  const openai = new OpenAICompatibleAdapter("adapter", {
+    kind: "openai-compatible", baseUrl: "https://example.invalid", model: "test",
+  }, dir);
+  let controller: AbortController;
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    controller.abort();
+    assert.equal(init.signal?.aborted, true);
+    throw init.signal?.reason;
+  });
+  for (const adapter of [aether, openai]) {
+    controller = new AbortController();
+    await assert.rejects(adapter.build({ ...build, runtime: { ...build.runtime, signal: controller.signal } }),
+      error => adapterFailure(error)?.retrySafe === false);
+    assert.equal(events().at(-1)?.status, "cancelled");
+  }
+});

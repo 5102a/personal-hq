@@ -592,3 +592,28 @@ test("decomposeRequirement generates valid WorkOrders with executionNodes depend
     /circular dependency/i
   );
 });
+
+test("approval reminders identify newer local passes without acting on old or unrelated runs", t => {
+  const { homeDir, kernel } = createTestKernel(t, "sf-approval-history-");
+  const factory = kernel.factories.create({ id: "sample", transportMode: "local-only" });
+  const base = { runsDir: factory.runsDir, factoryId: factory.id, configPath: factory.configPath,
+    projectId: "app", requirementId: "req", specId: "change", specPath: path.join(homeDir, "spec.yaml") };
+  const since = "2026-01-01T10:00:00.000Z";
+  const paused = writeSyntheticRunState({ ...base, runId: "waiting", status: "paused_for_approval", startedAt: since,
+    wait: { reason: "yellow_gate_approval", approvalId: "pending", gaps: [], since } });
+  const state = () => fs.readFileSync(path.join(paused, "state.json"), "utf8");
+  const before = state();
+  const center = new ExceptionCenter({ kernel, homeDir });
+  const reminder = () => center.list({ category: "approval_required" }).find(it => it.runId === "waiting")!;
+  const next = { ...base, status: "passed" as const, startedAt: "2026-01-01T11:00:00.000Z" };
+  writeSyntheticRunState({ ...next, projectId: "other", runId: "another-project" });
+  writeSyntheticRunState({ ...next, specId: "other", runId: "another-spec" });
+  writeSyntheticRunState({ ...next, requirementId: "other", runId: "another-requirement" });
+  assert.equal(reminder().metadata?.newerPassedRunId, undefined);
+  writeSyntheticRunState({ ...next, runId: "latest" });
+  assert.equal(reminder().metadata?.newerPassedRunId, "latest");
+  assert.equal(reminder().metadata?.approvalId, "pending");
+  assert.equal(reminder().resolved, false);
+  assert.deepEqual(reminder().suggestedActions, ["inspect_logs"]);
+  assert.equal(state(), before);
+});

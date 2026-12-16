@@ -77,6 +77,7 @@ export class AetherA2aAdapter implements AgentAdapter {
         text: opts.text,
         traceId: runtime.runId,
         timeoutSec: opts.timeoutSec,
+        signal: runtime.signal,
         metadata: opts.metadata,
         onDispatch: (method) => {
           // The hub retries only an explicitly unsupported streaming method.

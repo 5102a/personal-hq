@@ -56,7 +56,7 @@ export function localMappingAgent(config: FactoryConfig, providerId: string): No
         throw new Error("Mapping agents must accept the prompt on stdin");
       }
       const result = await execSilent({
-        command: cli.command, args: cli.args, stdin: prompt, cwd: dir, env: provider.env,
+        command: cli.command, args: cli.args, killProcessGroup: true, stdin: prompt, cwd: dir, env: provider.env,
         mode: config.runtime.silentExecMode, pythonwPath: config.runtime.pythonwPath, timeoutSec: provider.timeoutSec ?? 120,
       });
       if (result.timedOut || result.exitCode !== 0) throw new Error("Mapping agent failed or timed out");

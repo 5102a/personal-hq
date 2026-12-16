@@ -688,3 +688,67 @@ test("prepareSandboxReplay enforces explicit authorization gate and creates isol
   await handle.cleanup();
   assert.equal(fs.existsSync(handle.sandboxDir), false);
 });
+
+test("failed verifier tools, budget exhaustion, and approval waits have distinct causes", () => {
+  const first = makeEvent("repair", 1, {
+    spanId: "tool:check:deterministic:1:4", kind: "tool", source: "verifier",
+    type: "tool.failed", status: "failed", reason: "nonzero_exit",
+  });
+  assert.equal(diagnoseTrace(makeDetail("repair", [first])).failureMode, "check_failed");
+  const repaired = diagnoseTrace(makeDetail("repair", [first,
+    makeEvent("repair", 2, { spanId: "check:deterministic:2:4", kind: "check", type: "check.passed", status: "passed" }),
+    makeEvent("repair", 3, { type: "run.failed", status: "failed", reason: "budget_exceeded" }),
+  ]));
+  assert.equal(repaired.firstFailureSpan?.spanId, first.spanId);
+  assert.equal(repaired.failureMode, "timeout");
+  const waiting = diagnoseTrace(makeDetail("approval", [
+    makeEvent("approval", 1, { spanId: "approval:one", kind: "approval", type: "approval.requested", status: "waiting" }),
+    makeEvent("approval", 2, { type: "run.waiting", status: "waiting", reason: "yellow_gate_approval" }),
+  ]));
+  assert.equal(waiting.firstFailureSpan, null);
+  assert.match(waiting.remediationHints.join(" "), /approval/i);
+});
+
+test("a local pass does not hide host delivery failures or incomplete telemetry", () => {
+  const done = makeEvent("post", 1, { type: "run.passed", status: "passed", local: "passed" });
+  const failed = makeEvent("post", 2, {
+    source: "host", kind: "tool", spanId: "tool:push:1", tool: "delivery.push", type: "tool.failed", status: "failed",
+  });
+  const diagnostic = diagnoseTrace(makeDetail("post", [done, failed]));
+  assert.equal(diagnostic.healthy, false);
+  assert.equal(diagnostic.firstFailureSpan?.spanId, failed.spanId);
+  assert.notEqual(diagnostic.failureMode, "provider_error");
+  assert.equal(diagnoseTrace(makeDetail("post", [done], {}, { complete: false, pending: 1 })).healthy, false);
+});
+
+test("partial usage is retained but cannot make a run fully accounted", () => {
+  const partial = summarizeCostAndCoverage([makeDetail("usage", [
+    makeEvent("usage", 1, { kind: "agent", type: "agent.passed", spanId: "a", status: "passed" }),
+    makeEvent("usage", 2, { kind: "tool", type: "tool.completed", spanId: "t", parentSpanId: "a",
+      status: "passed", tokensIn: 7, costUsd: 0.12 }),
+    makeEvent("usage", 3, { kind: "agent", type: "agent.passed", spanId: "b", status: "passed" }),
+  ])]);
+  assert.equal(partial.totalKnownTokensIn, 7);
+  assert.equal(partial.totalKnownCostUsd, 0.12);
+  assert.equal(partial.complete, false);
+  assert.equal(partial.tokensComplete, false);
+  assert.equal(partial.byRequirement["req-1"]?.costComplete, false);
+});
+
+test("a successful host retry preserves failed attempts and cannot certify production", () => {
+  const row = (seq: number, status: "failed" | "passed") => makeEvent("deploy", seq, {
+    source: "host", kind: "tool", spanId: "host:" + seq, tool: "delivery.scm", type: "tool." + status, status,
+  });
+  const run = makeEvent("deploy", 1, { type: "run.passed", status: "passed", local: "passed" });
+  const events = [run, row(2, "failed"), row(3, "failed"), row(4, "passed")];
+  const detail = makeDetail("deploy", events);
+  assert.deepEqual(detail.projection.deliveryActivity, [
+    { tool: "delivery.scm", status: "passed", attempts: 3, failures: 2, seq: 4 },
+  ]);
+  assert.equal(detail.summary.delivery, "unknown");
+  assert.equal(detail.summary.live, "unknown");
+  assert.equal(diagnoseTrace(detail).failureMode, "delivery_unconfirmed");
+  assert.equal(projectTrace(events, 2).deliveryActivity?.[0]?.status, "failed");
+  assert.equal(diagnoseTrace(makeDetail("deploy", events, { delivery: "confirmed" })).healthy, true);
+  assert.equal(diagnoseTrace(makeDetail("deploy", events, { delivery: "confirmed", live: "rolled_back" })).healthy, false);
+});

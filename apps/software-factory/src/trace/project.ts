@@ -13,7 +13,16 @@ export interface TraceSpan extends TraceEvent {
   superseded?: boolean;
 }
 
+export interface DeliveryActivity {
+  tool: string;
+  status: TraceStatus;
+  attempts: number;
+  failures: number;
+  seq: number;
+}
+
 export interface TraceProjection {
+  deliveryActivity?: DeliveryActivity[];
   spans: TraceSpan[];
   seq: number;
   ts?: string;
@@ -192,12 +201,22 @@ export function projectTrace(events: readonly TraceEvent[], atSeq?: number): Tra
     result.live = event.live ?? result.live;
   }
   if (atSeq !== undefined && atSeq > result.seq) result.gaps.push({ from: result.seq + 1, to: atSeq });
+  // Host tool results describe operations only. They cannot confirm delivery or a live environment.
+  const activity = new Map<string, DeliveryActivity>();
   for (const span of spans.values()) {
     if (span.nodeId && span.revision !== undefined && span.revision < (revisions.get(span.nodeId) ?? 0)) {
       span.superseded = true;
     }
     result.spans.push(span);
+    if (!span.superseded && span.kind === "tool" && span.source === "host" && span.tool &&
+        /^(delivery[.-]|mr\.|ppe\.|scm\.|deploy\.)/.test(span.tool)) {
+      const prior = activity.get(span.tool);
+      const latest = prior && prior.seq > span.seq ? prior : span;
+      activity.set(span.tool, { tool: span.tool, status: latest.status, seq: latest.seq,
+        attempts: (prior?.attempts ?? 0) + 1, failures: (prior?.failures ?? 0) + Number(span.status === "failed") });
+    }
   }
+  if (activity.size) result.deliveryActivity = [...activity.values()];
   checkRelations(spans, issues, true);
   checkRelations(spans, issues, false);
   result.issues = [...issues];

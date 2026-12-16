@@ -46,7 +46,8 @@ function sanitize(raw: TraceInput) {
       input[field] = values.map(safeTraceId);
     }
   }
-  for (const field of ["durationMs", "waitingMs", "revision", "progressRevision", "attempt", "costUsd", "tokensIn", "tokensOut", "bytes"] as const) {
+  if (typeof raw.processExited === "boolean") input.processExited = raw.processExited;
+  for (const field of ["peakProcesses", "durationMs", "waitingMs", "revision", "progressRevision", "attempt", "costUsd", "tokensIn", "tokensOut", "bytes"] as const) {
     const n = raw[field];
     if (n !== undefined && n >= 0 && (field === "costUsd" || field.endsWith("Ms") ? Number.isFinite(n) : Number.isSafeInteger(n))) input[field] = n;
   }

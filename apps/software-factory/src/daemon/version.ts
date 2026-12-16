@@ -97,12 +97,25 @@ function hashFileMeta(filePath: string): { exists: boolean; size: number; sha256
   };
 }
 
-export function computeWebVersion(version: string, webDir: string): string {
-  const indexMeta = hashFileMeta(path.join(webDir, "index.html"));
-  if (!indexMeta.exists || !indexMeta.sha256) {
-    return `${version}+missing`;
+// Include runtime contents and relative names, independent of installation path and filesystem order.
+function treeDigest(dir: string, pattern: RegExp): string {
+  const hash = crypto.createHash("sha256");
+  if (fs.existsSync(dir)) {
+    const files = fs.readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter(entry => entry.isFile() && pattern.test(entry.name))
+      .map(entry => path.relative(dir, path.join(entry.parentPath, entry.name)).split(path.sep).join("/"))
+      .sort();
+    for (const file of files) hash.update(JSON.stringify([file, hashFileMeta(path.join(dir, file)).sha256]));
   }
-  return `${version}+${indexMeta.sha256.slice(0, 12)}`;
+  return hash.digest("hex");
+}
+
+export function computeWebVersion(version: string, webDir: string, root = path.dirname(webDir)): string {
+  if (!hashFileMeta(path.join(webDir, "index.html")).exists) return `${version}+missing`;
+  const shared = hashFileMeta(path.join(root, "dist", "src", "trace", "project.js"));
+  const hash = crypto.createHash("sha256").update(treeDigest(webDir, /\.(?:html|css|m?js|svg|ico|png|woff2?)$/i))
+    .update(shared.sha256 ?? "missing").digest("hex");
+  return `${version}+${hash.slice(0, 12)}`;
 }
 
 export function computeBuildFingerprint(
@@ -137,13 +150,14 @@ export function computeBuildFingerprint(
 
   const cliMeta = hashFileMeta(cliEntryPath);
   const webIndexMeta = hashFileMeta(webIndexPath);
-  const webVersion = computeWebVersion(version, webDir);
+  const webVersion = computeWebVersion(version, webDir, root);
 
   const canonical = JSON.stringify({
     packageName,
     version,
-    cli: cliMeta,
-    webIndex: webIndexMeta,
+    runtime: treeDigest(path.join(root, "dist", "src"), /\.[cm]?js$/),
+    runner: hashFileMeta(path.join(root, "scripts", "silent_exec.pyw")),
+    webVersion,
   });
   const buildHash = crypto.createHash("sha256").update(canonical).digest("hex");
 
@@ -387,7 +401,7 @@ export async function inspectVersionCoherence(
       detail: "web/index.html not found",
     });
   } else {
-    const localWebVersion = computeWebVersion(fp.version, webDir);
+    const localWebVersion = fp.webVersion;
     const liveWebVersion =
       daemonHealth && typeof daemonHealth.webVersion === "string"
         ? daemonHealth.webVersion
