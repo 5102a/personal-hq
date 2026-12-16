@@ -1,5 +1,4 @@
-import fs from "node:fs";
-import path from "node:path";
+import { roleLogPath, writeRoleLog } from "./logs.js";
 import { parseReviewDecision } from "./review.js";
 import { tracedExec } from "./trace.js";
 import type {
@@ -96,7 +95,7 @@ export class CliAgentAdapter implements AgentAdapter {
         "--- STDERR ---",
         result.stderr,
       ].join("\n");
-      fs.writeFileSync(logFile, combinedLog, "utf8");
+      writeRoleLog(logFile, combinedLog);
 
       if (result.stoppedBy) throw new Error("CLI process stopped: " + result.stoppedBy);
       if (result.timedOut) {
@@ -116,7 +115,7 @@ export class CliAgentAdapter implements AgentAdapter {
 
   async plan(req: PlanRequest): Promise<ExecutionPlan> {
     const prompt = buildPlanPrompt(req);
-    const logFile = path.join(req.runtime.logsDir, `cli-plan-${this.providerId}.log`);
+    const logFile = roleLogPath(req.runtime, `cli-plan-${this.providerId}.log`);
     const res = await this.runCli("plan", prompt, req.runtime.worktreePath, req.runtime, logFile);
     try {
       const parsed = extractJsonObject<{
@@ -147,7 +146,7 @@ export class CliAgentAdapter implements AgentAdapter {
 
   async build(req: BuildRequest): Promise<BuildOutcome> {
     const prompt = buildBuildPrompt(req, false);
-    const logFile = path.join(req.runtime.logsDir, `cli-build-r${req.round}-${this.providerId}.log`);
+    const logFile = roleLogPath(req.runtime, `cli-build-r${req.round}-${this.providerId}.log`);
     const res = await this.runCli("build", prompt, req.runtime.worktreePath, req.runtime, logFile);
     return {
       providerId: this.providerId,
@@ -160,7 +159,7 @@ export class CliAgentAdapter implements AgentAdapter {
 
   async review(req: ReviewRequest): Promise<ReviewOutcome> {
     const prompt = buildReviewPrompt(req);
-    const logFile = path.join(req.runtime.logsDir, `cli-review-${this.providerId}.log`);
+    const logFile = roleLogPath(req.runtime, `cli-review-${this.providerId}.log`);
     const res = await this.runCli("verify", prompt, req.runtime.worktreePath, req.runtime, logFile);
     return {
       providerId: this.providerId,

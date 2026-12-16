@@ -1,5 +1,4 @@
-import fs from "node:fs";
-import path from "node:path";
+import { roleLogPath, writeRoleLog } from "./logs.js";
 import { parseReviewDecision } from "./review.js";
 import { AetherHttpError, AetherHubClient, extractTextFromA2aTask, type A2aTask } from "../aether/hub-client.js";
 import { buildA2aRoleMetadata } from "../profiles/compiler.js";
@@ -155,10 +154,9 @@ export class AetherA2aAdapter implements AgentAdapter {
       execution: execMeta,
     });
 
-    fs.writeFileSync(
-      path.join(req.runtime.logsDir, `aether-plan-${this.providerId}.json`),
-      JSON.stringify({ target: this.targetLabel(), execution: execMeta ?? null, task, extractedText: text }, null, 2),
-      "utf8"
+    writeRoleLog(
+      roleLogPath(req.runtime, `aether-plan-${this.providerId}.json`),
+      JSON.stringify({ target: this.targetLabel(), execution: execMeta ?? null, task, extractedText: text }, null, 2)
     );
 
     const parsed = extractJsonObject<{
@@ -197,11 +195,10 @@ export class AetherA2aAdapter implements AgentAdapter {
       execution: execMeta,
     });
 
-    const rawLogPath = path.join(req.runtime.logsDir, `aether-build-r${req.round}-${this.providerId}.json`);
-    fs.writeFileSync(
+    const rawLogPath = roleLogPath(req.runtime, `aether-build-r${req.round}-${this.providerId}.json`);
+    writeRoleLog(
       rawLogPath,
-      JSON.stringify({ target: this.targetLabel(), remoteMode, execution: execMeta ?? null, task, extractedText: text }, null, 2),
-      "utf8"
+      JSON.stringify({ target: this.targetLabel(), remoteMode, execution: execMeta ?? null, task, extractedText: text }, null, 2)
     );
 
     if (remoteMode === "native") {
@@ -256,10 +253,9 @@ export class AetherA2aAdapter implements AgentAdapter {
       metadata,
       execution: execMeta,
     });
-    fs.writeFileSync(
-      path.join(req.runtime.logsDir, `aether-review-${this.providerId}.json`),
-      JSON.stringify({ target: this.targetLabel(), execution: execMeta ?? null, task, extractedText: text }, null, 2),
-      "utf8"
+    writeRoleLog(
+      roleLogPath(req.runtime, `aether-review-${this.providerId}.json`),
+      JSON.stringify({ target: this.targetLabel(), execution: execMeta ?? null, task, extractedText: text }, null, 2)
     );
 
     return {

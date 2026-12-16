@@ -1,3 +1,4 @@
+import { roleLogPath, writeRoleLog } from "./logs.js";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -83,7 +84,7 @@ export class LocalCliAdapter implements AgentAdapter {
     logName: string,
     execution?: ExecutionTargetConfig
   ): Promise<{ text: string; durationMs: number; logFile: string; mappings: string[] }> {
-    const artifactsDir = path.join(runtime.runDir, "compiled-profiles");
+    const artifactsDir = path.join(runtime.readOnlyScratch ?? runtime.runDir, "compiled-profiles");
     const compiled = compileRoleForLocalCli({
       provider: this.config,
       role,
@@ -171,8 +172,8 @@ export class LocalCliAdapter implements AgentAdapter {
         });
       }
 
-      const logFile = path.join(runtime.logsDir, logName);
-      fs.writeFileSync(
+      const logFile = roleLogPath(runtime, logName);
+      writeRoleLog(
         logFile,
         [
           `preset: ${this.config.preset}`,
@@ -189,8 +190,7 @@ export class LocalCliAdapter implements AgentAdapter {
           result.stdout,
           "--- STDERR ---",
           result.stderr,
-        ].join("\n"),
-        "utf8"
+        ].join("\n")
       );
 
       if (result.stoppedBy) throw new Error("CLI process stopped: " + result.stoppedBy);

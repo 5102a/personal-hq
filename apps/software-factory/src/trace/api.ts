@@ -1,3 +1,4 @@
+import { inspectOwnerProcess } from "../runtime/watchdog.js";
 import { pendingBusinessTrace, recoverBusinessTrace } from "../state/signals.js";
 import { identifiers, legacyEvents, stopReason } from "./legacy.js";
 import fs from "node:fs";
@@ -30,18 +31,7 @@ type ObservedCoverage = TraceCoverage & { liveness?: Liveness };
 /** PID is diagnostic only. A present process never authorizes replay or implies its task is healthy. */
 function liveness(run: Run, status: TraceStatus): Liveness | undefined {
   if (status !== "running" && run.state.status !== "running") return undefined;
-  try {
-    const file = path.join(run.dir, "trace-owner.json");
-    if (fs.lstatSync(file).isFile()) {
-      const { pid, nonce } = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (Number.isSafeInteger(pid) && pid > 0 && typeof nonce === "string" &&
-          /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(nonce)) {
-        process.kill(pid, 0);
-        return "owner_present";
-      }
-    }
-  } catch { /* Missing, inaccessible, malformed or dead owner. */ }
-  return "unconfirmed";
+  return inspectOwnerProcess(run.dir).ownerAlive ? "owner_present" : "unconfirmed";
 }
 
 function recover(dir: string): boolean {

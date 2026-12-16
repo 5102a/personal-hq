@@ -22,6 +22,7 @@ import type {
   ResumeSessionOptions,
   SanitizedFactoryConfigView,
   StartSessionOptions,
+  VerifyRevisionSessionOptions,
   StartSessionResult,
   UpsertProjectInput,
 } from "./kernel.js";
@@ -246,6 +247,12 @@ export class RemoteFactoryClient {
       this.request<StartSessionResult>(
         "POST",
         `/api/v1/factories/${encodeURIComponent(factoryId)}/sessions`,
+        opts
+      ),
+    verifyRevision: (factoryId: string, opts: Omit<VerifyRevisionSessionOptions, "factoryId">) =>
+      this.request<StartSessionResult>(
+        "POST",
+        `/api/v1/factories/${encodeURIComponent(factoryId)}/verify-revision`,
         opts
       ),
     resume: (sessionId: string, opts?: ResumeSessionOptions) =>

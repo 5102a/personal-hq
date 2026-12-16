@@ -112,6 +112,7 @@ const DELIVERY_COMPLETED_KINDS = new Set([
 ]);
 
 function isApprovalPauseEvent(payload: Record<string, unknown>): boolean {
+  if (payload.reason === "dry_run_plan_only") return false;
   if (payload.status === "paused_for_approval") return true;
   if (payload.status === "waiting_inputs") return false;
   const reason = typeof payload.reason === "string" ? payload.reason : "";
@@ -119,8 +120,7 @@ function isApprovalPauseEvent(payload: Record<string, unknown>): boolean {
     reason === "dependencies" ||
     reason === "resources" ||
     reason === "external_inputs" ||
-    reason === "verifier_environment" ||
-    reason === "dry_run_plan_only"
+    reason === "verifier_environment"
   ) {
     return false;
   }

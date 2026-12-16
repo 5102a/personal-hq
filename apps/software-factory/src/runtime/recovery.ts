@@ -1,21 +1,18 @@
 import fs from "node:fs";
 import path from "node:path";
-import { loadContextSnippets } from "../adapters/prompts.js";
+import { runSnapshot } from "../engine/snapshot.js";
 import {
   loadFactoryConfig,
   resolveEffectiveWorkOrder,
-  resolveRoleDefinition,
 } from "../config/loader.js";
 import { isPidAlive } from "../daemon/lock.js";
 import { loadRunState, saveRunState, writeJsonAtomic, writeRunReceipt } from "../engine/gate.js";
 import { resolveInputs } from "../engine/inputs.js";
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
-import { digest } from "../state/actions.js";
 import { waitSpanId } from "../trace/runtime.js";
 import { appendTrace, freezeLegacyBeforeMutation, readTrace } from "../trace/store.js";
 import type {
   FactoryConfig,
-  PipelineConfig,
   RunReceipt,
   RunState,
   RunStatus,
@@ -229,50 +226,6 @@ function hasInFlightRemoteA2aTask(
   return false;
 }
 
-function computeRunSnapshot(
-  state: RunState,
-  spec: WorkOrder,
-  config: FactoryConfig,
-  pipeline?: PipelineConfig
-): string {
-  const resolveRole = (stage: "planner" | "builder" | "reviewer") => {
-    const role = spec.pipeline?.roles?.[stage] ?? stage;
-    return resolveRoleDefinition(
-      config,
-      role,
-      spec.pipeline?.roleOverrides?.[role] ?? spec.pipeline?.roleOverrides?.[stage],
-      path.dirname(state.configPath),
-      {
-        pipelineEffort: spec.pipeline?.reasoningEffort,
-        runtimeEffortOverride: state.reasoningEffortOverride,
-      }
-    );
-  };
-  const roles = {
-    plannerDef: resolveRole("planner"),
-    builderDef: resolveRole("builder"),
-    reviewerDef: resolveRole("reviewer"),
-  };
-  const { resources: _resources, ...runtime } = config.runtime;
-  return digest({
-    spec,
-    config: { ...config, runtime },
-    pipeline,
-    workflowVersion: state.workflowVersion,
-    runId: state.runId,
-    factory: state.factoryId,
-    specPath: state.specPath,
-    repo: fs.realpathSync(state.targetRepo),
-    baseBranch: state.baseBranch,
-    baseSha: state.baseSha,
-    branch: state.worktreeBranch,
-    path: state.worktreePath,
-    plan: state.plan,
-    roles,
-    context: loadContextSnippets(state.targetRepo, spec.intent.contextFiles),
-  });
-}
-
 function writeMinimalReceipt(
   runDir: string,
   state: RunState,
@@ -285,6 +238,7 @@ function writeMinimalReceipt(
   const receipt: RunReceipt = {
     apiVersion: "software-factory/v1",
     kind: "RunReceipt",
+    revision: state.revision,
     requirementId: state.requirementId,
     workflowVersion: state.workflowVersion,
     dependencyRuns: state.dependencyRuns,
@@ -585,7 +539,7 @@ export async function reconcileRun(opts: ReconcileRunOptions): Promise<Reconcile
         state.inputVersions = resolveInputs(resolvedWorkOrder.spec, resolvedWorkOrder.project).versions;
       }
       if (!state.inputDigest) {
-        state.inputDigest = computeRunSnapshot(
+        state.inputDigest = runSnapshot(
           state,
           resolvedWorkOrder.spec,
           config,

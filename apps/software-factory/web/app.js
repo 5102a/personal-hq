@@ -1,3 +1,4 @@
+import { sessionLabel, checkOwner } from "./session-status.js";
 import { createTraceBoard } from "./trace.js";
 import { createDeliveryBoard } from "./delivery.js";
 import { createGlobalConsole } from "./global.js";
@@ -590,11 +591,41 @@ function renderSpecs(specs) {
               <button class="btn btn-primary btn-sm" data-run-spec="${esc(s.specPath)}" data-mode="run" type="button">Run</button>
             </div>
           </div>
+          <details class="verify-revision">
+            <summary>只读核验已提交版本</summary>
+            <form data-verify-spec="${esc(s.specPath)}" class="stack">
+              <div class="meta-text">只比较两个提交并执行检查和评审，不派发开发、修复或提交。黄灯仍需单独批准。</div>
+              <label class="form-field">基线 SHA<input required class="mono" name="baseSha" maxlength="64" pattern="[0-9a-f]{40}|[0-9a-f]{64}" placeholder="完整提交 SHA"></label>
+              <label class="form-field">目标 SHA<input required class="mono" name="headSha" maxlength="64" pattern="[0-9a-f]{40}|[0-9a-f]{64}" placeholder="完整提交 SHA"></label>
+              <button type="submit" class="btn btn-sm">开始只读核验</button>
+            </form>
+          </details>
         </div>
       `;
     })
     .join("");
 
+  el.querySelectorAll("[data-verify-spec]").forEach(form => {
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const button = form.querySelector("button");
+      const factoryId = state.selectedFactoryId;
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        const res = await api("POST", `/api/v1/factories/${encodeURIComponent(factoryId)}/verify-revision`,
+          { specPath: form.dataset.verifySpec, ...Object.fromEntries(new FormData(form)), wait: false });
+        if (state.selectedFactoryId !== factoryId) return;
+        switchMainTab("sessions");
+        await loadSessions();
+        if (state.selectedFactoryId === factoryId) await selectSession(res.sessionId);
+      } catch (error) {
+        showToast(`只读核验未启动，请检查服务能力与版本。${error.message}`);
+      } finally {
+        button.disabled = false;
+      }
+    });
+  });
   el.querySelectorAll("[data-run-spec]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const specPath = btn.getAttribute("data-run-spec");
@@ -639,6 +670,10 @@ async function loadSessions() {
   }
 }
 
+function sessionPill(row) {
+  return sessionLabel(row) !== row.status ? "pill-warn" : statusPillClass(row.status);
+}
+
 function renderSessionsList() {
   const el = document.getElementById("sessions-list");
   if (state.sessions.length === 0) {
@@ -652,11 +687,11 @@ function renderSessionsList() {
         <button class="session-card ${active}" data-session-id="${esc(s.sessionId)}" type="button">
           <div class="item-box-row">
             <strong class="mono">${esc(s.specId)}</strong>
-            <span class="pill ${statusPillClass(s.status)}">${esc(s.status)}</span>
+            <span class="pill ${sessionPill(s)}">${esc(sessionLabel(s))}</span>
           </div>
           ${s.projectId || s.pipelineId ? `<div class="tag-row">${s.projectId ? `<span class="tag tag-allow">project:${esc(s.projectId)}</span>` : ""}${s.pipelineId ? `<span class="tag">pipeline:${esc(s.pipelineId)}</span>` : ""}</div>` : ""}
           <div class="meta-text mono">${esc(s.sessionId)}</div>
-          <div class="meta-text">阶段: ${esc(s.currentStage)} · 修复轮次: ${s.repairRound} · ${esc(fmtTime(s.updatedAt))}</div>
+          <div class="meta-text">阶段: ${esc(s.currentStage)} · 修复轮次: ${s.repairRound} · ${esc(fmtTime(s.health?.lastActivityAt || s.updatedAt))}</div>
         </button>
       `;
     })
@@ -807,7 +842,7 @@ function extractCleanSummaryFromRawText(rawText) {
 function buildAgentSummaryItems(detail, outputEntries) {
   const { summary, state: st, receipt } = detail;
   const items = [];
-  const isRunning = summary.status === "running";
+  const isRunning = summary.status === "running" && !checkOwner(summary);
   const outputGroups = groupAgentOutputEntries(outputEntries, true);
 
   const findGroupForStage = (stages) =>
@@ -847,7 +882,7 @@ function buildAgentSummaryItems(detail, outputEntries) {
         bodyParts.push(`<div><strong>执行步骤：</strong><ol>${st.plan.steps.map((s) => `<li>${esc(s)}</li>`).join("")}</ol></div>`);
       }
       if ((st.plan.risks || []).length > 0) {
-        bodyParts.push(`<div><strong>风险提示：</strong><ul>${st.plan.risks.map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>`);
+        bodyParts.push(`<div><strong>风险与待决项（${st.plan.risks.length}）</strong><ul>${st.plan.risks.map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>`);
       }
     } else if (planLatest) {
       bodyParts.push(`<div class="meta-text mono">${esc(planLatest.text.slice(0, 600))}</div>`);
@@ -908,20 +943,26 @@ function buildAgentSummaryItems(detail, outputEntries) {
   }
 
   // 3. VERIFY (Deterministic / Scope / Holdout gates)
-  const checks = receipt?.checks ?? st.lastChecks ?? [];
-  if (checks.length > 0 || (isRunning && st.currentStage === "verify")) {
+  const latestChecks = receipt?.checks ?? st.lastChecks ?? [];
+  const rounds = [...(detail.verificationRounds || [])];
+  if (!rounds.length && latestChecks.length) rounds.push({ checks: latestChecks, complete: true });
+  if (isRunning && st.currentStage === "verify" && !rounds.some(r => r.attempt === st.repairRound + 1)) {
+    rounds.push({ attempt: st.repairRound + 1, checks: [], running: true });
+  }
+  for (const round of rounds) {
+    const checks = round.checks;
     const passedCount = checks.filter((c) => c.passed).length;
-    const allPassed = checks.length > 0 && passedCount === checks.length;
-    const verifyRunning = isRunning && st.currentStage === "verify" && checks.length === 0;
+    const allPassed = round.complete && checks.length > 0 && passedCount === checks.length;
+    const verifyRunning = round.running;
     const summaryLine = verifyRunning
       ? "正在运行范围护栏、确定性测试与盲测门禁…"
       : checks.map((c) => `${c.name} ${c.passed ? "✓" : "✗"}`).join(" · ");
     items.push({
-      id: "verify",
-      stage: "VERIFY",
+      id: round.attempt ? `verify-r${round.attempt}` : "verify",
+      stage: round.attempt ? `VERIFY · 第 ${round.attempt} 轮` : "VERIFY",
       agent: "门禁引擎",
       status: verifyRunning ? "running" : allPassed ? "ok" : "err",
-      metric: checks.length > 0 ? `${passedCount}/${checks.length} 通过` : "校验中",
+      metric: verifyRunning ? "校验中" : round.unavailable ? "证据缺失或损坏" : !round.complete ? "校验中断" : `${passedCount}/${checks.length} 通过`,
       text: summaryLine,
       ts: receipt?.finishedAt || st.updatedAt,
       bodyHtml:
@@ -936,6 +977,7 @@ function buildAgentSummaryItems(detail, outputEntries) {
                   <span class="pill ${c.passed ? "pill-ok" : "pill-err"}">${c.passed ? "PASS" : `FAIL (${c.exitCode})`} · ${c.durationMs}ms</span>
                 </div>
                 <div class="meta-text">${esc(c.sanitizedSymptom)}</div>
+                ${c.logDigest ? `<div class="meta-text mono check-evidence">${c.logUnavailable ? "日志缺失或长度不符" : c.layer === "holdout" ? "受限日志" : esc(c.logPath)} · SHA-256 ${esc(c.logDigest)}</div>` : ""}
               </div>`
               )
               .join("")}</div>`,
@@ -969,15 +1011,15 @@ function buildAgentSummaryItems(detail, outputEntries) {
     const isOk = summary.status === "passed";
     const isWarn = summary.status === "paused_for_approval" || summary.status === "waiting_inputs";
     const gateText = isOk
-      ? st.commitSha
+      ? st.revision ? `只读核验通过 · ${st.revision.headSha.slice(0, 12)}` : st.commitSha
         ? `本地验证通过，分支 ${st.worktreeBranch}，版本 ${st.commitSha.slice(0, 10)}`
         : "本地验证通过，未提交，改动保留在工作树"
       : summary.status === "waiting_inputs"
         ? "等待外部输入或验证工具就绪"
         : isWarn
-          ? "等待人工审批"
+          ? sessionLabel(summary)
           : receipt?.nextAction || st.error || `会话结束（状态：${summary.status}）`;
-    const bodyParts = [`<div>${esc(receipt?.nextAction || gateText)}</div>`];
+    const bodyParts = [`<div>${esc(summary.actions?.nextAction || receipt?.nextAction || gateText)}</div>`];
     if (st.commitSha) {
       bodyParts.push(`<div><strong>Commit：</strong><span class="mono">${esc(st.commitSha)}</span></div>`);
     }
@@ -989,7 +1031,7 @@ function buildAgentSummaryItems(detail, outputEntries) {
       stage: "GATE",
       agent: "交付门禁",
       status: isOk ? "ok" : isWarn ? "warn" : "err",
-      metric: isOk && st.commitSha ? st.commitSha.slice(0, 10) : summary.status,
+      metric: isOk && st.commitSha ? st.commitSha.slice(0, 10) : sessionLabel(summary),
       text: gateText,
       ts: receipt?.finishedAt || st.updatedAt,
       bodyHtml: bodyParts.join(""),
@@ -1177,10 +1219,22 @@ function renderSessionDetail(detail) {
   const { summary, state: st, receipt, events, logs, diffSnippet } = detail;
   document.getElementById("sd-id").textContent = summary.sessionId;
   const stEl = document.getElementById("sd-status");
-  stEl.textContent = summary.status;
-  stEl.className = `pill ${statusPillClass(summary.status)}`;
+  stEl.textContent = sessionLabel(summary);
+  stEl.className = `pill ${sessionPill(summary)}`;
   document.getElementById("sd-meta").textContent =
     `${summary.projectId ? `Project: ${summary.projectId} · ` : ""}${summary.pipelineId ? `Pipeline: ${summary.pipelineId} · ` : ""}Spec: ${summary.specId} · 开始: ${fmtTime(summary.startedAt)} · 分支: ${st.worktreeBranch}${st.commitSha ? ` · Commit: ${st.commitSha.slice(0, 10)}` : ""}`;
+
+  if (st.revision) {
+    document.getElementById("sd-meta").textContent +=
+      ` · 只读核验 ${st.revision.baseSha.slice(0, 12)} → ${st.revision.headSha.slice(0, 12)}`;
+  }
+  if (summary.health) {
+    const h = summary.health;
+    document.getElementById("sd-meta").textContent +=
+      ` · 最后进展 ${h.lastActivityAt ? fmtTime(h.lastActivityAt) : "未知"} · #${h.lastSeq}` +
+      (h.resourceLease ? ` · 租约 ${h.resourceLease}` : "") +
+      (checkOwner(summary) ? " · 原状态 running，先核对进程、租约和外部动作，请勿重发" : "");
+  }
 
   delivery.sessionNodes(detail);
   // Action buttons
@@ -1190,11 +1244,18 @@ function renderSessionDetail(detail) {
       ` · 人工干预 ${interventionCount} 次 · 投递 ${delivery} · 生效 ${live}`;
   }
   const actions = ['<button class="btn btn-sm" type="button" id="act-trace">执行追踪</button>'];
-  if (summary.status === "paused_for_approval") {
+  const available = summary.actions;
+  if (available?.kind === "preview" && available.receiptDigest) {
+    actions.push(`<button class="btn btn-primary btn-sm" id="act-continue-plan" type="button">申请进入执行</button>`);
+  }
+  if (available?.relatedRunId) {
+    actions.push(`<button class="btn btn-sm" id="act-related" type="button">查看关联运行</button>`);
+  }
+  if (available?.kind === "approval") {
     actions.push(`<button class="btn btn-ok btn-sm" id="act-approve" type="button">批准继续</button>`);
     actions.push(`<button class="btn btn-danger btn-sm" id="act-reject" type="button">拒绝</button>`);
   }
-  if (summary.status === "running" || summary.status === "paused_for_approval" || summary.status === "waiting_inputs") {
+  if (!checkOwner(summary) && available?.kind !== "superseded" && ["running", "paused_for_approval", "waiting_inputs"].includes(summary.status)) {
     actions.push(`<button class="btn btn-danger btn-sm" id="act-cancel" type="button">取消</button>`);
   }
   if (summary.status === "waiting_inputs") {
@@ -1203,8 +1264,15 @@ function renderSessionDetail(detail) {
   const actBox = document.getElementById("sd-actions");
   actBox.innerHTML = actions.join("");
   actBox.querySelector("#act-trace").addEventListener("click", () => openTrace(summary.sessionId, summary.projectId));
-  actBox.querySelector("#act-approve")?.addEventListener("click", () => handleSessionAction("approve", { approvalId: st.wait?.approvalId, decision: "approve", wait: false }));
-  actBox.querySelector("#act-reject")?.addEventListener("click", () => handleSessionAction("approve", { approvalId: st.wait?.approvalId, decision: "reject", wait: true }));
+  actBox.querySelector("#act-related")?.addEventListener("click", () => selectSession(available.relatedRunId));
+  actBox.querySelector("#act-continue-plan")?.addEventListener("click", () => {
+    if (confirm("申请将当前计划提交执行准入？绿灯任务可能立即开始，黄灯仍需独立批准。")) {
+      void handleSessionAction("resume", { continuePlan: true, approvalId: st.wait?.approvalId,
+        expectedReceiptDigest: available.receiptDigest, wait: false });
+    }
+  });
+  actBox.querySelector("#act-approve")?.addEventListener("click", () => handleSessionAction("approve", { approvalId: st.wait?.approvalId, expectedReceiptDigest: available.receiptDigest, decision: "approve", wait: false }));
+  actBox.querySelector("#act-reject")?.addEventListener("click", () => handleSessionAction("approve", { approvalId: st.wait?.approvalId, expectedReceiptDigest: available.receiptDigest, decision: "reject", wait: true }));
   actBox.querySelector("#act-cancel")?.addEventListener("click", () => handleSessionAction("cancel", {}));
   actBox.querySelector("#act-resume")?.addEventListener("click", () => handleSessionAction("resume", { wait: false }));
 
@@ -1238,9 +1306,9 @@ function renderSessionDetail(detail) {
     const names = detail.staleChecks.map(check => check.name).join("、");
     alertBlocks.push(`<div class="alert-box alert-warn">外部输入已变化或不可用，需重新验证 ${esc(names)}</div>`);
   }
-  if (receipt?.nextAction && summary.status !== "passed" && summary.status !== "running") {
+  if ((available?.nextAction || receipt?.nextAction) && summary.status !== "passed" && summary.status !== "running") {
     alertBlocks.push(
-      `<div class="alert-box alert-warn"><strong>建议下一步</strong><div>${esc(receipt.nextAction)}</div></div>`
+      `<div class="alert-box alert-warn"><strong>建议下一步</strong><div>${esc(available?.nextAction || receipt?.nextAction)}</div></div>`
     );
   }
   if (st.warnings && st.warnings.length > 0) {

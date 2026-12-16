@@ -25,7 +25,7 @@ interface DeliverySummary {
 }
 
 export interface RequirementRun extends DeliverySummary,
-  Pick<SessionSummary, "specId" | "status" | "currentStage" | "startedAt" | "updatedAt"> {
+  Pick<SessionSummary, "specId" | "status" | "currentStage" | "startedAt" | "updatedAt" | "health" | "actions" | "revision"> {
   runId: string;
   workflowVersion: string | null;
   wait?: RunWait;
@@ -104,16 +104,18 @@ function projectRun({ summary, state, receipt, progress, staleChecks, evidenceSt
   const delivery = confirmedRun ? progress?.delivery ?? "unknown" : "unknown";
   const live = confirmedRun ? progress?.live ?? "unknown" : "unknown";
   const wait = summary.wait ?? state.wait;
-  const nextAction = stale ? "Revalidate changed inputs."
+  const nextAction = summary.health?.status === "needs_reconciliation" || summary.health?.status === "unconfirmed"
+    ? "Check execution ownership and outstanding effects. Do not replay." : stale ? "Revalidate changed inputs."
     : delivery === "review" || live === "review" ? "Review the pending observation."
     : delivery === "failed" || live === "failed" || live === "rolled_back" ? "Investigate external evidence."
     : delivery === "confirmed" && live === "confirmed" ? "Delivery and live evidence confirmed."
     : delivery === "confirmed" ? "Check live evidence."
     : live === "confirmed" ? "Check delivery evidence."
-    : current?.nextAction ?? (wait ? "Resolve " + wait.reason + "."
+    : summary.actions?.nextAction ?? current?.nextAction ?? (wait ? "Resolve " + wait.reason + "."
       : status === "running" ? "Monitor execution." : "Inspect run state.");
   return {
     runId: sessionId, specId, status, currentStage, startedAt, updatedAt, stale,
+    health: summary.health, actions: summary.actions, revision: summary.revision,
     workflowVersion: state.workflowVersion ?? null,
     wait,
     nextAction,

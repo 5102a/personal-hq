@@ -3,6 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { roleLogPath, writeRoleLog } from "../src/adapters/logs.js";
+import { loadRunState } from "../src/engine/gate.js";
+import { listSessionLogs, readSessionLogSafe } from "../src/kernel/session-store.js";
+import { readRounds, sha256, publishOnce } from "../src/verifier/evidence.js";
 import { confirmExecutionNode, nodeDecisionSpanId } from "../src/engine/execution-nodes.js";
 import { resumeRun, runWorkOrder } from "../src/engine/orchestrator.js";
 import { execSilent } from "../src/exec/silent-exec.js";
@@ -179,4 +183,89 @@ test("verification cancels a running shell and stops before the next check", asy
   assert.ok(Date.now() - start < 6500);
   assert.equal(events.filter(e => e.tool === "shell" && e.type === "tool.started").length, 1);
   assert.equal(events.at(-1)?.type, "check.cancelled");
+  const [round] = readRounds(opts.trace.runDir, loadRunState(opts.trace.runDir));
+  assert.equal(round?.complete, false);
+  assert.equal(round?.checks.at(-1)?.interrupted, true);
+  assert.equal(round?.checks.at(-1)?.passed, false);
+});
+
+test("check evidence separates rounds and colliding names, protects holdout logs, verifies bytes and reads legacy files", async t => {
+  const [a, b] = await Promise.all([fixture(t), fixture(t)]);
+  await Promise.all([a, b].map(async opts => {
+    const dir = opts.trace.runDir;
+    const state = loadRunState(dir);
+    const failed = 'node -e "console.log(\'FAIL initial assertion\\n\' + \'pass\\n\'.repeat(24));process.exit(1)"';
+    opts.spec.gates = {
+      deterministic: [
+        { name: "suite/a", command: failed },
+        { name: "suite:a", command: 'node -e "console.log(\'token=private-value\')"' },
+      ],
+      holdout: [{ type: "command", name: "secret", command: 'node -e "console.log(\'hidden-detail\')"' }],
+    };
+    const first = await runVerificationSuite(opts);
+    const file = first.checks[1]!.logPath!;
+    const bytes = fs.readFileSync(file);
+    assert.match(first.checks[1]!.sanitizedSymptom, /FAIL initial/);
+    assert.notEqual(file, first.checks[2]!.logPath);
+    assert.equal(sha256(bytes), first.checks[1]!.logDigest);
+    assert.doesNotMatch(fs.readFileSync(first.checks[2]!.logPath!, "utf8"), /private-value/);
+    assert.throws(() => publishOnce(file, "replacement"), /EEXIST/);
+    opts.trace = { ...opts.trace, attempt: 2, nodeId: "verify-r2" };
+    opts.spec.gates.deterministic![0]!.command = "node --version";
+    const last = await runVerificationSuite(opts);
+    assert(last.allPassed);
+    assert.deepEqual(fs.readFileSync(file), bytes);
+    assert.notEqual(last.checks[1]!.logPath, file);
+    const rounds = readRounds(dir, state);
+    assert.deepEqual(rounds.map(r => [r.attempt, r.checks[1]?.passed]), [[1, false], [2, true]]);
+    assert.match(readSessionLogSafe(dir, path.basename(file)), /FAIL initial/);
+    assert.equal(listSessionLogs(dir).length, 4);
+    const hidden = first.checks[3]!.privateLog!;
+    assert.match(fs.readFileSync(path.join(dir, "private-checks", hidden), "utf8"), /hidden-detail/);
+    assert.throws(() => readSessionLogSafe(dir, hidden));
+    const legacy = path.join(opts.logsDir, "det-legacy.log");
+    fs.writeFileSync(legacy, "legacy");
+    assert.equal(readSessionLogSafe(dir, path.basename(legacy)), "legacy");
+    if (process.platform !== "win32") {
+      fs.symlinkSync(path.join(dir, "private-checks", hidden), path.join(opts.logsDir, "link.log"));
+      assert.throws(() => readSessionLogSafe(dir, "link.log"));
+    }
+    fs.appendFileSync(file, "changed");
+    assert(readRounds(dir, state)[0]?.checks[1]?.logUnavailable);
+    assert.throws(() => readSessionLogSafe(dir, path.basename(file)), /digest mismatch/);
+    fs.appendFileSync(path.join(dir, rounds[0]!.ref), " ");
+    assert.equal(readRounds(dir, state)[0]?.unavailable, true);
+  }));
+});
+
+test("role attempts never reuse a filename across fallback, review or restart", async t => {
+  const opts = await fixture(t);
+  const runtime = { ...opts, runDir: opts.trace.runDir, traceNodeId: "review-r2", traceAttempt: 1 };
+  const name = "cli-review-mock.log";
+  const paths = [roleLogPath(runtime, name), roleLogPath(runtime, name), roleLogPath({ ...runtime, traceAttempt: 2 }, name)];
+  assert.equal(new Set(paths).size, 3);
+  for (const p of paths) writeRoleLog(p, "sample");
+  assert.throws(() => writeRoleLog(paths[0]!, "again"), /EEXIST/);
+  assert.match(paths[2]!, /review-r2-a2-/);
+});
+
+test("latest check aliases select one round and a timeout keeps the first diagnostic", async t => {
+  const opts = await fixture(t);
+  const dir = opts.trace.runDir;
+  opts.spec.gates.deterministic = [
+    { name: "suite", timeoutSec: 1, command: 'node -e "console.log(1);setTimeout(()=>{},10000)"' },
+  ];
+  const a = await runVerificationSuite(opts);
+  assert.equal(a.checks[1]?.timedOut, true);
+  assert.match(a.checks[1]!.sanitizedSymptom, /timed out/);
+  assert.match(readSessionLogSafe(dir, "det-suite.log"), /timedOut: true/);
+  opts.trace = { ...opts.trace, attempt: 2, nodeId: "verify-r2" };
+  opts.spec.gates.deterministic = [{ name: "suite", command: "node --version" }];
+  const b = await runVerificationSuite(opts);
+  assert.equal(b.allPassed, true);
+  assert.match(readSessionLogSafe(dir, "det-suite.log"), /timedOut: false/);
+  assert.match(readSessionLogSafe(dir, path.basename(a.checks[1]!.logPath!)), /timedOut: true/);
+  const role = path.join(opts.logsDir, "role.json");
+  writeRoleLog(role, JSON.stringify({ sample: "pass", token: "sensitive", details: "cookie: value" }));
+  assert.deepEqual(JSON.parse(fs.readFileSync(role, "utf8")), { sample: "pass", token: "[redacted]", details: "[redacted]" });
 });

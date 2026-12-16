@@ -4,7 +4,8 @@ import { digest } from "../state/actions.js";
 import type { RunProgress, RunReceipt, RunState, RunWait, SessionDetail, WorkOrder } from "../types.js";
 
 export interface ApprovalRequest extends ApprovalBinding {
-  status: "pending" | "approved" | "rejected" | "superseded" | "judged";
+  status: "pending" | "approved" | "rejected" | "superseded" | "judged" | "compare" | "unavailable";
+  relatedRunId?: string;
   source: "human" | "model" | "host" | "unknown";
   basis: string;
   scope: string;
@@ -188,8 +189,7 @@ export function observationRequests(
   return rows;
 }
 
-export function approvalRequests(detail: SessionDetail): ApprovalRequest[] {
-  const { state, receipt } = detail;
+export function waitingRequests(state: RunState, receipt: RunReceipt | null): ApprovalRequest[] {
   const receiptDigest = receipt ? digest(receipt) : "";
   const current = receipt && matchesWaitingReceipt(state, receipt) ? pending(state, receiptDigest) : undefined;
   const rows = (state.approvalHistory ?? []).map(row => ({ ...row }));
@@ -198,6 +198,21 @@ export function approvalRequests(detail: SessionDetail): ApprovalRequest[] {
   }
   // v0.4 waits have no history. Never reconstruct grants from a model or a completed run.
   if (current && !rows.length) rows.push(current);
+  return rows;
+}
+
+export function approvalRequests(detail: SessionDetail): ApprovalRequest[] {
+  const { state, receipt } = detail;
+  const receiptDigest = receipt ? digest(receipt) : "";
+  const rows = waitingRequests(state, receipt);
+  const actions = detail.summary?.actions;
+  if (actions && actions.kind !== "approval") {
+    for (const row of rows) {
+      if (row.status !== "pending") continue;
+      row.status = actions.kind === "compare" ? "compare" : actions.kind === "superseded" ? "superseded" : "unavailable";
+      row.relatedRunId = actions.relatedRunId;
+    }
+  }
 
   const context = {
     factoryId: state.factoryId ?? detail.summary.factoryId, projectId: state.projectId,

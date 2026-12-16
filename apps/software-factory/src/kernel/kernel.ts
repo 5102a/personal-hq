@@ -7,6 +7,8 @@ import {
   type RestartDaemonOptions,
   type StartDaemonDetachedOptions,
 } from "../daemon/lifecycle.js";
+import { isActiveSession } from "../runtime/watchdog.js";
+import { waitingActions } from "../delivery/availability.js";
 import { inspectDaemonLock } from "../daemon/lock.js";
 import {
   computeBuildFingerprint,
@@ -58,7 +60,8 @@ import { updateProgress } from "../state/progress.js";
 import { dispatchSignal, pendingSignals, type SessionSignal, type SignalHost, type SignalResult } from "../state/signals.js";
 import { staleChecks } from "../engine/inputs.js";
 import { loadRunState, saveRunState, writeJsonAtomic, writeRunReceipt } from "../engine/gate.js";
-import { checkRunId, prepareResume, runWorkOrder } from "../engine/orchestrator.js";
+import { revisionRequest } from "../workspace/revision.js";
+import { checkRunId, prepareResume, runWorkOrder, verifyRevision } from "../engine/orchestrator.js";
 import { executeDecisionGate } from "../decision/engine.js";
 import type { DecisionQuestionTransport } from "../decision/protocols.js";
 import { execSilent, findPythonw } from "../exec/silent-exec.js";
@@ -122,6 +125,7 @@ import type {
   ResolvedRoleContext,
   ResolvedRoleTarget,
   RiskLevel,
+  RevisionRequest,
   RunReceipt,
   RunStatus,
   ScopeSnapshot,
@@ -236,6 +240,8 @@ export interface StartSessionOptions {
   runId?: string;
 }
 
+export type VerifyRevisionSessionOptions = Omit<StartSessionOptions, "mode" | "approve"> & RevisionRequest;
+
 export interface StartSessionResult {
   sessionId: string;
   factoryId: string;
@@ -244,6 +250,8 @@ export interface StartSessionResult {
 }
 
 export interface ResumeSessionOptions {
+  continuePlan?: boolean;
+  comparedRunId?: string;
   approvalEvidenceRef?: string;
   approvalBasis?: string;
   expectedReceiptDigest?: string;
@@ -554,8 +562,8 @@ export class SoftwareFactoryKernel {
     try {
       const config = this.loadConfigForEntry(entry);
       const runsDir = resolveRunsDirForConfig(config, entry.configPath, dirs.runsDirOverride);
-      const sessions = listSessionSummariesInRunsDir(entry.id, runsDir, this.getActiveRunIds(entry.id));
-      const activeCount = sessions.filter((s) => s.live || s.status === "running").length;
+      const sessions = listSessionSummariesInRunsDir(entry.id, runsDir, this.getActiveRunIds(entry.id), this.homeDir);
+      const activeCount = sessions.filter(isActiveSession).length;
       return {
         id: entry.id,
         name: entry.name || config.metadata.name,
@@ -1670,6 +1678,81 @@ export class SoftwareFactoryKernel {
 
   readonly traces = createTraceApi(this);
 
+  private async startSession(opts: StartSessionOptions, revision?: RevisionRequest): Promise<StartSessionResult> {
+    const entry = this.resolveFactoryEntry(opts.factoryId);
+    const config = this.loadConfigForEntry(entry);
+    const dirs = this.getFactoryDirs(entry);
+    const absSpec = this.resolveSpecPath(entry, opts.specPath);
+    const resolved = resolveEffectiveWorkOrder(absSpec, config, {
+      projectsDir: dirs.projectsDir,
+      pipelinesDir: dirs.pipelinesDir,
+    });
+    const spec = resolved.spec;
+    if (revision && revision.projectId && resolved.projectId !== revision.projectId) throw new Error("Wrong revision project");
+    const runsDir = resolveRunsDirForConfig(config, entry.configPath, dirs.runsDirOverride);
+    const sessionId = opts.runId ?? generateSessionId(spec.metadata.id);
+    checkRunId(sessionId);
+    const runDir = path.join(runsDir, sessionId);
+    if (this.activeSessions.has(sessionId) || fs.existsSync(runDir)) throw new Error("Session already exists");
+
+    const controller = new AbortController();
+    const options = {
+      specPath: absSpec,
+      configPath: entry.configPath,
+      homeDir: this.homeDir,
+      factoryId: entry.id,
+      projectsDir: dirs.projectsDir,
+      pipelinesDir: dirs.pipelinesDir,
+      runsDir,
+      runId: sessionId,
+      previousRunId: opts.previousRunId,
+      approve: opts.approve,
+      reasoningEffort: opts.reasoningEffort,
+      dryRunPlanOnly: opts.mode === "plan",
+      signal: controller.signal,
+      onEvent: (type: FactoryEvent["type"], payload: Record<string, unknown>) => {
+        this.eventBus.emit({
+          factoryId: entry.id,
+          sessionId,
+          runDir,
+          type,
+          payload,
+        });
+      },
+    };
+    const run = revision ? verifyRevision({ ...options, ...revision }) : runWorkOrder(options);
+    const promise = run.finally(() => {
+      this.activeSessions.delete(sessionId);
+    });
+
+    this.activeSessions.set(sessionId, {
+      sessionId,
+      factoryId: entry.id,
+      runDir,
+      controller,
+      promise,
+    });
+
+    // Invalid requests can fail before a run directory exists. Do not return a phantom async session.
+    if (opts.wait !== false || !fs.existsSync(runDir)) {
+      const receipt = await promise;
+      return {
+        sessionId,
+        factoryId: entry.id,
+        status: receipt.status,
+        receipt,
+      };
+    }
+
+    // Prevent unhandled rejection if caller runs detached
+    promise.catch(() => undefined);
+    return {
+      sessionId,
+      factoryId: entry.id,
+      status: "running",
+    };
+  }
+
   readonly sessions = {
     signal: async (input: SessionSignal, host: SignalHost = {}): Promise<SignalResult> => {
       const signal = structuredClone(input);
@@ -1748,7 +1831,7 @@ export class SoftwareFactoryKernel {
         try {
           const config = this.loadConfigForEntry(entry);
           const runsDir = resolveRunsDirForConfig(config, entry.configPath, entry.runsDir);
-          all.push(...listSessionSummariesInRunsDir(entry.id, runsDir, this.getActiveRunIds(entry.id)));
+          all.push(...listSessionSummariesInRunsDir(entry.id, runsDir, this.getActiveRunIds(entry.id), this.homeDir));
         } catch {
           // Skip invalid factory configs
         }
@@ -1768,6 +1851,7 @@ export class SoftwareFactoryKernel {
     get: async (sessionId: string, factoryId?: string, options?: { skipExtras?: boolean }): Promise<SessionDetail> => {
       const loc = this.findSessionLocation(sessionId, factoryId);
       const detail = await loadSessionDetail({
+        homeDir: this.homeDir,
         skipExtras: options?.skipExtras,
         factoryId: loc.entry.id,
         config: loc.config,
@@ -1802,74 +1886,16 @@ export class SoftwareFactoryKernel {
     },
 
     start: async (opts: StartSessionOptions): Promise<StartSessionResult> => {
-      const entry = this.resolveFactoryEntry(opts.factoryId);
-      const config = this.loadConfigForEntry(entry);
-      const dirs = this.getFactoryDirs(entry);
-      const absSpec = this.resolveSpecPath(entry, opts.specPath);
-      const resolved = resolveEffectiveWorkOrder(absSpec, config, {
-        projectsDir: dirs.projectsDir,
-        pipelinesDir: dirs.pipelinesDir,
-      });
-      const spec = resolved.spec;
-      const runsDir = resolveRunsDirForConfig(config, entry.configPath, dirs.runsDirOverride);
-      const sessionId = opts.runId ?? generateSessionId(spec.metadata.id);
-      checkRunId(sessionId);
-      const runDir = path.join(runsDir, sessionId);
-      if (this.activeSessions.has(sessionId) || fs.existsSync(runDir)) throw new Error("Session already exists");
-
-      const controller = new AbortController();
-      const promise = runWorkOrder({
-        specPath: absSpec,
-        configPath: entry.configPath,
-        homeDir: this.homeDir,
-        factoryId: entry.id,
-        projectsDir: dirs.projectsDir,
-        pipelinesDir: dirs.pipelinesDir,
-        runsDir,
-        runId: sessionId,
-        previousRunId: opts.previousRunId,
-        approve: opts.approve,
-        reasoningEffort: opts.reasoningEffort,
-        dryRunPlanOnly: opts.mode === "plan",
-        signal: controller.signal,
-        onEvent: (type, payload) => {
-          this.eventBus.emit({
-            factoryId: entry.id,
-            sessionId,
-            runDir,
-            type,
-            payload,
-          });
-        },
-      }).finally(() => {
-        this.activeSessions.delete(sessionId);
-      });
-
-      this.activeSessions.set(sessionId, {
-        sessionId,
-        factoryId: entry.id,
-        runDir,
-        controller,
-        promise,
-      });
-
-      if (opts.wait !== false) {
-        const receipt = await promise;
-        return {
-          sessionId,
-          factoryId: entry.id,
-          status: receipt.status,
-          receipt,
-        };
+      if ((opts.mode !== undefined && opts.mode !== "run" && opts.mode !== "plan") ||
+          "revision" in opts || "baseSha" in opts || "headSha" in opts) {
+        throw new Error("Unknown session mode. Use verifyRevision for pinned verification.");
       }
+      return this.startSession(opts);
+    },
 
-      // Prevent unhandled rejection if caller runs detached
-      promise.catch(() => undefined);
-      return {
-        sessionId,
-        factoryId: entry.id,
-        status: "running",
-      };
+    verifyRevision: async (opts: VerifyRevisionSessionOptions): Promise<StartSessionResult> => {
+      if ("approve" in opts || "mode" in opts) throw new Error("Revision verification requires separate admission");
+      return this.startSession(opts, revisionRequest(opts));
     },
 
     resume: async (
@@ -1891,6 +1917,8 @@ export class SoftwareFactoryKernel {
         pipelinesDir: dirs.pipelinesDir,
         runsDir: loc.runsDir,
         approve: opts?.approve,
+        continuePlan: opts?.continuePlan,
+        comparedRunId: opts?.comparedRunId,
         expectedReceiptDigest: opts?.expectedReceiptDigest,
         approvalExpiresAt: opts?.approvalExpiresAt,
         approvalBasis: opts?.approvalBasis,
@@ -1954,6 +1982,7 @@ export class SoftwareFactoryKernel {
         }
 
         if (state.wait?.approvalId !== opts.approvalId) throw new Error("Missing or stale approval id");
+        if (state.wait?.reason === "dry_run_plan_only") throw new Error("A plan preview cannot be approved. Request execution separately.");
         let result: StartSessionResult;
         if (opts.decision === "approve") {
           result = await this.sessions.resume(sessionId, {
@@ -1966,6 +1995,7 @@ export class SoftwareFactoryKernel {
           if (state.runId !== sessionId || state.configPath !== loc.entry.configPath ||
               (state.factoryId && state.factoryId !== loc.entry.id) ||
               !matchesWaitingReceipt(state, waitingReceipt)) throw new Error("Stale waiting receipt");
+          if (waitingActions(loc.runDir, state).kind !== "approval") throw new Error("Stale approval or comparison required");
           const receiptDigest = digest(waitingReceipt);
           if (opts.expectedReceiptDigest !== undefined && receiptDigest !== opts.expectedReceiptDigest) {
             throw new Error("Stale waiting receipt");
@@ -2059,6 +2089,9 @@ export class SoftwareFactoryKernel {
         if (state.status === "running") return { sessionId, cancelled: false, reason: "owner_unconfirmed" };
         if (state.status !== "paused_for_approval" && state.status !== "waiting_inputs") {
           return { sessionId, cancelled: false };
+        }
+        if (state.status === "paused_for_approval" && waitingActions(loc.runDir, state).kind === "superseded") {
+          throw new Error("Superseded sessions are read-only");
         }
         const waiting: RunReceipt = JSON.parse(fs.readFileSync(path.join(loc.runDir, "receipt.json"), "utf8"));
         if (!state.wait || waiting.runId !== sessionId || waiting.status !== state.status ||
@@ -2609,15 +2642,21 @@ export async function buildGlobalOverview(
   const sessions = kernel.sessions.list();
   const byStatus: Record<string, number> = {};
   let active = 0;
+  let ownerChecks = 0;
   let waitingInputs = 0;
   let pausedForApproval = 0;
+  let planPreviews = 0;
+  let comparisonRequired = 0;
   let passed = 0;
   let failed = 0;
   for (const s of sessions) {
     byStatus[s.status] = (byStatus[s.status] ?? 0) + 1;
-    if (s.live || s.status === "running") active += 1;
+    if (isActiveSession(s)) active += 1;
+    if (s.health?.status === "needs_reconciliation" || s.health?.status === "unconfirmed") ownerChecks += 1;
     if (s.status === "waiting_inputs") waitingInputs += 1;
-    if (s.status === "paused_for_approval") pausedForApproval += 1;
+    if (s.actions?.kind === "approval") pausedForApproval += 1;
+    if (s.actions?.kind === "preview") planPreviews += 1;
+    if (s.actions?.kind === "compare") comparisonRequired += 1;
     if (s.status === "passed") passed += 1;
     if (s.status.startsWith("failed_") || s.status === "blocked_red_gate") failed += 1;
   }
@@ -2739,8 +2778,10 @@ export async function buildGlobalOverview(
     sessions: {
       total: sessions.length,
       active,
+      ownerChecks,
       waitingInputs,
       pausedForApproval,
+      planPreviews, comparisonRequired,
       passed,
       failed,
       byStatus,
