@@ -1,12 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { loadFactoryConfig } from "../config/loader.js";
-import { isPidAlive } from "../daemon/lock.js";
+import { spawnSync } from "node:child_process";
+import { resourceLockPath } from "../engine/execution-nodes.js";
+import { hasReconciliationMarker } from "./recovery.js";
 import { loadRunState, writeJsonAtomic } from "../engine/gate.js";
 import { readSessionEvents } from "../kernel/event-bus.js";
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
 import { readTrace } from "../trace/store.js";
-import type { FactoryConfig, RunState, StageName } from "../types.js";
+import type { FactoryConfig, RunHealth, RunState, StageName } from "../types.js";
 
 export const HEARTBEAT_FILENAME = "heartbeat.json";
 export const DEFAULT_SILENT_TIMEOUT_MS = 120_000;
@@ -91,6 +93,7 @@ export type WatchdogHealthStatus =
   | "healthy"
   | "stalled"
   | "owner_dead"
+  | "owner_unconfirmed"
   | "timeout"
   | "remote_unreachable";
 
@@ -214,45 +217,92 @@ function inspectTraceActivity(runDir: string): { lastTraceMs: number | null; las
   return { lastTraceMs: maxMs, lastSeq: maxSeq };
 }
 
-function inspectOwnerProcess(
-  runDir: string,
-  heartbeat: RunHeartbeat | null,
-  liveInKernel: boolean
-): { ownerPid: number | null; ownerAlive: boolean; source: "trace-owner" | "kernel" | "heartbeat" | "missing" } {
-  const ownerFile = path.join(runDir, "trace-owner.json");
-  if (fs.existsSync(ownerFile)) {
-    try {
-      const stat = fs.lstatSync(ownerFile);
-      if (!stat.isFile()) {
-        return { ownerPid: null, ownerAlive: false, source: "trace-owner" };
-      }
-      const parsed = JSON.parse(fs.readFileSync(ownerFile, "utf8")) as { pid?: unknown };
-      if (typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
-        return {
-          ownerPid: parsed.pid,
-          ownerAlive: isPidAlive(parsed.pid),
-          source: "trace-owner",
-        };
-      }
-    } catch {
-      return { ownerPid: null, ownerAlive: false, source: "trace-owner" };
+// A PID check is diagnostic only. A conflicting marker can never authorize takeover.
+export function inspectOwnerProcess(runDir: string, heartbeat = readRunHeartbeat(runDir), liveInKernel = false) {
+  let ownerPid: number | null = null;
+  const result = (reason: RunHealth["reason"]) => ({ ownerPid, ownerAlive: reason === "owner_present", reason });
+  try {
+    const file = path.join(runDir, "trace-owner.json");
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return result("owner_missing");
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024) return result("owner_invalid");
+    const marker = fs.readFileSync(file, "utf8");
+    const { pid, nonce } = JSON.parse(marker);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || typeof nonce !== "string" ||
+        !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(nonce)) return result("owner_invalid");
+    ownerPid = pid;
+    if ((liveInKernel && pid !== process.pid) ||
+        (heartbeat?.pid && heartbeat.pid !== pid && Date.parse(heartbeat.updatedAt) >= stat.mtimeMs)) {
+      return result("owner_conflict");
     }
-    return { ownerPid: null, ownerAlive: false, source: "trace-owner" };
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      return result((error as NodeJS.ErrnoException).code === "ESRCH" && !liveInKernel &&
+        fs.readFileSync(file, "utf8") === marker ? "owner_dead" : "owner_conflict");
+    }
+    // Reject a reused PID whose current process started after this marker was written.
+    const birth = pid === process.pid ? performance.timeOrigin : process.platform === "win32" ? NaN :
+      Date.parse(spawnSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
+        timeout: 1000, windowsHide: true, encoding: "utf8", env: { LC_ALL: "C" },
+      }).stdout?.trim() ?? "");
+    if (!Number.isFinite(birth) || birth > stat.mtimeMs + 1000 || fs.readFileSync(file, "utf8") !== marker) {
+      return result("owner_conflict");
+    }
+    return result("owner_present");
+  } catch {
+    return result("owner_invalid");
   }
+}
 
-  if (liveInKernel) {
-    return { ownerPid: process.pid, ownerAlive: true, source: "kernel" };
+function inspectActivity(dir: string, state: RunState, live: boolean, now: number) {
+  const heartbeat = readRunHeartbeat(dir);
+  const owner = inspectOwnerProcess(dir, heartbeat, live);
+  const { lastTraceMs, lastSeq } = inspectTraceActivity(dir);
+  const latest = Math.max(lastTraceMs ?? 0, heartbeat ? Date.parse(heartbeat.updatedAt) : 0)
+    || Date.parse(state.updatedAt || state.startedAt);
+  const lastActivityMs = Number.isFinite(latest) ? latest : null;
+  const silentMs = lastActivityMs === null ? null : Math.max(0, now - lastActivityMs);
+  return { owner, heartbeat, lastTraceMs, lastSeq, lastActivityMs, silentMs };
+}
+
+export function isActiveSession(s: { health?: RunHealth }): boolean {
+  return s.health?.status === "active" || s.health?.status === "silent";
+}
+
+function inspectResourceLease(home: string | undefined, id: string | undefined, ownerPid: number | null): RunHealth["resourceLease"] {
+  if (!id) return;
+  if (!home || !ownerPid) return "unconfirmed";
+  try {
+    const file = resourceLockPath(home, id);
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (!stat) return "missing";
+    if (!stat.isFile() || stat.size > 128) return "unconfirmed";
+    const pid = /^(\d+)-[a-f0-9-]{36}$/i.exec(fs.readFileSync(file, "utf8"))?.[1];
+    return !pid ? "unconfirmed" : Number(pid) === ownerPid ? "owner_matches" : "conflict";
+  } catch { return "unconfirmed"; }
+}
+
+export function inspectRunHealth(dir: string, state: RunState, live: boolean, homeDir?: string,
+    now = Date.now(), silentTimeoutMs = DEFAULT_SILENT_TIMEOUT_MS): RunHealth | undefined {
+  if (state.status !== "running") return;
+  try {
+    const { owner, lastActivityMs, silentMs, lastSeq } = inspectActivity(dir, state, live, now);
+    const resourceLease = inspectResourceLease(homeDir, state.resourceId, owner.ownerPid);
+    const activity = { resourceLease, lastActivityAt: lastActivityMs === null ? null : new Date(lastActivityMs).toISOString(),
+      lastSeq, silentMs };
+    if (hasReconciliationMarker(dir, state)) {
+      return { ...activity, status: "needs_reconciliation", reason: "reconciliation_required" };
+    }
+    if (owner.reason === "owner_dead") return { ...activity, status: "needs_reconciliation", reason: owner.reason };
+    if (!owner.ownerAlive) return { ...activity, status: "unconfirmed", reason: owner.reason };
+    if (resourceLease && resourceLease !== "owner_matches") {
+      return { ...activity, status: "unconfirmed", reason: "lease_unconfirmed" };
+    }
+    return { ...activity, status: silentMs !== null && silentMs > silentTimeoutMs ? "silent" : "active", reason: owner.reason };
+  } catch {
+    return { status: "unconfirmed", reason: "owner_invalid", lastActivityAt: null, lastSeq: 0, silentMs: null };
   }
-
-  if (heartbeat && heartbeat.pid > 0) {
-    return {
-      ownerPid: heartbeat.pid,
-      ownerAlive: isPidAlive(heartbeat.pid),
-      source: "heartbeat",
-    };
-  }
-
-  return { ownerPid: null, ownerAlive: false, source: "missing" };
 }
 
 export class TaskWatchdog {
@@ -349,9 +399,8 @@ export class TaskWatchdog {
     const nowMs = nowDate.getTime();
     const detectedAt = nowDate.toISOString();
 
-    const heartbeat = readRunHeartbeat(input.runDir);
-    const traceInfo = inspectTraceActivity(input.runDir);
-    const owner = inspectOwnerProcess(input.runDir, heartbeat, Boolean(input.liveInKernel));
+    const { heartbeat, owner, lastTraceMs, lastActivityMs, silentMs } =
+      inspectActivity(input.runDir, state, Boolean(input.liveInKernel), nowMs);
 
     const activeNode = [...(state.nodes ?? [])]
       .reverse()
@@ -359,23 +408,6 @@ export class TaskWatchdog {
       [...(state.nodes ?? [])].reverse().find((n) => n.status === "running");
 
     const nodeId = heartbeat?.nodeId ?? activeNode?.nodeId;
-    const heartbeatMs = heartbeat ? Date.parse(heartbeat.updatedAt) : null;
-    const lastTraceMs = traceInfo.lastTraceMs;
-
-    let lastActivityMs: number | null = null;
-    if (heartbeatMs !== null && lastTraceMs !== null) {
-      lastActivityMs = Math.max(heartbeatMs, lastTraceMs);
-    } else if (heartbeatMs !== null) {
-      lastActivityMs = heartbeatMs;
-    } else if (lastTraceMs !== null) {
-      lastActivityMs = lastTraceMs;
-    } else {
-      const fallback = Date.parse(state.updatedAt || state.startedAt);
-      lastActivityMs = Number.isFinite(fallback) ? fallback : null;
-    }
-
-    const silentMs = lastActivityMs !== null ? Math.max(0, nowMs - lastActivityMs) : null;
-
     const stageNode = [...(state.nodes ?? [])]
       .reverse()
       .find((n) => n.stage === state.currentStage);
@@ -387,11 +419,9 @@ export class TaskWatchdog {
     let reason = "Active task is progressing within thresholds";
 
     if (!owner.ownerAlive) {
-      status = "owner_dead";
-      reason =
-        owner.ownerPid !== null
-          ? `Owner process ${owner.ownerPid} is dead while session status is '${state.status}'`
-          : `No live owner marker found while session status is '${state.status}'`;
+      status = owner.reason === "owner_dead" ? "owner_dead" : "owner_unconfirmed";
+      reason = status === "owner_dead" ? "Execution owner exited. Check outstanding effects before takeover."
+        : "Execution ownership could not be verified. Inspect the owner marker and heartbeat.";
     } else {
       let remoteUnreachableReason: string | null = null;
       if (this.probeRemotePeer) {

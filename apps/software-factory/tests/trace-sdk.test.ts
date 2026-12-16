@@ -7,6 +7,7 @@ import { configuredTraces, createFactoryKernel, createRemoteFactoryClient } from
 import { startFactoryServer } from "../src/server/index.js";
 import { randomUUID } from "node:crypto";
 import { claim } from "../src/state/actions.js";
+import { resourceLockPath } from "../src/engine/execution-nodes.js";
 import { loadRunState, saveRunState, writeRunReceipt } from "../src/engine/gate.js";
 import { recordApprovalRequest } from "../src/delivery/approvals.js";
 import { waitSpanId } from "../src/trace/runtime.js";
@@ -306,4 +307,73 @@ test("a historical terminal budget error is searchable without leaking it into e
   assert.equal(traces.replay("slow", { ...scope, atSeq: 1 }).summary.stopReason, undefined);
   assert.equal(traces.diagnose("slow", scope).failureMode, "timeout");
   assert.deepEqual(fs.readFileSync(path.join(dir, "trace", "events.jsonl")), original);
+});
+
+test("lost owner is a read-only projection; stale heartbeat and PID reuse cannot release or replay a session", async t => {
+  const { kernel, traces, scope, seed } = fixture(t);
+  const dir = seed("unattended", {
+    status: "running", currentStage: "build", lastChecks: [], providersUsed: [], approved: true,
+  });
+  const owner = path.join(dir, "trace-owner.json");
+  const state = path.join(dir, "state.json");
+  fs.writeFileSync(owner, JSON.stringify({ pid: 2_147_483_647, nonce: randomUUID() }));
+  const previous = fs.readFileSync(state);
+  const marker = fs.readFileSync(owner);
+  recordTrace(dir, { kind: "run", type: "run.created", spanId: "run", status: "running" });
+  recordTrace(dir, { kind: "agent", type: "agent.started", spanId: "agent:build", parentSpanId: "run", status: "running" });
+  const current = () => kernel.sessions.list(scope)[0]!;
+  const projection = current();
+  assert.equal(projection.status, "running");
+  assert.equal(projection.health?.status, "needs_reconciliation");
+  assert.equal(projection.health?.lastSeq, 2);
+  assert.equal((await kernel.sessions.get("unattended", scope.factoryId)).summary.health?.reason, "owner_dead");
+  assert.equal(kernel.factories.list()[0]?.activeSessions, 0);
+  const server = await startFactoryServer({ kernel, port: 0, writeDescriptor: false });
+  t.after(() => server.close());
+  const client = createRemoteFactoryClient({ baseUrl: server.url, token: server.token });
+  assert.equal((await client.health()).activeSessions, 0);
+  const item = kernel.exceptions.list().find(s => s.runId === "unattended");
+  assert.equal(item?.metadata?.alertKind, "owner_dead");
+  assert.deepEqual(item?.suggestedActions, ["inspect_heartbeat", "inspect_logs"]);
+  assert.equal(traces.diagnose("unattended", scope).failureMode, "crash_unconfirmed");
+  assert(!fs.existsSync(path.join(dir, "reconciliation.json")));
+  assert(!fs.existsSync(path.join(dir, "receipt.json")));
+  assert.deepEqual(fs.readFileSync(owner), marker);
+  assert.deepEqual(fs.readFileSync(state), previous);
+  fs.writeFileSync(owner, "{");
+  assert.equal(current().health?.status, "unconfirmed");
+  fs.writeFileSync(owner, JSON.stringify({ pid: process.pid, nonce: randomUUID() }));
+  fs.utimesSync(owner, new Date(0), new Date(0));
+  assert.equal(current().health?.reason, "owner_conflict");
+  fs.writeFileSync(owner, JSON.stringify({ pid: process.pid, nonce: randomUUID() }));
+  assert.equal(current().health?.status, "active");
+  assert.equal(kernel.factories.list()[0]?.activeSessions, 1);
+  assert.equal((await client.health()).activeSessions, 1);
+  assert(!kernel.exceptions.list().some(s => s.runId === "unattended"));
+  assert.deepEqual(fs.readFileSync(state), previous);
+});
+
+test("health distinguishes conflicting lease, live silence, and an existing recovery marker without modifying either", async t => {
+  const { kernel, seed, scope } = fixture(t);
+  const dir = seed("reserved", { status: "running", currentStage: "verify", resourceId: "fixture-slot", lastChecks: [] });
+  fs.writeFileSync(path.join(dir, "trace-owner.json"), JSON.stringify({ pid: process.pid, nonce: randomUUID() }));
+  fs.writeFileSync(path.join(dir, "heartbeat.json"), JSON.stringify({ pid: process.pid, updatedAt: new Date(1).toISOString() }));
+  const lock = resourceLockPath(kernel.homeDir, "fixture-slot");
+  const read = () => kernel.sessions.list(scope)[0]!.health;
+  assert.equal(read()?.resourceLease, "missing");
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, "2147483647-" + randomUUID());
+  assert.equal(read()?.reason, "lease_unconfirmed");
+  assert.equal(read()?.resourceLease, "conflict");
+  const data = process.pid + "-" + randomUUID();
+  fs.writeFileSync(lock, data);
+  assert.equal(read()?.status, "silent");
+  assert.equal(read()?.resourceLease, "owner_matches");
+  const report = path.join(dir, "reconciliation.json");
+  fs.writeFileSync(report, JSON.stringify({ runId: "reserved", classification: "needs_reconciliation", reason: "check effects" }));
+  const snapshot = fs.readFileSync(report);
+  assert.equal(read()?.reason, "reconciliation_required");
+  assert.equal((await kernel.sessions.get("reserved", scope.factoryId)).summary.health?.status, "needs_reconciliation");
+  assert.deepEqual(fs.readFileSync(report), snapshot);
+  assert.equal(fs.readFileSync(lock, "utf8"), data);
 });

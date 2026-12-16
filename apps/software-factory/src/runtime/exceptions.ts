@@ -365,14 +365,6 @@ export class ExceptionCenter {
         });
       }
 
-      const passed = new Map<string, SessionSummary>();
-      const scope = (s: SessionSummary) => JSON.stringify([s.projectId, s.requirementId, s.specId, s.pipelineId]);
-      for (const s of sessions) {
-        if (s.status !== "passed" || !s.projectId || !s.requirementId) continue;
-        const key = scope(s);
-        const last = passed.get(key);
-        if (!last || Date.parse(s.startedAt) > Date.parse(last.startedAt)) passed.set(key, s);
-      }
       for (const session of sessions) {
         const rawStatus = session.status as string;
 
@@ -398,9 +390,10 @@ export class ExceptionCenter {
         }
 
         if (session.status === "paused_for_approval") {
-          const newer = passed.get(scope(session));
-          const newerPassedRunId = newer && session.wait?.reason === "yellow_gate_approval" &&
-            Date.parse(newer.startedAt) > Date.parse(session.startedAt) ? newer.sessionId : undefined;
+          const actions = session.actions;
+          if (actions?.kind === "preview" || actions?.kind === "superseded") continue;
+          const newerPassedRunId = actions?.kind === "compare" ? actions.relatedRunId : undefined;
+          const canApprove = actions?.kind === "approval";
           rawItems.push({
             id: `exc:approval:${factory.id}:${session.sessionId}`,
             severity: newerPassedRunId ? "info" : "warning",
@@ -410,16 +403,14 @@ export class ExceptionCenter {
             ...(session.requirementId ? { requirementId: session.requirementId } : {}),
             specId: session.specId,
             runId: session.sessionId,
-            summary: `Run '${session.sessionId}' (${session.specId}) is paused for human approval (${session.wait?.reason ?? "approval"})`,
-            rootCauseHint: newerPassedRunId ? `Newer run '${newerPassedRunId}' passed locally for this requirement and spec. Compare both before approving.` :
+            summary: !canApprove ? actions?.nextAction ?? "Inspect waiting snapshot" : `Run '${session.sessionId}' (${session.specId}) is paused for human approval (${session.wait?.reason ?? "approval"})`,
+            rootCauseHint: actions?.kind === "unavailable" ? actions.nextAction : newerPassedRunId ? `Newer run '${newerPassedRunId}' passed locally for this requirement and spec. Compare both before approving.` :
               `Stage '${session.currentStage}' requires explicit human decision${session.wait?.nodeId ? ` for node '${session.wait.nodeId}'` : ""}.`,
-            suggestedActions: newerPassedRunId ? ["inspect_logs"] : ["review_and_approve", "reject_run"],
+            suggestedActions: canApprove ? ["review_and_approve", "reject_run"] : ["inspect_logs"],
             createdAt: session.wait?.since ?? session.updatedAt ?? session.startedAt,
             acknowledged: false,
             resolved: false,
-            ...(session.wait?.approvalId || newerPassedRunId ? { metadata: {
-              approvalId: session.wait?.approvalId, waitReason: session.wait?.reason, newerPassedRunId,
-            } } : {}),
+            metadata: { canApprove, approvalId: session.wait?.approvalId, waitReason: session.wait?.reason, newerPassedRunId },
           });
           continue;
         }
@@ -575,15 +566,28 @@ export class ExceptionCenter {
       }
     }
 
+    const ownerAlerts: WatchdogAlertLike[] = [];
+    for (const s of sessionIndex.values()) {
+      if (s.health?.reason === "reconciliation_required") continue;
+      if (s.health?.status !== "needs_reconciliation" && s.health?.status !== "unconfirmed") continue;
+      ownerAlerts.push({
+        factoryId: s.factoryId, runId: s.sessionId, stage: s.currentStage,
+        status: s.health.status === "needs_reconciliation" ? "owner_dead" : "owner_unconfirmed",
+        detectedAt: s.health.lastActivityAt ?? s.updatedAt,
+        reason: "Check the execution owner, descendants, resource leases and external effects before takeover.",
+      });
+    }
     const alerts = [
       ...(this.getWatchdogAlerts?.() ?? []),
       ...(filter?.watchdogAlerts ?? []),
+      ...ownerAlerts,
     ];
     for (const alert of alerts) {
       const alertKind = alert.status ?? alert.classification;
       if (
         alertKind !== "stalled" &&
         alertKind !== "owner_dead" &&
+        alertKind !== "owner_unconfirmed" &&
         alertKind !== "timeout" &&
         alertKind !== "remote_unreachable"
       ) {
@@ -591,6 +595,10 @@ export class ExceptionCenter {
       }
       const factoryId = alert.factoryId ?? "_global";
       const session = alert.factoryId ? sessionIndex.get(`${alert.factoryId}::${alert.runId}`) : undefined;
+      const checkOwner = alertKind === "owner_dead" || alertKind === "owner_unconfirmed";
+      if (checkOwner && session && (session.status !== "running" ||
+          session.health?.status !== (alertKind === "owner_dead" ? "needs_reconciliation" : "unconfirmed"))) continue;
+      if (!checkOwner && (session?.health?.status === "unconfirmed" || session?.health?.status === "needs_reconciliation")) continue;
       rawItems.push({
         id: alert.id?.trim() || `exc:watchdog:${factoryId}:${alert.runId}:${alertKind}`,
         severity: alertKind === "owner_dead" || alertKind === "timeout" ? "critical" : "warning",
@@ -605,8 +613,8 @@ export class ExceptionCenter {
         summary: `Watchdog '${alertKind}' on run '${alert.runId}'${alert.stage ? ` (stage=${alert.stage})` : ""}`,
         rootCauseHint: alert.message?.trim() || alert.reason?.trim() || `Watchdog detected '${alertKind}' condition.`,
         suggestedActions:
-          alertKind === "owner_dead"
-            ? ["reconcile_run", "cancel_run"]
+          checkOwner
+            ? ["inspect_heartbeat", "inspect_logs"]
             : ["inspect_heartbeat", "cancel_run"],
         createdAt: alert.detectedAt ?? alert.updatedAt ?? nowIso,
         acknowledged: false,

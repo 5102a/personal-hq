@@ -1,3 +1,4 @@
+import { sessionLabel, checkOwner } from "./session-status.js";
 export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace, openCreateSpecModal, showToast }) {
   const el = id => document.getElementById(`delivery-${id}`);
   const project = el("project");
@@ -30,7 +31,7 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
     stale: "证据已失效", live: "已生效", delivered: "已交付", pipeline: "流水线", delivery: "交付",
     matched: "回放一致", mismatch: "回放不一致", unverified: "未验证",
     waiting: "等待中", blocked: "阻塞", succeeded: "成功", skipped: "已跳过",
-    approved: "已批准", rejected: "已拒绝", superseded: "已失效", judged: "已判断",
+    compare: "待比较", unavailable: "待核实", approved: "已批准", rejected: "已拒绝", superseded: "已失效", judged: "已判断",
     model: "模型", human: "人工", host: "宿主核验", intake: "接单", plan: "规划",
     build: "构建", verify: "验证", repair: "修复", gate: "门禁",
   }));
@@ -197,7 +198,7 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
         return `<article class="item-box">
           <div class="delivery-title">
             <div><strong>${esc(order.specId)}</strong>${spec ? meta(spec.title) : ""}</div>
-            ${spec ? `<button class="btn btn-sm" type="button" data-start="${esc(order.specId)}">${order.runs.length ? "重新运行" : "启动运行"}</button>` : meta("无匹配的有效工单文件")}
+            ${spec ? `<button class="btn btn-sm" type="button" data-start="${esc(order.specId)}">${order.runs[0]?.revision ? "重新只读核验" : order.runs.length ? "重新运行" : "启动运行"}</button>` : meta("无匹配的有效工单文件")}
           </div>
           ${order.runs.map(runRow).join("") || meta("尚无运行记录")}
         </article>`;
@@ -207,14 +208,14 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
   function runRow(run) {
     const wait = run.wait;
     return `<details class="delivery-run" data-run="${esc(run.runId)}">
-      <summary>${pill(run.status)} <strong>${esc(label(run.currentStage))}</strong> · ${time(run.startedAt)}
+      <summary>${pill(sessionLabel(run))} <strong>${esc(label(run.currentStage))}</strong> · ${time(run.startedAt)}
         ${meta(run.runId)}
         ${run.stale ? `<div class="delivery-wait">上游输入已变更，需重新核验证据。</div>` : ""}
         ${wait ? `<div class="delivery-wait">${esc(label(wait.reason))} ${esc(wait.nodeId)}
           ${wait.gaps.map(g => `<div>${esc(g.owner)} · ${esc(g.inputs.join("、"))}</div>`).join("")}</div>` : ""}
       </summary>
       ${metrics(run)}
-      ${meta(`下一步 · ${label(run.nextAction)}`)}
+      ${meta(checkOwner(run) ? "先核对执行进程、资源租约和外部动作，暂勿重发。" : `下一步 · ${label(run.nextAction)}`)}
       <div class="action-group">
         <button class="btn btn-sm" type="button" data-trace="${esc(run.runId)}">执行追踪</button>
         <button class="btn btn-sm" type="button" data-session="${esc(run.runId)}">查看会话</button>
@@ -312,6 +313,7 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
         ["截止时间", r.expiresAt ? fmtTime(r.expiresAt) : "未指定"], ["决定时间", fmtTime(r.decidedAt)]])}
       <div>回执摘要 <code>${esc(r.receiptDigest)}</code></div>
       <div>依据 · ${esc(r.basis)}</div>
+      ${r.relatedRunId ? `<button class="btn btn-sm" type="button" data-session="${esc(r.relatedRunId)}">查看关联运行 ${esc(r.relatedRunId)}</button>` : ""}
       ${r.evidenceRef ? `<div>证据 <code>${esc(r.evidenceRef)}</code></div>` : ""}
       ${r.status === "pending" && expired ? `<div class="delivery-wait">审批已过期，运行仍需等待有效决定。</div>` : ""}
       ${actionable ? `<form id="delivery-decision" class="stack">
@@ -399,9 +401,18 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
       if (!spec || !order) return;
       const active = order.runs.filter(run => ["running", "paused_for_approval", "waiting_inputs"].includes(run.status));
       const warning = active.length
-        ? `还有 ${active.length} 次运行未结束，最近一次为${label(active[0].status)}（${active[0].runId}）。\n如需处理原任务，请取消并展开该次运行，选择「查看会话」。\n\n`
+        ? `还有 ${active.length} 次运行未结束，最近一次为${label(sessionLabel(active[0]))}（${active[0].runId}）。\n如需处理原任务，请取消并展开该次运行，选择「查看会话」。\n\n`
         : "";
       const previousRunId = order.runs[0]?.runId;
+      const revision = order.runs[0]?.revision;
+      if (revision) {
+        const { baseSha, headSha, unitId } = revision;
+        if (!confirm(`${warning}重新只读核验 ${spec.id}？\n${baseSha} → ${headSha}\n仍需通过原有检查和独立评审，可能产生费用。`)) return;
+        void submit(`${factoryPath()}/verify-revision`, {
+          specPath: spec.specPath, projectId, baseSha, headSha, unitId, wait: false, previousRunId,
+        }, "已申请只读核验");
+        return;
+      }
       const action = previousRunId ? `来源运行 ${previousRunId}。将新建独立运行，不会继续原任务。确认重新运行` : "确认启动";
       if (!confirm(`${warning}${action}工单 ${spec.id}？\n${factoryId} / ${projectId} · 需求 ${r.requirementId}\n${spec.title}\n风险等级 ${spec.riskLevel}。实际执行可能产生费用。`)) return;
       void submit(`${factoryPath()}/sessions`, { specPath: spec.specPath, mode: "run", wait: false, previousRunId }, "已启动运行");

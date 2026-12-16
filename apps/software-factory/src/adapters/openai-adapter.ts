@@ -1,3 +1,4 @@
+import { roleLogPath, writeRoleLog } from "./logs.js";
 import { withTimeout } from "../exec/deadline.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -144,7 +145,7 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       text: raw,
       final: true,
     });
-    fs.writeFileSync(path.join(req.runtime.logsDir, `plan-${this.providerId}.txt`), raw, "utf8");
+    writeRoleLog(roleLogPath(req.runtime, `plan-${this.providerId}.txt`), raw);
     const parsed = extractJsonObject<{
       summary?: string;
       steps?: string[];
@@ -182,8 +183,8 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       text: raw,
       final: true,
     });
-    const rawLogPath = path.join(req.runtime.logsDir, `build-r${req.round}-${this.providerId}.txt`);
-    fs.writeFileSync(rawLogPath, raw, "utf8");
+    const rawLogPath = roleLogPath(req.runtime, `build-r${req.round}-${this.providerId}.txt`);
+    writeRoleLog(rawLogPath, raw);
 
     const parsed = extractJsonObject<{
       summary?: string;
@@ -228,7 +229,7 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       text: raw,
       final: true,
     });
-    fs.writeFileSync(path.join(req.runtime.logsDir, `review-${this.providerId}.txt`), raw, "utf8");
+    writeRoleLog(roleLogPath(req.runtime, `review-${this.providerId}.txt`), raw);
     return {
       providerId: this.providerId,
       model,

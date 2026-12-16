@@ -1163,6 +1163,8 @@ function classifyFailureMode(
   const combined = `${span?.reason ?? ""} ${span?.type ?? ""} ${detail.coverage.issues.join(" ")}`.toLowerCase();
 
   if (/timeout|timed_out|deadline|budget_exceeded/.test(combined)) return "timeout";
+  if (detail.coverage.liveness === "unconfirmed" && span &&
+      ["running", "queued", "waiting"].includes(span.status)) return "crash_unconfirmed";
   if (span?.processExited === false || span?.reason === "cleanup_unconfirmed") return "crash_unconfirmed";
   if (span?.reason === "process_limit" || span?.reason === "output_limit") return "resource_unavailable";
   if (

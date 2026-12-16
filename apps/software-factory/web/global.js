@@ -1,3 +1,4 @@
+import { sessionLabel, checkOwner } from "./session-status.js";
 /**
  * Global Scheduling Center (v0.7-M3 + v0.8 Parallel Swimlanes) — zero-build vanilla ES module.
  * Discovers nodes/peers dynamically from /api/v1/global/overview, never hardcodes hostnames,
@@ -217,10 +218,10 @@ export function createGlobalConsole({
     const critical = ov?.exceptions?.criticalCount ?? 0;
 
     const cards = [
-      { key: "running", label: "运行中", value: running, sub: `总会话 ${sess.total ?? 0}`, cls: running > 0 ? "kpi-info" : "" },
+      { key: "running", label: "运行中", value: running, sub: `待核对 ${sess.ownerChecks ?? 0} · 总会话 ${sess.total ?? 0}`, cls: running > 0 ? "kpi-info" : "" },
       { key: "queued", label: "排队中", value: queued, sub: `调度器 ${ov?.scheduler?.running ? "运行" : "待机"}`, cls: "" },
       { key: "blocked", label: "阻塞", value: blocked, sub: `waiting_inputs / red_gate`, cls: blocked > 0 ? "kpi-warn" : "" },
-      { key: "approval", label: "待审批", value: approval, sub: "人工拍板不可绕过", cls: approval > 0 ? "kpi-warn" : "" },
+      { key: "approval", label: "待审批", value: approval, sub: `预览 ${sess.planPreviews ?? 0} · 待比较 ${sess.comparisonRequired ?? 0}`, cls: approval > 0 ? "kpi-warn" : "" },
       { key: "exceptions", label: "异常", value: exceptions, sub: critical > 0 ? `严重 ${critical} 项` : "异常与告警中心", cls: exceptions > 0 ? "kpi-err" : "kpi-ok" },
     ];
 
@@ -360,12 +361,12 @@ export function createGlobalConsole({
     } else {
       for (const s of liveRuns) {
         const nid = `run:${s.sessionId}`;
-        const st = s.status === "running" || s.live ? "info" : s.status === "paused_for_approval" || s.status === "waiting_inputs" ? "warn" : "muted";
+        const st = checkOwner(s) || s.health?.status === "silent" ? "warn" : s.status === "running" || s.live ? "info" : s.status === "paused_for_approval" || s.status === "waiting_inputs" ? "warn" : "muted";
         nodes.push({
           id: nid,
           col: 3,
           title: s.specId || s.sessionId,
-          sub: `${s.status} · ${s.currentStage}`,
+          sub: `${sessionLabel(s)} · ${s.currentStage}`,
           status: st,
           factoryId: s.factoryId,
           projectId: s.projectId,
@@ -679,7 +680,7 @@ export function createGlobalConsole({
           );
         } else if (item.category === "approval_required" && item.metadata?.newerPassedRunId) {
           actions.push(`<button type="button" class="btn btn-sm" data-exc-trace="${esc(item.metadata.newerPassedRunId)}" data-exc-factory="${esc(item.factoryId)}" data-exc-project="${esc(item.projectId || "")}">查看后续通过的运行</button>`);
-        } else if (item.category === "approval_required" && item.runId) {
+        } else if (item.category === "approval_required" && item.runId && item.metadata?.canApprove) {
           actions.push(`<button type="button" class="btn btn-ok btn-sm" data-exc-approve="${esc(item.id)}" data-exc-run="${esc(item.runId)}" data-exc-factory="${esc(item.factoryId)}">审批决定</button>`);
         }
         if (item.category === "circuit_open" && item.metadata?.circuitKey) {

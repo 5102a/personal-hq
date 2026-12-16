@@ -1,4 +1,7 @@
 import fs from "node:fs";
+import { latestPasses, waitingActions } from "../delivery/availability.js";
+import { inspectRunHealth } from "../runtime/watchdog.js";
+import { readRounds, sha256 } from "../verifier/evidence.js";
 import path from "node:path";
 import type {
   FactoryConfig,
@@ -9,6 +12,7 @@ import type {
   SessionSummary,
 } from "../types.js";
 import { interventionCount, runProgress } from "../state/progress.js";
+import { revisionDiff } from "../workspace/revision.js";
 import { getWorktreeDiff } from "../workspace/git-worktree.js";
 import { readSessionEvents } from "./event-bus.js";
 
@@ -29,7 +33,8 @@ export function resolveRunsDirForConfig(
 export function listSessionSummariesInRunsDir(
   factoryId: string,
   runsDir: string,
-  activeRunIds: ReadonlySet<string>
+  activeRunIds: ReadonlySet<string>,
+  homeDir?: string
 ): SessionSummary[] {
   if (!fs.existsSync(runsDir)) return [];
   const entries = fs
@@ -37,6 +42,7 @@ export function listSessionSummariesInRunsDir(
     .filter((d) => d.isDirectory());
 
   const summaries: SessionSummary[] = [];
+  const waiting: Array<{ dir: string; state: RunState; summary: SessionSummary }> = [];
   for (const dir of entries) {
     const stateFile = path.join(runsDir, dir.name, "state.json");
     if (!fs.existsSync(stateFile)) continue;
@@ -53,6 +59,8 @@ export function listSessionSummariesInRunsDir(
         wait: st.wait,
         specPath: st.specPath,
         status: st.status,
+        revision: st.revision,
+        health: inspectRunHealth(path.join(runsDir, dir.name), st, activeRunIds.has(st.runId || dir.name), homeDir),
         currentStage: st.currentStage,
         approved: st.approved,
         repairRound: st.repairRound,
@@ -63,20 +71,25 @@ export function listSessionSummariesInRunsDir(
         error: st.error,
         live: activeRunIds.has(st.runId || dir.name),
       });
+      if (st.status === "paused_for_approval") {
+        waiting.push({ dir: path.join(runsDir, dir.name), state: st, summary: summaries.at(-1)! });
+      }
     } catch {
       // Skip corrupt or incomplete run directories
     }
   }
 
+  const passes = latestPasses(summaries);
+  for (const item of waiting) item.summary.actions = waitingActions(item.dir, item.state, passes);
   return summaries.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
 }
 
 export function listSessionLogs(runDir: string): SessionLogFile[] {
   const logsDir = path.join(runDir, "logs");
-  if (!fs.existsSync(logsDir)) return [];
+  if (!fs.lstatSync(logsDir, { throwIfNoEntry: false })?.isDirectory()) return [];
   const files: SessionLogFile[] = [];
   for (const ent of fs.readdirSync(logsDir, { withFileTypes: true })) {
-    if (!ent.isFile()) continue;
+    if (!ent.isFile() || /^(?:holdout-|\.pending-)/i.test(ent.name)) continue;
     const full = path.join(logsDir, ent.name);
     const stat = fs.statSync(full);
     files.push({
@@ -89,24 +102,40 @@ export function listSessionLogs(runDir: string): SessionLogFile[] {
 }
 
 export function readSessionLogSafe(runDir: string, logName: string, maxChars = 64_000): string {
-  if (!logName || logName.includes("/") || logName.includes("\\") || logName.includes("..")) {
+  if (!logName || /^(?:holdout-|\.pending-)/i.test(logName) || logName.includes("/") || logName.includes("\\") || logName.includes("..")) {
     throw new Error(`Invalid log file name: ${logName}`);
   }
   const logsDir = path.resolve(runDir, "logs");
-  const target = path.resolve(logsDir, logName);
+  let target = path.resolve(logsDir, logName);
+  // Keep the old read API without publishing a mutable alias or linking one file over another.
+  if (/^det-[a-zA-Z0-9_-]+[.]log$/.test(logName) && !fs.lstatSync(target, { throwIfNoEntry: false })) {
+    const state = JSON.parse(fs.readFileSync(path.join(runDir, "state.json"), "utf8")) as RunState;
+    const latest = readRounds(runDir, state).at(-1);
+    const matches = latest?.checks.filter(c => c.layer === "deterministic" &&
+      "det-" + c.name.replace(/[^a-zA-Z0-9-_]+/g, "_") + ".log" === logName);
+    if (matches?.length === 1 && matches[0]?.logPath) {
+      logName = matches[0].logPath;
+      target = path.resolve(logsDir, logName);
+    }
+  }
   if (!target.startsWith(logsDir + path.sep)) {
     throw new Error(`Log path escapes logs directory: ${logName}`);
   }
-  if (!fs.existsSync(target)) {
+  if (!fs.lstatSync(logsDir, { throwIfNoEntry: false })?.isDirectory() ||
+      !fs.lstatSync(target, { throwIfNoEntry: false })?.isFile()) {
     throw new Error(`Log file not found: ${logName}`);
   }
-  const content = fs.readFileSync(target, "utf8");
+  const bytes = fs.readFileSync(target);
+  const expected = /^det-r\d+-c\d+-[a-f0-9-]+-([a-f0-9]{64})\.log$/i.exec(logName)?.[1];
+  if (expected && sha256(bytes) !== expected) throw new Error("Check log digest mismatch");
+  const content = bytes.toString("utf8");
   if (content.length <= maxChars) return content;
   return `${content.slice(0, maxChars)}\n\n... [truncated ${content.length - maxChars} chars]`;
 }
 
 export async function loadSessionDetail(opts: {
   skipExtras?: boolean;
+  homeDir?: string;
   factoryId: string;
   config: FactoryConfig;
   runDir: string;
@@ -125,7 +154,12 @@ export async function loadSessionDetail(opts: {
   const logs = opts.skipExtras ? [] : listSessionLogs(opts.runDir);
 
   let diffSnippet: string | null = null;
-  if (!opts.skipExtras && state.worktreeCreated !== false && state.worktreePath && fs.existsSync(state.worktreePath)) {
+  if (!opts.skipExtras && state.revision && state.lastReview) {
+    try {
+      const diff = await revisionDiff(state.targetRepo, state.revision);
+      diffSnippet = diff.length > 16_000 ? diff.slice(0, 16_000) + "\n… [truncated]" : diff;
+    } catch { /* Old objects may no longer be available locally. */ }
+  } else if (!opts.skipExtras && state.worktreeCreated !== false && state.worktreePath && fs.existsSync(state.worktreePath)) {
     try {
       const diff = await getWorktreeDiff(state.worktreePath, 16_000, {
         silentExecMode: opts.config.runtime.silentExecMode,
@@ -149,6 +183,9 @@ export async function loadSessionDetail(opts: {
     wait: state.wait,
     specPath: state.specPath,
     status: state.status,
+    revision: state.revision,
+    health: inspectRunHealth(opts.runDir, state, opts.live, opts.homeDir),
+    actions: state.status === "paused_for_approval" ? waitingActions(opts.runDir, state) : undefined,
     currentStage: state.currentStage,
     approved: state.approved,
     repairRound: state.repairRound,
@@ -167,6 +204,7 @@ export async function loadSessionDetail(opts: {
     receipt,
     events,
     logs,
+    ...(!opts.skipExtras && { verificationRounds: readRounds(opts.runDir, state) }),
     diffSnippet,
   };
 }

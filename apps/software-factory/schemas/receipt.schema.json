@@ -43,6 +43,18 @@
     "requirementId": { "type": "string" },
     "executionMs": { "type": "number", "minimum": 0 },
     "waitingMs": { "type": "number", "minimum": 0 },
+    "revision": {
+      "type": "object",
+      "required": ["baseSha", "headSha"],
+      "additionalProperties": false,
+      "properties": {
+        "baseSha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+        "headSha": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+        "changeDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "projectId": { "type": "string" },
+        "unitId": { "type": "string" }
+      }
+    },
     "executionNodes": { "type": "array", "items": { "type": "object" } },
     "dependencyRuns": { "type": "object", "additionalProperties": { "type": "string" } },
     "resourceId": { "type": "string" },

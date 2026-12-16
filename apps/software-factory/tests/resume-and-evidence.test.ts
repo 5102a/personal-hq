@@ -859,3 +859,61 @@ test("a signal cannot execute a different adapter node, supply raw data or clear
   }
   assert.equal((await kernel.sessions.get(start.sessionId)).progress?.observations.length, 0);
 });
+
+test("preview, compared yellow wait, host replacement and actual approval have distinct actions", async t => {
+  const { opts, spec, projectPath } = fixture(t);
+  fs.writeFileSync(projectPath, JSON.stringify({
+    apiVersion: "software-factory/v1", kind: "ProjectConfig", metadata: { id: "sample", name: "Sample" }, target: spec.target,
+  }));
+  fs.writeFileSync(opts.specPath, JSON.stringify({ ...spec, project: "sample" }));
+  const init = () => createFactoryKernel({ homeDir: opts.homeDir, autoSeedDefaultFactory: false });
+  const kernel = init();
+  const { runsDir } = kernel.factories.register({ configPath: opts.configPath });
+  const start = { specPath: opts.specPath, factoryId: "demo" };
+  const prior = await kernel.sessions.start({ ...start, mode: "plan" });
+  const preview = await kernel.sessions.start({ ...start, mode: "plan", previousRunId: prior.sessionId });
+  assert.doesNotMatch(preview.receipt!.nextAction, /--approve/);
+  const sessions = () => init().sessions.list(start);
+  assert(sessions().every(row => row.actions?.kind === "preview"));
+  assert.deepEqual(kernel.exceptions.list({ category: "approval_required" }), []);
+  const approvalList = () => init().approvals.list("sample", "demo");
+  assert(!(await approvalList()).some(a => a.status === "pending"));
+  await assert.rejects(kernel.sessions.approve(preview.sessionId, { decision: "approve" }), /preview/);
+  const old = await kernel.sessions.get(prior.sessionId);
+  const replacement = await kernel.sessions.get(preview.sessionId);
+  const link = path.join(runsDir, prior.sessionId, "supersession.json");
+  fs.writeFileSync(link, JSON.stringify({ runId: prior.sessionId, receiptDigest: old.progress!.receiptDigest,
+    replacementRunId: preview.sessionId, replacementReceiptDigest: replacement.progress!.receiptDigest, evidenceRef: "decision-1" }));
+  assert.equal(sessions().find(r => r.sessionId === prior.sessionId)?.actions?.kind, "superseded");
+  await assert.rejects(kernel.sessions.resume(prior.sessionId, { continuePlan: true }), /superseded/);
+  await assert.rejects(kernel.sessions.cancel(prior.sessionId), /read-only/);
+  const pending = await init().sessions.resume(preview.sessionId, { continuePlan: true,
+    expectedReceiptDigest: replacement.progress!.receiptDigest });
+  assert.equal(pending.receipt?.wait?.reason, "yellow_gate_approval");
+  assert(!pending.receipt?.operatorActions?.includes("approve"));
+  assert.equal((await approvalList()).filter(a => a.status === "pending").length, 1);
+  await assert.rejects(kernel.sessions.resume(preview.sessionId, { continuePlan: true }), /preview/);
+  const success = await kernel.sessions.start({ ...start, approve: true });
+  assert.equal(success.status, "passed");
+  const compare = (await kernel.sessions.get(preview.sessionId)).summary.actions;
+  assert.equal(compare?.kind, "compare");
+  assert.equal(compare?.relatedRunId, success.sessionId);
+  assert(!(await approvalList()).some(a => a.status === "pending"));
+  assert((await approvalList()).some(a => a.status === "compare" && a.relatedRunId === success.sessionId));
+  await assert.rejects(init().sessions.approve(preview.sessionId, { decision: "approve" }), /Compare newer/);
+  await assert.rejects(init().sessions.resume(preview.sessionId, { approve: true, comparedRunId: "other" }), /Compare newer/);
+  const released = await init().sessions.resume(preview.sessionId, { approve: true, comparedRunId: success.sessionId });
+  assert.equal(released.status, "passed");
+  assert.equal((await kernel.sessions.get(prior.sessionId)).summary.actions?.kind, "unavailable");
+});
+
+test("only explicit plan continuation can start green execution", async t => {
+  const { kernel, order } = nodeFixture(t);
+  const preview = await kernel.sessions.start({ ...order("green-preview"), mode: "plan" });
+  await assert.rejects(kernel.sessions.resume(preview.sessionId, { approve: true }), /continue-plan/);
+  await assert.rejects(kernel.sessions.resume(preview.sessionId, { continuePlan: true, approve: true }), /preview/);
+  assert(!fs.existsSync(preview.receipt!.workspace.worktreePath));
+  const run = await kernel.sessions.resume(preview.sessionId, { continuePlan: true });
+  assert.equal(run.status, "passed");
+  assert(!run.receipt?.operatorActions?.includes("approve"));
+});

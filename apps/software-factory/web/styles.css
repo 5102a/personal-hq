@@ -1626,3 +1626,8 @@ summary:focus-visible {
   .delivery-layout { grid-template-columns: minmax(0, 1fr); }
   #delivery-list { max-height: 220px; }
 }
+
+.verify-revision summary { cursor: pointer; font-size: 13px; }
+.verify-revision form { margin-top: 10px; }
+.verify-revision input { width: 100%; min-width: 0; }
+.check-evidence { overflow-wrap: anywhere; }

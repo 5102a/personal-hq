@@ -389,6 +389,7 @@ export interface PipelineNodeAttempt {
 }
 
 export interface PipelineNodeState {
+  verificationRef?: string;
   nodeId: string;
   stage: StageName;
   kind: PipelineNodeKind;
@@ -912,6 +913,11 @@ export interface CheckResult {
   timedOut: boolean;
   sanitizedSymptom: string;
   logPath?: string;
+  logDigest?: string;
+  logBytes?: number;
+  logUnavailable?: boolean;
+  privateLog?: string;
+  interrupted?: boolean;
 }
 
 export interface ReviewOutcome {
@@ -925,7 +931,21 @@ export interface ReviewOutcome {
   durationMs: number;
 }
 
+export interface RevisionRequest {
+  baseSha: string;
+  headSha: string;
+  projectId?: string;
+  unitId?: string;
+}
+
+export interface RevisionSubject extends RevisionRequest {
+  changedFiles: string[];
+  changeDigest: string;
+}
+
 export interface WorkItemExecution {
+  /** When present the run can only verify this pair of commits. */
+  revision?: RevisionRequest & { changeDigest?: string };
   dependencyRuns?: Record<string, string>;
   resourceId?: string;
   executionNodes?: ExecutionNode[];
@@ -1195,7 +1215,21 @@ export interface FactoryEvent {
   payload: Record<string, unknown>;
 }
 
+export interface RunHealth {
+  status: "active" | "silent" | "unconfirmed" | "needs_reconciliation";
+  reason: "owner_present" | "owner_dead" | "owner_missing" | "owner_conflict" | "owner_invalid" |
+    "lease_unconfirmed" | "reconciliation_required";
+  resourceLease?: "owner_matches" | "missing" | "conflict" | "unconfirmed";
+  lastActivityAt: string | null;
+  lastSeq: number;
+  silentMs: number | null;
+}
+
 export interface SessionSummary {
+  /** Live diagnostic only. Never a new execution status or permission to retry. */
+  health?: RunHealth;
+  revision?: RunState["revision"];
+  actions?: import("./delivery/availability.js").AvailableActions;
   interventionCount?: number;
   requirementId?: string;
   wait?: RunWait;
@@ -1255,7 +1289,17 @@ export interface RunProgress {
   interventions: Intervention[];
 }
 
+export interface VerificationRound {
+  ref: string;
+  attempt: number;
+  changeDigest?: string;
+  complete: boolean;
+  unavailable?: boolean;
+  checks: CheckResult[];
+}
+
 export interface SessionDetail {
+  verificationRounds?: VerificationRound[];
   nodeInstances?: NodeInstance[];
   evidenceStale?: boolean;
   progress?: RunProgress;

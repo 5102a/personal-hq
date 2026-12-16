@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import { withTimeout } from "../exec/deadline.js";
+import { checkoutRevision, inspectRevision, revisionDiff, revisionRequest } from "../workspace/revision.js";
+import { waitingActions } from "../delivery/availability.js";
 import { pinWorkflow } from "../delivery/workflows.js";
 import { matchesWaitingReceipt, recordApprovalRequest, recordApprovalDecision, traceApproval } from "../delivery/approvals.js";
 import fs from "node:fs";
@@ -16,11 +18,11 @@ import {
   loadFactoryConfig,
   resolveEffectiveReasoningEffort,
   resolveEffectiveWorkOrder,
-  resolveRoleDefinition,
 } from "../config/loader.js";
 import { executeDecisionGate } from "../decision/engine.js";
 import { claim, digest } from "../state/actions.js";
 import { confirmExecutionNode, nodeDecisionSpanId, dependencyRuns, expiredBuildGrant, matchingResources, nodePolicyDigest, reserveResource } from "./execution-nodes.js";
+import { effectiveRoles, runSnapshot } from "./snapshot.js";
 import { resolveInputs } from "./inputs.js";
 import { recallAdrs } from "../state/adr-store.js";
 import {
@@ -41,6 +43,8 @@ import {
 } from "../state/workspace-ledger.js";
 import type {
   BuildOutcome,
+  RevisionRequest,
+  RevisionSubject,
   DecisionExecutionResult,
   ExecutionPlan,
   ExecutionTargetConfig,
@@ -96,6 +100,8 @@ export interface RunWorkOrderOptions {
 }
 
 export interface ResumeRunOptions {
+  continuePlan?: boolean;
+  comparedRunId?: string;
   expectedReceiptDigest?: string;
   approvalExpiresAt?: string;
   approvalEvidenceRef?: string;
@@ -478,30 +484,6 @@ function writeRoleAttemptArtifacts(
   return dir;
 }
 
-function effectiveRoles(state: RunState, spec: WorkOrder, config: FactoryConfig) {
-  const resolve = (stage: "planner" | "builder" | "reviewer") => {
-    const role = spec.pipeline?.roles?.[stage] ?? stage;
-    return resolveRoleDefinition(
-      config, role, spec.pipeline?.roleOverrides?.[role] ?? spec.pipeline?.roleOverrides?.[stage],
-      path.dirname(state.configPath),
-      { pipelineEffort: spec.pipeline?.reasoningEffort, runtimeEffortOverride: state.reasoningEffortOverride }
-    );
-  };
-  return { plannerDef: resolve("planner"), builderDef: resolve("builder"), reviewerDef: resolve("reviewer") };
-}
-
-function runSnapshot(state: RunState, spec: WorkOrder, config: FactoryConfig, pipeline?: PipelineConfig) {
-  // Host inventory can change while a run waits. Role and policy changes still invalidate the plan.
-  const { resources, ...runtime } = config.runtime;
-  return digest({
-    spec, config: { ...config, runtime }, pipeline, workflowVersion: state.workflowVersion, runId: state.runId, factory: state.factoryId, specPath: state.specPath,
-    repo: fs.realpathSync(state.targetRepo), baseBranch: state.baseBranch, baseSha: state.baseSha,
-    branch: state.worktreeBranch, path: state.worktreePath, plan: state.plan,
-    roles: effectiveRoles(state, spec, config),
-    context: loadContextSnippets(state.targetRepo, spec.intent.contextFiles),
-  });
-}
-
 export function checkDependencies(
   runDir: string, state: RunState, config: FactoryConfig, projectsDir?: string, pipelinesDir?: string
 ) {
@@ -644,6 +626,9 @@ async function executePipeline(
     pythonwPath: config.runtime.pythonwPath,
   };
 
+  const revision = state.revision;
+  let checkout: Awaited<ReturnType<typeof checkoutRevision>> | undefined;
+  let subject: RevisionSubject | undefined;
   const maxRepairRounds = spec.limits?.maxRepairRounds ?? config.defaults.maxRepairRounds;
   const escalateAfterSameCause =
     spec.limits?.escalateAfterSameCause ?? config.defaults.escalateAfterSameCause;
@@ -683,6 +668,9 @@ async function executePipeline(
   let scopeViolations: string[] = [];
 
   try {
+    if (!revision && !dryRunPlanOnly && spec.metadata.riskLevel !== "red" && spec.pipeline?.stages && !spec.pipeline.stages.includes("build")) {
+      throw new Error("Pipeline excludes build. Use verify-revision with two pinned commits.");
+    }
     const { plannerDef, builderDef, reviewerDef } = effectiveRoles(state, spec, config);
     const plannerTargets = plannerDef.targets;
     const builderTargets = builderDef.targets;
@@ -771,17 +759,19 @@ async function executePipeline(
       checkExecution();
       upsertNodeState(state, { nodeId: "intake", stage: "intake", kind: "shell", status: "running" });
       emit("stage.changed", { stage: "intake", status: state.status });
-      const inspection = await inspectRepo(state.targetRepo, gitCtx);
-      if (!inspection.isGitRepo) {
-        throw new Error(`Target repo is not a git repository: ${state.targetRepo}`);
-      }
-      if (!state.baseBranch) {
-        state.baseBranch = spec.target.baseBranch ?? inspection.currentBranch;
-      }
-      if (inspection.isDirty) {
-        state.warnings.push(
-          `Target repo '${state.targetRepo}' has uncommitted changes; worktree is branched cleanly from HEAD/baseBranch '${state.baseBranch}'.`
-        );
+      if (!revision) {
+        const inspection = await inspectRepo(state.targetRepo, gitCtx);
+        if (!inspection.isGitRepo) {
+          throw new Error(`Target repo is not a git repository: ${state.targetRepo}`);
+        }
+        if (!state.baseBranch) {
+          state.baseBranch = spec.target.baseBranch ?? inspection.currentBranch;
+        }
+        if (inspection.isDirty) {
+          state.warnings.push(
+            `Target repo '${state.targetRepo}' has uncommitted changes; worktree is branched cleanly from HEAD/baseBranch '${state.baseBranch}'.`
+          );
+        }
       }
 
       // Red Gate: physical hard-block BEFORE planning/building side effects
@@ -799,6 +789,11 @@ async function executePipeline(
       }
       upsertNodeState(state, { nodeId: "intake", stage: "intake", kind: "shell", status: "passed" });
 
+      if (revision) {
+        subject = await inspectRevision(state.targetRepo, revision, executionSignal);
+        revision.changeDigest = subject.changeDigest;
+        changedFiles = subject.changedFiles;
+      }
       state.baseSha = await resolveBase(state.targetRepo, state.baseBranch, gitCtx);
       // Optional Fast DecisionGate at intake (stateless semantic routing / triage without launching any heavy Agent)
       const intakeGate =
@@ -881,6 +876,11 @@ async function executePipeline(
       touchHeartbeat("intake", "intake");
     }
 
+    if (revision && !subject) {
+      subject = await inspectRevision(state.targetRepo, revision, executionSignal);
+      if (subject.changeDigest !== revision.changeDigest) throw new Error("Verification subject changed");
+      changedFiles = subject.changedFiles;
+    }
     if (!dryRunPlanOnly) {
       const deps = checkDependencies(runDir, state, config, runtimeMeta?.projectsDir, runtimeMeta?.pipelinesDir);
       for (const node of state.executionNodes ?? []) {
@@ -897,7 +897,20 @@ async function executePipeline(
     }
 
     // Stage 2: PLAN
-    if (state.currentStage === "plan") {
+    if (state.currentStage === "plan" && subject) {
+      // A deterministic verification plan avoids dispatching a planner in the mutable source repository.
+      trace.startStage("plan", "plan", prerequisites);
+      state.plan = {
+        summary: `Read-only verification of ${subject.baseSha}..${subject.headSha}`,
+        steps: ["Check the pinned diff and scope", "Run required checks", "Independent review"],
+        plannedFiles: changedFiles, risks: [], providerId: "factory", createdAt: new Date().toISOString(),
+      };
+      writeJsonAtomic(path.join(runDir, "plan.json"), state.plan);
+      upsertNodeState(state, { nodeId: "plan", stage: "plan", kind: "shell", status: "passed" });
+      trace.finishStage("passed", "revision_pinned", ["change:" + subject.changeDigest]);
+      state.currentStage = "verify";
+      saveRunState(runDir, state);
+    } else if (state.currentStage === "plan") {
       trace.startStage("plan", "plan", prerequisites);
       touchHeartbeat("plan", "plan");
       checkExecution();
@@ -1053,6 +1066,9 @@ async function executePipeline(
     checkExecution();
     const { versions, gaps } = resolveInputs(spec, runtimeMeta?.project);
     if (gaps.length) return pause("external_inputs", gaps);
+    if (revision && spec.gates.holdout?.some(h => h.type === "aap-recipe")) {
+      throw new Error("Read-only isolation unavailable for AAP recipes. Required checks cannot be skipped.");
+    }
     if (!runtimeMeta?.verifierReady && !await hasVerifierCapabilities(spec, holdoutBaseDir, gitCtx,
       { runDir, parentSpanId: "run", nodeId: "verifier" })) {
       return pause("verifier_environment", [{ owner: "environment", inputs: ["aap recipe run"] }]);
@@ -1116,40 +1132,45 @@ async function executePipeline(
     const expiredBeforeBuild = renewExpiredGrant();
     if (expiredBeforeBuild) return expiredBeforeBuild;
     saveRunState(runDir, state);
-    trace.startStage("workspace", "build", prerequisites);
-    await createWorktree(
-      state.targetRepo, state.baseSha!, state.worktreeBranch, state.worktreePath, gitCtx
-    );
-    state.worktreeCreated = true;
-    saveRunState(runDir, state);
-    upsertWorkspaceRecord(configDir, {
-      workspaceId,
-      factoryId,
-      projectId: state.projectId,
-      pipelineId: state.pipelineId,
-      runId: state.runId,
-      specId: state.specId,
-      targetRepo: state.targetRepo,
-      baseBranch: state.baseBranch,
-      worktreeBranch: state.worktreeBranch,
-      worktreePath: state.worktreePath,
-      ownerRoles: [plannerRole, builderRole],
-      status: "active",
-    });
-    recordSideEffect(configDir, runDir, {
-      factoryId,
-      projectId: state.projectId,
-      pipelineId: state.pipelineId,
-      runId: state.runId,
-      roleId: builderRole,
-      nodeId: "build",
-      kind: "git_worktree",
-      path: state.worktreePath,
-      summary: `Isolated worktree on branch '${state.worktreeBranch}' from '${state.baseBranch}'`,
-    });
+    const workspaceSpan = trace.startStage("workspace", revision ? "verify" : "build", prerequisites);
+    if (subject) {
+      checkout = await checkoutRevision(state.targetRepo, state.worktreePath, subject, executionSignal);
+    } else {
+      await createWorktree(
+        state.targetRepo, state.baseSha!, state.worktreeBranch, state.worktreePath, gitCtx
+      );
+      state.worktreeCreated = true;
+      saveRunState(runDir, state);
+      upsertWorkspaceRecord(configDir, {
+        workspaceId,
+        factoryId,
+        projectId: state.projectId,
+        pipelineId: state.pipelineId,
+        runId: state.runId,
+        specId: state.specId,
+        targetRepo: state.targetRepo,
+        baseBranch: state.baseBranch,
+        worktreeBranch: state.worktreeBranch,
+        worktreePath: state.worktreePath,
+        ownerRoles: [plannerRole, builderRole],
+        status: "active",
+      });
+      recordSideEffect(configDir, runDir, {
+        factoryId,
+        projectId: state.projectId,
+        pipelineId: state.pipelineId,
+        runId: state.runId,
+        roleId: builderRole,
+        nodeId: "build",
+        kind: "git_worktree",
+        path: state.worktreePath,
+        summary: `Isolated worktree on branch '${state.worktreeBranch}' from '${state.baseBranch}'`,
+      });
+    }
     trace.finishStage("passed", "workspace_ready");
 
     const worktreeRuntime: AdapterRuntimeContext = {
+      readOnlyScratch: checkout?.scratch,
       runId: state.runId,
       runDir,
       logsDir,
@@ -1164,12 +1185,7 @@ async function executePipeline(
     let activeBuilderTargets = builderTargets;
     let builderTargetsResolved = false;
 
-    // Stages 3-5: BUILD -> VERIFY -> REPAIR loop
-    while (true) {
-      checkExecution();
-
-      if (state.repairRound) assertFresh(state.inputDigest, versions);
-      const roundNumber = state.repairRound + 1;
+    const buildRound = async (roundNumber: number) => {
       const buildNodeId = state.repairRound === 0 ? "build" : `repair-${roundNumber}`;
       state.currentStage = state.repairRound === 0 ? "build" : "repair";
       trace.startStage(buildNodeId, state.currentStage);
@@ -1338,19 +1354,31 @@ async function executePipeline(
       });
       trace.finishStage("passed", undefined, ["result:" + digest(built.result)]);
       touchHeartbeat(state.currentStage, buildNodeId);
+      return built.spanId;
+    };
+
+    // Stages 3-5: BUILD -> VERIFY -> REPAIR loop
+    while (true) {
+      checkExecution();
+
+      if (state.repairRound) assertFresh(state.inputDigest, versions);
+      const roundNumber = state.repairRound + 1;
+      const candidateSpan = revision ? workspaceSpan : await buildRound(roundNumber);
       checkExecution();
       state.currentStage = "verify";
       const verifyNodeId = `verify-r${roundNumber}`;
-      const verificationSpan = trace.startStage(verifyNodeId, "verify", [built.spanId]);
+      const verificationSpan = trace.startStage(verifyNodeId, "verify", [candidateSpan]);
       touchHeartbeat("verify", verifyNodeId);
       trace.waitForChecks(roundNumber, verificationSpan);
-      upsertNodeState(state, { nodeId: verifyNodeId, stage: "verify", kind: "shell", status: "running" });
+      const verifyNode = upsertNodeState(state, { nodeId: verifyNodeId, stage: "verify", kind: "shell", status: "running" });
       saveRunState(runDir, state);
       emit("stage.changed", { stage: "verify", round: roundNumber });
 
       if (resource) assertFresh(state.inputDigest, versions);
       const verification = await runVerificationSuite({
-        trace: { runDir, parentSpanId: verificationSpan, nodeId: verifyNodeId, attempt: roundNumber, links: [built.spanId] },
+        revision: subject && checkout ? { ...subject, scratch: checkout.scratch } : undefined,
+        onEvidence: ref => { verifyNode.verificationRef = ref; },
+        trace: { runDir, parentSpanId: verificationSpan, nodeId: verifyNodeId, attempt: roundNumber, links: [candidateSpan] },
         spec,
         runId: state.runId,
         worktreePath: state.worktreePath,
@@ -1367,6 +1395,7 @@ async function executePipeline(
         roleDenyDirs: builderDef.roleContext.capabilities.denyDirs,
       });
 
+      await checkout?.assertClean();
       trace.linkGate(verification.traceLinks ?? []);
       trace.finishStage(verification.allPassed && verification.scopePassed ? "passed" : "failed",
         !verification.scopePassed ? "scope_violation" : !verification.allPassed ? "checks_failed" : undefined,
@@ -1416,9 +1445,10 @@ async function executePipeline(
           status: "running",
           worktreeId: workspaceId,
         });
-        updateWorkspaceStatus(configDir, workspaceId, { ownerRole: reviewerRole });
-        const diff = await getWorktreeDiff(state.worktreePath, 24000, gitCtx);
-        const reviewBundle = hydrateContextBundle({
+        if (!revision) updateWorkspaceStatus(configDir, workspaceId, { ownerRole: reviewerRole });
+        const diff = revision ? await revisionDiff(state.worktreePath, revision, executionSignal)
+          : await getWorktreeDiff(state.worktreePath, 24000, gitCtx);
+        const reviewBundle = revision ? { revision, renderedPromptPrefix: state.plan!.summary } : hydrateContextBundle({
           homeDir: effectiveHomeDir,
           factoryRoot: configDir,
           factoryId,
@@ -1440,8 +1470,12 @@ async function executePipeline(
           nodeId: reviewNodeId,
           targets: reviewerTargets,
         });
+        const allowedReviewers = revision
+          ? activeReviewerTargets.filter(t => config.providers[t.provider]?.kind !== "aether-a2a")
+          : activeReviewerTargets;
+        if (!allowedReviewers.length) throw new Error("No independent reviewer with read-only execution available");
         const reviewed = await runWithProviderFallback<ReviewOutcome>(
-          activeReviewerTargets,
+          allowedReviewers,
           0,
           config,
           configDir,
@@ -1486,6 +1520,7 @@ async function executePipeline(
             })
         );
         outputForwarder.flush();
+        await checkout?.assertClean();
         state.lastReview = {
           ...reviewed.result,
           ...(reviewed.execution.model && !reviewed.result.model ? { model: reviewed.execution.model } : {}),
@@ -1571,12 +1606,16 @@ async function executePipeline(
         upsertNodeState(state, { nodeId: "gate", stage: "gate", kind: "shell", status: "running" });
         saveRunState(runDir, state);
         emit("stage.changed", { stage: "gate", round: roundNumber });
-        if (await resolveBase(state.worktreePath, "HEAD", gitCtx) !== state.baseSha) {
+        if (revision) {
+          if (!checkout || !subject || !state.lastReview?.approved) throw new Error("Incomplete revision verification");
+          await checkout.assertClean();
+          if (await resolveBase(state.targetRepo, state.baseBranch, gitCtx) !== state.baseSha) throw new Error("Git base changed during verification");
+        } else if (await resolveBase(state.worktreePath, "HEAD", gitCtx) !== state.baseSha) {
           throw new Error("Unexpected Git commit in worktree");
         }
         assertFresh(state.inputDigest, versions);
         checkExecution();
-        if (config.runtime.commitMode === "commit") {
+        if (!revision && config.runtime.commitMode === "commit") {
           state.commitSha = await commitWorktree(
             state.worktreePath,
             `factory(${spec.metadata.id}): ${spec.metadata.title} [run:${state.runId}]`,
@@ -1596,69 +1635,71 @@ async function executePipeline(
         });
         saveRunState(runDir, state);
 
-        if (state.commitSha && config.defaults.cleanupWorktreeOnPass) {
-          await removeWorktree(state.targetRepo, state.worktreePath, state.worktreeBranch, false, gitCtx);
-          updateWorkspaceStatus(configDir, workspaceId, {
-            status: "pruned",
-            commitSha: state.commitSha,
-            changedFilesCount: changedFiles.length,
-            prunedAt: new Date().toISOString(),
-          });
-        } else {
-          updateWorkspaceStatus(configDir, workspaceId, {
-            status: state.commitSha ? "awaiting_merge" : "active",
-            commitSha: state.commitSha,
-            changedFilesCount: changedFiles.length,
-          });
-        }
-        recordSideEffect(configDir, runDir, {
-          factoryId,
-          projectId: state.projectId,
-          pipelineId: state.pipelineId,
-          runId: state.runId,
-          nodeId: "gate",
-          kind: "code_diff",
-          path: state.worktreePath,
-          summary: state.commitSha
-            ? `Verified ${changedFiles.length} file(s) at ${state.commitSha} on ${state.worktreeBranch}`
-            : `Verified ${changedFiles.length} file(s) without committing`,
-          metadata: { commitSha: state.commitSha, changedFiles },
-        });
-        // Persist Project / Pipeline / Factory durable state & ledgers
-        if (state.projectId) {
-          updateScopeState("project", state.projectId, scopeCtx, {
-            lastPassedRunId: state.runId,
-            lastCommitSha: state.commitSha,
-            lastBranch: state.worktreeBranch,
-            lastChangedFiles: changedFiles,
-          });
-          appendScopeLedger("project", state.projectId, scopeCtx, {
+        if (!revision) {
+          if (state.commitSha && config.defaults.cleanupWorktreeOnPass) {
+            await removeWorktree(state.targetRepo, state.worktreePath, state.worktreeBranch, false, gitCtx);
+            updateWorkspaceStatus(configDir, workspaceId, {
+              status: "pruned",
+              commitSha: state.commitSha,
+              changedFilesCount: changedFiles.length,
+              prunedAt: new Date().toISOString(),
+            });
+          } else {
+            updateWorkspaceStatus(configDir, workspaceId, {
+              status: state.commitSha ? "awaiting_merge" : "active",
+              commitSha: state.commitSha,
+              changedFilesCount: changedFiles.length,
+            });
+          }
+          recordSideEffect(configDir, runDir, {
+            factoryId,
+            projectId: state.projectId,
+            pipelineId: state.pipelineId,
             runId: state.runId,
-            specId: state.specId,
-            status: "passed",
-            commitSha: state.commitSha,
-            branch: state.worktreeBranch,
-            changedFilesCount: changedFiles.length,
+            nodeId: "gate",
+            kind: "code_diff",
+            path: state.worktreePath,
+            summary: state.commitSha
+              ? `Verified ${changedFiles.length} file(s) at ${state.commitSha} on ${state.worktreeBranch}`
+              : `Verified ${changedFiles.length} file(s) without committing`,
+            metadata: { commitSha: state.commitSha, changedFiles },
           });
-        }
-        if (state.pipelineId) {
-          updateScopeState("pipeline", state.pipelineId, scopeCtx, {
+          // Persist Project / Pipeline / Factory durable state & ledgers
+          if (state.projectId) {
+            updateScopeState("project", state.projectId, scopeCtx, {
+              lastPassedRunId: state.runId,
+              lastCommitSha: state.commitSha,
+              lastBranch: state.worktreeBranch,
+              lastChangedFiles: changedFiles,
+            });
+            appendScopeLedger("project", state.projectId, scopeCtx, {
+              runId: state.runId,
+              specId: state.specId,
+              status: "passed",
+              commitSha: state.commitSha,
+              branch: state.worktreeBranch,
+              changedFilesCount: changedFiles.length,
+            });
+          }
+          if (state.pipelineId) {
+            updateScopeState("pipeline", state.pipelineId, scopeCtx, {
+              lastRunId: state.runId,
+              lastStatus: "passed",
+              lastRepairRounds: state.repairRound,
+            });
+            appendScopeLedger("pipeline", state.pipelineId, scopeCtx, {
+              runId: state.runId,
+              specId: state.specId,
+              projectId: state.projectId,
+              status: "passed",
+              repairRounds: state.repairRound,
+            });
+          }
+          updateScopeState("factory", factoryId, scopeCtx, {
             lastRunId: state.runId,
             lastStatus: "passed",
-            lastRepairRounds: state.repairRound,
-          });
-          appendScopeLedger("pipeline", state.pipelineId, scopeCtx, {
-            runId: state.runId,
-            specId: state.specId,
-            projectId: state.projectId,
-            status: "passed",
-            repairRounds: state.repairRound,
           });
         }
-        updateScopeState("factory", factoryId, scopeCtx, {
-          lastRunId: state.runId,
-          lastStatus: "passed",
-        });
 
         trace.finishStage("passed");
         touchHeartbeat("gate", "gate");
@@ -1675,6 +1716,15 @@ async function executePipeline(
 
       const rejection = verification.allPassed ? "review_rejected" : "checks_failed";
       trace.gateStatus("failed", rejection);
+      if (revision || state.repairRound >= maxRepairRounds) {
+        state.status = revision ? "failed_error" : "failed_exhausted";
+        state.currentStage = "gate";
+        if (revision) state.error = "Read-only verification stopped: " + rejection + ". No repair dispatched.";
+        saveRunState(runDir, state);
+        const receipt = finish(writeRunReceipt(runDir, state, spec, changedFiles, scopeViolations, ledgerPath));
+        emit("session.failed", { status: state.status, reason: rejection, repairRound: state.repairRound });
+        return receipt;
+      }
       const previousRoute = state.builderRouteIndex;
       // Track same-cause failure escalation
       const currentFingerprint = verification.allPassed
@@ -1703,16 +1753,7 @@ async function executePipeline(
         );
       }
 
-      if (state.repairRound >= maxRepairRounds) {
-        state.status = "failed_exhausted";
-        state.currentStage = "gate";
-        saveRunState(runDir, state);
-        const receipt = finish(writeRunReceipt(runDir, state, spec, changedFiles, scopeViolations, ledgerPath));
-        emit("session.failed", { status: state.status, repairRound: state.repairRound });
-        return receipt;
-      }
-
-      repairRoute = trace.route(built.spanId, previousRoute !== state.builderRouteIndex
+      repairRoute = trace.route(candidateSpan, previousRoute !== state.builderRouteIndex
         ? "same_cause_escalation" : rejection, true, ["gate:r" + roundNumber]);
       state.repairRound += 1;
       repairFeedback = verification.allPassed
@@ -1755,12 +1796,30 @@ async function executePipeline(
     });
     return receipt;
   } finally {
-    lease?.release();
-    pool.releaseRunLeases(state.runId);
+    try { checkout?.cleanup(); } finally {
+      lease?.release();
+      pool.releaseRunLeases(state.runId);
+    }
   }
 }
 
 export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceipt> {
+  if ("revision" in opts || "headSha" in opts || "baseSha" in opts || "mode" in opts) {
+    throw new Error("Use the dedicated verifyRevision operation for pinned commits.");
+  }
+  return executeOrder(opts);
+}
+
+export type VerifyRevisionOptions = Omit<RunWorkOrderOptions, "approve" | "dryRunPlanOnly"> & RevisionRequest;
+
+export async function verifyRevision(opts: VerifyRevisionOptions): Promise<RunReceipt> {
+  if (("approve" in opts && opts.approve) || ("dryRunPlanOnly" in opts && opts.dryRunPlanOnly)) {
+    throw new Error("Revision verification requires separate admission");
+  }
+  return executeOrder({ ...opts, approve: false, dryRunPlanOnly: false }, revisionRequest(opts));
+}
+
+async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionRequest): Promise<RunReceipt> {
   const absConfigPath = path.resolve(opts.configPath);
   const configDir = path.dirname(absConfigPath);
   const config = loadFactoryConfig(absConfigPath, { homeDir: opts.homeDir });
@@ -1771,6 +1830,17 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
   const pipelinesDir = opts.pipelinesDir ?? path.join(configDir, "pipelines");
   const resolved = resolveEffectiveWorkOrder(absSpecPath, config, { projectsDir, pipelinesDir });
   const spec = resolved.spec;
+  if (revision) {
+    if (revision.projectId && revision.projectId !== resolved.projectId) throw new Error("Wrong revision project");
+    if (resolved.project && fs.realpathSync(path.resolve(configDir, resolved.project.target.repo)) !==
+        fs.realpathSync(resolveTargetRepo(spec, specDir))) throw new Error("Invalid revision repository for project");
+    if (spec.gates.review?.enabled === false || spec.gates.review?.requireApprove === false) {
+      throw new Error("Revision verification requires independent review");
+    }
+    if (spec.executionNodes?.some(n => n.kind === "pipeline" && n.version !== revision.headSha)) {
+      throw new Error("Pipeline version does not match the verification target");
+    }
+  }
 
   const runId = opts.runId ?? generateRunId(spec.metadata.id);
   const runsDir = opts.runsDir ? path.resolve(opts.runsDir) : resolveRunsDir(config, configDir);
@@ -1783,6 +1853,7 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
       throw new Error("Unknown previous run in this scope");
     }
     const prior = loadRunState(priorDir);
+    if (prior.revision && !revision) throw new Error("A revision rerun requires verifyRevision and pinned commits");
     if (prior.runId !== opts.previousRunId || prior.configPath !== absConfigPath ||
         prior.factoryId !== opts.factoryId || prior.projectId !== resolved.projectId ||
         prior.specId !== spec.metadata.id || prior.requirementId !== (spec.metadata.requirementId ?? spec.metadata.id)) {
@@ -1800,8 +1871,8 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
   fs.mkdirSync(runDir);
 
   const branchPrefix = spec.target.branchPrefix ?? "factory/";
-  const worktreeBranch = `${branchPrefix}${runId}`;
-  const worktreePath = config.runtime.worktreesDir
+  const worktreeBranch = revision ? "HEAD" : `${branchPrefix}${runId}`;
+  const worktreePath = revision ? path.join(runDir, "verification", "source") : config.runtime.worktreesDir
     ? path.resolve(configDir, config.runtime.worktreesDir, runId)
     : path.join(runDir, "worktree");
 
@@ -1809,6 +1880,7 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
   const state: RunState = {
     apiVersion: "software-factory/v1",
     kind: "RunState",
+    revision,
     runId,
     ...(opts.previousRunId ? { previousRunId: opts.previousRunId } : {}),
     ...(opts.factoryId ? { factoryId: opts.factoryId } : {}),
@@ -1828,7 +1900,7 @@ export async function runWorkOrder(opts: RunWorkOrderOptions): Promise<RunReceip
     startedAt: now,
     updatedAt: now,
     targetRepo,
-    baseBranch: spec.target.baseBranch ?? "",
+    baseBranch: spec.target.baseBranch ?? revision?.baseSha ?? "",
     worktreeBranch,
     worktreePath,
     worktreeCreated: false,
@@ -1905,16 +1977,29 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
       throw new Error(`Run is not waiting (${state.status}). Inspect any side effects before starting a new run.`);
     }
     if (!state.wait || !state.inputDigest || !state.inputVersions || !state.baseSha ||
-        !Number.isFinite(Date.parse(state.wait.since)) || !["plan", "build"].includes(state.currentStage)) {
+        !Number.isFinite(Date.parse(state.wait.since)) || !(state.revision ? ["plan", "verify"] : ["plan", "build"]).includes(state.currentStage)) {
       throw new Error("Missing resume snapshot. Replan as a new run.");
     }
     if (state.wait.approvalId !== opts.approvalId) throw new Error("Missing or stale approval id");
-    if (state.status === "paused_for_approval" && opts.approve !== true) throw new Error("Explicit approval required");
+    if (state.revision && (state.worktreeCreated || state.worktreePath !== path.join(runDir, "verification", "source") ||
+        state.wait.reason === "dry_run_plan_only" || state.repairRound !== 0)) {
+      throw new Error("Invalid verification workspace snapshot");
+    }
+    const preview = state.status === "paused_for_approval" && state.wait.reason === "dry_run_plan_only";
+    if (opts.continuePlan && (!preview || opts.approve)) throw new Error("Expected an unapproved plan preview");
+    if (state.status === "paused_for_approval" && !preview && opts.approve !== true) throw new Error("Explicit approval required");
     if (state.runId !== opts.runId || state.configPath !== absConfigPath ||
         (opts.factoryId && state.factoryId !== opts.factoryId)) throw new Error("Run identity changed");
     const projectsDir = opts.projectsDir ?? path.join(configDir, "projects");
     const pipelinesDir = opts.pipelinesDir ?? path.join(configDir, "pipelines");
     const { spec, project, pipeline } = resolveEffectiveWorkOrder(state.specPath, config, { projectsDir, pipelinesDir });
+    if (state.revision && project && fs.realpathSync(path.resolve(configDir, project.target.repo)) !== fs.realpathSync(state.targetRepo)) {
+      throw new Error("Revision repository changed. Replan as a new run.");
+    }
+    // Legacy low-level yellow previews may advance to a separate yellow wait, never to execution.
+    if (preview && !opts.continuePlan && !(opts.approve && spec.metadata.riskLevel === "yellow")) {
+      throw new Error("Plan preview requires explicit --continue-plan");
+    }
     const base = await resolveBase(state.targetRepo, state.baseBranch, config.runtime);
     if (base !== state.baseSha || spec.metadata.riskLevel === "red" ||
         resolveTargetRepo(spec, path.dirname(state.specPath)) !== state.targetRepo ||
@@ -1947,7 +2032,7 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
     const wait = state.wait;
     const priorWaitingMs = state.waitingMs ?? 0;
     const { approvalId, nodeId } = wait;
-    const approved = opts.approve === true && state.status === "paused_for_approval";
+    const approved = !preview && opts.approve === true && state.status === "paused_for_approval";
     if (approved) (state.operatorActions ??= []).push("approve");
     if (approved && state.wait.reason === "node_review") {
       const id = state.wait.nodeId!;
@@ -1967,14 +2052,20 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
     if (opts.reasoningEffort) state.reasoningEffortOverride = opts.reasoningEffort;
     const latestState = loadRunState(runDir);
     if (latestState.status !== state.status || latestState.updatedAt !== state.updatedAt) throw new Error("Run state changed");
-    if (approved) {
+    if (approved || preview) {
       const receipt: RunReceipt = JSON.parse(fs.readFileSync(path.join(runDir, "receipt.json"), "utf8"));
       const expectedReceiptDigest = digest(receipt);
       if (!matchesWaitingReceipt(state, receipt) ||
           (opts.expectedReceiptDigest !== undefined && opts.expectedReceiptDigest !== expectedReceiptDigest)) {
         throw new Error("Stale waiting receipt");
       }
-      recordApprovalDecision(state, "approve", { ...opts, expectedReceiptDigest });
+      const actions = waitingActions(runDir, state);
+      if (actions.kind === "superseded" || actions.kind === "unavailable") throw new Error("Missing, expired or superseded approval binding");
+      if (actions.kind === "compare" && actions.relatedRunId !== opts.comparedRunId) {
+        throw new Error("Compare newer run before approving. Use --compared-run " + actions.relatedRunId);
+      }
+      if (opts.comparedRunId !== undefined && actions.relatedRunId !== opts.comparedRunId) throw new Error("Stale comparison");
+      if (approved) recordApprovalDecision(state, "approve", { ...opts, expectedReceiptDigest });
     }
     const releaseOwner = claimTraceOwner(runDir);
     try {

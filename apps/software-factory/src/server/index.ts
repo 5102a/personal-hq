@@ -1,3 +1,4 @@
+import { revisionRequest } from "../workspace/revision.js";
 import type { ApprovalDecision } from "../delivery/approvals.js";
 import { createTraceStreams, traceError, traceIdParam, traceQuery, watchTraceRecovery } from "../trace/http.js";
 import crypto from "node:crypto";
@@ -38,7 +39,7 @@ import {
 import type { ParallelFailurePolicy, ParallelTaskInput, ScopeOverlapPolicy } from "../kernel/index.js";
 import { type NotificationCategory } from "../runtime/notifier.js";
 import { reconcileOnStartup } from "../runtime/recovery.js";
-import { TaskWatchdog } from "../runtime/watchdog.js";
+import { isActiveSession, TaskWatchdog } from "../runtime/watchdog.js";
 import { findPackageRoot } from "../kernel/registry.js";
 import { handleMcpJsonRpc, type JsonRpcRequest } from "../mcp/handler.js";
 import type { CompiledStage } from "../profiles/compiler.js";
@@ -368,7 +369,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             homeDir: kernel.homeDir,
             factoryCount: factories.length,
             sessionCount: sessions.length,
-            activeSessions: sessions.filter((s) => s.live || s.status === "running").length,
+            activeSessions: sessions.filter(isActiveSession).length,
           });
           return;
         }
@@ -1226,7 +1227,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             });
             return;
           }
-          if (sub === "sessions" && method === "POST") {
+          if ((sub === "sessions" || sub === "verify-revision") && method === "POST") {
             if (!checkWriteAuth(req, res)) return;
             const body = await readJsonBody(req);
             const effortRaw =
@@ -1234,15 +1235,20 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
               VALID_REASONING_EFFORTS.includes(body.reasoningEffort as ReasoningEffort)
                 ? (body.reasoningEffort as ReasoningEffort)
                 : undefined;
-            const result = await kernel.sessions.start({
+            const common = {
               factoryId,
               previousRunId: body.previousRunId === undefined ? undefined : traceIdParam(body.previousRunId),
               specPath: String(body.specPath ?? ""),
-              mode: body.mode === "plan" ? "plan" : "run",
-              approve: body.approve === true,
-              reasoningEffort: effortRaw,
-              wait: Boolean(body.wait ?? false),
-            });
+              reasoningEffort: effortRaw, wait: Boolean(body.wait ?? false),
+            };
+            if (sub === "sessions" && ((body.mode !== undefined && body.mode !== "run" && body.mode !== "plan") ||
+                "baseSha" in body || "headSha" in body || "revision" in body)) {
+              throw new Error("Use the dedicated verify-revision endpoint");
+            }
+            if (sub === "verify-revision" && ("approve" in body || "mode" in body)) throw new Error("Separate admission required");
+            const result = sub === "verify-revision"
+              ? await kernel.sessions.verifyRevision({ ...common, ...revisionRequest(body) })
+              : await kernel.sessions.start({ ...common, mode: body.mode === "plan" ? "plan" : "run", approve: body.approve === true });
             sendJson(res, result.status === "running" ? 202 : 200, result);
             return;
           }
@@ -1772,6 +1778,9 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
               factoryId: sessionFactory(body.factoryId),
               approvalId: typeof body.approvalId === "string" ? body.approvalId : undefined,
               approve: body.approve === true,
+              continuePlan: body.continuePlan === true,
+              comparedRunId: typeof body.comparedRunId === "string" ? body.comparedRunId : undefined,
+              expectedReceiptDigest: typeof body.expectedReceiptDigest === "string" ? body.expectedReceiptDigest : undefined,
               reasoningEffort: effortRaw,
               wait: Boolean(body.wait ?? false),
             });
@@ -1790,6 +1799,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
               factoryId: sessionFactory(body.factoryId),
               approvalId: typeof body.approvalId === "string" ? body.approvalId : undefined,
               decision,
+              expectedReceiptDigest: typeof body.expectedReceiptDigest === "string" ? body.expectedReceiptDigest : undefined,
               comment: typeof body.comment === "string" ? body.comment : undefined,
               wait: Boolean(body.wait ?? false),
             });
@@ -1839,8 +1849,8 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
       }
       const msg = err instanceof Error ? err.message : String(err);
       const status = /not found|not registered/i.test(msg) ? 404 :
-        /invalid|missing|explicit.*confirm/i.test(msg) ? 400 :
-        /cold-start|readiness gate|cannot be approved|cannot be rejected|cannot be rolled back/i.test(msg) ? 409 :
+        /invalid|missing|explicit.*confirm|full Git commit|dedicated verify-revision|revision rerun|separate admission|wrong revision|verification requires|pipeline version/i.test(msg) ? 400 :
+        /cold-start|readiness gate|cannot be approved|cannot be rejected|cannot be rolled back|superseded|compare newer run|stale comparison|plan preview/i.test(msg) ? 409 :
         pathname.includes("/delivery/") && /expired|stale|expected|workflow|locked/i.test(msg) ? 409 : 500;
       sendJson(res, status, { error: msg });
     }

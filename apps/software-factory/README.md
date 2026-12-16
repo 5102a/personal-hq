@@ -306,9 +306,34 @@ const { project, report } = await checkProject(tree, {
 - 工厂默认使用 `runtime.commitMode: verify-only`。本地验证通过后保留工作树，即使 `cleanupWorktreeOnPass: true` 也不会清理未提交的改动。宿主在工厂的 `factory.yaml` 显式配置 `runtime.commitMode: commit` 才允许引擎在隔离分支提交，使用 Git 当前身份和 hooks。该设置适用于整个工厂，请只给可信项目启用。工单批准不授予提交权限。外部 CLI、Agent 和检查命令自身的权限仍由宿主隔离。
 - `runtime.worktreesDir` 可指定工作树根目录。相对路径基于工厂配置目录，子目录名为 runId。缺省保留原来的 `runs/<runId>/worktree`。已有目录会阻止创建。
 - 可给不同工单设置相同的 `metadata.requirementId`，或在 `sf init` 时传入 `--requirement demo-1`。未指定时使用工单 ID。调用本地 SDK 的 `kernel.sessions.byRequirement("demo-1")` 按工厂、项目和工单查看各次运行。
-- 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者需要 `sf resume <runId> --approve`，若回执含 `wait.approvalId` 还需加 `--approval-id <id>`，后者补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，追踪补录不会自动恢复这些任务。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单若缺少快照，须重新规划。
+- 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者按 `summary.actions` 选择操作，真实待批项使用 `sf resume <runId> --approve`，若回执含 `wait.approvalId` 还需加 `--approval-id <id>`，后者补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，追踪补录不会自动恢复这些任务。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单若缺少快照，须重新规划。
 - 恢复会核对当前工单、计划、有效角色、工厂配置、目标与 Git 基线。已绑定的输入版本变化时须重新规划。审批和执行时限分别使用 `governance.approvalExpiresAt` 和 `limits.deadlineAt`，均填写带时区的 ISO 时间，继承时取最早值。执行预算 `maxTotalMinutes` 排除审批等已记录的暂停时间，并约束正在运行的执行者和检查命令。模型调用取剩余预算、工单截止时间、有效审批期限、步骤和供应方超时中的最短时限。检查命令保留显式超时，未指定时使用步骤时限。回执保留总耗时 `durationMs`、累计等待 `waitingMs` 和执行耗时 `executionMs`。
 - `aap-recipe` 在构建前探测 `aap recipe --help`。缺少明确的 run 子命令时进入 `waiting_inputs`，不触发修复。若宿主使用其他适配器，请在项目中声明受支持的 `type: command` 检查，变更契约后重新规划。
+
+### 核验两个已提交的版本
+
+在工单卡片中展开「只读核验已提交版本」，或使用独立入口。基线和目标必须是同一仓库内可读取的完整提交 SHA。核验会重新执行检查和独立评审。需要只看历史结果时用 `sf trace`。
+
+```sh
+sf verify-revision fix-retry --factory personal-dev --base-sha "$BASE_SHA" --head-sha "$HEAD_SHA" --unit frontend
+sf session show "$RUN_ID" --factory personal-dev
+```
+
+- 本地 SDK 调用 `kernel.sessions.verifyRevision({factoryId, specPath, baseSha, headSha, unitId, wait: true})`。HTTP 使用带写鉴权的 `POST /api/v1/factories/:factoryId/verify-revision`，远端 SDK 使用 `client.sessions.verifyRevision(factoryId, options)`。MCP 工具名为 `sf_verify_revision`。旧服务无此能力时停止，禁止用普通启动接口代替。可选 `projectId` 限定项目，`unitId` 区分并行交付单元。
+- 核验使用固定的两个 Git 对象。变更清单覆盖改名两端、删除和文件模式。不能可靠处理的文件类型、不可读对象和不完整比较都会阻断。核验计划由内核生成，沿用原有准入、依赖、资源、输入版本和时间预算。黄灯需要在等待后独立批准，不能在启动时预批。
+- 源码检出到一次性独立仓库。门禁命令和本地 CLI 评审进程使用单独的环境和可写临时目录，禁用网络，源码只读。macOS 使用系统 `sandbox-exec`，Linux 需要可用的 `/usr/bin/bwrap`。缺少可靠隔离时不运行这些命令。依赖联网、登录态、在源码目录安装依赖或写入构建产物的命令可能失败，请把缓存和报告写入 `TMPDIR`。检查进程的写限制不代表对所有本机文件的读隔离。
+- 要求独立评审批准。可使用已配置的无工具文本评审接口或受限的本地 CLI。仅有 Aether A2A 评审路线、必需 AAP 配方或缺少可用评审时停止。测试中的 mock 仅用于合成工厂。任何检查失败、拒绝或证据缺失均不会派发开发、修复或提交。
+- 回执 `revision` 保留两端 SHA 和变更摘要，`workspace.commitSha` 只表示 SF 自行创建的提交。该操作不新建交付提交，也不确认交付或生效。重复核验仍用同一专用接口和完整 SHA，可用 `previousRunId` 关联上次运行。
+
+普通 `sf run` 即使配置 `runtime.commitMode: verify-only` 也可能调用 builder。允许首次开发、失败后禁止修复时设置 `limits.maxRepairRounds: 0`。明确排除 build 的阶段列表不能作为普通开发单执行。自然语言中的「只读」不会替代专用核验入口。
+
+### 分轮证据与会话状态
+
+- `sessions.get` 完整详情的 `verificationRounds` 按轮展示检查清单、首错、是否完整及原件引用。末轮仍由 `lastChecks` 和回执 `checks` 提供。检查索引在运行目录 `checks/` 下，日志按轮、序号和调用区分。读取确定性日志时校验实际保存字节的 SHA-256，再应用展示长度限制。旧单文件按原样读取，旧名在新运行中只解析到末轮的唯一匹配项。无法重建已被覆盖的历史原件。
+- Holdout 原件单独保存在 `private-checks/`，常规日志接口不提供原件。中断可能只留下部分输出，缺失或损坏的证据应人工复核。保留期内请按完整运行归档，避免只复制最后一次回执。
+- `summary.health` 只对原状态为 running 的会话提供实时判断。进程退出为 `needs_reconciliation`，证据冲突或无法确认归属为 `unconfirmed`，仅长时间无进展为 `silent`。列表显示最后活动时间与事件序号。此查询不会修改回执、释放调度占位、终止进程或重派。先核对工作树、租约、子进程、远端任务及外部影响。
+- `summary.actions` 区分预览、待审批、待比较、已替代和依据不可用。预览需显式 `sf resume <runId> --continue-plan` 进入准入，绿灯可能立即执行，黄灯仍需独立审批。已有后续本地通过时先核对差异，只有仍需执行原单时才使用 `sf resume <runId> --approve --compared-run <newerRunId>`。如回执含 `wait.approvalId`，同时指定 `--approval-id <id>`。新通过记录或 `previousRunId` 本身不会自动作废旧单。
+- 受信宿主可以在旧运行目录提供只读的 `supersession.json`，包含 `runId`、`receiptDigest`、`replacementRunId`、`replacementReceiptDigest` 和不透明的 `evidenceRef`。两份回执必须属于同一工厂、项目、需求、工单、流水线和交付单元。只有明确替代依据才能产生此记录。依据失效后停止快捷操作，保留历史记录。SF 不从聊天文本猜测替代关系。
 
 ### 项目检查和外部输入
 
