@@ -31,8 +31,10 @@ import { createOptimizationApi } from "../optimization/service.js";
 import { createTraceApi } from "../trace/api.js";
 import { freezeLegacyBeforeMutation } from "../trace/store.js";
 import { closeTraceWait, traceReceipt, waitSpanId } from "../trace/runtime.js";
-import { matchesWaitingReceipt, recordApprovalDecision, traceApproval, type ApprovalDecision } from "../delivery/approvals.js";
-import { claim, digest } from "../state/actions.js";
+import { approvalAudit, approvalRequests, matchesWaitingReceipt, recordApprovalDecision, traceApproval, type ApprovalDecision } from "../delivery/approvals.js";
+import { digest } from "../state/actions.js";
+import { claimApproval, currentReceipt, isApprovalReplay, strictApproval, type ApprovalHost, type Authorization } from "../state/authorization.js";
+import { captureAuthorization, revokePending, supersedeApproval, type ApprovalTarget, type Replacement } from "../delivery/approval-host.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -61,7 +63,7 @@ import { dispatchSignal, pendingSignals, type SessionSignal, type SignalHost, ty
 import { staleChecks } from "../engine/inputs.js";
 import { loadRunState, saveRunState, writeJsonAtomic, writeRunReceipt } from "../engine/gate.js";
 import { revisionRequest } from "../workspace/revision.js";
-import { checkRunId, prepareResume, runWorkOrder, verifyRevision } from "../engine/orchestrator.js";
+import { checkApprovalSnapshot, checkRunId, prepareResume, resumeRun, runWorkOrder, verifyRevision } from "../engine/orchestrator.js";
 import { executeDecisionGate } from "../decision/engine.js";
 import type { DecisionQuestionTransport } from "../decision/protocols.js";
 import { execSilent, findPythonw } from "../exec/silent-exec.js";
@@ -127,6 +129,7 @@ import type {
   RiskLevel,
   RevisionRequest,
   RunReceipt,
+  RunState,
   RunStatus,
   ScopeSnapshot,
   SessionDetail,
@@ -224,6 +227,7 @@ export interface CreateWorkOrderInput {
 }
 
 export interface FactoryKernelOptions {
+  approvalHost?: ApprovalHost;
   homeDir?: string;
   autoSeedDefaultFactory?: boolean;
   defaultConfigPath?: string;
@@ -250,6 +254,7 @@ export interface StartSessionResult {
 }
 
 export interface ResumeSessionOptions {
+  grantRef?: string;
   continuePlan?: boolean;
   comparedRunId?: string;
   approvalEvidenceRef?: string;
@@ -264,6 +269,7 @@ export interface ResumeSessionOptions {
 }
 
 export interface ApproveSessionOptions {
+  grantRef?: string;
   expectedReceiptDigest?: string;
   approvalExpiresAt?: string;
   approvalId?: string;
@@ -354,7 +360,10 @@ export class SoftwareFactoryKernel {
   };
   private readonly activeSessions = new Map<string, ActiveSessionHandle>();
 
+  private readonly approvalHost?: ApprovalHost;
+
   constructor(opts?: FactoryKernelOptions) {
+    this.approvalHost = opts?.approvalHost;
     this.registry = new FactoryRegistryStore({
       homeDir: opts?.homeDir,
       autoSeedDefaultFactory: opts?.autoSeedDefaultFactory,
@@ -1721,7 +1730,20 @@ export class SoftwareFactoryKernel {
       },
     };
     const run = revision ? verifyRevision({ ...options, ...revision }) : runWorkOrder(options);
-    const promise = run.finally(() => {
+    const promise = run.then(async receipt => {
+      if (!this.approvalHost || !opts.approve || revision || config.runtime.approvalProvenance !== "strict" ||
+          receipt.wait?.reason !== "yellow_gate_approval" || !receipt.wait.approvalId) return receipt;
+      const target = { factoryId: entry.id, approvalId: receipt.wait.approvalId, receiptDigest: digest(receipt) };
+      const proof = await captureAuthorization(runDir, target, this.approvalHost);
+      if (!proof) return receipt;
+      if (proof.decision === "rejected") {
+        const rejected = await this.sessions.approve(sessionId, { ...target, decision: "reject",
+          expectedReceiptDigest: target.receiptDigest, grantRef: proof.grantRef });
+        return rejected.receipt!;
+      }
+      return resumeRun({ ...options, approve: true, approvalId: target.approvalId,
+        expectedReceiptDigest: target.receiptDigest, grantRef: proof.grantRef });
+    }).finally(() => {
       this.activeSessions.delete(sessionId);
     });
 
@@ -1751,6 +1773,17 @@ export class SoftwareFactoryKernel {
       factoryId: entry.id,
       status: "running",
     };
+  }
+
+  private async approvalResult(runDir: string, state: RunState, wait?: boolean): Promise<StartSessionResult> {
+    const { runId: sessionId, factoryId } = state;
+    if (!factoryId || sessionId !== path.basename(runDir)) throw new Error("Conflicting authorization scope");
+    const active = this.activeSessions.get(sessionId);
+    if (state.status === "running" && (wait === false || active?.runDir !== runDir)) {
+      return { factoryId, sessionId, status: "running" };
+    }
+    const receipt = state.status === "running" ? await active!.promise : currentReceipt(runDir, state);
+    return { factoryId, sessionId, status: receipt.status, receipt };
   }
 
   readonly sessions = {
@@ -1902,10 +1935,14 @@ export class SoftwareFactoryKernel {
       sessionId: string,
       opts?: ResumeSessionOptions
     ): Promise<StartSessionResult> => {
+      const loc = this.findSessionLocation(sessionId, opts?.factoryId);
+      if (opts?.grantRef && opts.approve && !opts.continuePlan) {
+        const state = loadRunState(loc.runDir);
+        if (isApprovalReplay(state, "approve", opts)) return this.approvalResult(loc.runDir, state, opts.wait);
+      }
       if (this.activeSessions.has(sessionId)) {
         throw new Error(`Session '${sessionId}' is already running.`);
       }
-      const loc = this.findSessionLocation(sessionId, opts?.factoryId);
       const dirs = this.getFactoryDirs(loc.entry);
       const controller = new AbortController();
       const execute = await prepareResume({
@@ -1917,6 +1954,7 @@ export class SoftwareFactoryKernel {
         pipelinesDir: dirs.pipelinesDir,
         runsDir: loc.runsDir,
         approve: opts?.approve,
+        grantRef: opts?.grantRef,
         continuePlan: opts?.continuePlan,
         comparedRunId: opts?.comparedRunId,
         expectedReceiptDigest: opts?.expectedReceiptDigest,
@@ -1971,10 +2009,12 @@ export class SoftwareFactoryKernel {
       opts: ApproveSessionOptions
     ): Promise<StartSessionResult> => {
       const loc = this.findSessionLocation(sessionId, opts.factoryId);
-      const release = opts.decision === "reject" ? claim(path.join(loc.runDir, "resume.lock")) : undefined;
+      const release = opts.decision === "reject" ? claimApproval(loc.runDir) : undefined;
       try {
         const state = loadRunState(loc.runDir);
         if (opts.decision !== "approve" && opts.decision !== "reject") throw new Error("Explicit decision required");
+        if (strictApproval(state, loc.config)) state.approvalProvenance = "strict";
+        if (isApprovalReplay(state, opts.decision, opts)) return this.approvalResult(loc.runDir, state, opts.wait);
         if (state.status !== "paused_for_approval") {
           throw new Error(
             `Session '${sessionId}' is in status '${state.status}', not 'paused_for_approval'.`
@@ -1988,7 +2028,7 @@ export class SoftwareFactoryKernel {
           result = await this.sessions.resume(sessionId, {
             factoryId: loc.entry.id, approve: true, approvalId: opts.approvalId, wait: opts.wait,
             approvalBasis: opts.comment, approvalExpiresAt: opts.approvalExpiresAt,
-            expectedReceiptDigest: opts.expectedReceiptDigest,
+            grantRef: opts.grantRef, expectedReceiptDigest: opts.expectedReceiptDigest,
           });
         } else {
           const waitingReceipt: RunReceipt = JSON.parse(fs.readFileSync(path.join(loc.runDir, "receipt.json"), "utf8"));
@@ -2001,13 +2041,20 @@ export class SoftwareFactoryKernel {
             throw new Error("Stale waiting receipt");
           }
           const dirs = this.getFactoryDirs(loc.entry);
-          const spec = resolveEffectiveWorkOrder(state.specPath, loc.config, {
+          const resolved = resolveEffectiveWorkOrder(state.specPath, loc.config, {
             projectsDir: dirs.projectsDir,
             pipelinesDir: dirs.pipelinesDir,
-          }).spec;
+          });
+          const { spec } = resolved;
+          if (state.approvalProvenance === "strict" || opts.grantRef) {
+            await checkApprovalSnapshot(loc.runDir, state, loc.config, resolved);
+            const latest = waitingActions(loc.runDir, loadRunState(loc.runDir));
+            if (latest.kind !== "approval" || latest.receiptDigest !== receiptDigest) throw new Error("Stale approval request");
+          }
           recordApprovalDecision(state, "reject", {
             approvalBasis: opts.comment, approvalExpiresAt: opts.approvalExpiresAt, expectedReceiptDigest: receiptDigest,
-          });
+            grantRef: opts.grantRef,
+          }, loc.runDir);
           state.status = "cancelled";
           if (state.wait?.reason === "node_review" && state.wait.nodeId && state.confirmations) {
             state.confirmations[state.wait.nodeId] = {
@@ -2015,7 +2062,7 @@ export class SoftwareFactoryKernel {
             };
           }
           (state.operatorActions ??= []).push("reject");
-          state.error = opts.comment?.trim() || "Rejected at approval gate";
+          state.error = (!opts.grantRef && opts.comment?.trim()) || "Rejected at approval gate";
           const originalWait = state.wait;
           const before = state.waitingMs ?? 0;
           freezeLegacyBeforeMutation(loc.runDir);
@@ -2036,7 +2083,7 @@ export class SoftwareFactoryKernel {
             sessionId,
             runDir: loc.runDir,
             type: "session.rejected",
-            payload: { comment: opts.comment ?? "" },
+            payload: { comment: opts.grantRef ? "" : opts.comment ?? "" },
           });
           result = {
             sessionId,
@@ -2046,7 +2093,7 @@ export class SoftwareFactoryKernel {
           };
         }
 
-        if (opts.comment?.trim() && opts.recordAdr !== false) {
+        if (!opts.grantRef && opts.comment?.trim() && opts.recordAdr !== false) {
           try {
             const scope: AdrScope = opts.adrScope ?? (state.projectId ? "project" : "factory");
             this.adrs.record({
@@ -2080,7 +2127,7 @@ export class SoftwareFactoryKernel {
         return { sessionId, cancelled: true };
       }
       const loc = this.findSessionLocation(sessionId, factoryId);
-      const release = claim(path.join(loc.runDir, "resume.lock"));
+      const release = claimApproval(loc.runDir);
       try {
         const state = loadRunState(loc.runDir);
         if (state.runId !== sessionId || state.configPath !== loc.entry.configPath ||
@@ -2154,7 +2201,31 @@ export class SoftwareFactoryKernel {
   readonly requirements = this.delivery.requirements;
   readonly workflows = this.delivery.workflows;
   readonly nodes = this.delivery.nodes;
-  readonly approvals = this.delivery.approvals;
+  readonly approvals = {
+    ...this.delivery.approvals,
+    audit: async (filter: { factoryId?: string; projectId?: string } = {}) => {
+      const rows = [];
+      for (const item of this.sessions.list(filter)) {
+        rows.push(...approvalRequests(await this.sessions.get(item.sessionId, item.factoryId, { skipExtras: true })));
+      }
+      return approvalAudit(rows);
+    },
+    capture: async (sessionId: string, target: ApprovalTarget, host = this.approvalHost) => {
+      if (!host) throw new Error("Trusted approval host required");
+      const loc = this.findSessionLocation(sessionId, target.factoryId);
+      if (loadRunState(loc.runDir).status === "passed") await this.checkEvidence(sessionId, loc.entry.id);
+      return captureAuthorization(loc.runDir, structuredClone(target), host);
+    },
+    revoke: (sessionId: string, target: ApprovalTarget & Pick<Authorization, "grantRef" | "requestDigest" | "version">, revocationRef: string) => {
+      const loc = this.findSessionLocation(sessionId, target.factoryId);
+      return revokePending(loc.runDir, target, revocationRef);
+    },
+    supersede: (sessionId: string, replacement: Replacement) => {
+      const loc = this.findSessionLocation(sessionId, replacement.factoryId);
+      const next = this.findSessionLocation(replacement.replacementRunId, loc.entry.id);
+      return supersedeApproval(loc.runDir, next.runDir, replacement);
+    },
+  };
   readonly parallel = createParallelApi(this);
   readonly optimization = createOptimizationApi(this);
 

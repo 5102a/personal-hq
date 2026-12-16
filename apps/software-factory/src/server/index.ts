@@ -1777,6 +1777,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             const result = await kernel.sessions.resume(sessionId, {
               factoryId: sessionFactory(body.factoryId),
               approvalId: typeof body.approvalId === "string" ? body.approvalId : undefined,
+              grantRef: typeof body.grantRef === "string" ? body.grantRef : undefined,
               approve: body.approve === true,
               continuePlan: body.continuePlan === true,
               comparedRunId: typeof body.comparedRunId === "string" ? body.comparedRunId : undefined,
@@ -1798,6 +1799,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             const result = await kernel.sessions.approve(sessionId, {
               factoryId: sessionFactory(body.factoryId),
               approvalId: typeof body.approvalId === "string" ? body.approvalId : undefined,
+              grantRef: typeof body.grantRef === "string" ? body.grantRef : undefined,
               decision,
               expectedReceiptDigest: typeof body.expectedReceiptDigest === "string" ? body.expectedReceiptDigest : undefined,
               comment: typeof body.comment === "string" ? body.comment : undefined,

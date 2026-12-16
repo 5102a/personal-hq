@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { loadRunState, writeJsonAtomic } from "../engine/gate.js";
+import { captureAuthorization } from "../delivery/approval-host.js";
+import { strictApproval, type AuthorizationRequest, type HostApproval } from "./authorization.js";
 import { approvalScope, matchesWaitingReceipt, validDecisionExpiry } from "../delivery/approvals.js";
 import { StillWaiting } from "../engine/orchestrator.js";
 import type { ResumeSessionOptions, StartSessionResult } from "../kernel/kernel.js";
@@ -46,7 +48,7 @@ export interface NodeQuery {
 }
 
 export interface SignalHost {
-  readApproval?: (request: ApprovalBinding) => Promise<(ApprovalBinding & {
+  readApproval?: (request: ApprovalBinding & Partial<AuthorizationRequest>) => Promise<HostApproval | (ApprovalBinding & {
     decision: "approved"; expiresAt: string; evidenceRef: string; source?: "host" | "human";
   }) | undefined>;
   queryNode?: (request: NodeQuery) => Promise<NodeObservation | undefined>;
@@ -223,7 +225,21 @@ export async function dispatchSignal(dir: string, config: FactoryConfig, signal:
     if (trigger === "observation") return finish(await advanceNodes(dir, config, signal, receipt, host.queryNode, spanId));
     const opts: ResumeSessionOptions = { factoryId, expectedReceiptDigest: receiptDigest };
     let evidenceRef: string | undefined;
-    if (trigger === "approval") {
+    if (trigger === "approval" && strictApproval(state, config)) {
+      const approvalId = state.wait!.approvalId;
+      if (!approvalId) throw new Error("Missing approval id");
+      const proof = await captureAuthorization(dir, { factoryId, receiptDigest, approvalId }, {
+        readApproval: async request => {
+          const result = await host.readApproval?.(request);
+          if (result && (!("actorRef" in result) || result.decision !== "approved")) throw new Error("Invalid approval binding");
+          return result;
+        },
+      });
+      if (!proof) return finish({ outcome: "waiting", status: state.status });
+      if (proof.decision !== "approved") throw new Error("Conflicting approval binding");
+      Object.assign(opts, { approve: true, approvalId, grantRef: proof.grantRef });
+      evidenceRef = proof.evidenceRef;
+    } else if (trigger === "approval") {
       const { reason, nodeId, approvalId } = state.wait!;
       const request: ApprovalBinding = { factoryId, runId, receiptDigest, projectId: state.projectId, reason, nodeId, approvalId };
       const scope = approvalScope(state.wait!);

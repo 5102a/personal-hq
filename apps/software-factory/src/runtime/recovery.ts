@@ -274,6 +274,7 @@ function writeMinimalReceipt(
       scopeViolations: [],
     },
     checks: state.lastChecks ?? [],
+    reviewProof: state.reviewProof,
     review: state.lastReview ?? null,
     repairRounds: state.repairRound ?? 0,
     providersUsed: Array.from(new Set(state.providersUsed ?? [])),

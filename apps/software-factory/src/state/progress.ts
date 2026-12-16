@@ -6,9 +6,10 @@ import { loadRunState, writeJsonAtomic } from "../engine/gate.js";
 import type {
   FactoryConfig, Intervention, NodeConfirmation, NodeObservation, RunProgress, RunReceipt, RunState,
 } from "../types.js";
-import { observationRequests, validateApprovalDecision, type ApprovalDecision } from "../delivery/approvals.js";
+import { observationRequests, sameBinding, validateApprovalDecision, type ApprovalDecision } from "../delivery/approvals.js";
 import type { TraceEvent, TraceInput } from "../trace/model.js";
 import { appendTrace, freezeLegacyBeforeMutation, readTrace } from "../trace/store.js";
+import { authorizationRequest, claimApproval, strictApproval, verifyAuthorization } from "./authorization.js";
 import { claim, digest } from "./actions.js";
 
 export interface TraceOutbox {
@@ -141,7 +142,9 @@ function traceProgress(
     emit({
       ...binding, ...summary, spanId: approvalId, parentSpanId: spanId, kind: "approval",
       type: rejected ? "approval.rejected" : "approval.approved", status: rejected ? "rejected" : "confirmed",
-      source: "human", sourceEventId: approvalId + ":decision", reason: "observation_review", occurredAt: row.reviewedAt,
+      source: row.authorization?.source ?? "human",
+      evidenceRefs: row.authorization ? [evidenceRef, row.authorization.evidenceRef] : [evidenceRef],
+      sourceEventId: approvalId + ":decision", reason: "observation_review", occurredAt: row.reviewedAt,
     });
     emit({
       ...binding, spanId, kind: "observation", type: "observation.reviewed",
@@ -194,7 +197,7 @@ export type ProgressUpdate =
   | { review: { eventId: string; decision: "confirm" | "reject"; approval?: ApprovalDecision } };
 
 export async function updateProgress(dir: string, config: FactoryConfig, update: ProgressUpdate) {
-  const unlock = claim(path.join(dir, "progress.lock"));
+  const unlock = "review" in update ? claimApproval(dir, "progress") : claim(path.join(dir, "progress.lock"));
   try {
     const state = loadRunState(dir);
     const data = history(dir);
@@ -230,15 +233,24 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
             data.observations.findLast(o => o.event.nodeId === row.event.nodeId) !== row ||
             !["confirm", "reject"].includes(decision)) throw new Error("Invalid or stale review");
         const { approval } = update.review;
+        if (strictApproval(state, config)) state.approvalProvenance = "strict";
+        if (state.approvalProvenance === "strict" && !approval?.grantRef) throw new Error("Verified observation authorization required");
         if (approval) {
-          const request = observationRequests(state, receipt, before)
+          const requests = observationRequests(state, receipt, before);
+          const prior = requests.find(item => item.approvalId === eventId && item.authorization);
+          if (prior && prior.authorization?.grantRef === approval.grantRef && sameBinding(prior, approval) &&
+              (decision === "confirm" ? "approve" : "reject") === approval.decision &&
+              prior.status === (decision === "confirm" ? "approved" : "rejected")) return;
+          const request = requests
             .find(item => item.approvalId === eventId && item.status === "pending");
           if (!request || (decision === "confirm") !== (approval.decision === "approve")) {
             throw new Error("Invalid or stale observation approval");
           }
+          request.requestDigest = authorizationRequest(state, request).requestDigest;
           validateApprovalDecision(request, approval);
-          row.reviewBasis = approval.basis.trim();
-          row.reviewExpiresAt = approval.expiresAt;
+          row.authorization = verifyAuthorization(dir, state, request, approval.decision, approval.grantRef);
+          row.reviewBasis = row.authorization?.evidenceRef ?? approval.basis?.trim();
+          row.reviewExpiresAt = row.authorization?.expiresAt ?? approval.expiresAt;
         }
         const status = decision === "confirm" ? "confirmed" : "rejected";
         if (row.confirmation?.status !== "review") {

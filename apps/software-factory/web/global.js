@@ -810,7 +810,14 @@ export function createGlobalConsole({
       const form = document.getElementById("form-approval-action");
       form.dataset.factoryId = factoryId;
       form.dataset.runId = runId;
+      if (detail.summary?.actions?.kind !== "approval") throw new Error("该审批已不可用，请刷新待办。");
+      form.reset();
       form.dataset.approvalId = wait?.approvalId || "";
+      form.dataset.receiptDigest = detail.summary.actions.receiptDigest;
+      const strict = detail.state.approvalProvenance === "strict";
+      form.dataset.strict = String(strict);
+      form.querySelector('label[for="approval-action-comment"]').textContent = strict ? "受信宿主授权引用（必填）" : "人工审批依据（必填）";
+      form.querySelector("#approval-action-comment").placeholder = strict ? "输入本次审批的授权引用" : "说明批准或拒绝的明确依据";
       document.getElementById("approval-action-error").classList.add("hidden");
       dialog.showModal();
     } catch (err) {
@@ -1500,9 +1507,10 @@ export function createGlobalConsole({
       const decision = e.submitter?.value;
       if (decision !== "approve" && decision !== "reject") return;
       const comment = document.getElementById("approval-action-comment")?.value.trim() || "";
-      if (!comment) {
+      const strict = form.dataset.strict === "true";
+      if (!comment || (strict && !/^[a-f0-9]{64}$/.test(comment))) {
         if (errEl) {
-          errEl.textContent = "请填写人工审批依据。";
+          errEl.textContent = strict ? "请输入有效的受信宿主授权引用。" : "请填写人工审批依据。";
           errEl.classList.remove("hidden");
         }
         return;
@@ -1510,9 +1518,10 @@ export function createGlobalConsole({
       try {
         await api("POST", `/api/v1/sessions/${encodeURIComponent(form.dataset.runId)}/approve`, {
           factoryId: form.dataset.factoryId,
-          approvalId: form.dataset.approvalId,
+          approvalId: form.dataset.approvalId || undefined,
+          expectedReceiptDigest: form.dataset.receiptDigest,
           decision,
-          comment,
+          ...(strict ? { grantRef: comment } : { comment }),
           wait: false,
         });
         document.getElementById("dialog-approval-action")?.close();

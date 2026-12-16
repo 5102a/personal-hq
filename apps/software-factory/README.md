@@ -458,7 +458,7 @@ watcher.stop();
 
 其他进程可以向 `sf signals --factory sample` 的标准输入逐行发送 JSON，就绪条件限于 `dependencies`、`resources`、`external_inputs` 和 `verifier_environment`。进程在输入结束后退出。每行应包含 factoryId、runId、eventId、receiptDigest 和 trigger。receiptDigest 来自对应等待回执的 `detail.progress.receiptDigest`。相同事件重发使用同一个 eventId，条件发生新变化时使用新 ID。已就绪的任务会执行已配置的角色，需在获准环境使用。
 
-在本地 SDK 中，宿主可额外提供 `readApproval` 或 `queryNode`。审批只接受当前工厂、项目、运行、等待原因、节点、审批标识和回执摘要匹配的有效批准。读回还需要明确的 `decision: "approved"`、带时区的 expiresAt 以及非敏感 evidenceRef。审批事件不能自带批准决定。宿主负责核实签发方、权限、目标和时效。
+在本地 SDK 中，宿主可额外提供 `readApproval` 或 `queryNode`。审批只接受当前工厂、项目、运行、等待原因、节点、审批标识和回执摘要匹配的有效批准。读回还需要明确的 `decision: "approved"`、带时区的 expiresAt 以及非敏感 evidenceRef。严格模式需要下文的完整宿主证明。审批事件不能自带批准决定。宿主负责核实签发方、权限、目标和时效。
 
 ```ts
 const detail = await kernel.sessions.get(runId, factoryId);
@@ -524,8 +524,40 @@ if (run) {
 ```
 
 - `NodeInstance` 展示记录中的执行者、尝试次数、耗时、等待原因、等待对象和证据引用。查询不触发重试。遇到 `stale` 时先重新核对输入和上游运行，不能沿用旧的成功证据。
-- `ApprovalRequest` 区分人工决定、宿主核验和模型判断。人工处理时，从最新待办原样取出 `factoryId`、`projectId`、`runId`、`receiptDigest`、`reason`、`scope` 和已有的 `nodeId`、`approvalId`。调用 `kernel.approvals.decide` 时传入这些字段及 `source: "human"`、`decision: "approve" | "reject"`、非空依据 `basis` 和带时区的未来时间 `expiresAt`。过期或绑定不符时重新查询，不能重放旧批准。
+- `ApprovalRequest` 区分人工决定、宿主核验和模型判断。人工处理时，从最新待办原样取出 `factoryId`、`projectId`、`runId`、`receiptDigest`、`reason`、`scope` 和已有的 `nodeId`、`approvalId`。兼容审计模式调用 `kernel.approvals.decide` 时传入这些字段及 `source: "human"`、`decision: "approve" | "reject"`、非空依据 `basis` 和带时区的未来时间 `expiresAt`。过期或绑定不符时重新查询，不能重放旧批准。
 - 批准可能恢复执行。宿主负责核验操作者身份和权限。模型建议不能替代强制人工审批，恢复权限不涵盖付款、提交、发布或外部写入。外部操作仍由宿主按独立授权执行并读回。
+
+### 授权溯源和迁移
+
+1. 先用 `sf session approval-audit --factory <id> [--project <id>]` 或 `kernel.approvals.audit({ factoryId })` 读取可用历史。默认 `runtime.approvalProvenance: audit` 保留既有调用方式。未独立核验的决定和启动预批标记为「依据不详」。历史原文保持不变，`source: human` 不能证明某个具体人做过决定。
+2. 在受信本地宿主接好审批系统后，可给试点工厂配置 `runtime.approvalProvenance: strict`。旧等待如缺少绑定或配置已变，应核对后重新规划。配置回退不会解除已按严格模式创建的等待。工厂目录和 SDK 宿主属于本地信任边界，请限制写权限。摘要用于检测绑定变化，身份认证由审批系统完成。
+3. 新授权绑定当前待批回执、审批 ID、动作范围、交付单元、计划、输入版本、策略、基线和观测事件。宿主按 `requestDigest` 独立查证，核对人、动作、目标和有效期。`actorRef`、可选 `relayRef`、`executorRef` 和 `evidenceRef` 只用不透明标识。`version` 为递增正整数。请勿存入私聊、账号、令牌或原始消息。只把 `grantRef` 交给执行入口。
+
+`host.readApproval` 应返回受信审批系统保存的完整 `HostApproval`，没有适用决定时返回 `undefined`。下例的 `host` 由本地应用注入。不要用请求体、模型输出或默认文案拼装证明。
+
+```ts
+import { createFactoryKernel } from "@5102a/software-factory/sdk";
+
+const kernel = createFactoryKernel({ homeDir, approvalHost: host });
+const request = (await kernel.approvals.list(projectId, factoryId))
+  .find(row => row.runId === runId && row.status === "pending");
+if (request?.approvalId) {
+  const { approvalId, receiptDigest, nodeId, scope, reason } = request;
+  const target = { factoryId, approvalId, receiptDigest };
+  const grant = await kernel.approvals.capture(runId, target);
+  if (grant) {
+    await kernel.approvals.decide({
+      ...target, projectId, runId, nodeId, scope, reason, grantRef: grant.grantRef,
+      decision: grant.decision === "approved" ? "approve" : "reject",
+    });
+  }
+}
+```
+
+- 严格模式的 `approve: true` 只会请求检查已有授权。启动和并行派发先落实际待批快照，配置了 `approvalHost` 的 SDK 可查询它所覆盖的黄灯授权。没有匹配记录时保留待批。就绪信号也只能由受信宿主独立回读。计划预览、节点确认、黄灯执行与观测确认分开核验。
+- CLI 使用 `sf resume <runId> --approve --approval-id <id> --grant <ref>` 或 `sf session approve <runId> --approval-id <id> --grant <ref> [--reject]`。Web、HTTP、RemoteClient 和 MCP `sf_resume_session` 传 `grantRef`。这些入口无法签发或撤回授权。相同授权重投只返回当前结果，冲突和失效引用不增加执行。观测决定只确认对应事件，仍以 `progress.lock` 串行化。
+- 已登记的授权保存在本地运行的 `authorizations/`。受信宿主应把撤回事件同步到 `kernel.approvals.revoke(runId, { ...target, requestDigest, grantRef, version }, revocationRef)`。授权在等待兄弟节点或资源期间失效，会在首次工作区写入前重新等待。已执行的动作不因撤回而回滚。
+- 受信宿主显式替代待批运行时调用 `kernel.approvals.supersede(runId, { factoryId, receiptDigest, replacementRunId, replacementReceiptDigest, evidenceRef })`。审批、撤回和替代先锁定同一交付单元，再锁定运行并核对当前版本。并发冲突需重新读取待办。所有外部写入仍需 `coordinateAction` 与独立的 `ActionGrant`。
 
 ### Web 控制台与 HTTP
 

@@ -461,6 +461,9 @@ export function validateFactoryConfig(raw: unknown): {
   }
 
   const runtimeRaw = isRecord(raw.runtime) ? raw.runtime : {};
+  if (runtimeRaw.approvalProvenance !== undefined && runtimeRaw.approvalProvenance !== "audit" && runtimeRaw.approvalProvenance !== "strict") {
+    issues.push({ path: "runtime.approvalProvenance", message: "Expected audit or strict" });
+  }
   if (runtimeRaw.commitMode !== undefined && runtimeRaw.commitMode !== "verify-only" && runtimeRaw.commitMode !== "commit") {
     issues.push({ path: "runtime.commitMode", message: "Expected verify-only or commit" });
   }
@@ -653,6 +656,8 @@ export function validateFactoryConfig(raw: unknown): {
     },
     runtime: {
       ...(runtimeRaw.resources ? { resources: runtimeRaw.resources as FactoryConfig["runtime"]["resources"] } : {}),
+      ...(runtimeRaw.approvalProvenance === "strict" || runtimeRaw.approvalProvenance === "audit"
+        ? { approvalProvenance: runtimeRaw.approvalProvenance } : {}),
       commitMode: runtimeRaw.commitMode === "commit" ? "commit" : "verify-only",
       ...(isNonEmptyString(runtimeRaw.worktreesDir) ? { worktreesDir: runtimeRaw.worktreesDir } : {}),
       runsDir: isNonEmptyString(runtimeRaw.runsDir) ? String(runtimeRaw.runsDir) : "./runs",

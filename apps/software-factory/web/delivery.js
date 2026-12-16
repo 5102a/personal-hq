@@ -25,7 +25,7 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
     review: "待复核", rolled_back: "已回滚", running: "运行中", cancelled: "已取消",
     paused_for_approval: "待审批", waiting_inputs: "等待输入", blocked_red_gate: "红灯拦截",
     failed_error: "运行出错", failed_exhausted: "重试耗尽", failed_scope_violation: "超出范围",
-    yellow_gate_approval: "黄灯审批", decision_gate_escalation: "裁判升级人工",
+    legacy_approval: "历史批准", startup_preapproval: "启动预批", yellow_gate_approval: "黄灯审批", decision_gate_escalation: "裁判升级人工",
     dry_run_plan_only: "仅预览计划", external_inputs: "外部输入", verifier_environment: "验证环境",
     dependencies: "上游依赖", resources: "等待资源", node_review: "节点复核", observation_review: "观测复核",
     stale: "证据已失效", live: "已生效", delivered: "已交付", pipeline: "流水线", delivery: "交付",
@@ -313,13 +313,19 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
         ["截止时间", r.expiresAt ? fmtTime(r.expiresAt) : "未指定"], ["决定时间", fmtTime(r.decidedAt)]])}
       <div>回执摘要 <code>${esc(r.receiptDigest)}</code></div>
       <div>依据 · ${esc(r.basis)}</div>
+      ${r.provenance === "unverified" ? '<div class="delivery-wait">依据不详，未核实授权人</div>' : ""}
+      ${r.authorization ? fields([["授权人", r.authorization.actorRef], ["转交人", r.authorization.relayRef || "无"],
+        ["执行者", r.authorization.executorRef], ["授权版本", r.authorization.version], ["授权依据", r.authorization.evidenceRef],
+        ["授权状态", r.authorization.revokedAt ? "已撤回" : "已核验"]]) : ""}
+      ${r.requestDigest ? `<div>请求摘要 <code>${esc(r.requestDigest)}</code></div>` : ""}
       ${r.relatedRunId ? `<button class="btn btn-sm" type="button" data-session="${esc(r.relatedRunId)}">查看关联运行 ${esc(r.relatedRunId)}</button>` : ""}
       ${r.evidenceRef ? `<div>证据 <code>${esc(r.evidenceRef)}</code></div>` : ""}
       ${r.status === "pending" && expired ? `<div class="delivery-wait">审批已过期，运行仍需等待有效决定。</div>` : ""}
       ${actionable ? `<form id="delivery-decision" class="stack">
         <div class="form-field">
-          <label for="delivery-basis">人工决定依据（必填）</label>
-          <textarea id="delivery-basis" name="basis" rows="3" required></textarea>
+          <label for="delivery-basis">${r.requiresGrant ? "受信宿主授权引用" : "人工决定依据"}（必填）</label>
+          ${r.requiresGrant ? '<input id="delivery-basis" name="basis" required pattern="[a-f0-9]{64}" autocomplete="off">' :
+            '<textarea id="delivery-basis" name="basis" rows="3" required></textarea>'}
         </div>
         ${meta("本次决定自提交起最多有效 5 分钟，且不超过原截止时间。批准可能恢复运行，不授权外部写入。")}
         <div class="action-group">
@@ -375,7 +381,8 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
     const { runId, nodeId, approvalId, receiptDigest, reason, scope } = r;
     void submit(url("approvals/decide"), {
       factoryId, projectId, runId, nodeId, approvalId, receiptDigest, reason, scope,
-      source: "human", decision, basis, expiresAt: new Date(until).toISOString(),
+      decision, expiresAt: new Date(until).toISOString(),
+      ...(r.requiresGrant ? { grantRef: basis } : { source: "human", basis }),
     }, "审批决定已提交");
   });
 
