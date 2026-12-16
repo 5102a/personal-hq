@@ -162,7 +162,8 @@ export interface PruneWorkspacesResult {
 
 export function pruneWorkspaces(
   factoryRoot: string,
-  opts: PruneWorkspacesOptions = {}
+  opts: PruneWorkspacesOptions = {},
+  runsDir = path.join(factoryRoot, "runs"),
 ): PruneWorkspacesResult {
   const reg = loadWorkspaceRegistry(factoryRoot);
   const pruned: string[] = [];
@@ -184,6 +185,13 @@ export function pruneWorkspaces(
       continue;
     }
     try {
+      const dir = path.join(runsDir, w.runId);
+      const file = path.join(dir, "state.json");
+      if (fs.existsSync(path.join(dir, "recovery.pending.json")) ||
+          (fs.existsSync(file) && JSON.parse(fs.readFileSync(file, "utf8")).status === "running")) {
+        skipped.push({ workspaceId: w.workspaceId, reason: "active or unconfirmed execution" });
+        continue;
+      }
       if (w.worktreePath && fs.existsSync(w.worktreePath) && w.targetRepo && fs.existsSync(w.targetRepo)) {
         removeWorktree(
           w.targetRepo,

@@ -34,6 +34,7 @@ const reasons = new Map(Object.entries({
   provider_unconfirmed: "尚未确认执行结果，请先核对", execution_error: "执行出错",
   operator_cancelled: "操作人已取消", scope_violation: "超出允许的变更范围",
   failed_scope_violation: "变更超出授权范围", failed_exhausted: "修复次数已用尽",
+  recovery: "已核对失联现场，等待手动恢复", needs_reconciliation: "中断后待人工核对",
   invalid_approval: "审批无效或已过期", verification: "等待验证结果", review: "等待复核",
   work_order: "核对工单输入", waiting_inputs: "等待补充输入", paused_for_approval: "等待批准",
   retry: "重新尝试", fallback: "切换备用执行者", observation: "核对外部观测",

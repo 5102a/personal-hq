@@ -27,6 +27,7 @@ import {
 import type { DecomposeTaskInput } from "./delivery/decompose.js";
 import { listSessionSummariesInRunsDir, loadSessionDetail } from "./kernel/session-store.js";
 import { decorateDelivery, type DeliveryEvidence } from "./delivery/target.js";
+import { PENDING_RECOVERY } from "./runtime/recovery-check.js";
 import { decorateNodes } from "./delivery/nodes.js";
 import { checkRunId, resumeRun, runWorkOrder, verifyRevision } from "./engine/orchestrator.js";
 import {
@@ -202,6 +203,7 @@ Usage:
     sf session list [--factory <id>] [--project <project-id>] [--status <status>] [--limit <n>]
     sf session show <session-id> [--factory <id>]
     sf session events <session-id> [--after <seq>]
+    sf session reconcile <session-id> --factory <id> [--confirm <snapshot-digest>]
     sf session approval-audit [--factory <id>] [--project <project-id>]
     sf session approve <session-id> [--approval-id <id>] [--grant <ref>] [--reject] [--comment <text>]
     sf session cancel <session-id>
@@ -843,6 +845,16 @@ async function handleSessionCommand(
       );
       return;
     }
+    case "reconcile": {
+      const id = parsed.positionals[1];
+      if (!id || !factoryId) throw new Error("Missing session id or --factory");
+      const expectedSnapshot = getStringFlag(parsed.flags, "confirm");
+      if (parsed.flags.confirm !== undefined && !expectedSnapshot) throw new Error("Missing recovery snapshot");
+      console.log(JSON.stringify(await kernel.recovery.reconcileRun(id, factoryId, {
+        dryRun: !expectedSnapshot, expectedSnapshot,
+      }), null, 2));
+      return;
+    }
     case "approval-audit":
       console.log(JSON.stringify(await kernel.approvals.audit({ factoryId, projectId: getStringFlag(parsed.flags, "project") }), null, 2));
       return;
@@ -867,7 +879,7 @@ async function handleSessionCommand(
       return;
     }
     default:
-      throw new Error(`Unknown session subcommand '${sub}'. Use list|show|events|approval-audit|approve|cancel.`);
+      throw new Error(`Unknown session subcommand '${sub}'. Use list|show|events|reconcile|approval-audit|approve|cancel.`);
   }
 }
 
@@ -2202,6 +2214,9 @@ async function main(): Promise<void> {
         const stateFile = path.join(runsDir, runId, "state.json");
         if (!fs.existsSync(stateFile)) throw new Error(`Run state not found: ${stateFile}`);
         const st = JSON.parse(fs.readFileSync(stateFile, "utf8")) as RunState;
+        if (st.status === "running" || fs.existsSync(path.join(runsDir, runId, PENDING_RECOVERY))) {
+          throw new Error("Cannot clean an active or unconfirmed execution");
+        }
         if (st.worktreeCreated === false) throw new Error("Run does not own a worktree");
         await removeWorktree(st.targetRepo, st.worktreePath, st.worktreeBranch, deleteBranch, {
           silentExecMode: config.runtime.silentExecMode,

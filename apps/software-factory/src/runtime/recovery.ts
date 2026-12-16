@@ -5,36 +5,37 @@ import {
   loadFactoryConfig,
   resolveEffectiveWorkOrder,
 } from "../config/loader.js";
-import { isPidAlive } from "../daemon/lock.js";
-import { loadRunState, saveRunState, writeJsonAtomic, writeRunReceipt } from "../engine/gate.js";
+import { recoveryCheck, PENDING_RECOVERY } from "./recovery-check.js";
+import { inspectOwnerProcess } from "./watchdog.js";
+import { digest } from "../state/actions.js";
+import { claimApproval, opaqueRef, validDecisionExpiry } from "../state/authorization.js";
+import { publishOnce } from "../verifier/evidence.js";
+import { loadRunState, saveRunState, writeRunReceipt } from "../engine/gate.js";
 import { resolveInputs } from "../engine/inputs.js";
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
-import { waitSpanId } from "../trace/runtime.js";
+import { waitSpanId, traceReceipt } from "../trace/runtime.js";
 import { appendTrace, freezeLegacyBeforeMutation, readTrace } from "../trace/store.js";
 import type {
   FactoryConfig,
   RunReceipt,
   RunState,
   RunStatus,
-  SideEffectKind,
-  SideEffectRecord,
   StageName,
-  WorkOrder,
 } from "../types.js";
-import { getChangedFiles, inspectRepo, resolveBase, type GitExecContext } from "../workspace/git-worktree.js";
+import { getChangedFiles, getWorktreeDiff, resolveBase } from "../workspace/git-worktree.js";
 
 export const RECONCILIATION_FILENAME = "reconciliation.json";
 
-const SAFE_PRE_BUILD_STAGES = new Set<StageName>(["intake", "plan", "verify"]);
-const NON_MUTATING_SIDE_EFFECT_KINDS = new Set<SideEffectKind>([
-  "decision_audit",
-  "test_report",
-  "compiled_config",
-]);
-
 export type SuggestedReconciliationAction = "replan" | "discard_and_retry" | "manual_takeover";
 
+export interface RecoveryHost {
+  /** Independent, read-only evidence that every outstanding effect in this snapshot has stopped or settled. */
+  readSettlement(request: { factoryId: string; runId: string; snapshotDigest: string; lastSeq: number; holds: string[] }):
+    Promise<{ snapshotDigest: string; evidenceRef: string; settled: true; expiresAt: string } | undefined>;
+}
+
 export interface ReconciliationReport {
+  settlementRef?: string;
   runId: string;
   factoryId: string;
   classification: "needs_reconciliation";
@@ -47,6 +48,10 @@ export interface ReconciliationReport {
 }
 
 export interface ReconcileRunOptions {
+  recoveryHost?: RecoveryHost;
+  expectedSnapshot?: string;
+  homeDir?: string;
+  configPath?: string;
   runDir: string;
   factoryId?: string;
   config?: FactoryConfig;
@@ -58,6 +63,13 @@ export interface ReconcileRunOptions {
 }
 
 export interface ReconcileRunResult {
+  snapshotDigest?: string;
+  proposedStatus?: RunStatus;
+  lastSeq?: number;
+  mode?: FactoryConfig["runtime"]["recoveryMode"];
+  holds: string[];
+  canApply: boolean;
+  applied: boolean;
   runId: string;
   factoryId: string;
   runDir: string;
@@ -89,34 +101,6 @@ export interface ReconcileStartupSummary {
   errors: Array<{ factoryId: string; runId?: string; error: string }>;
 }
 
-function readTraceOwnerPid(runDir: string): { pid: number | null; alive: boolean } {
-  const ownerFile = path.join(runDir, "trace-owner.json");
-  try {
-    const stat = fs.lstatSync(ownerFile, { throwIfNoEntry: false });
-    if (!stat || !stat.isFile()) return { pid: null, alive: false };
-    const parsed = JSON.parse(fs.readFileSync(ownerFile, "utf8")) as { pid?: unknown };
-    if (typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0) {
-      return { pid: parsed.pid, alive: isPidAlive(parsed.pid) };
-    }
-  } catch {
-    // Malformed or unreadable owner marker counts as missing/dead.
-  }
-  return { pid: null, alive: false };
-}
-
-function cleanupDeadTraceOwner(runDir: string): void {
-  const ownerFile = path.join(runDir, "trace-owner.json");
-  const owner = readTraceOwnerPid(runDir);
-  if (owner.alive) return;
-  try {
-    if (fs.existsSync(ownerFile)) {
-      fs.unlinkSync(ownerFile);
-    }
-  } catch {
-    // Best-effort cleanup after state has transitioned out of running.
-  }
-}
-
 export function readReconciliationReport(runDir: string): ReconciliationReport | null {
   const filePath = path.join(runDir, RECONCILIATION_FILENAME);
   if (!fs.existsSync(filePath)) return null;
@@ -140,6 +124,7 @@ export function hasReconciliationMarker(
   runDir: string,
   state?: { error?: string | null; wait?: RunState["wait"] }
 ): boolean {
+  if (fs.lstatSync(path.join(runDir, PENDING_RECOVERY), { throwIfNoEntry: false })) return true;
   if (fs.existsSync(path.join(runDir, RECONCILIATION_FILENAME))) {
     const report = readReconciliationReport(runDir);
     if (!report || report.classification === "needs_reconciliation") return true;
@@ -153,433 +138,217 @@ export function hasReconciliationMarker(
   return false;
 }
 
-function inspectRunSideEffects(
-  runDir: string,
-  runId: string
-): { mutatingCount: number; corrupt: boolean } {
-  const filePath = path.join(runDir, "side-effects.json");
-  if (!fs.existsSync(filePath)) return { mutatingCount: 0, corrupt: false };
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    if (!Array.isArray(parsed)) return { mutatingCount: 1, corrupt: true };
-    const entries = (parsed as SideEffectRecord[]).filter(
-      (entry) => !entry.runId || entry.runId === runId
-    );
-    const mutating = entries.filter((entry) => !NON_MUTATING_SIDE_EFFECT_KINDS.has(entry.kind));
-    return { mutatingCount: mutating.length, corrupt: false };
-  } catch {
-    return { mutatingCount: 1, corrupt: true };
-  }
+function readInputs(dir: string, state: RunState, config: FactoryConfig, opts: ReconcileRunOptions) {
+  const configDir = path.dirname(state.configPath);
+  const resolved = resolveEffectiveWorkOrder(state.specPath, config, {
+    projectsDir: opts.projectsDir ?? path.join(configDir, "projects"),
+    pipelinesDir: opts.pipelinesDir ?? path.join(configDir, "pipelines"),
+  });
+  const { spec, project, pipeline } = resolved;
+  if (spec.metadata.id !== state.specId || resolved.projectId !== state.projectId ||
+      resolved.pipelineId !== state.pipelineId || path.resolve(path.dirname(state.specPath), spec.target.repo) !== state.targetRepo ||
+      (spec.target.baseBranch && spec.target.baseBranch !== state.baseBranch)) throw new Error("Run scope changed");
+  const inputs = resolveInputs(spec, project);
+  const snapshot = runSnapshot(state, spec, config, pipeline);
+  const planFile = path.join(dir, "plan.json");
+  const plan = fs.existsSync(planFile) ? JSON.parse(fs.readFileSync(planFile, "utf8")) : null;
+  const stale = (state.inputDigest && state.inputDigest !== snapshot) ||
+    Object.entries(state.inputVersions ?? {}).some(([id, version]) => version !== inputs.versions[id]) ||
+    digest(plan) !== digest(state.plan ?? null) || inputs.gaps.length > 0;
+  const gate = pipeline?.decisionGates?.intake ?? config.decisionGates?.intake;
+  const pendingGate = gate && config.decisionUnits && Object.keys(config.decisionUnits).length &&
+    !state.nodes?.some(n => n.nodeId === "decision:intake" && n.status === "passed");
+  return { spec, snapshot, inputs, stale, pendingGate, version: digest([snapshot, inputs, plan, config.runtime.recoveryMode]) };
 }
 
-function hasInFlightRemoteA2aTask(
-  runDir: string,
-  state: RunState,
-  config?: FactoryConfig
-): boolean {
-  const isA2aProvider = (providerId?: string): boolean => {
-    if (!providerId || !config?.providers) return false;
-    return config.providers[providerId]?.kind === "aether-a2a";
-  };
-
-  for (const node of state.nodes ?? []) {
-    if (node.status === "running" && isA2aProvider(node.assignedProvider)) {
-      return true;
-    }
-  }
-
-  try {
-    const journal = readTrace(runDir);
-    const activeA2aSpans = new Set<string>();
-    const activeDispatchSpans = new Set<string>();
-
-    for (const ev of journal.events) {
-      if (ev.kind === "dispatch" && ev.type === "dispatch.sent") {
-        if (isA2aProvider(ev.providerId) || Boolean(ev.taskId)) {
-          activeDispatchSpans.add(ev.spanId);
-        }
-      } else if (
-        ev.kind === "dispatch" &&
-        ["failed", "cancelled", "rejected", "unknown"].includes(ev.status)
-      ) {
-        activeDispatchSpans.delete(ev.spanId);
-      } else if (ev.kind === "agent" && ev.type === "agent.started") {
-        if (isA2aProvider(ev.providerId) || Boolean(ev.taskId)) {
-          activeA2aSpans.add(ev.spanId);
-          if (ev.parentSpanId) activeDispatchSpans.delete(ev.parentSpanId);
-        }
-      } else if (
-        ev.kind === "agent" &&
-        ["passed", "failed", "cancelled", "rejected", "unknown"].includes(ev.status)
-      ) {
-        activeA2aSpans.delete(ev.spanId);
-      }
-    }
-
-    if (activeA2aSpans.size > 0 || activeDispatchSpans.size > 0) {
-      return true;
-    }
-  } catch {
-    // Ignore trace read errors
-  }
-
-  return false;
+async function inspectWorktree(state: RunState, config: FactoryConfig) {
+  const dir = state.worktreePath;
+  const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!stat) return { dirtyFiles: [], version: undefined };
+  if (!stat.isDirectory()) throw new Error("Invalid worktree");
+  const head = await resolveBase(dir, "HEAD", config.runtime);
+  const dirtyFiles = await getChangedFiles(dir, config.runtime);
+  const diff = await getWorktreeDiff(dir, Infinity, config.runtime, dirtyFiles);
+  return { dirtyFiles, version: digest([head, dirtyFiles, diff, stat.dev, stat.ino]) };
 }
 
-function writeMinimalReceipt(
-  runDir: string,
-  state: RunState,
-  changedFiles: string[]
-): RunReceipt {
-  const finishedAt = new Date().toISOString();
-  const durationMs = Math.max(0, Date.parse(finishedAt) - Date.parse(state.startedAt));
-  const finalStatus: Exclude<RunStatus, "running"> =
-    state.status === "running" ? "failed_error" : state.status;
-  const receipt: RunReceipt = {
-    apiVersion: "software-factory/v1",
-    kind: "RunReceipt",
-    revision: state.revision,
-    requirementId: state.requirementId,
-    workflowVersion: state.workflowVersion,
-    dependencyRuns: state.dependencyRuns,
-    resourceId: state.resourceId,
-    executionNodes: state.executionNodes,
-    confirmations: state.confirmations,
-    operatorActions: state.operatorActions,
-    waitingMs: state.waitingMs ?? 0,
-    executionMs: Math.max(0, durationMs - (state.waitingMs ?? 0)),
-    wait: state.wait,
-    evidence: {
-      local: state.wait ? "pending" : "failed",
-      delivery: "unknown",
-      live: "unknown",
-    },
-    runId: state.runId,
-    ...(state.factoryId ? { factoryId: state.factoryId } : {}),
-    ...(state.projectId ? { projectId: state.projectId } : {}),
-    ...(state.pipelineId ? { pipelineId: state.pipelineId } : {}),
-    specId: state.specId,
-    status: finalStatus,
-    riskLevel: "yellow",
-    startedAt: state.startedAt,
-    finishedAt,
-    durationMs,
-    workspace: {
-      targetRepo: state.targetRepo,
-      baseBranch: state.baseBranch,
-      worktreeBranch: state.worktreeBranch,
-      worktreePath: state.worktreePath,
-      commitSha: state.commitSha,
-      changedFiles,
-      scopeViolations: [],
-    },
-    checks: state.lastChecks ?? [],
-    reviewProof: state.reviewProof,
-    review: state.lastReview ?? null,
-    repairRounds: state.repairRound ?? 0,
-    providersUsed: Array.from(new Set(state.providersUsed ?? [])),
-    warnings: state.warnings ?? [],
-    nextAction:
-      state.status === "waiting_inputs"
-        ? `Resolve ${state.wait?.reason ?? "startup_recovery"} and resume ${state.runId}`
-        : `Reconcile ${state.runId}: ${state.error ?? "needs_reconciliation"}`,
+async function inspectRecovery(opts: ReconcileRunOptions) {
+  const dir = path.resolve(opts.runDir);
+  const state = loadRunState(dir);
+  const factoryId = state.factoryId ?? opts.factoryId ?? path.basename(path.dirname(state.configPath));
+  const { runId, status } = state;
+  if (runId !== path.basename(dir) || (opts.factoryId && opts.factoryId !== factoryId) ||
+      (opts.configPath && path.resolve(opts.configPath) !== state.configPath) || !fs.lstatSync(dir).isDirectory() ||
+      !fs.lstatSync(path.join(dir, "state.json")).isFile()) throw new Error("Wrong recovery scope");
+  const result: ReconcileRunResult = {
+    runId, factoryId, runDir: dir, previousStatus: status, newStatus: status,
+    classification: "skipped_non_running", reason: "Run is not running", canApply: false, applied: false, holds: [],
   };
-  writeJsonAtomic(path.join(runDir, "receipt.json"), receipt);
-  return receipt;
+  if (status !== "running") return { result };
+  const owner = inspectOwnerProcess(dir);
+  if (opts.activeRunIds?.has(runId) || owner.ownerAlive) {
+    result.classification = "skipped_live";
+    result.reason = "Run is still owned by an active execution";
+    return { result };
+  }
+
+  const config = loadFactoryConfig(state.configPath, { homeDir: opts.homeDir });
+  const mode = config.runtime.recoveryMode ?? "manual";
+  const initial = recoveryCheck(dir, state, factoryId, opts.homeDir, config);
+  const holds = new Set(initial.holds);
+  if (!opts.homeDir) holds.add("lease_scope_missing");
+  if (mode === "inspect") holds.add("writes_disabled");
+  const reasons: string[] = [];
+  if (holds.has("remote_task_unconfirmed")) reasons.push("in-flight remote A2A task detected");
+  if (state.currentStage !== "plan" && state.currentStage !== "intake") reasons.push("interrupted after planning");
+  if (state.worktreeCreated || state.commitSha || state.repairRound || state.plan || initial.attempted ||
+      state.providersUsed?.length) reasons.push("prior execution cannot be replayed");
+  if (initial.effects) reasons.push("recorded " + initial.effects + " mutating side-effect(s)");
+  if (hasReconciliationMarker(dir, state)) holds.add("recovery_incomplete");
+  if (fs.existsSync(path.join(dir, "receipt.json"))) {
+    const prior: RunReceipt = JSON.parse(fs.readFileSync(path.join(dir, "receipt.json"), "utf8"));
+    if (prior.runId !== runId || prior.factoryId !== state.factoryId || prior.projectId !== state.projectId ||
+        !["paused_for_approval", "waiting_inputs"].includes(prior.status)) holds.add("receipt_conflict");
+    reasons.push("an earlier waiting receipt exists");
+  }
+  let inputs: ReturnType<typeof readInputs> | undefined;
+  try {
+    inputs = readInputs(dir, state, config, opts);
+    if (inputs.stale) reasons.push("inputs, permissions or plan changed");
+    if (inputs.pendingGate) reasons.push("incomplete intake decision gate");
+    if (inputs.spec.metadata.riskLevel === "red") reasons.push("red-gate work order");
+  } catch { holds.add("inputs_unconfirmed"); }
+
+  let dirtyFiles: string[] = [];
+  let worktree: string | undefined;
+  let base: string | undefined;
+  try {
+    if (!state.baseSha || !state.baseBranch) throw new Error();
+    base = await resolveBase(state.targetRepo, state.baseBranch, config.runtime);
+    if (base !== state.baseSha) reasons.push("Base branch HEAD changed since run started");
+  } catch { holds.add("base_unconfirmed"); }
+  try {
+    ({ dirtyFiles, version: worktree } = await inspectWorktree(state, config));
+    if (worktree) {
+      reasons.push(dirtyFiles.length ? "worktree has uncommitted changes" : "existing worktree requires inspection");
+    } else if (state.worktreeCreated) holds.add("worktree_missing");
+  } catch { holds.add("worktree_unconfirmed"); }
+
+  const unresolved = [...holds].sort();
+  let settlement: { evidenceRef: string; expiresAt: string } | undefined;
+  const provable = ["dispatch_unconfirmed", "child_unconfirmed", "remote_task_unconfirmed", "external_action_unconfirmed"];
+  if (opts.recoveryHost && unresolved.length && unresolved.every(item => provable.includes(item))) {
+    const snapshotDigest = digest([factoryId, runId, initial.version, inputs?.version, base, worktree, unresolved]);
+    const proof = await opts.recoveryHost.readSettlement({ factoryId, runId, snapshotDigest,
+      lastSeq: initial.lastSeq, holds: [...unresolved] });
+    if (proof?.settled === true && proof.snapshotDigest === snapshotDigest && opaqueRef(proof.evidenceRef) &&
+        validDecisionExpiry(proof.expiresAt)) {
+      settlement = { evidenceRef: proof.evidenceRef, expiresAt: proof.expiresAt };
+      reasons.push("host confirmed prior effects, do not re-dispatch");
+      holds.clear();
+    }
+  }
+  const verify = () => {
+    if (settlement && !validDecisionExpiry(settlement.expiresAt)) throw new Error("Stale recovery evidence");
+    const current = loadRunState(dir);
+    const next = recoveryCheck(dir, current, factoryId, opts.homeDir, config);
+    if (next.version !== initial.version || opts.activeRunIds?.has(runId)) throw new Error("Stale recovery snapshot: execution changed");
+    if (inputs && readInputs(dir, current, loadFactoryConfig(state.configPath, { homeDir: opts.homeDir }), opts).version !== inputs.version) {
+      throw new Error("Stale recovery snapshot: inputs changed");
+    }
+  };
+  verify();
+  result.holds = [...holds].sort();
+  result.lastSeq = initial.lastSeq;
+  result.mode = mode;
+  result.canApply = !holds.size;
+  result.classification = reasons.length || holds.size ? "needs_reconciliation" : "safe_auto_resume";
+  const safe = result.classification === "safe_auto_resume";
+  result.proposedStatus = holds.size ? "running" : safe ? "waiting_inputs" : "failed_error";
+  result.reason = safe ? "Owner exited before dispatch. Recheck admission before resuming."
+    : [...reasons, ...result.holds].join(", ");
+  result.snapshotDigest = digest([factoryId, runId, initial.version, inputs?.version, base, worktree, result.proposedStatus, result.holds, settlement]);
+  if (!safe) {
+    result.report = { factoryId, runId, ...(settlement && { settlementRef: settlement.evidenceRef }), classification: "needs_reconciliation", reason: result.reason,
+      lastStage: state.currentStage, dirtyFiles, sideEffectsCount: initial.effects,
+      suggestedActions: holds.size ? ["manual_takeover"] : ["replan", "discard_and_retry", "manual_takeover"],
+      detectedAt: (opts.now?.() ?? new Date()).toISOString() };
+  }
+  const recheck = async () => {
+    if ((await inspectWorktree(state, config)).version !== worktree ||
+        await resolveBase(state.targetRepo, state.baseBranch, config.runtime) !== base) {
+      throw new Error("Stale recovery snapshot: Git state changed");
+    }
+    verify();
+  };
+  return { result, state, inputs, recheck };
+}
+
+async function applyRecovery(opts: ReconcileRunOptions, expected: string, startup: boolean) {
+  const dir = path.resolve(opts.runDir);
+  const release = claimApproval(dir);
+  try {
+    const { result, state, inputs, recheck } = await inspectRecovery(opts);
+    if (expected !== result.snapshotDigest || !state || !recheck) throw new Error("Stale recovery snapshot");
+    if (!result.canApply || !inputs || (startup && result.mode !== "startup")) throw new Error("Unconfirmed recovery. Keep the scheduling slot.");
+    const now = (opts.now?.() ?? new Date()).toISOString();
+    const ownerPath = path.join(dir, "trace-owner.json");
+    const owner = fs.readFileSync(ownerPath, "utf8");
+    const marker = path.join(dir, PENDING_RECOVERY);
+    const receiptPath = path.join(dir, "receipt.json");
+    const oldReceipt = fs.existsSync(receiptPath) ? fs.readFileSync(receiptPath, "utf8") : undefined;
+    await recheck();
+    // A partial transition must remain visibly blocked even if receipt publication fails.
+    publishOnce(marker, JSON.stringify({ runId: state.runId, expected, previousStatus: state.status, at: now }));
+    if (oldReceipt) publishOnce(path.join(dir, "recovery", expected + ".receipt.json"), oldReceipt);
+    if (!freezeLegacyBeforeMutation(dir)) throw new Error("Unable to preserve recovery history");
+    const report = result.report;
+    state.approved = false;
+    for (const node of state.nodes ?? []) {
+      if (node.status !== "running") continue;
+      node.status = report ? "failed" : "pending";
+      if (report) { node.finishedAt = now; node.error = "needs_reconciliation: " + result.reason; }
+    }
+    if (report) {
+      result.reconciliationPath = path.join(dir, RECONCILIATION_FILENAME);
+      publishOnce(result.reconciliationPath, JSON.stringify(report));
+      state.status = "failed_error";
+      state.error = "needs_reconciliation: " + result.reason;
+    } else {
+      state.status = "waiting_inputs";
+      state.currentStage = "plan";
+      state.error = null;
+      state.wait = { reason: startup ? "resources" : "recovery", since: now,
+        gaps: [{ owner: "host", inputs: [startup ? "startup_recovery" : "explicit_resume"] }] };
+      state.inputDigest = inputs.snapshot;
+      state.inputVersions = inputs.inputs.versions;
+    }
+    saveRunState(dir, state);
+    const receipt = writeRunReceipt(dir, state, inputs.spec, report?.dirtyFiles ?? [], []);
+    const spanId = state.wait ? waitSpanId(state.wait) : "recovery:" + expected.slice(0, 24);
+    if (!appendTrace(dir, { source: "recovery", sourceEventId: "recovery:" + expected, spanId,
+      parentSpanId: "run", occurredAt: now, inputDigest: expected, stage: state.currentStage,
+      ...(report?.settlementRef && { evidenceRefs: [report.settlementRef] }),
+      kind: state.wait ? "wait" : "decision", type: state.wait ? "wait.started" : "recovery.confirmed",
+      reason: state.wait?.reason ?? "needs_reconciliation", status: state.wait ? "waiting" : "confirmed" })) {
+      throw new Error("Recovery trace not committed");
+    }
+    traceReceipt(dir, receipt, undefined, [spanId], report ? "needs_reconciliation" : undefined);
+    const committed = readTrace(dir);
+    if (!committed.coverage.complete || !committed.events.findLast(e => e.kind === "run" && e.spanId === "run")
+        ?.evidenceRefs?.includes("receipt:" + digest(receipt))) throw new Error("Recovery receipt trace not committed");
+    if (!fs.lstatSync(ownerPath).isFile() || fs.readFileSync(ownerPath, "utf8") !== owner ||
+        inspectOwnerProcess(dir).reason !== "owner_dead") throw new Error("Owner changed during recovery");
+    fs.unlinkSync(ownerPath);
+    fs.unlinkSync(marker);
+    return { ...result, applied: true, newStatus: state.status };
+  } finally { release(); }
 }
 
 export async function reconcileRun(opts: ReconcileRunOptions): Promise<ReconcileRunResult> {
-  const now = opts.now ?? (() => new Date());
-  const runDir = path.resolve(opts.runDir);
-  const state = loadRunState(runDir);
-  const factoryId =
-    state.factoryId ??
-    opts.factoryId ??
-    path.basename(path.dirname(state.configPath || runDir));
-  const previousStatus = state.status;
-
-  if (state.status !== "running") {
-    return {
-      runId: state.runId,
-      factoryId,
-      runDir,
-      previousStatus,
-      newStatus: state.status,
-      classification: "skipped_non_running",
-      reason: `Run is in non-running status '${state.status}'`,
-    };
-  }
-
-  const existingReport = readReconciliationReport(runDir);
-  if (existingReport) {
-    return {
-      runId: state.runId,
-      factoryId,
-      runDir,
-      previousStatus,
-      newStatus: state.status,
-      classification: "skipped_non_running",
-      reason: "Reconciliation report already exists",
-      reconciliationPath: path.join(runDir, RECONCILIATION_FILENAME),
-      report: existingReport,
-    };
-  }
-
-  const owner = readTraceOwnerPid(runDir);
-  if (opts.activeRunIds?.has(state.runId) || owner.alive) {
-    return {
-      runId: state.runId,
-      factoryId,
-      runDir,
-      previousStatus,
-      newStatus: state.status,
-      classification: "skipped_live",
-      reason: owner.alive
-        ? `Owner process ${owner.pid} is still alive`
-        : "Run is active in current kernel",
-    };
-  }
-
-  let config = opts.config;
-  if (!config && state.configPath && fs.existsSync(state.configPath)) {
-    try {
-      config = loadFactoryConfig(state.configPath);
-    } catch {
-      // Proceed with fallback metadata if factory config cannot be loaded.
-    }
-  }
-
-  const gitCtx: GitExecContext = {
-    silentExecMode: config?.runtime.silentExecMode ?? "node-hidden",
-    pythonwPath: config?.runtime.pythonwPath,
-  };
-
-  let resolvedWorkOrder: ReturnType<typeof resolveEffectiveWorkOrder> | undefined;
-  if (config && state.specPath && fs.existsSync(state.specPath)) {
-    try {
-      const configDir = path.dirname(state.configPath);
-      resolvedWorkOrder = resolveEffectiveWorkOrder(state.specPath, config, {
-        projectsDir: opts.projectsDir ?? path.join(configDir, "projects"),
-        pipelinesDir: opts.pipelinesDir ?? path.join(configDir, "pipelines"),
-      });
-    } catch {
-      // Handle missing/broken spec safely below.
-    }
-  }
-
-  const sideEffects = inspectRunSideEffects(runDir, state.runId);
-
-  let dirtyFiles: string[] = [];
-  let worktreeError: string | null = null;
-  if (state.worktreePath && fs.existsSync(state.worktreePath)) {
-    try {
-      dirtyFiles = await getChangedFiles(state.worktreePath, gitCtx);
-    } catch (err) {
-      worktreeError = err instanceof Error ? err.message : String(err);
-      dirtyFiles = ["<unreadable-worktree>"];
-    }
-  }
-
-  const remoteA2aInFlight = hasInFlightRemoteA2aTask(runDir, state, config);
-
-  let baseMismatchReason: string | null = null;
-  let resolvedHeadSha: string | undefined;
-  if (state.targetRepo && fs.existsSync(state.targetRepo)) {
-    try {
-      let branch = state.baseBranch;
-      if (!branch) {
-        const insp = await inspectRepo(state.targetRepo, gitCtx);
-        if (!insp.isGitRepo) {
-          baseMismatchReason = `Target repo is not a git repository: ${state.targetRepo}`;
-        } else {
-          branch = insp.currentBranch || "HEAD";
-          if (!opts.dryRun) state.baseBranch = branch;
-        }
-      }
-      if (!baseMismatchReason) {
-        resolvedHeadSha = await resolveBase(state.targetRepo, branch || "HEAD", gitCtx);
-        if (state.baseSha && resolvedHeadSha !== state.baseSha) {
-          baseMismatchReason = `Base branch HEAD changed since run started (expected ${state.baseSha}, got ${resolvedHeadSha})`;
-        }
-      }
-    } catch (err) {
-      baseMismatchReason = `Unable to verify base branch HEAD: ${err instanceof Error ? err.message : String(err)}`;
-    }
-  } else if (state.baseSha) {
-    baseMismatchReason = `Target repository does not exist to verify baseSha (${state.targetRepo})`;
-  }
-
-  const reconciliationReasons: string[] = [];
-  if (!SAFE_PRE_BUILD_STAGES.has(state.currentStage)) {
-    reconciliationReasons.push(`crashed during mutating stage '${state.currentStage}'`);
-  }
-  if (sideEffects.corrupt) {
-    reconciliationReasons.push("corrupt side-effects.json cannot establish clean state");
-  } else if (sideEffects.mutatingCount > 0) {
-    reconciliationReasons.push(
-      `recorded ${sideEffects.mutatingCount} mutating side-effect(s) in side-effects.json`
-    );
-  }
-  if (worktreeError) {
-    reconciliationReasons.push(`worktree inspection failed: ${worktreeError}`);
-  } else if (dirtyFiles.length > 0) {
-    reconciliationReasons.push(`worktree has ${dirtyFiles.length} uncommitted file(s)`);
-  }
-  if (remoteA2aInFlight) {
-    reconciliationReasons.push("in-flight remote A2A task detected");
-  }
-  if (baseMismatchReason) {
-    reconciliationReasons.push(baseMismatchReason);
-  }
-  if (resolvedWorkOrder?.spec.metadata.riskLevel === "red") {
-    reconciliationReasons.push("red-gate work order requires manual handling");
-  }
-  if (state.currentStage === "intake" && config) {
-    const intakeGate =
-      resolvedWorkOrder?.pipeline?.decisionGates?.intake ?? config.decisionGates?.intake;
-    if (
-      intakeGate &&
-      config.decisionUnits &&
-      Object.keys(config.decisionUnits).length > 0 &&
-      !state.nodes?.some((n) => n.nodeId === "decision:intake" && n.status === "passed")
-    ) {
-      reconciliationReasons.push("crashed before completing intake decision gate");
-    }
-  }
-
-  if (reconciliationReasons.length > 0) {
-    const reason = reconciliationReasons.join("; ");
-    const detectedAt = now().toISOString();
-    const report: ReconciliationReport = {
-      runId: state.runId,
-      factoryId,
-      classification: "needs_reconciliation",
-      reason,
-      dirtyFiles,
-      sideEffectsCount: sideEffects.mutatingCount,
-      lastStage: state.currentStage,
-      suggestedActions: ["replan", "discard_and_retry", "manual_takeover"],
-      detectedAt,
-    };
-    const reconciliationPath = path.join(runDir, RECONCILIATION_FILENAME);
-
-    if (!opts.dryRun) {
-      writeJsonAtomic(reconciliationPath, report);
-      for (const node of state.nodes ?? []) {
-        if (node.status === "running") {
-          node.status = "failed";
-          node.finishedAt = detectedAt;
-          node.error = `needs_reconciliation: ${reason}`;
-        }
-      }
-      state.status = "failed_error";
-      state.error = `needs_reconciliation: ${reason}`;
-      saveRunState(runDir, state);
-
-      if (resolvedWorkOrder) {
-        writeRunReceipt(runDir, state, resolvedWorkOrder.spec, dirtyFiles, []);
-      } else {
-        writeMinimalReceipt(runDir, state, dirtyFiles);
-      }
-
-      freezeLegacyBeforeMutation(runDir);
-      appendTrace(runDir, {
-        kind: "run",
-        type: "run.failed",
-        status: "failed",
-        spanId: "run",
-        source: "recovery",
-        sourceEventId: `recovery:reconcile:${state.runId}:${detectedAt}`,
-        reason: "needs_reconciliation",
-        stage: state.currentStage,
-        occurredAt: detectedAt,
-      });
-      cleanupDeadTraceOwner(runDir);
-    }
-
-    return {
-      runId: state.runId,
-      factoryId,
-      runDir,
-      previousStatus,
-      newStatus: opts.dryRun ? previousStatus : "failed_error",
-      classification: "needs_reconciliation",
-      reason,
-      reconciliationPath,
-      report,
-    };
-  }
-
-  // Safe auto-resume classification: pre-build / non-mutated / clean worktree / baseSha matched
-  const since = now().toISOString();
-  const reason = `Crashed cleanly in stage '${state.currentStage}' with no mutating side effects`;
-
-  if (!opts.dryRun) {
-    if (!state.baseSha && resolvedHeadSha) {
-      state.baseSha = resolvedHeadSha;
-    }
-    if (state.currentStage === "intake") {
-      state.currentStage = "plan";
-    }
-    for (const node of state.nodes ?? []) {
-      if (node.status === "running") {
-        node.status = "pending";
-      }
-    }
-    state.status = "waiting_inputs";
-    state.approved = false;
-    state.error = null;
-    state.wait = {
-      reason: "resources",
-      since,
-      gaps: [{ owner: "host", inputs: ["startup_recovery"] }],
-    };
-
-    if (resolvedWorkOrder && config) {
-      if (!state.inputVersions) {
-        state.inputVersions = resolveInputs(resolvedWorkOrder.spec, resolvedWorkOrder.project).versions;
-      }
-      if (!state.inputDigest) {
-        state.inputDigest = runSnapshot(
-          state,
-          resolvedWorkOrder.spec,
-          config,
-          resolvedWorkOrder.pipeline
-        );
-      }
-      saveRunState(runDir, state);
-      writeRunReceipt(runDir, state, resolvedWorkOrder.spec, [], []);
-    } else {
-      saveRunState(runDir, state);
-      writeMinimalReceipt(runDir, state, []);
-    }
-
-    freezeLegacyBeforeMutation(runDir);
-    const spanId = waitSpanId(state.wait);
-    appendTrace(runDir, {
-      kind: "wait",
-      type: "wait.started",
-      status: "waiting",
-      spanId,
-      parentSpanId: "run",
-      source: "recovery",
-      sourceEventId: `${spanId}:started`,
-      reason: state.wait.reason,
-      stage: state.currentStage,
-      occurredAt: since,
-    });
-    cleanupDeadTraceOwner(runDir);
-  }
-
-  return {
-    runId: state.runId,
-    factoryId,
-    runDir,
-    previousStatus,
-    newStatus: opts.dryRun ? previousStatus : "waiting_inputs",
-    classification: "safe_auto_resume",
-    reason,
-  };
+  if (opts.dryRun !== false) return (await inspectRecovery(opts)).result;
+  if (!opts.expectedSnapshot || !/^[0-9a-f]{64}$/.test(opts.expectedSnapshot)) throw new Error("Recovery preflight snapshot required");
+  return applyRecovery(opts, opts.expectedSnapshot, false);
 }
 
 export async function reconcileOnStartup(
@@ -628,16 +397,20 @@ export async function reconcileOnStartup(
         if (state.status !== "running") continue;
         summary.scannedRuns += 1;
 
-        const res = await reconcileRun({
-          runDir,
+        const request = {
+          runDir, homeDir: kernel.homeDir, configPath: factory.configPath,
           factoryId: factory.id,
           config,
           projectsDir: factory.projectsDir,
           pipelinesDir: factory.pipelinesDir,
           activeRunIds: liveIds,
           now: opts?.now,
-          dryRun: opts?.dryRun,
-        });
+          dryRun: true,
+        };
+        let res = await reconcileRun(request);
+        if (!opts?.dryRun && config.runtime.recoveryMode === "startup" && res.canApply && res.snapshotDigest) {
+          res = await applyRecovery(request, res.snapshotDigest, true);
+        }
 
         if (res.classification === "safe_auto_resume") {
           summary.safeAutoResume.push(res);

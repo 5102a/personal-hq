@@ -750,7 +750,7 @@ export class GlobalPoolRuntime {
   /**
    * Releases all leases belonging to a specific `runId`.
    */
-  releaseRunLeases(runId: string, nowMs = Date.now()): ReleaseRunLeasesResult {
+  releaseRunLeases(runId: string, nowMs = Date.now(), factoryId?: string): ReleaseRunLeasesResult {
     return this.withLock(() => {
       const store = this.readStoreRaw(nowMs);
       const reaped = this.reapStoreLeases(store, nowMs);
@@ -758,7 +758,7 @@ export class GlobalPoolRuntime {
       const released: PoolLease[] = [];
 
       for (const lease of store.leases) {
-        if (lease.runId === runId) {
+        if (lease.runId === runId && (!factoryId || lease.factoryId === factoryId)) {
           released.push(lease);
           this.releaseProbeRefIfMatched(store, lease);
         } else {

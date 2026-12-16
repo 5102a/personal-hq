@@ -1767,6 +1767,18 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             sendJson(res, 200, { sessionId, name: logName, content });
             return;
           }
+          if (sub === "reconcile" && method === "POST") {
+            if (!checkWriteAuth(req, res)) return;
+            const body = await readJsonBody(req);
+            const factoryId = sessionFactory(body.factoryId);
+            if (!factoryId || (body.dryRun !== undefined && typeof body.dryRun !== "boolean")) {
+              throw new Error("Explicit factory and valid recovery operation required");
+            }
+            sendJson(res, 200, await kernel.recovery.reconcileRun(sessionId, factoryId, {
+              dryRun: body.dryRun !== false, expectedSnapshot: typeof body.expectedSnapshot === "string" ? body.expectedSnapshot : undefined,
+            }));
+            return;
+          }
           if (sub === "resume" && method === "POST") {
             if (!checkWriteAuth(req, res)) return;
             const body = await readJsonBody(req);
@@ -1852,8 +1864,8 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
       }
       const msg = err instanceof Error ? err.message : String(err);
       const status = /not found|not registered/i.test(msg) ? 404 :
-        /invalid|missing|explicit.*confirm|full Git commit|dedicated verify-revision|revision rerun|separate admission|wrong revision|verification requires|pipeline version/i.test(msg) ? 400 :
-        /cold-start|readiness gate|cannot be approved|cannot be rejected|cannot be rolled back|superseded|compare newer run|stale comparison|plan preview/i.test(msg) ? 409 :
+        /invalid|missing|recovery preflight snapshot|required.*factory|explicit.*confirm|full Git commit|dedicated verify-revision|revision rerun|separate admission|wrong revision|verification requires|pipeline version/i.test(msg) ? 400 :
+        /stale recovery|unconfirmed recovery|already in use|stale or unverified delivery|cold-start|readiness gate|cannot be approved|cannot be rejected|cannot be rolled back|superseded|compare newer run|stale comparison|plan preview/i.test(msg) ? 409 :
         pathname.includes("/delivery/") && /expired|stale|expected|workflow|locked/i.test(msg) ? 409 : 500;
       sendJson(res, status, { error: msg });
     }

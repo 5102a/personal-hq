@@ -8,6 +8,8 @@ import { getReadyTasks, type DagTaskStatus } from "../parallel/dag.js";
 import { claim } from "../state/actions.js";
 import type { SignalResult } from "../state/signals.js";
 import type { FactoryEvent, FactoryEventType, FactorySummary, RunWait, SessionSummary } from "../types.js";
+import { isActiveSession } from "./watchdog.js";
+import { PENDING_RECOVERY } from "./recovery-check.js";
 import { hasReconciliationMarker } from "./recovery.js";
 
 export const DEFAULT_SCHEDULER_INTERVAL_MS = 5000;
@@ -101,7 +103,10 @@ export interface SchedulerTickSummary {
   activeFactories: string[];
   dispatched: SchedulerDispatchResult[];
   deferred: SchedulerDispatchResult[];
+  /** Includes reserved slots for unconfirmed executions, for compatibility. */
   runningCount: number;
+  activeCount: number;
+  heldCount: number;
 }
 
 export interface SchedulerStatus {
@@ -413,7 +418,7 @@ export class AutonomousScheduler {
           activeFactories: [...this.activeFactories],
           dispatched: [],
           deferred: [],
-          runningCount: 0,
+          runningCount: 0, heldCount: 0, activeCount: 0,
         } satisfies SchedulerTickSummary;
       })
       .finally(() => {
@@ -535,12 +540,16 @@ export class AutonomousScheduler {
 
     const rowsByFactory = new Map<string, SessionSummary[]>();
     const activeKeys = new Set<string>(this.inFlightTasks.keys());
+    const held = new Set<string>();
     for (const factory of factories) {
       const rows = this.kernel.sessions.list({ factoryId: factory.id });
       rowsByFactory.set(factory.id, rows);
       for (const r of rows) {
-        if (r.status === "running" || r.live) {
-          activeKeys.add(`${factory.id}:${r.sessionId}`);
+        const incomplete = fs.lstatSync(path.join(factory.runsDir, r.sessionId, PENDING_RECOVERY), { throwIfNoEntry: false });
+        if (r.status === "running" || r.live || incomplete) {
+          const key = `${factory.id}:${r.sessionId}`;
+          activeKeys.add(key);
+          if (incomplete || !isActiveSession(r)) held.add(key);
         }
       }
     }
@@ -780,6 +789,16 @@ export class AutonomousScheduler {
       for (const { candidate, fromQueueFile } of allCandidates) {
         const targetFactoryId = candidate.factoryId ?? factory.id;
         if (targetFactoryId !== factory.id) continue;
+        if (candidate.runId && rowsByFactory.get(factory.id)?.some(row => row.sessionId === candidate.runId &&
+            (row.status === "running" || row.wait?.reason === "recovery" ||
+             hasReconciliationMarker(path.join(factory.runsDir, row.sessionId), row)))) {
+          const item = { kind: "queued_spec", factoryId: factory.id, runId: candidate.runId, outcome: "deferred",
+            reason: "Existing execution requires reconciliation or explicit resume" } as const;
+          this.deferredCount++;
+          deferred.push(item);
+          await this.emitDispatch(item);
+          continue;
+        }
 
         const admission = await this.checkDispatchAdmission({
           kind: "queued_spec",
@@ -971,7 +990,7 @@ export class AutonomousScheduler {
       activeFactories: [...this.activeFactories],
       dispatched,
       deferred,
-      runningCount,
+      runningCount, heldCount: held.size, activeCount: runningCount - held.size,
     };
 
     if (this.onTick) {

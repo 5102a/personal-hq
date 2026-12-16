@@ -438,6 +438,17 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: "sf_reconcile_run",
+    description: "Inspect a lost run. Applying requires explicit dryRun=false and the same snapshot digest. Never retries a dispatched operation.",
+    inputSchema: {
+      type: "object", required: ["sessionId", "factoryId"],
+      properties: {
+        sessionId: { type: "string" }, factoryId: { type: "string" }, dryRun: { type: "boolean" },
+        expectedSnapshot: { type: "string" },
+      },
+    },
+  },
+  {
     name: "sf_resume_session",
     description: "Resume a waiting session after checking inputs and explicit approval.",
     inputSchema: {
@@ -1350,6 +1361,13 @@ async function callMcpTool(
           afterSeq: num("afterSeq") ?? 0,
         }),
       });
+    case "sf_reconcile_run": {
+      const factoryId = str("factoryId");
+      if (!factoryId || (args.dryRun !== undefined && typeof args.dryRun !== "boolean")) throw new Error("Invalid recovery request");
+      return textResult(await kernel.recovery.reconcileRun(String(args.sessionId ?? ""), factoryId, {
+        dryRun: args.dryRun !== false, expectedSnapshot: str("expectedSnapshot"),
+      }));
+    }
     case "sf_resume_session":
       return textResult(
         await kernel.sessions.resume(String(args.sessionId ?? ""), {

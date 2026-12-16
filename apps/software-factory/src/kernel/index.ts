@@ -296,6 +296,7 @@ export {
   readReconciliationReport,
   reconcileOnStartup,
   reconcileRun,
+  type RecoveryHost,
   type ReconcileRunOptions,
   type ReconcileRunResult,
   type ReconcileStartupOptions,

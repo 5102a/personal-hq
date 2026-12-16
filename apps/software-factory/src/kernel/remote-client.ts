@@ -216,6 +216,12 @@ export class RemoteFactoryClient {
       this.request<TraceDetail>("GET", this.tracePath(query, runId, true)),
   };
 
+  readonly recovery = {
+    reconcileRun: (sessionId: string, factoryId: string, opts?: { dryRun?: boolean; expectedSnapshot?: string }) =>
+      this.request<import("../runtime/recovery.js").ReconcileRunResult>(
+        "POST", `/api/v1/sessions/${encodeURIComponent(sessionId)}/reconcile`, { ...opts, factoryId }),
+  };
+
   readonly sessions = {
     list: (filter?: {
       factoryId?: string;
