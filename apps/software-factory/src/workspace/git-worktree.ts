@@ -14,6 +14,7 @@ export interface GitExecContext {
 async function runGit(args: string[], cwd: string, ctx?: GitExecContext) {
   return execSilent({
     command: "git",
+    ...(["status", "diff", "ls-files"].includes(args[0]!) && { env: { GIT_OPTIONAL_LOCKS: "0", GIT_NO_LAZY_FETCH: "1" } }),
     args,
     cwd,
     timeoutSec: 60,

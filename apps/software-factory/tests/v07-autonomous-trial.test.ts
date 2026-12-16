@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { recordTrace } from "../src/trace/store.js";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -352,7 +354,7 @@ describe("v0.7 End-to-End Autonomous Trial Suite", () => {
     const cfgRaw = fs.readFileSync(factory.configPath, "utf8");
     fs.writeFileSync(
       factory.configPath,
-      cfgRaw.replace(/kind:\s*mock/, `kind: mock\n    scenarioPath: ${scenarioPath.replace(/\\/g, "/")}`),
+      cfgRaw.replace(/runtime:\r?\n/, "runtime:\n  recoveryMode: startup\n").replace(/kind:\s*mock/, `kind: mock\n    scenarioPath: ${scenarioPath.replace(/\\/g, "/")}`),
       "utf8"
     );
 
@@ -390,6 +392,7 @@ describe("v0.7 End-to-End Autonomous Trial Suite", () => {
       runId: runIdA,
       factoryId: factory.id,
       projectId: "demo-app",
+      pipelineId: "feature-dev",
       specId: "clean-plan-spec",
       specPath: specA.specPath,
       configPath: factory.configPath,
@@ -452,6 +455,18 @@ describe("v0.7 End-to-End Autonomous Trial Suite", () => {
       path: dirtyWorktree,
       summary: "Partial mutating build output",
     });
+
+    for (const [id, dir] of [[runIdA, runDirA], [runIdB, runDirB]] as const) {
+      const invalid = await seedKernel.recovery.reconcileRun(id, factory.id);
+      assert(invalid.holds.includes("owner_invalid"));
+      assert.equal(loadRunState(dir).status, "running");
+      fs.writeFileSync(path.join(dir, "trace-owner.json"), JSON.stringify({ pid: deadPid, nonce: randomUUID() }));
+      recordTrace(dir, { kind: "run", type: "run.created", spanId: "run", status: "running", source: "engine" });
+      const preflight = await seedKernel.recovery.reconcileRun(id, factory.id);
+      assert.equal(preflight.mode, "startup");
+      assert.equal(preflight.canApply, true, preflight.reason);
+      assert.equal(preflight.proposedStatus, id === runIdA ? "waiting_inputs" : "failed_error");
+    }
 
     // Simulate daemon restart with a fresh kernel & server
     const server = await startFactoryServer({

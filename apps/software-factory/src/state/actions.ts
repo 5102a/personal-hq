@@ -8,13 +8,13 @@ export function digest(value: unknown): string {
 }
 
 // Local filesystem only. A dead process loses ownership, never the pending write record.
-export function claim(file: string): () => void {
+export function claim(file: string, reclaimDead = true): () => void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const owner = `${process.pid}-${crypto.randomUUID()}`;
   const temp = `${file}.${owner}`;
   fs.writeFileSync(temp, owner, { flag: "wx" });
   try {
-    if (fs.existsSync(file)) {
+    if (reclaimDead && fs.existsSync(file)) {
       const previous = fs.readFileSync(file, "utf8");
       const pid = Number(previous.split("-")[0]);
       if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Invalid lock owner");
@@ -36,7 +36,9 @@ export function claim(file: string): () => void {
   } finally {
     fs.unlinkSync(temp);
   }
-  return () => fs.unlinkSync(file);
+  return () => {
+    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() && fs.readFileSync(file, "utf8") === owner) fs.unlinkSync(file);
+  };
 }
 
 export interface ExternalAction {

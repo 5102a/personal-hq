@@ -612,6 +612,7 @@ export interface FactoryConfig {
     resources?: Record<string, { capabilities: string[]; enabled?: boolean; expiresAt?: string }>;
     commitMode?: "verify-only" | "commit";
     approvalProvenance?: "audit" | "strict";
+    recoveryMode?: "inspect" | "manual" | "startup";
     ledgerPath?: string;
     /** Enforces a single unified execution track so local agents are never duplicated across direct CLI + AetherDesk Hub. */
     transportMode?: TransportMode;
@@ -644,7 +645,7 @@ export interface ExternalInput {
 
 export interface RunWait {
   approvalId?: string;
-  reason: "yellow_gate_approval" | "decision_gate_escalation" | "dry_run_plan_only" | "external_inputs" | "verifier_environment" | "dependencies" | "resources" | "node_review";
+  reason: "yellow_gate_approval" | "decision_gate_escalation" | "dry_run_plan_only" | "external_inputs" | "verifier_environment" | "dependencies" | "resources" | "recovery" | "node_review";
   nodeId?: string;
   since: string;
   gaps: Array<{ owner: string; inputs: string[] }>;

@@ -172,7 +172,7 @@ export function resourceLockPath(homeDir: string, id: string) {
 export function reserveResource(homeDir: string, ids: string[]) {
   for (const id of ids) {
     try {
-      return { id, release: claim(resourceLockPath(homeDir, id)) };
+      return { id, release: claim(resourceLockPath(homeDir, id), false) };
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST" && (err as Error).message !== "Target already in use") throw err;
     }

@@ -161,7 +161,9 @@ import {
   reconcileOnStartup,
   reconcileRun,
   type ReconcileStartupOptions,
+  type RecoveryHost,
 } from "../runtime/recovery.js";
+import { PENDING_RECOVERY } from "../runtime/recovery-check.js";
 import { removeWorktree } from "../workspace/git-worktree.js";
 import {
   FactoryEventBus,
@@ -228,6 +230,7 @@ export interface CreateWorkOrderInput {
 }
 
 export interface FactoryKernelOptions {
+  recoveryHost?: RecoveryHost;
   approvalHost?: ApprovalHost;
   homeDir?: string;
   autoSeedDefaultFactory?: boolean;
@@ -361,10 +364,12 @@ export class SoftwareFactoryKernel {
   };
   private readonly activeSessions = new Map<string, ActiveSessionHandle>();
 
+  private readonly recoveryHost?: RecoveryHost;
   private readonly approvalHost?: ApprovalHost;
 
   constructor(opts?: FactoryKernelOptions) {
     this.approvalHost = opts?.approvalHost;
+    this.recoveryHost = opts?.recoveryHost;
     this.registry = new FactoryRegistryStore({
       homeDir: opts?.homeDir,
       autoSeedDefaultFactory: opts?.autoSeedDefaultFactory,
@@ -2140,7 +2145,9 @@ export class SoftwareFactoryKernel {
         if (state.runId !== sessionId || state.configPath !== loc.entry.configPath ||
             (state.factoryId !== undefined && state.factoryId !== loc.entry.id)) throw new Error("Run identity changed");
         // Another process may still be executing. A disk edit cannot cancel its controller.
-        if (state.status === "running") return { sessionId, cancelled: false, reason: "owner_unconfirmed" };
+        if (state.status === "running" || fs.existsSync(path.join(loc.runDir, PENDING_RECOVERY))) {
+          return { sessionId, cancelled: false, reason: "owner_unconfirmed" };
+        }
         if (state.status !== "paused_for_approval" && state.status !== "waiting_inputs") {
           return { sessionId, cancelled: false };
         }
@@ -2190,6 +2197,9 @@ export class SoftwareFactoryKernel {
     ): Promise<{ sessionId: string; branch: string; branchDeleted: boolean }> => {
       const loc = this.findSessionLocation(sessionId, opts?.factoryId);
       const state = loadRunState(loc.runDir);
+      if (state.status === "running" || fs.existsSync(path.join(loc.runDir, PENDING_RECOVERY))) {
+        throw new Error("Cannot clean an active or unconfirmed execution");
+      }
       if (state.worktreeCreated === false) throw new Error("Run does not own a worktree");
       const deleteBranch = Boolean(opts?.deleteBranch);
       await removeWorktree(state.targetRepo, state.worktreePath, state.worktreeBranch, deleteBranch, {
@@ -2516,7 +2526,9 @@ export class SoftwareFactoryKernel {
     prune: (opts?: PruneWorkspacesOptions & { factoryId?: string }): PruneWorkspacesResult => {
       const entry = this.resolveFactoryEntry(opts?.factoryId);
       const dirs = this.getFactoryDirs(entry);
-      const result = pruneWorkspaces(dirs.rootDir, opts);
+      const config = this.loadConfigForEntry(entry);
+      const runsDir = resolveRunsDirForConfig(config, entry.configPath, dirs.runsDirOverride);
+      const result = pruneWorkspaces(dirs.rootDir, opts, runsDir);
       this.eventBus.emit({
         factoryId: entry.id,
         type: "workspace.pruned",
@@ -2588,12 +2600,13 @@ export class SoftwareFactoryKernel {
     reconcileRun: async (
       runId: string,
       factoryId?: string,
-      opts?: { dryRun?: boolean; now?: () => Date }
+      opts?: { dryRun?: boolean; expectedSnapshot?: string; now?: () => Date }
     ) => {
       const loc = this.findSessionLocation(runId, factoryId);
       const dirs = this.getFactoryDirs(loc.entry);
       return reconcileRun({
-        runDir: loc.runDir,
+        runDir: loc.runDir, homeDir: this.homeDir, configPath: loc.entry.configPath,
+        expectedSnapshot: opts?.expectedSnapshot, recoveryHost: this.recoveryHost,
         factoryId: loc.entry.id,
         config: loc.config,
         projectsDir: dirs.projectsDir,

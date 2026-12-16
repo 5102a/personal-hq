@@ -356,6 +356,21 @@ sf session show "$RUN_ID" --factory personal-dev
 - `summary.actions` 区分预览、待审批、待比较、已替代和依据不可用。预览需显式 `sf resume <runId> --continue-plan` 进入准入，绿灯可能立即执行，黄灯仍需独立审批。已有后续本地通过时先核对差异，只有仍需执行原单时才使用 `sf resume <runId> --approve --compared-run <newerRunId>`。如回执含 `wait.approvalId`，同时指定 `--approval-id <id>`。新通过记录或 `previousRunId` 本身不会自动作废旧单。
 - 受信宿主可以在旧运行目录提供只读的 `supersession.json`，包含 `runId`、`receiptDigest`、`replacementRunId`、`replacementReceiptDigest` 和不透明的 `evidenceRef`。两份回执必须属于同一工厂、项目、需求、工单、流水线和交付单元。只有明确替代依据才能产生此记录。依据失效后停止快捷操作，保留历史记录。SF 不从聊天文本猜测替代关系。
 
+### 核对失去归属的运行
+
+默认 `runtime.recoveryMode` 为 `manual`。启动扫描只报告，状态查询不会执行接管。即使长时间静默，仍存活的进程也不能接管。命令行先预检，核对返回的 `holds`、`proposedStatus`、`reason` 和 `snapshotDigest`。
+
+```sh
+sf session reconcile <runId> --factory <factoryId>
+sf session reconcile <runId> --factory <factoryId> --confirm <snapshotDigest>
+```
+
+只有 `canApply` 为真且人工确认后才执行第二条。SDK 和 RemoteClient 使用 `recovery.reconcileRun(runId, factoryId, options)`，MCP 使用 `sf_reconcile_run`，HTTP 使用带鉴权的 `POST /api/v1/sessions/:id/reconcile`。这些入口默认只读。回写需同时传入 `dryRun: false` 和预检产生的 `expectedSnapshot`。锁内重新核对归属、状态、心跳、追踪、工作树、基线、输入与租约。现场变化须重新预检。
+
+- 从未派发且没有副作用的早期执行转为 `waiting_inputs`，等待显式 `sf resume` 再走准入及审批。已经执行过的任务不能重派，确认后以 `failed_error` 保存核对报告与工作树。原等待回执若存在则单独保留。
+- 归属不清、未收尾的本地或远端动作、未释放租约以及写入中断都保留占位。`activeCount` 是活跃数量，`heldCount` 是待核对占位，`runningCount` 同时计算两者。只有可信 SDK 宿主可用 `recoveryHost.readSettlement` 独立回读本次快照下所有待核对动作的收尾凭据。证据不能替代归属核验、释放租约或触发重试。
+- `inspect` 禁止恢复写入。只有显式启用 `startup` 才允许启动时按同一套检查收尾，满足早期安全条件的运行才交给调度器重新准入。无法确认的执行始终保持原状。
+
 ### 项目检查和外部输入
 
 以下为合成的 ProjectConfig 片段。工单可以替换 `defaults.gates` 中的默认数组。项目顶层 `requiredGates` 始终参与执行，工单可追加检查，同名且定义不同会被拒绝。

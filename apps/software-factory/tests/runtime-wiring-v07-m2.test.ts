@@ -20,6 +20,7 @@ import {
 } from "../src/kernel/index.js";
 import { handleMcpJsonRpc } from "../src/mcp/handler.js";
 import { startFactoryServer } from "../src/server/index.js";
+import { appendTrace } from "../src/trace/store.js";
 import { recordSideEffect } from "../src/state/workspace-ledger.js";
 
 function makeTempDir(t: TestContext, prefix: string): string {
@@ -325,7 +326,7 @@ describe("v0.7-M2: Runtime Wiring & Integration (Orchestrator, Kernel, Server, C
     const cfgRaw = fs.readFileSync(factory.configPath, "utf8");
     fs.writeFileSync(
       factory.configPath,
-      cfgRaw.replace(/kind:\s*mock/, `kind: mock\n    scenarioPath: ${scenarioPath.replace(/\\/g, "/")}`),
+      cfgRaw.replace(/runtime:\r?\n/, "runtime:\n  recoveryMode: startup\n").replace(/kind:\s*mock/, `kind: mock\n    scenarioPath: ${scenarioPath.replace(/\\/g, "/")}`),
       "utf8"
     );
 
@@ -361,6 +362,7 @@ describe("v0.7-M2: Runtime Wiring & Integration (Orchestrator, Kernel, Server, C
       runId: cleanRunId,
       factoryId: factory.id,
       projectId: "demo-app",
+      pipelineId: "feature-dev",
       specId: "crashed-yellow",
       specPath: yellowSpecPath,
       configPath: factory.configPath,
@@ -422,6 +424,19 @@ describe("v0.7-M2: Runtime Wiring & Integration (Orchestrator, Kernel, Server, C
       path: dirtyWorktree,
       summary: "Partial build edit",
     });
+
+    for (const [dir, specPath] of [[cleanRunDir, yellowSpecPath], [dirtyRunDir, dirtySpecPath]] as const) {
+      const spec = JSON.parse(fs.readFileSync(specPath, "utf8"));
+      fs.writeFileSync(specPath, JSON.stringify({ ...spec, project: "demo-app" }));
+      fs.writeFileSync(path.join(dir, "trace-owner.json"), JSON.stringify({ pid: 99999991, nonce: randomUUID() }));
+      appendTrace(dir, { kind: "run", type: "run.created", spanId: "run", status: "running",
+        source: "engine", sourceEventId: "run:created" });
+    }
+    const beforeStart = await kernel.recovery.reconcileRun(cleanRunId, factory.id);
+    assert.equal(beforeStart.mode, "startup");
+    assert.equal(beforeStart.canApply, true, beforeStart.reason);
+    assert.equal(beforeStart.proposedStatus, "waiting_inputs", beforeStart.reason);
+    assert.equal(loadRunState(cleanRunDir).status, "running");
 
     const server = await startFactoryServer({
       kernel,

@@ -461,6 +461,9 @@ export function validateFactoryConfig(raw: unknown): {
   }
 
   const runtimeRaw = isRecord(raw.runtime) ? raw.runtime : {};
+  if (runtimeRaw.recoveryMode !== undefined && (typeof runtimeRaw.recoveryMode !== "string" || !["inspect", "manual", "startup"].includes(runtimeRaw.recoveryMode))) {
+    issues.push({ path: "runtime.recoveryMode", message: "Expected inspect, manual or startup" });
+  }
   if (runtimeRaw.approvalProvenance !== undefined && runtimeRaw.approvalProvenance !== "audit" && runtimeRaw.approvalProvenance !== "strict") {
     issues.push({ path: "runtime.approvalProvenance", message: "Expected audit or strict" });
   }
@@ -656,6 +659,8 @@ export function validateFactoryConfig(raw: unknown): {
     },
     runtime: {
       ...(runtimeRaw.resources ? { resources: runtimeRaw.resources as FactoryConfig["runtime"]["resources"] } : {}),
+      ...(runtimeRaw.recoveryMode === "inspect" || runtimeRaw.recoveryMode === "manual" || runtimeRaw.recoveryMode === "startup"
+        ? { recoveryMode: runtimeRaw.recoveryMode } : {}),
       ...(runtimeRaw.approvalProvenance === "strict" || runtimeRaw.approvalProvenance === "audit"
         ? { approvalProvenance: runtimeRaw.approvalProvenance } : {}),
       commitMode: runtimeRaw.commitMode === "commit" ? "commit" : "verify-only",

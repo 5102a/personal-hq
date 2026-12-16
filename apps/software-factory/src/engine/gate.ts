@@ -84,6 +84,7 @@ export function computeNextAction(state: RunState, spec: WorkOrder): string {
       }
       return `Review ${state.wait?.nodeId ?? state.wait?.reason ?? "approval"} before ${state.currentStage}. Run sf resume ${state.runId} --approve${state.wait?.approvalId ? " --approval-id " + state.wait.approvalId : ""}`;
     case "waiting_inputs":
+      if (state.wait?.reason === "recovery") return `Recovery confirmed. Inspect the prior execution before explicit sf resume ${state.runId}.`;
       return `Resolve ${state.wait?.reason}: ${state.wait?.gaps.map(g => g.owner + " (" + g.inputs.join(", ") + ")").join(", ")}. Run sf resume ${state.runId}`;
     case "blocked_red_gate":
       return `Blocked by red-gate governance policy (riskLevel=red). Explicit human execution/sign-off required.`;

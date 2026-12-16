@@ -38,6 +38,7 @@ import {
 } from "../state/scoped-store.js";
 import { GlobalPoolRuntime, providerModelKey } from "../runtime/pool-runtime.js";
 import { resolveEngineDynamicRouting } from "../optimization/service.js";
+import { hasReconciliationMarker } from "../runtime/recovery.js";
 import { writeRunHeartbeat } from "../runtime/watchdog.js";
 import {
   recordSideEffect,
@@ -1799,7 +1800,7 @@ async function executePipeline(
   } finally {
     try { checkout?.cleanup(); } finally {
       lease?.release();
-      pool.releaseRunLeases(state.runId);
+      pool.releaseRunLeases(state.runId, Date.now(), factoryId);
     }
   }
 }
@@ -1992,6 +1993,7 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
   const release = claimApproval(runDir);
   try {
     const state = loadRunState(runDir);
+    if (hasReconciliationMarker(runDir, state)) throw new Error("Recovery is incomplete or requires manual reconciliation");
     const savedVersion = digest(state);
     if (state.runId !== opts.runId || state.configPath !== absConfigPath ||
         (opts.factoryId && state.factoryId !== opts.factoryId)) throw new Error("Run identity changed");

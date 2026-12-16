@@ -1273,6 +1273,9 @@ function renderSessionDetail(detail) {
     actions.push(`<button class="btn btn-ok btn-sm" id="act-approve" type="button">批准继续</button>`);
     actions.push(`<button class="btn btn-danger btn-sm" id="act-reject" type="button">拒绝</button>`);
   }
+  if (checkOwner(summary) && summary.status === "running") {
+    actions.push(`<button class="btn btn-sm" id="act-reconcile" type="button">核对失联现场</button>`);
+  }
   if (!checkOwner(summary) && available?.kind !== "superseded" && ["running", "paused_for_approval", "waiting_inputs"].includes(summary.status)) {
     actions.push(`<button class="btn btn-danger btn-sm" id="act-cancel" type="button">取消</button>`);
   }
@@ -1297,6 +1300,27 @@ function renderSessionDetail(detail) {
         decision, grantRef: grant?.value.trim(), wait: decision === "reject" });
     });
   }
+  actBox.querySelector("#act-reconcile")?.addEventListener("click", async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const { factoryId, sessionId } = summary;
+    try {
+      const url = `/api/v1/sessions/${encodeURIComponent(sessionId)}/reconcile`;
+      const result = await api("POST", url, { factoryId, dryRun: true });
+      if (state.selectedSessionId !== sessionId || state.selectedFactoryId !== factoryId || !button.isConnected) return;
+      if (!result.canApply) {
+        showToast("保留原状态和占位。请核对 " + (result.holds.join("、") || result.reason));
+        return;
+      }
+      const action = result.proposedStatus === "waiting_inputs"
+        ? "转为等待手动恢复，本次不会执行工单" : "标记为失败待核对，保留工作树和现场，不重派";
+      if (!confirm(`确认处理运行 ${sessionId}？\n${result.reason}\n${action}。`)) return;
+      await api("POST", url, { factoryId, dryRun: false, expectedSnapshot: result.snapshotDigest });
+      showToast("已按核对结果更新，未重新派单。");
+      await loadSessions();
+    } catch (error) { showToast("核对未完成，请刷新后重查。" + error.message); }
+    finally { button.disabled = false; }
+  });
   actBox.querySelector("#act-cancel")?.addEventListener("click", () => handleSessionAction("cancel", {}));
   actBox.querySelector("#act-resume")?.addEventListener("click", () => handleSessionAction("resume", { wait: false }));
 

@@ -41,7 +41,7 @@ export function effectiveRoles(state: RunState, spec: WorkOrder, config: Factory
 
 export function runSnapshot(state: RunState, spec: WorkOrder, config: FactoryConfig, pipeline?: PipelineConfig) {
   // Host inventory can change while a run waits. Role and policy changes still invalidate the plan.
-  const { resources, ...runtime } = config.runtime;
+  const { resources, recoveryMode, ...runtime } = config.runtime;
   return digest({
     spec, config: { ...config, runtime }, pipeline, workflowVersion: state.workflowVersion, runId: state.runId, factory: state.factoryId, specPath: state.specPath,
     repo: fs.realpathSync(state.targetRepo), baseBranch: state.baseBranch, baseSha: state.baseSha,

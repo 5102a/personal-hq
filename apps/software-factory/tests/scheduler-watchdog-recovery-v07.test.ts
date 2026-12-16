@@ -535,6 +535,9 @@ describe("v0.7-M2: Autonomous Scheduler, Task Watchdog & Startup Crash Recovery"
     const homeDir = path.join(tmp, "sf-home");
     const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
     const fa = setupFactoryFixture(tmp, "rec-factory");
+    const recoveryConfig = JSON.parse(fs.readFileSync(fa.configPath, "utf8"));
+    recoveryConfig.runtime.recoveryMode = "startup";
+    fs.writeFileSync(fa.configPath, JSON.stringify(recoveryConfig));
     kernel.factories.register({ id: "rec-factory", configPath: fa.configPath });
 
     // Yellow work order so we also verify safe_auto_resume NEVER bypasses yellow approval gates!
@@ -670,6 +673,8 @@ describe("v0.7-M2: Autonomous Scheduler, Task Watchdog & Startup Crash Recovery"
       JSON.stringify({ pid: 99999994, nonce: randomUUID() })
     );
 
+    appendTrace(dirtyRunDir, { kind: "run", type: "run.created", spanId: "run", status: "running",
+      source: "engine", sourceEventId: "run:created" });
     // 3. Dead run whose owner is actually ALIVE must be skipped
     const liveRunId = "run-live-owner";
     const liveRunDir = path.join(fa.runsDir, liveRunId);
@@ -781,7 +786,7 @@ describe("v0.7-M2: Autonomous Scheduler, Task Watchdog & Startup Crash Recovery"
     assert.equal(a2aRes.classification, "needs_reconciliation");
     assert.match(a2aRes.reason, /in-flight remote A2A/i);
 
-    // Verify clean verify-stage run (with no mutating side-effects) classifies as safe_auto_resume
+    // An interrupted verification must never restart a builder, even with an empty worktree.
     const verifyCleanRunId = "run-verify-clean";
     const verifyCleanDir = path.join(fa.runsDir, verifyCleanRunId);
     fs.mkdirSync(verifyCleanDir, { recursive: true });
@@ -793,7 +798,10 @@ describe("v0.7-M2: Autonomous Scheduler, Task Watchdog & Startup Crash Recovery"
       worktreePath: path.join(verifyCleanDir, "worktree"),
     });
     const verifyRes = await reconcileRun({ runDir: verifyCleanDir, factoryId: "rec-factory" });
-    assert.equal(verifyRes.classification, "safe_auto_resume");
+    assert.equal(verifyRes.classification, "needs_reconciliation");
+    assert(verifyRes.holds.includes("owner_missing"));
+    assert.equal(verifyRes.canApply, false);
+    assert.equal(loadRunState(verifyCleanDir).status, "running");
 
     // Verify external_inputs + project.upserted event triggers autonomous scheduler resume
     const extSpecPath = path.join(fa.specsDir, "ext-input-spec.json");
@@ -824,7 +832,12 @@ describe("v0.7-M2: Autonomous Scheduler, Task Watchdog & Startup Crash Recovery"
     assert.equal(extWait.status, "waiting_inputs");
     assert.equal(extWait.receipt?.wait?.reason, "external_inputs");
 
-    const extScheduler = new AutonomousScheduler({ kernel, intervalMs: 60_000 });
+    const full = await scheduler.tickOnce();
+    assert.equal(full.heldCount, 3);
+    assert.equal(full.activeCount, 1);
+    assert.equal(full.runningCount, 4);
+    assert(full.deferred.some(r => r.runId === extWait.sessionId));
+    const extScheduler = new AutonomousScheduler({ kernel, intervalMs: 60_000, maxConcurrentRuns: 5 });
     extScheduler.start();
     try {
       await extScheduler.idle();
