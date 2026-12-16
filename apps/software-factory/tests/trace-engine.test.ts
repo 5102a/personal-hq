@@ -75,6 +75,35 @@ test("a partial patch stops dispatch even with a configured fallback", async t =
   assert.equal(events.at(-1)?.status, "failed");
 });
 
+test("an invalid review stops before fallback, repair and commit", async t => {
+  const { options, journal } = fixture(t, { builds: { default: {
+    operations: [{ action: "write", path: "src/result.txt", content: "private-write" }],
+  } } });
+  const config = JSON.parse(fs.readFileSync(options.configPath, "utf8"));
+  config.runtime.commitMode = "commit";
+  config.providers.invalid = { kind: "cli-agent", command: process.execPath,
+    args: ["-e", 'console.log(JSON.stringify({approved:"false",summary:"private-review",blockers:[],suggestions:[]}))'] };
+  config.roles.reviewer = { primary: "invalid", fallback: ["second"] };
+  fs.writeFileSync(options.configPath, JSON.stringify(config));
+  const receipt = await runWorkOrder(options);
+  const events = journal(receipt.runId);
+  assert.equal(receipt.status, "failed_error");
+  assert.equal(events.at(-1)?.reason, "review_invalid_decision");
+  assert.ok(events.some(e => e.type === "dispatch.blocked" && e.reason === "effects_unconfirmed"));
+  assert.equal(events.filter(e => e.type === "dispatch.sent" && e.role === "reviewer").length, 1);
+  assert.ok(!events.some(e => e.providerId === "second" || e.stage === "repair" || e.type === "gate.passed"));
+  assert.equal(execFileSync("git", ["rev-list", "--count", "HEAD"], {
+    cwd: receipt.workspace.worktreePath, windowsHide: true, encoding: "utf8",
+  }).trim(), "1");
+});
+
+test("the engine also stops an invalid review returned by a synthetic provider", async t => {
+  const { options, journal } = fixture(t, { review: { approved: "false" } });
+  const receipt = await runWorkOrder(options);
+  assert.equal(receipt.status, "failed_error");
+  assert.equal(journal(receipt.runId).at(-1)?.reason, "review_invalid_decision");
+});
+
 test("a rejected review records the cause and every repair round keeps its own gate", async t => {
   const { options, journal } = fixture(t, { review: { approved: false, summary: "private-review" } });
   const receipt = await runWorkOrder(options);

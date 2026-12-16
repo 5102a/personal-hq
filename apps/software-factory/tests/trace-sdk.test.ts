@@ -278,6 +278,23 @@ test("busy journal recovery neither duplicates outbox evidence nor repeats the i
   assert.ok(Date.parse(events[0]!.occurredAt) >= start && Date.parse(events[0]!.occurredAt) <= occurredBefore);
 });
 
+test("a recorded invalid review is diagnosed without changing the historical journal", t => {
+  const { traces, seed, scope } = fixture(t);
+  const dir = seed("review", { status: "failed_error", currentStage: "verify",
+    error: "Local CLI provider 'test' exited 1: private-response\nreview_invalid_decision. No decision accepted." });
+  recordTrace(dir, { kind: "run", spanId: "run", type: "run.created", status: "running" });
+  recordTrace(dir, { kind: "run", spanId: "run", type: "run.failed", status: "failed", reason: "provider_failed" });
+  const original = fs.readFileSync(path.join(dir, "trace", "events.jsonl"));
+  assert.equal(traces.list(scope)[0]?.stopReason, "review_invalid_decision");
+  const diagnosis = traces.diagnose("review", scope);
+  assert.equal(diagnosis.stopReason, "review_invalid_decision");
+  assert.equal(diagnosis.failureMode, "provider_error");
+  assert.match(diagnosis.remediationHints.join(" "), /boolean/);
+  assert.doesNotMatch(JSON.stringify(diagnosis), /private-response/);
+  assert.equal(traces.replay("review", { ...scope, atSeq: 1 }).summary.stopReason, undefined);
+  assert.deepEqual(fs.readFileSync(path.join(dir, "trace", "events.jsonl")), original);
+});
+
 test("a historical terminal budget error is searchable without leaking it into earlier replay", t => {
   const { traces, seed, scope } = fixture(t);
   const dir = seed("slow", { status: "failed_error", error: "Exceeded maxTotalMinutes budget (25m)" });

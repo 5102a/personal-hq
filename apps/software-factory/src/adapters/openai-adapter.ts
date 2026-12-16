@@ -1,6 +1,7 @@
 import { withTimeout } from "../exec/deadline.js";
 import fs from "node:fs";
 import path from "node:path";
+import { InvalidReviewDecision, parseReviewDecision } from "./review.js";
 import type {
   BuildOutcome,
   ExecutionPlan,
@@ -109,6 +110,7 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       };
       const content = data.choices?.[0]?.message?.content;
       if (!content || typeof content !== "string") {
+        if (stage === "verify") throw new InvalidReviewDecision();
         throw new Error(`Provider '${this.providerId}' returned empty completion content`);
       }
       const tokens = (value?: number) =>
@@ -227,21 +229,11 @@ export class OpenAICompatibleAdapter implements AgentAdapter {
       final: true,
     });
     fs.writeFileSync(path.join(req.runtime.logsDir, `review-${this.providerId}.txt`), raw, "utf8");
-    const parsed = extractJsonObject<{
-      approved?: boolean;
-      summary?: string;
-      blockers?: string[];
-      suggestions?: string[];
-    }>(raw);
-
     return {
       providerId: this.providerId,
       model,
       ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
-      approved: Boolean(parsed.approved),
-      summary: parsed.summary ?? "",
-      blockers: Array.isArray(parsed.blockers) ? parsed.blockers : [],
-      suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
+      ...parseReviewDecision(raw),
       durationMs: Date.now() - started,
     };
   }

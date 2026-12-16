@@ -1443,6 +1443,7 @@ export function diagnoseTrace(detail: TraceDetail): TraceDiagnosis {
     ? "crash_unconfirmed" : status === "passed" && deliveryFailed ? "delivery_failed"
     : status === "passed" && needsEvidence ? "delivery_unconfirmed"
     : stopReason === "budget_exceeded" || stopReason === "deadline_exceeded" ? "timeout"
+    : stopReason === "review_invalid_decision" ? "provider_error"
     : stopReason === "approval_expired" ? "approval_expired" : classifyFailureMode(origin, detail);
   const retryChain = origin ? buildRetryChain(origin, spans) : [];
   const uniqueProvidersModels = new Set(
@@ -1455,6 +1456,7 @@ export function diagnoseTrace(detail: TraceDetail): TraceDiagnosis {
   if (stopReason === "provider_interrupted") remediationHints.unshift("The inner CLI was interrupted. Verify its exit signal and deadline.");
   if (stopReason === "provider_rejected") remediationHints.unshift("The read-only provider rejected the request. Inspect its contract and permissions.");
   if (spans.some(s => s.reason === "effects_unconfirmed")) remediationHints.unshift("Inspect unconfirmed effects before retrying.");
+  if (stopReason === "review_invalid_decision") remediationHints.unshift("No decision accepted. Require an independent review with a boolean approved and no blockers on approval.");
   if (spans.some(s => s.processExited === false)) remediationHints.unshift("Process exit unconfirmed. Inspect owned descendants before retrying.");
 
   return {

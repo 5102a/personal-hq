@@ -302,6 +302,7 @@ const { project, report } = await checkProject(tree, {
 
 旧版 v1 配置仍可加载。升级时请先核对以下行为变化。
 
+- 独立评审应返回单个 JSON 对象，`approved` 必须是布尔值。`summary` 为字符串，`blockers` 和 `suggestions` 为字符串数组。旧调用方省略这三个说明字段时仍使用空值。明确的 `false` 按原有策略进入修复或拒绝流程。`"false"` 等字符串、重复字段、额外字段、批准与阻塞项并存或多个矛盾结果都会使运行以 `review_invalid_decision` 停止。请先核对执行影响和适配器输出，再发起独立评审。
 - 工厂默认使用 `runtime.commitMode: verify-only`。本地验证通过后保留工作树，即使 `cleanupWorktreeOnPass: true` 也不会清理未提交的改动。宿主在工厂的 `factory.yaml` 显式配置 `runtime.commitMode: commit` 才允许引擎在隔离分支提交，使用 Git 当前身份和 hooks。该设置适用于整个工厂，请只给可信项目启用。工单批准不授予提交权限。外部 CLI、Agent 和检查命令自身的权限仍由宿主隔离。
 - `runtime.worktreesDir` 可指定工作树根目录。相对路径基于工厂配置目录，子目录名为 runId。缺省保留原来的 `runs/<runId>/worktree`。已有目录会阻止创建。
 - 可给不同工单设置相同的 `metadata.requirementId`，或在 `sf init` 时传入 `--requirement demo-1`。未指定时使用工单 ID。调用本地 SDK 的 `kernel.sessions.byRequirement("demo-1")` 按工厂、项目和工单查看各次运行。

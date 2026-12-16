@@ -8,6 +8,7 @@ import { CliAgentAdapter } from "../src/adapters/cli-adapter.js";
 import { LocalCliAdapter } from "../src/adapters/local-cli-adapter.js";
 import { MockAgentAdapter } from "../src/adapters/mock-adapter.js";
 import { OpenAICompatibleAdapter } from "../src/adapters/openai-adapter.js";
+import { parseReviewDecision } from "../src/adapters/review.js";
 import { adapterFailure } from "../src/adapters/trace.js";
 import type { BuildRequest, PlanRequest } from "../src/adapters/types.js";
 import { readTrace } from "../src/trace/store.js";
@@ -186,6 +187,85 @@ test("only the read-only Aether unavailable response allows fallback on HTTP 503
   t.mock.method(globalThis, "fetch", async () => new Response("private-error", { status: 503 }));
   await assert.rejects(aether.plan(req), e => adapterFailure(e)?.retrySafe === true);
   assert.equal(events().at(-1)?.reason, "provider_rejected");
+});
+
+test("the review parser accepts one boolean decision and rejects ambiguity", () => {
+  assert.deepEqual(parseReviewDecision('{"approved":false}'),
+    { approved: false, summary: "", blockers: [], suggestions: [] });
+  const valid = { approved: true, summary: 'File: "approved":false', blockers: [], suggestions: ["a:b"] };
+  assert.deepEqual(parseReviewDecision("```json\n" + JSON.stringify(valid) + "\n```"), valid);
+  for (const raw of [
+    "no decision", "null", "[]", "{}", '{"approved":false,"approved":true}',
+    '{"approved":false,"\\u0061pproved":true}', 'text {"approved":true}', '{"approved":false} {"approved":true}',
+    ...["true", "false", 1, 0, null, [], {}].map(approved => JSON.stringify({ approved })),
+    ...[{ blockers: ["stop"] }, { blockers: false }, { suggestions: [1] }, { summary: 1 }, { is_error: true }]
+      .map(extra => JSON.stringify({ ...valid, ...extra })),
+  ]) assert.throws(() => parseReviewDecision(raw), e => adapterFailure(e)?.reason === "review_invalid_decision");
+});
+
+test("a local review envelope preserves rejection and cannot override a conflicting decision", async t => {
+  const { build } = fixture(t);
+  const call = (envelope: object | string) => new LocalCliAdapter("adapter", {
+    kind: "local-cli", preset: "custom", command: process.execPath,
+    args: ["-e", "console.log(" + JSON.stringify(typeof envelope === "string" ? envelope : JSON.stringify(envelope)) + ")"],
+  }).review({ ...build, checks: [], changedFiles: [], diff: "" });
+  const rejected = await call({ result: '{"approved":false,"blockers":["stop"]}', usage: { input_tokens: 2 } });
+  assert.equal(rejected.approved, false);
+  assert.deepEqual(rejected.blockers, ["stop"]);
+  await assert.rejects(call({ approved: false, result: '{"approved":true}' }),
+    e => adapterFailure(e)?.reason === "review_invalid_decision");
+  await assert.rejects(call({ response: '{"approved":false}', result: '{"approved":true}' }),
+    e => adapterFailure(e)?.reason === "review_invalid_decision");
+  const approved = JSON.stringify('{"approved":true}');
+  await assert.rejects(call('{"result":"invalid","result":' + approved + '}'),
+    e => adapterFailure(e)?.reason === "review_invalid_decision");
+});
+
+test("an empty HTTP review is an invalid decision, not a safe retry", async t => {
+  const { build, dir, events } = fixture(t);
+  const model = new OpenAICompatibleAdapter("adapter", {
+    kind: "openai-compatible", baseUrl: "https://model.invalid", model: "test",
+  }, dir);
+  t.mock.method(globalThis, "fetch", async () => Response.json({ choices: [] }));
+  await assert.rejects(model.review({ ...build, checks: [], changedFiles: [], diff: "" }),
+    e => adapterFailure(e)?.reason === "review_invalid_decision" && !adapterFailure(e)?.retrySafe);
+  assert.equal(events().at(-1)?.reason, "review_invalid_decision");
+});
+
+test("review adapters reject string decisions without a fallback or raw diagnostic", async t => {
+  const { build, aether, dir, events } = fixture(t);
+  const review = { ...build, checks: [], changedFiles: [], diff: "" };
+  const raw = JSON.stringify({ approved: "false", summary: "private-response", blockers: [], suggestions: [] });
+  const options = { command: process.execPath, args: ["-e", "process.stdout.write(" + JSON.stringify(raw) + ")"] };
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    choices: [{ message: { content: raw } }],
+    result: { id: "private-id", status: { state: "completed", message: { parts: [{ kind: "text", text: raw }] } } },
+  }));
+  for (const adapter of [
+    new CliAgentAdapter("adapter", { kind: "cli-agent", ...options }),
+    new LocalCliAdapter("adapter", { kind: "local-cli", preset: "custom", ...options }),
+    new OpenAICompatibleAdapter("adapter", { kind: "openai-compatible", baseUrl: "https://model.invalid", model: "test" }, dir),
+    aether,
+  ]) {
+    await assert.rejects(adapter.review(review), error => {
+      assert.equal(adapterFailure(error)?.reason, "review_invalid_decision");
+      assert.equal(adapterFailure(error)?.retrySafe, false);
+      assert.doesNotMatch(String(error), /private-response/);
+      return true;
+    });
+  }
+  assert.equal(events().filter(e => e.type === "tool.started").length, 4);
+});
+
+test("a read-only runner's invalid decision is a terminal review failure", async t => {
+  const { build, events } = fixture(t);
+  const cli = new LocalCliAdapter("adapter", {
+    kind: "local-cli", preset: "custom", command: process.execPath,
+    args: ["-e", 'console.error("review_invalid_decision. No decision accepted.");process.exitCode=1'],
+  });
+  await assert.rejects(cli.review({ ...build, checks: [], changedFiles: [], diff: "" }),
+    e => adapterFailure(e)?.reason === "review_invalid_decision" && !adapterFailure(e)?.retrySafe);
+  assert.equal(events().at(-1)?.reason, "review_invalid_decision");
 });
 
 test("both CLI adapters record only the actual process boundary", async t => {

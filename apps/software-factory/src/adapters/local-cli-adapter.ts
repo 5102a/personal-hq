@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { parseReviewDecision, parseReviewObject } from "./review.js";
 import { tracedExec } from "./trace.js";
 import { compileRoleForLocalCli, type CompiledStage } from "../profiles/compiler.js";
 import type {
@@ -45,18 +46,22 @@ function fallbackRoleContext(roleName: string): ResolvedRoleContext {
  * Unwraps envelope formats produced by CLI `--output-format json` (e.g. agy/claude)
  * when the inner payload is stored under `result`, `response`, or `text`.
  */
-function unwrapCliTextOutput(raw: string): string {
+function unwrapCliTextOutput(raw: string, stage: CompiledStage): string {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("{")) return trimmed;
   let parsed: Record<string, unknown>;
-  try { parsed = JSON.parse(trimmed); } catch { return trimmed; }
+  if (stage === "review") parsed = parseReviewObject(trimmed);
+  else {
+    try { parsed = JSON.parse(trimmed); } catch { return trimmed; }
+  }
   if (parsed.is_error === true || [parsed.denied_actions, parsed.permission_denials].some(
     denied => Array.isArray(denied) && denied.length > 0
   )) throw new Error("Read-only CLI contract failed (permission denied or provider rejected)");
-  for (const field of [parsed.result, parsed.response, parsed.text]) {
-    if (typeof field === "string" && field.trim()) return field;
-  }
-  return trimmed;
+  const fields = [parsed.result, parsed.response, parsed.text].filter(
+    (field): field is string => typeof field === "string" && !!field.trim());
+  if (stage === "review" && (Object.hasOwn(parsed, "approved") ||
+      Object.hasOwn(parsed, "structured_output") || fields.length > 1)) return trimmed;
+  return fields[0] ?? trimmed;
 }
 
 /**
@@ -152,7 +157,7 @@ export class LocalCliAdapter implements AgentAdapter {
         if (!extracted) throw new Error("Codex returned an empty last message");
       }
 
-      const unwrapped = unwrapCliTextOutput(extracted);
+      const unwrapped = unwrapCliTextOutput(extracted, stage);
       if (!streamedAny && unwrapped.trim()) {
         runtime.onOutput?.({
           stage: outStage,
@@ -290,20 +295,11 @@ export class LocalCliAdapter implements AgentAdapter {
       `local-cli-review-${this.providerId}.log`,
       req.execution
     );
-    const parsed = extractJsonObject<{
-      approved?: boolean;
-      summary?: string;
-      blockers?: string[];
-      suggestions?: string[];
-    }>(res.text);
     return {
       providerId: this.providerId,
       ...(req.execution?.model ? { model: req.execution.model } : {}),
       ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
-      approved: Boolean(parsed.approved),
-      summary: parsed.summary ?? "",
-      blockers: Array.isArray(parsed.blockers) ? parsed.blockers : [],
-      suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions : [],
+      ...parseReviewDecision(res.text),
       durationMs: res.durationMs,
     };
   }

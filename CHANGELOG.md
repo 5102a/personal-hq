@@ -8,6 +8,13 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-16
+
+### Fixed
+
+- Independent reviews require a boolean `approved`. Invalid or contradictory decisions stop the run with `review_invalid_decision` before fallback, repair or commit. Valid rejections keep their normal review and repair flow.
+- Trace diagnostics recognize earlier read-only runner reports of invalid decisions without rewriting historical journals.
+
 ## [0.9.1] - 2026-12-16
 
 ### Fixed
