@@ -1,3 +1,4 @@
+import { targetProof } from "../delivery/target.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -116,6 +117,7 @@ export function writeRunReceipt(
     kind: "RunReceipt",
     requirementId: state.requirementId,
     revision: state.revision,
+    targetProof: targetProof(state),
     workflowVersion: state.workflowVersion,
     dependencyRuns: state.dependencyRuns,
     resourceId: state.resourceId,

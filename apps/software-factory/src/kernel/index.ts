@@ -190,6 +190,8 @@ export type { Requirement, RequirementInput, RequirementRun } from "../delivery/
 export type { WorkflowDefinition, WorkflowDiff } from "../delivery/workflows.js";
 export type { SaveWorkflowOptions } from "../delivery/api.js";
 export type { AuthorizationRequest, HostApproval, ApprovalHost, Authorization } from "../state/authorization.js";
+export { bindVerifiedRun, type DeliveryBinding, type DeliveryObserver } from "../delivery/observer.js";
+export type { DeliveryEvidence, TargetProof } from "../delivery/target.js";
 export type { ApprovalTarget, Replacement } from "../delivery/approval-host.js";
 export type { ApprovalRequest, ApprovalDecision } from "../delivery/approvals.js";
 export {

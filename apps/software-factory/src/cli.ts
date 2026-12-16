@@ -25,9 +25,9 @@ import {
   rollbackVersion,
 } from "./daemon/version.js";
 import type { DecomposeTaskInput } from "./delivery/decompose.js";
-import { listSessionSummariesInRunsDir } from "./kernel/session-store.js";
-import { inspectRunHealth } from "./runtime/watchdog.js";
-import { waitingActions } from "./delivery/availability.js";
+import { listSessionSummariesInRunsDir, loadSessionDetail } from "./kernel/session-store.js";
+import { decorateDelivery, type DeliveryEvidence } from "./delivery/target.js";
+import { decorateNodes } from "./delivery/nodes.js";
 import { checkRunId, resumeRun, runWorkOrder, verifyRevision } from "./engine/orchestrator.js";
 import {
   createFactoryKernel,
@@ -310,7 +310,7 @@ function printReceiptSummary(receipt: RunReceipt): void {
   console.log(JSON.stringify(receipt, null, 2));
 }
 
-function cmdStatusExplicitConfig(runId: string | undefined, configPath: string, homeDir: string): void {
+async function cmdStatusExplicitConfig(runId: string | undefined, configPath: string, homeDir: string) {
   const absConfig = path.resolve(configPath);
   const config = loadFactoryConfig(absConfig);
   const runsDir = path.isAbsolute(config.runtime.runsDir)
@@ -325,11 +325,10 @@ function cmdStatusExplicitConfig(runId: string | undefined, configPath: string, 
   if (runId) {
     checkRunId(runId);
     const dir = path.join(runsDir, runId);
-    const state: RunState = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
-    const file = path.join(dir, "receipt.json");
-    const receipt = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) as RunReceipt : null;
-    printStatus(state, receipt, state.status === "paused_for_approval" ? waitingActions(dir, state) : undefined,
-      inspectRunHealth(dir, state, false, homeDir));
+    const detail = await loadSessionDetail({ runDir: dir, config, factoryId: config.metadata.name, homeDir, live: false, skipExtras: true });
+    decorateNodes(detail, dir, config);
+    await decorateDelivery(detail, dir, { configPath: absConfig, homeDir });
+    printStatus(detail.state, detail.receipt, detail.summary.actions, detail.summary.health, detail.deliveryEvidence);
     return;
   }
   const summary = listSessionSummariesInRunsDir(config.metadata.name, runsDir, new Set(), homeDir)
@@ -338,9 +337,9 @@ function cmdStatusExplicitConfig(runId: string | undefined, configPath: string, 
   console.log(JSON.stringify(summary, null, 2));
 }
 
-function printStatus(state: RunState, receipt: RunReceipt | null, actions?: SessionSummary["actions"], health?: SessionSummary["health"]) {
+function printStatus(state: RunState, receipt: RunReceipt | null, actions?: SessionSummary["actions"], health?: SessionSummary["health"], deliveryEvidence?: DeliveryEvidence) {
   const current = receipt?.status === state.status && receipt.runId === state.runId ? receipt : state;
-  console.log(JSON.stringify({ ...current, health, actions, ...(actions && { nextAction: actions.nextAction }) }, null, 2));
+  console.log(JSON.stringify({ ...current, health, actions, deliveryEvidence, ...(actions && { nextAction: actions.nextAction }) }, null, 2));
 }
 
 async function handlePresetCommand(
@@ -2180,10 +2179,10 @@ async function main(): Promise<void> {
     case "status": {
       const runId = parsed.positionals[0];
       if (parsed.flags.config) {
-        cmdStatusExplicitConfig(runId, path.resolve(String(parsed.flags.config)), kernel.homeDir);
+        await cmdStatusExplicitConfig(runId, path.resolve(String(parsed.flags.config)), kernel.homeDir);
       } else if (runId) {
         const detail = await kernel.sessions.get(runId, target.factoryId);
-        printStatus(detail.state, detail.receipt, detail.summary.actions, detail.summary.health);
+        printStatus(detail.state, detail.receipt, detail.summary.actions, detail.summary.health, detail.deliveryEvidence);
       } else {
         console.log(JSON.stringify(kernel.sessions.list({ factoryId: target.factoryId }), null, 2));
       }

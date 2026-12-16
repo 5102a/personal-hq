@@ -109,3 +109,34 @@ test("legacy receipts without requirement, workflow, cost or time evidence retai
   assert.deepEqual([item!.local, item!.delivery, item!.live], ["unknown", "unknown", "unknown"]);
   assert.deepEqual([item!.costUsd, item!.executionMs, item!.waitingMs], [null, null, null]);
 });
+
+test("revision rollup keeps split units, changed versions and unscoped runs separate until explicit selection", () => {
+  function unit(id: string, day: number, unitId: string | undefined, version: string, ready = true) {
+    const item = run(id, "css", day);
+    const rev = { unitId, baseSha: "0".repeat(40), headSha: version.repeat(40) };
+    item.summary.revision = item.state.revision = item.receipt!.revision = rev;
+    item.deliveryEvidence = { target: "verified", environment: "ppe", local: "passed",
+      pipeline: ready ? "confirmed" : "pending", delivery: ready ? "confirmed" : "pending",
+      live: "unknown", gaps: [], artifacts: [], hostActivity: [] };
+    return item;
+  }
+  const units = [unit("a-old", 1, "a", "a", false), unit("b", 2, "b", "b"),
+    unit("a-new", 3, "a", "c"), unit("anonymous", 4, undefined, "a", false), unit("another", 5, undefined, "a")];
+  const [all] = buildRequirements("factory", units, [input]);
+  assert.equal(all!.pipeline, "pending");
+  assert.equal(all!.delivery, "pending");
+  assert.equal(all!.live, "unknown");
+  assert.equal(all!.workOrders[0]?.runs.filter(r => r.selected).length, 5);
+  const [latest] = buildRequirements("factory", units, [{ ...input, requiredRunIds: ["a-new", "b"] }]);
+  assert.equal(latest!.verifiedStages.pipeline, "confirmed");
+  assert.equal(latest!.verifiedStages.delivery, "confirmed");
+  assert.deepEqual(latest!.workOrders[0]?.runs.filter(r => r.selected).map(r => r.runId), ["a-new", "b"]);
+  assert.equal(latest!.interventionCount, 5);
+  const [missing] = buildRequirements("factory", units, [{ ...input, requiredRunIds: ["a-new", "missing"] }]);
+  assert.equal(missing!.delivery, "unknown");
+  assert.equal(missing!.pipeline, "unknown");
+  const [superseded] = buildRequirements("factory", [{ ...units[0]!, summary: { ...units[0]!.summary,
+    actions: { kind: "superseded", nextAction: "replaced" } } }, units[1]!], [input]);
+  assert.equal(superseded!.delivery, "confirmed");
+  assert.equal(superseded!.workOrders[0]?.runs.length, 2);
+});

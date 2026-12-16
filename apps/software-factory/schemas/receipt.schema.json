@@ -94,6 +94,17 @@
     },
     "checks": { "type": "array" },
     "review": { "type": ["object", "null"] },
+    "targetProof": {
+      "type": "object",
+      "required": ["subjectDigest", "inputDigest", "versionsDigest", "nodesDigest"],
+      "additionalProperties": false,
+      "properties": {
+        "subjectDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "inputDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "versionsDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "nodesDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
     "reviewProof": {
       "type": "object",
       "required": ["ref", "digest", "round", "attempt", "status"],

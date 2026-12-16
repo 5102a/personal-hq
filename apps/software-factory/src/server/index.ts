@@ -983,6 +983,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
                 sendJson(res, 200, kernel.requirements.save({
                   projectId, requirementId: body.requirementId as string, title: body.title as string,
                   acceptance: body.acceptance as string[], specIds: body.specIds as string[] | undefined,
+                  requiredRunIds: body.requiredRunIds as string[] | undefined,
                 }, factoryId));
               } else if (activate) {
                 sendJson(res, 200, kernel.workflows.activate(projectId, decodeURIComponent(activate[1]!), factoryId));
