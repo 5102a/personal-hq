@@ -77,7 +77,7 @@ export {
   type BuiltinPresetRenderOptions,
   type MaterializedPresetBundle,
 } from "../presets/index.js";
-export { resumeRun, runWorkOrder, type ResumeRunOptions, type RunWorkOrderOptions } from "../engine/orchestrator.js";
+export { resumeRun, runWorkOrder, verifyRevision, type VerifyRevisionOptions, type ResumeRunOptions, type RunWorkOrderOptions } from "../engine/orchestrator.js";
 export {
   buildA2aRoleMetadata,
   compileRoleForLocalCli,
@@ -112,6 +112,7 @@ export {
   type FactoryKernelOptions,
   type ResumeSessionOptions,
   type SanitizedFactoryConfigView,
+  type VerifyRevisionSessionOptions,
   type StartSessionOptions,
   type StartSessionResult,
   type UpsertProjectInput,

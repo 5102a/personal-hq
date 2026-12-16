@@ -36,6 +36,7 @@ export interface AgentOutputChunk {
 }
 
 export interface AdapterRuntimeContext {
+  readOnlyScratch?: string;
   signal?: AbortSignal;
   traceSpanId?: string;
   traceAttempt?: number;

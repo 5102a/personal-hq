@@ -14,6 +14,7 @@ export function nodeInstances(state: RunState, progress?: RunProgress, stale = f
     const { nodeId, kind, startedAt, finishedAt, decisionResult } = node;
     const evidenceRefs = node.attempts.filter(a => a.artifactDir && node.roleId)
       .map(a => `roles/${node.roleId}/attempt-${a.attempt}/result.json`);
+    if (node.verificationRef) evidenceRefs.push(node.verificationRef);
     if (decisionResult) evidenceRefs.push("decisions/intake-1.json");
     if (nodeId === "gate" && state.commitSha) evidenceRefs.push(state.commitSha);
     if (nodeId === "verify-r" + (state.repairRound + 1) && state.lastChecks.length) evidenceRefs.push("state.json#lastChecks");

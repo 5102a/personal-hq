@@ -1,3 +1,4 @@
+import { revisionRequest } from "../workspace/revision.js";
 import { traceError, traceIdParam, traceQuery } from "../trace/http.js";
 import type { DecomposeTaskInput } from "../delivery/decompose.js";
 import {
@@ -279,6 +280,18 @@ export const MCP_TOOLS = [
     },
   },
   {
+    name: "sf_verify_revision",
+    description: "Verify two full commit SHAs without build, repair or commit. Never substitute sf_start_session. Yellow approval is separate.",
+    inputSchema: {
+      type: "object", required: ["specPath", "baseSha", "headSha"], additionalProperties: false,
+      properties: {
+        specPath: { type: "string" }, factoryId: { type: "string" }, projectId: { type: "string" },
+        baseSha: { type: "string" }, headSha: { type: "string" }, unitId: { type: "string" },
+        previousRunId: { type: "string" }, wait: { type: "boolean" },
+      },
+    },
+  },
+  {
     name: "sf_start_session",
     description: "Start a Software Factory pipeline session for a WorkOrder (non-blocking by default, returns sessionId immediately).",
     inputSchema: {
@@ -434,6 +447,9 @@ export const MCP_TOOLS = [
         sessionId: { type: "string" },
         factoryId: { type: "string" },
         approvalId: { type: "string" },
+        continuePlan: { type: "boolean", description: "Request execution of a preview. Green can start immediately, yellow still waits." },
+        comparedRunId: { type: "string", description: "The later local pass explicitly compared before acting on an older yellow wait." },
+        expectedReceiptDigest: { type: "string" },
         approve: { type: "boolean" },
         reasoningEffort: {
           type: "string",
@@ -1218,7 +1234,16 @@ async function callMcpTool(
           reasoningEffort: str("reasoningEffort") as ReasoningEffort | undefined,
         })
       );
+    case "sf_verify_revision":
+      if ("approve" in args || "mode" in args) throw new Error("Separate admission required");
+      return textResult(await kernel.sessions.verifyRevision({
+        ...revisionRequest(args), specPath: str("specPath") ?? "", factoryId: str("factoryId"),
+        previousRunId: args.previousRunId === undefined ? undefined : traceIdParam(args.previousRunId),
+        wait: bool("wait") ?? false,
+      }));
     case "sf_start_session":
+      if ((args.mode !== undefined && args.mode !== "plan" && args.mode !== "run") ||
+          "revision" in args || "baseSha" in args || "headSha" in args) throw new Error("Use sf_verify_revision");
       return textResult(
         await kernel.sessions.start({
           factoryId: str("factoryId"),
@@ -1328,6 +1353,9 @@ async function callMcpTool(
       return textResult(
         await kernel.sessions.resume(String(args.sessionId ?? ""), {
           approvalId: str("approvalId"),
+          continuePlan: bool("continuePlan"),
+          comparedRunId: str("comparedRunId"),
+          expectedReceiptDigest: str("expectedReceiptDigest"),
           factoryId: str("factoryId"),
           approve: bool("approve"),
           reasoningEffort: str("reasoningEffort") as ReasoningEffort | undefined,

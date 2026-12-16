@@ -25,7 +25,10 @@ import {
   rollbackVersion,
 } from "./daemon/version.js";
 import type { DecomposeTaskInput } from "./delivery/decompose.js";
-import { checkRunId, resumeRun, runWorkOrder } from "./engine/orchestrator.js";
+import { listSessionSummariesInRunsDir } from "./kernel/session-store.js";
+import { inspectRunHealth } from "./runtime/watchdog.js";
+import { waitingActions } from "./delivery/availability.js";
+import { checkRunId, resumeRun, runWorkOrder, verifyRevision } from "./engine/orchestrator.js";
 import {
   createFactoryKernel,
   resolveKernelException,
@@ -61,6 +64,7 @@ import type {
   ReasoningEffort,
   RiskLevel,
   RunReceipt,
+  SessionSummary,
   RunState,
   RunStatus,
   SideEffectKind,
@@ -178,8 +182,9 @@ Usage:
     sf discover [--factory <id> | --config <factory.yaml>]
     sf compile-role <role-name> [--target agy|codex|claude|aether-a2a] [--stage plan|build|review] [--model <model>] [--effort <level>] [--factory <id> | --config <factory.yaml>]
     sf plan <spec-path-or-id> [--effort <level>] [--factory <id> | --config <factory.yaml>]
+    sf verify-revision <spec-path-or-id> --base-sha <sha> --head-sha <sha> [--unit <id>] [--project <id>] [--factory <id> | --config <factory.yaml>]
     sf run <spec-path-or-id> [--previous-run <run-id>] [--effort <level>] [--factory <id> | --config <factory.yaml>] [--approve] [--dry-run]
-    sf resume <run-id> [--approval-id <id>] [--effort <level>] [--factory <id> | --config <factory.yaml>] [--approve]
+    sf resume <run-id> [--continue-plan | --approve [--compared-run <id>]] [--approval-id <id>] [--effort <level>] [--factory <id> | --config <factory.yaml>]
     sf signals --factory <id>  (foreground, one input-readiness event per JSON line on stdin)
     sf status [run-id] [--factory <id> | --config <factory.yaml>]
     sf clean <run-id> [--factory <id> | --config <factory.yaml>] [--delete-branch]
@@ -304,7 +309,7 @@ function printReceiptSummary(receipt: RunReceipt): void {
   console.log(JSON.stringify(receipt, null, 2));
 }
 
-function cmdStatusExplicitConfig(runId: string | undefined, configPath: string): void {
+function cmdStatusExplicitConfig(runId: string | undefined, configPath: string, homeDir: string): void {
   const absConfig = path.resolve(configPath);
   const config = loadFactoryConfig(absConfig);
   const runsDir = path.isAbsolute(config.runtime.runsDir)
@@ -317,41 +322,24 @@ function cmdStatusExplicitConfig(runId: string | undefined, configPath: string):
   }
 
   if (runId) {
-    const runDir = path.join(runsDir, runId);
-    const receiptPath = path.join(runDir, "receipt.json");
-    const statePath = path.join(runDir, "state.json");
-    if (fs.existsSync(receiptPath)) {
-      console.log(fs.readFileSync(receiptPath, "utf8"));
-      return;
-    }
-    if (fs.existsSync(statePath)) {
-      console.log(fs.readFileSync(statePath, "utf8"));
-      return;
-    }
-    throw new Error(`Run not found: ${runId}`);
+    checkRunId(runId);
+    const dir = path.join(runsDir, runId);
+    const state: RunState = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+    const file = path.join(dir, "receipt.json");
+    const receipt = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) as RunReceipt : null;
+    printStatus(state, receipt, state.status === "paused_for_approval" ? waitingActions(dir, state) : undefined,
+      inspectRunHealth(dir, state, false, homeDir));
+    return;
   }
-
-  const dirs = fs
-    .readdirSync(runsDir, { withFileTypes: true })
-    .filter((d) => d.isDirectory())
-    .map((d) => d.name)
-    .sort()
-    .reverse();
-
-  const summary = dirs.map((id) => {
-    const stateFile = path.join(runsDir, id, "state.json");
-    if (!fs.existsSync(stateFile)) return { runId: id, status: "unknown" };
-    const st = JSON.parse(fs.readFileSync(stateFile, "utf8")) as RunState;
-    return {
-      runId: st.runId,
-      specId: st.specId,
-      status: st.status,
-      stage: st.currentStage,
-      repairRound: st.repairRound,
-      updatedAt: st.updatedAt,
-    };
-  });
+  const summary = listSessionSummariesInRunsDir(config.metadata.name, runsDir, new Set(), homeDir)
+    .map(({ sessionId, specId, status, currentStage, repairRound, updatedAt, health, actions }) =>
+      ({ runId: sessionId, specId, status, stage: currentStage, repairRound, updatedAt, health, actions }));
   console.log(JSON.stringify(summary, null, 2));
+}
+
+function printStatus(state: RunState, receipt: RunReceipt | null, actions?: SessionSummary["actions"], health?: SessionSummary["health"]) {
+  const current = receipt?.status === state.status && receipt.runId === state.runId ? receipt : state;
+  console.log(JSON.stringify({ ...current, health, actions, ...(actions && { nextAction: actions.nextAction }) }, null, 2));
 }
 
 async function handlePresetCommand(
@@ -2092,7 +2080,28 @@ async function main(): Promise<void> {
       }
       return;
     }
+    case "verify-revision": {
+      const specPath = parsed.positionals[0];
+      if (!specPath) throw new Error("Missing <spec-path>");
+      if (parsed.flags.approve !== undefined || parsed.flags["dry-run"] !== undefined || parsed.flags.mode !== undefined) {
+        throw new Error("Revision verification requires separate admission");
+      }
+      const request = {
+        specPath, previousRunId, factoryId: target.factoryId, reasoningEffort: parseEffortFlag(parsed.flags),
+        baseSha: getStringFlag(parsed.flags, "base-sha") ?? "", headSha: getStringFlag(parsed.flags, "head-sha") ?? "",
+        unitId: getStringFlag(parsed.flags, "unit"), projectId: getStringFlag(parsed.flags, "project"),
+      };
+      const receipt = target.factoryId && !parsed.flags.config
+        ? (await kernel.sessions.verifyRevision({ ...request, wait: true })).receipt!
+        : await verifyRevision({ ...request, configPath: target.configPath ?? DEFAULT_CONFIG, homeDir: kernel.homeDir });
+      printReceiptSummary(receipt);
+      if (!["passed", "paused_for_approval", "waiting_inputs"].includes(receipt.status)) process.exitCode = 1;
+      return;
+    }
     case "run": {
+      if (["head-sha", "base-sha", "verify-only", "read-only", "mode"].some(k => parsed.flags[k] !== undefined)) {
+        throw new Error("Use sf verify-revision with both SHAs");
+      }
       const specPath = parsed.positionals[0];
       if (!specPath) throw new Error("Missing <spec-path>");
       const effort = parseEffortFlag(parsed.flags);
@@ -2135,6 +2144,8 @@ async function main(): Promise<void> {
         const res = await kernel.sessions.resume(runId, {
           factoryId: target.factoryId,
           approvalId: getStringFlag(parsed.flags, "approval-id"),
+          continuePlan: parsed.flags["continue-plan"] === true,
+          comparedRunId: getStringFlag(parsed.flags, "compared-run"),
           approve: parsed.flags.approve === true || parsed.flags.approve === "true",
           reasoningEffort: effort,
           wait: true,
@@ -2147,6 +2158,8 @@ async function main(): Promise<void> {
           configPath: target.configPath ?? DEFAULT_CONFIG,
           homeDir: kernel.homeDir,
           approvalId: getStringFlag(parsed.flags, "approval-id"),
+          continuePlan: parsed.flags["continue-plan"] === true,
+          comparedRunId: getStringFlag(parsed.flags, "compared-run"),
           approve: parsed.flags.approve === true || parsed.flags.approve === "true",
           reasoningEffort: effort,
         });
@@ -2160,10 +2173,10 @@ async function main(): Promise<void> {
     case "status": {
       const runId = parsed.positionals[0];
       if (parsed.flags.config) {
-        cmdStatusExplicitConfig(runId, path.resolve(String(parsed.flags.config)));
+        cmdStatusExplicitConfig(runId, path.resolve(String(parsed.flags.config)), kernel.homeDir);
       } else if (runId) {
         const detail = await kernel.sessions.get(runId, target.factoryId);
-        console.log(JSON.stringify(detail.receipt ?? detail.state, null, 2));
+        printStatus(detail.state, detail.receipt, detail.summary.actions, detail.summary.health);
       } else {
         console.log(JSON.stringify(kernel.sessions.list({ factoryId: target.factoryId }), null, 2));
       }

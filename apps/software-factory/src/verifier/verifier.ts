@@ -1,9 +1,12 @@
+import { inside } from "../onboarding/trial.js";
+import { sanitizeOutput, saveCheckLog, saveRound } from "./evidence.js";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { digest } from "../state/actions.js";
 import type { TraceInput, TraceStatus } from "../trace/model.js";
 import { appendTrace } from "../trace/store.js";
+import { readOnlyCommand } from "../exec/read-only.js";
 import { execShellSilent, execSilent, type SilentExecResult } from "../exec/silent-exec.js";
 import type { CheckResult, SilentExecMode, WorkOrder } from "../types.js";
 import { getChangedFiles } from "../workspace/git-worktree.js";
@@ -54,7 +57,7 @@ function verificationTrace(opts: VerifyOptions) {
     const durationMs = status === "blocked" ? 0 : Math.max(0, Date.now() - started);
     const outputDigest = result && digest(result);
     emit({ type: "check." + status, kind: "check", spanId, status, reason, durationMs,
-      outputDigest, evidenceRefs: outputDigest ? ["check:" + outputDigest] : undefined });
+      outputDigest, evidenceRefs: outputDigest ? ["check:" + outputDigest, ...(result?.logDigest ? ["log:" + result.logDigest] : [])] : undefined });
     current = undefined;
   }
 
@@ -91,6 +94,8 @@ function verificationTrace(opts: VerifyOptions) {
 export interface VerifyOptions {
   signal?: AbortSignal;
   trace?: VerifyTrace;
+  revision?: { changeDigest: string; changedFiles: string[]; scratch: string };
+  onEvidence?: (ref: string) => void;
   spec: WorkOrder;
   runId: string;
   worktreePath: string;
@@ -117,10 +122,6 @@ export interface VerificationSummary {
   redactedFeedbackForBuilder: string;
 }
 
-function sanitizeFilename(name: string): string {
-  return name.replace(/[^a-zA-Z0-9-_]+/g, "_");
-}
-
 function redactHoldoutOutput(raw: string, holdoutDir: string): string {
   const normalizedHoldout = holdoutDir.replace(/\\/g, "/");
   const lines = raw
@@ -139,11 +140,12 @@ function redactHoldoutOutput(raw: string, holdoutDir: string): string {
 
 function summarizeDeterministicOutput(stdout: string, stderr: string, timedOut: boolean): string {
   if (timedOut) return "Check timed out (watchdog terminated process tree).";
-  const combined = `${stderr}\n${stdout}`
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  return combined.slice(-8).join(" | ").slice(0, 600) || "Command failed with non-zero exit code.";
+  const lines = sanitizeOutput(stderr + "\n" + stdout).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const first = lines.findIndex(l => /^(?:FAIL(?:ED)?\b|not ok\b|[×✗✖❯])|\b(?:AssertionError|TypeError|ReferenceError|SyntaxError|error TS\d+)\b/i.test(l));
+  const summary = lines.find(l => /\b\d+ (?:failed|failures)\b|^# fail \d+/i.test(l));
+  const excerpt = first >= 0 ? lines.slice(first, first + 4) : lines.slice(-8);
+  if (summary && !excerpt.includes(summary)) excerpt.unshift(summary);
+  return excerpt.join(" | ").slice(0, 600) || "Command failed with non-zero exit code.";
 }
 
 export async function hasVerifierCapabilities(
@@ -185,19 +187,35 @@ export async function hasVerifierCapabilities(
 
 export async function runVerificationSuite(opts: VerifyOptions): Promise<VerificationSummary> {
   const trace = verificationTrace(opts);
+  const checks: CheckResult[] = [];
+  let complete = false;
   try {
-    const result = await verify(opts, trace);
+    const result = await verify(opts, trace, checks);
+    complete = true;
     if (opts.trace) result.traceLinks = trace.traceLinks;
     return result;
   } catch (error) {
     const cancelled = error instanceof Error && error.name === "AbortError";
     trace.finish(cancelled ? "cancelled" : "failed", cancelled ? "cancelled" : "verification_error");
     throw error;
+  } finally {
+    const ref = saveRound(opts.trace?.runDir ?? path.dirname(opts.logsDir), opts.runId,
+      opts.trace?.attempt ?? 1, checks, complete, opts.revision?.changeDigest);
+    opts.onEvidence?.(ref);
   }
 }
 
-async function verify(opts: VerifyOptions, trace: ReturnType<typeof verificationTrace>): Promise<VerificationSummary> {
-  const checks: CheckResult[] = [];
+async function verify(opts: VerifyOptions, trace: ReturnType<typeof verificationTrace>, checks: CheckResult[]): Promise<VerificationSummary> {
+  function seal(layer: "holdout" | "deterministic", index: number, name: string, res: SilentExecResult) {
+    const evidence = saveCheckLog(opts.logsDir, opts.trace?.attempt ?? 1, index + 1, layer, res);
+    if (opts.signal?.aborted || res.stoppedBy) {
+      checks.push({ layer, name, passed: false, exitCode: res.exitCode, timedOut: res.timedOut, durationMs: res.durationMs,
+        sanitizedSymptom: "Verification interrupted", interrupted: true, ...evidence });
+      opts.signal?.throwIfAborted();
+      throw new Error("Verification process stopped: " + res.stoppedBy);
+    }
+    return evidence;
+  }
   function record(check: CheckResult) {
     checks.push(check);
     const status = check.passed ? "passed" : check.blockedBy?.length ? "blocked" : "failed";
@@ -210,7 +228,7 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
 
   // Layer 1: Deterministic Scope Boundary Check (WorkOrder scope ∩ Role directory policy)
   trace.start("scope", 1);
-  const changedFiles = await trace.tool("git-status", () => getChangedFiles(opts.worktreePath, gitCtx));
+  const changedFiles = opts.revision?.changedFiles ?? await trace.tool("git-status", () => getChangedFiles(opts.worktreePath, gitCtx));
   const scopeEval = evaluateScope(
     changedFiles,
     opts.spec.scope.allowedPaths,
@@ -244,6 +262,15 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
     };
   }
 
+  const command = (line: string, cwd: string, timeoutSec: number, root: string) => {
+    const args = { cwd, env, signal: opts.signal, timeoutSec, mode: opts.silentExecMode, pythonwPath: opts.pythonwPath };
+    if (!opts.revision) return execShellSilent(line, args);
+    if (!inside(root, cwd) || !inside(fs.realpathSync(root), fs.realpathSync(cwd))) {
+      throw new Error("Check directory is outside the verification root");
+    }
+    return execSilent(readOnlyCommand({ ...args, command: line, shell: true }, opts.revision.scratch));
+  };
+
   // Layer 2: Deterministic Repo Checks (lint, typecheck, build, unit tests)
   const passedNames = new Set<string>();
   for (const [index, det] of (opts.spec.gates.deterministic ?? []).entries()) {
@@ -258,23 +285,9 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
       continue;
     }
     const checkCwd = det.cwd ? path.resolve(opts.worktreePath, det.cwd) : opts.worktreePath;
-    const res = await trace.tool("shell", () => execShellSilent(det.command, {
-      cwd: checkCwd,
-      env,
-      signal: opts.signal,
-      timeoutSec: det.timeoutSec ?? opts.defaultTimeoutSec,
-      mode: opts.silentExecMode,
-      pythonwPath: opts.pythonwPath,
-    }));
-    const logPath = path.join(opts.logsDir, `det-${sanitizeFilename(det.name)}.log`);
-    fs.writeFileSync(
-      logPath,
-      `command: ${det.command}\ncwd: ${checkCwd}\nexitCode: ${res.exitCode}\ntimedOut: ${res.timedOut}\n--- STDOUT ---\n${res.stdout}\n--- STDERR ---\n${res.stderr}`,
-      "utf8"
-    );
-
-    opts.signal?.throwIfAborted();
-    if (res.stoppedBy) throw new Error("Verification process stopped: " + res.stoppedBy);
+    const res = await trace.tool("shell", () =>
+      command(det.command, checkCwd, det.timeoutSec ?? opts.defaultTimeoutSec, opts.worktreePath));
+    const evidence = seal("deterministic", index, det.name, res);
     const passed = !res.timedOut && res.exitCode === 0;
     if (passed) passedNames.add(det.name);
     record({
@@ -288,7 +301,7 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
       sanitizedSymptom: passed
         ? "PASS"
         : summarizeDeterministicOutput(res.stdout, res.stderr, res.timedOut),
-      logPath,
+      ...evidence,
     });
   }
 
@@ -298,14 +311,13 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
     trace.start("holdout", index + 1, h);
     opts.checkExecution();
     let res;
-    let executedLabel = "";
     if (h.type === "aap-recipe") {
+      if (opts.revision) throw new Error("Read-only isolation unavailable for AAP recipes");
       const args = ["recipe", "run", h.recipeId!];
       if (h.profile) {
         args.push("--profile", h.profile);
       }
       args.push("--json");
-      executedLabel = `aap ${args.join(" ")}`;
       res = await trace.tool("aap-recipe", () => execSilent({
         command: "aap", killProcessGroup: true,
         args,
@@ -316,36 +328,25 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
         mode: opts.silentExecMode,
         pythonwPath: opts.pythonwPath,
       }));
-      if (res.exitCode === 127 || res.error || (res.exitCode !== 0 && /unknown (?:command|subcommand)|unsupported subcommand/i.test(res.stderr))) {
-        trace.finish("failed", "verifier_environment");
-        throw new Error("Verifier environment lost AAP recipe support. Check the adapter before starting a new run.");
-      }
     } else {
       const renderedCmd = (h.command ?? "")
         .replace(/\{\{worktree\}\}/g, opts.worktreePath)
         .replace(/\{\{holdoutDir\}\}/g, holdoutDir)
         .replace(/\{\{specId\}\}/g, opts.spec.metadata.id)
         .replace(/\{\{runId\}\}/g, opts.runId);
-      executedLabel = renderedCmd;
-      res = await trace.tool("shell", () => execShellSilent(renderedCmd, {
-        cwd: fs.existsSync(holdoutDir) ? holdoutDir : opts.holdoutBaseDir,
-        env,
-        signal: opts.signal,
-        timeoutSec: h.timeoutSec ?? opts.defaultTimeoutSec,
-        mode: opts.silentExecMode,
-        pythonwPath: opts.pythonwPath,
-      }));
+      const cwd = fs.existsSync(holdoutDir) ? holdoutDir : opts.holdoutBaseDir;
+      res = await trace.tool("shell", () => command(renderedCmd, cwd, h.timeoutSec ?? opts.defaultTimeoutSec, opts.holdoutBaseDir));
     }
 
-    const logPath = path.join(opts.logsDir, `holdout-${sanitizeFilename(h.name)}.log`);
-    fs.writeFileSync(
-      logPath,
-      `holdout: ${h.name}\ntype: ${h.type}\ncommand: ${executedLabel}\nexitCode: ${res.exitCode}\ntimedOut: ${res.timedOut}\n--- STDOUT ---\n${res.stdout}\n--- STDERR ---\n${res.stderr}`,
-      "utf8"
-    );
-
-    opts.signal?.throwIfAborted();
-    if (res.stoppedBy) throw new Error("Verification process stopped: " + res.stoppedBy);
+    const evidence = seal("holdout", index, h.name, res);
+    if (h.type === "aap-recipe" && (res.exitCode === 127 || res.error ||
+        (res.exitCode !== 0 && /unknown (?:command|subcommand)|unsupported subcommand/i.test(res.stderr)))) {
+      const check: CheckResult = { layer: "holdout", name: h.name, passed: false, durationMs: res.durationMs,
+        timedOut: res.timedOut, exitCode: res.exitCode, sanitizedSymptom: "Verifier environment unavailable", ...evidence };
+      checks.push(check);
+      trace.finish("failed", "verifier_environment", check);
+      throw new Error("Verifier environment lost AAP recipe support. Check the adapter before starting a new run.");
+    }
     const passed = !res.timedOut && res.exitCode === 0;
     const redact = h.redactOutputOnFailure !== false;
     const symptom = passed
@@ -353,7 +354,7 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
       : res.timedOut
         ? `Holdout '${h.name}' timed out.`
         : redact
-          ? redactHoldoutOutput(`${res.stderr}\n${res.stdout}`, holdoutDir)
+          ? redactHoldoutOutput(sanitizeOutput(`${res.stderr}\n${res.stdout}`), holdoutDir)
           : summarizeDeterministicOutput(res.stdout, res.stderr, res.timedOut);
 
     record({
@@ -365,7 +366,7 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
       durationMs: res.durationMs,
       timedOut: res.timedOut,
       sanitizedSymptom: symptom,
-      logPath,
+      ...evidence,
     });
   }
 

@@ -69,11 +69,15 @@ export function loadRunState(runDir: string): RunState {
 export function computeNextAction(state: RunState, spec: WorkOrder): string {
   switch (state.status) {
     case "passed":
+      if (state.revision) return "Read-only verification passed at " + state.revision.headSha + ". Delivery and live status are unknown.";
       if (!state.commitSha) return "Local verification passed. Inspect the uncommitted worktree. Delivery and live status are unknown.";
       return spec.governance?.autoMergeOnGreen && spec.metadata.riskLevel === "green"
         ? `All gates passed on branch '${state.worktreeBranch}' (${state.commitSha ?? "uncommitted"}). Ready for green-light merge.`
         : `All gates passed on branch '${state.worktreeBranch}' (${state.commitSha ?? "uncommitted"}). Inspect receipt & diff, then merge or open PR.`;
     case "paused_for_approval":
+      if (state.wait?.reason === "dry_run_plan_only") {
+        return `Plan preview only. To request execution use sf resume ${state.runId} --continue-plan${state.wait.approvalId ? " --approval-id " + state.wait.approvalId : ""}. A green order may start immediately. Yellow approval remains separate.`;
+      }
       return `Review ${state.wait?.nodeId ?? state.wait?.reason ?? "approval"} before ${state.currentStage}. Run sf resume ${state.runId} --approve${state.wait?.approvalId ? " --approval-id " + state.wait.approvalId : ""}`;
     case "waiting_inputs":
       return `Resolve ${state.wait?.reason}: ${state.wait?.gaps.map(g => g.owner + " (" + g.inputs.join(", ") + ")").join(", ")}. Run sf resume ${state.runId}`;
@@ -82,6 +86,7 @@ export function computeNextAction(state: RunState, spec: WorkOrder): string {
     case "cancelled":
       return `Session cancelled by operator. Inspect runs/${state.runId}/state.json or start a new session.`;
     case "failed_scope_violation":
+      if (state.revision) return "Revision is outside the permitted scope. Review both commits before requesting another verification.";
       return `Blocked due to file scope violation outside allowedPaths or touching forbiddenPaths. Inspect receipt & worktree before retrying.`;
     case "failed_exhausted":
       return `Exhausted maxRepairRounds (${state.repairRound}). Inspect runs/${state.runId}/logs/ and escalate or refine WorkOrder.`;
@@ -107,6 +112,7 @@ export function writeRunReceipt(
     apiVersion: "software-factory/v1",
     kind: "RunReceipt",
     requirementId: state.requirementId,
+    revision: state.revision,
     workflowVersion: state.workflowVersion,
     dependencyRuns: state.dependencyRuns,
     resourceId: state.resourceId,

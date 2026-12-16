@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { readOnlyCommand } from "../exec/read-only.js";
 import { cliUsage } from "./cli-usage.js";
 import { InvalidReviewDecision, invalidReviewDiagnostic } from "./review.js";
 import { execSilent, type SilentExecOptions, type SilentExecResult } from "../exec/silent-exec.js";
@@ -169,7 +170,8 @@ export async function tracedExec(
   };
   try {
     const result = await execSilent({
-      ...options, killProcessGroup: true, signal: context.runtime.signal, onStdout: observe(options.onStdout), onStderr: observe(options.onStderr),
+      ...(context.runtime.readOnlyScratch ? readOnlyCommand(options, context.runtime.readOnlyScratch) : options),
+      killProcessGroup: true, signal: context.runtime.signal, onStdout: observe(options.onStdout), onStderr: observe(options.onStderr),
     });
     call.recordProcess(result);
     return { result, call };
