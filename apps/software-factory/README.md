@@ -417,6 +417,29 @@ externalInputs:
 
 仅检查实际引用的输入。缺少版本或超过可选的 `expiresAt` 时按 owner 汇总到 `wait.gaps`。宿主负责提供可信且不含敏感信息的版本标识，并在检查中读取实际制品。为 settings 补齐 version 后恢复，黄灯会继续等待批准。每条检查的 `inputVersions` 记录当时的版本，`kernel.sessions.get(runId)` 的 `staleChecks` 或 SDK 的 `staleChecks(receipt.checks, project)` 可找出应重验的检查。历史回执保持原样。回执的 `evidence.local` 表示本地结果，交付和线上生效在没有外部证据时均为 `unknown`。
 
+### macOS 本机只读 Claude 评审
+
+`scripts/claude-review.mjs` 是可选的评审入口。先构建本包，在 `local-only` 工厂为 reviewer 单独配置 `local-cli` 的 Claude 预设，使用受信的脚本绝对路径和本机 `~/.local/bin/claude`。规划和构建保持原配置。脚本要求 SF 编译的 `sf-reviewer`、显式 effort、允许 Read/Grep/Glob、禁止 Write/Edit/Bash，拒绝未知参数。在真实运行前用隔离夹具验证沙箱确实阻止向工作树、SF 主目录和项目仓库写入。
+
+```yaml
+kind: local-cli
+preset: claude
+command: /trusted/software-factory/scripts/claude-review.mjs
+timeoutSec: 1830
+extraArgs: [--permission-mode, plan, --tools, "Read,Grep,Glob", --no-session-persistence, --strict-mcp-config, --disable-slash-commands, --setting-sources, user]
+env:
+  SF_HOME: /trusted/factory-home
+  SF_REVIEW_PROJECT_ROOT: /trusted/project
+  SF_REVIEW_IDLE_SEC: "360"
+  SF_REVIEW_DEADLINE_SEC: "1800"
+  SF_REVIEW_RETRIES: "3"
+  SF_REVIEW_BACKOFF_SEC: "30"
+```
+
+后四项为默认值。有效流事件重置空闲计时，诊断心跳不重置。只有本次启动的只读进程组已退出，且失败属于空闲超时、限流或临时服务错误时才重试。等待时间按指数增长，默认 30、60、120 秒，各加减至多 20%。认证、权限、参数、无效决定和外部中断直接失败。总时限覆盖所有尝试和退避，超时耗尽返回 `review_timeout_exhausted` 和退出码 124。检查标准错误中的尝试、增量、空闲与退出记录，保留独立评审和必验项。
+
+外层 provider 超时需覆盖总时限并留出进程清理时间，流水线 `stepTimeoutSec` 还应覆盖 provider 租约。按其他阶段实测耗时另配 `maxTotalMinutes`。失败终态在核对副作用后用 `sf run <spec> --previous-run <id>` 启动新运行，沿用同一工厂、项目、工单及需求标识。必须重新执行相应审批与检查。
+
 ### 外部写入协调
 
 本地 SDK 的 `coordinateAction(homeDir, action, adapter)` 只协调显式接入的动作。所有写入者需共享同一台机器的本地目录，并使用一致的环境和目标标识。动作包含稳定的 `id`、`action`、`target`、`environment`、`scope` 和 `version`。宿主提供以下回调。

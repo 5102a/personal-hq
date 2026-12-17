@@ -515,3 +515,23 @@ test("a CLI cannot report a denied read and silently approve through a fallback"
   assert(!raw.includes(options.homeDir));
   assert(!journal(result.runId).some(e => e.stage === "repair" || e.providerId === "second"));
 });
+
+test("review timeout closes the gate even if the wrapper emitted a partial approval", {
+  skip: process.platform !== "darwin" && !fs.existsSync("/usr/bin/bwrap"),
+}, async t => {
+  const { options, journal } = fixture(t);
+  const config = JSON.parse(fs.readFileSync(options.configPath, "utf8"));
+  config.providers.reader = {
+    kind: "local-cli", preset: "custom", command: process.execPath,
+    args: ["-e", 'console.log(JSON.stringify({approved:true}));console.error("x".repeat(500));console.error("review_timeout_exhausted");process.exitCode=124'],
+  };
+  config.roles.reviewer = { primary: "reader", fallback: ["second"] };
+  fs.writeFileSync(options.configPath, JSON.stringify(config));
+  const receipt = await runWorkOrder(options);
+  assert.equal(receipt.status, "failed_error");
+  assert.equal(receipt.review, null);
+  assert.match(receipt.nextAction, /review_timeout_exhausted/);
+  const events = journal(receipt.runId);
+  assert.ok(events.some(e => e.reason === "provider_timeout"));
+  assert.ok(!events.some(e => e.type === "gate.passed" || e.providerId === "second"));
+});

@@ -54,6 +54,7 @@
   },
   "files": [
     "dist/src/**/*",
+    "scripts/claude-review.mjs",
     "scripts/silent_exec.pyw",
     "web/**/*",
     "factory.yaml",

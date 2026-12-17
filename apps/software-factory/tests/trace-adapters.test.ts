@@ -386,3 +386,17 @@ test("cancellation reaches remote fetches and prevents a retry after dispatch", 
     assert.equal(events().at(-1)?.status, "cancelled");
   }
 });
+
+test("a nested review timeout remains unconfirmed and never accepts partial output", async t => {
+  const { build, events } = fixture(t);
+  for (const code of [124, 143, 1]) {
+    const adapter = new LocalCliAdapter("adapter", {
+      kind: "local-cli", preset: "custom", command: process.execPath,
+      args: ["-e", `process.stdout.write(JSON.stringify({ approved: true })); process.exitCode = ${code}`],
+    });
+    const reason = code === 124 ? "provider_timeout" : code === 143 ? "provider_interrupted" : "provider_failed";
+    await assert.rejects(adapter.review({ ...build, diff: "private-diff", changedFiles: [], checks: [] }),
+      err => adapterFailure(err)?.reason === reason && adapterFailure(err)?.retrySafe === false);
+    assert.equal(events().at(-1)?.reason, reason);
+  }
+});
