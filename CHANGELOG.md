@@ -8,6 +8,22 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-17
+
+### Added
+
+- Use `sf verify-revision`, `sessions.verifyRevision` or `sf_verify_revision` to check two full Git commit IDs in an isolated checkout. The operation runs the required checks and independent review without dispatching a builder, repairing files or creating commits.
+- Check logs and review evidence are preserved by round and attempt. Reviews bind to the exact inputs, changes and checks presented to the reviewer.
+- A trusted host can bind delivery observations to a verified revision. Session and requirement views distinguish local verification, pipeline progress, delivery and live status. A changed upstream result invalidates older downstream evidence.
+- `sf session approval-audit` reports approval provenance. Factories can opt into `runtime.approvalProvenance: strict` to require a matching host grant.
+- `sf session reconcile` and `sf_reconcile_run` inspect lost executions. Applying a recovery requires explicit confirmation of the inspected snapshot.
+
+### Changed
+
+- Plan previews require an explicit `--continue-plan` step. Yellow gates still require separate approval.
+- Startup recovery defaults to `manual`. An unresolved owner, lease or external action keeps its scheduling slot. Silence alone cannot trigger a retry.
+- Review routes must provide isolation evidence. An unsupported route or a rejection without a verified code reference stops automatic repair.
+
 ## [0.9.2] - 2026-12-16
 
 ### Fixed
