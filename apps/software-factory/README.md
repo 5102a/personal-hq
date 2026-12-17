@@ -380,6 +380,19 @@ sf session reconcile <runId> --factory <factoryId> --confirm <snapshotDigest>
 - 归属不清、未收尾的本地或远端动作、未释放租约以及写入中断都保留占位。`activeCount` 是活跃数量，`heldCount` 是待核对占位，`runningCount` 同时计算两者。只有可信 SDK 宿主可用 `recoveryHost.readSettlement` 独立回读本次快照下所有待核对动作的收尾凭据。证据不能替代归属核验、释放租约或触发重试。
 - `inspect` 禁止恢复写入。只有显式启用 `startup` 才允许启动时按同一套检查收尾，满足早期安全条件的运行才交给调度器重新准入。无法确认的执行始终保持原状。
 
+### 排查本地自检失败
+
+如果 macOS 宿主的只读适配器使用 `sandbox-exec` 并报告 `permissions exit 71`，先在相同执行环境中测试系统能否应用沙箱策略。下面的命令只启动 `true`，无需模型、网络或登录态。
+
+```sh
+/usr/bin/sandbox-exec -p '(version 1)(allow default)(deny file-write*)' /usr/bin/true
+```
+
+- 若出现 `sandbox_apply: Operation not permitted`，在已授权的本机原生终端对照运行同一命令。仅受限环境失败时，检查宿主对嵌套沙箱的限制。保留只读保护，在获准的环境重跑原自检。无法执行时保留阻塞状态。
+- 若探针成功，继续核对适配器的实际策略、可执行文件路径和原始退出码。探针无法验证角色登录或项目门禁。
+
+若必验失败，在相同基线、工具链、并发度和检查范围下比较干净副本与候选改动的原始报告。按文件、完整用例名和失败原因核对，保留两份证据。仅凭摘要、失败数或一次复现无法认定测试不稳定。基线已出现的失败仍会阻断必验。
+
 ### 项目检查和外部输入
 
 以下为合成的 ProjectConfig 片段。工单可以替换 `defaults.gates` 中的默认数组。项目顶层 `requiredGates` 始终参与执行，工单可追加检查，同名且定义不同会被拒绝。
