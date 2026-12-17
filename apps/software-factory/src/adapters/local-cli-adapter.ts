@@ -276,7 +276,8 @@ export class LocalCliAdapter implements AgentAdapter {
   }
 
   async build(req: BuildRequest): Promise<BuildOutcome> {
-    const prompt = buildBuildPrompt(req, false);
+    const prompt = buildBuildPrompt(req, false) +
+      "\nIf a required input or approval is missing, stop before editing. Return SF_WAITING_INPUTS alone on the first line, then explain the missing decision. Otherwise omit this marker.";
     const role = req.role ?? fallbackRoleContext("builder");
     const res = await this.invoke(
       "build",
@@ -286,14 +287,16 @@ export class LocalCliAdapter implements AgentAdapter {
       `local-cli-build-r${req.round}-${this.providerId}.log`,
       req.execution
     );
+    const needsInput = /^SF_WAITING_INPUTS(?:\r?\n|$)/.test(res.text.trim());
     return {
+      ...(needsInput ? { needsInput } : {}),
       providerId: this.providerId,
       ...(req.execution?.model ? { model: req.execution.model } : {}),
       ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
       summary:
         res.text.slice(0, 300) ||
         `Local CLI '${this.providerId}' (${this.config.preset}) completed round ${req.round}`,
-      operationsApplied: [`local-cli:${this.config.preset}`],
+      operationsApplied: needsInput ? [] : [`local-cli:${this.config.preset}`],
       rawLogPath: res.logFile,
       durationMs: res.durationMs,
     };

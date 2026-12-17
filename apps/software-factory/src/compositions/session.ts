@@ -107,7 +107,8 @@ function readSession(ctx: FlowContext, run: FlowRun, node: FlowNode): FlowResult
       return record(result("waiting_approval", "SESSION_APPROVAL", "Resolve the existing approval on the original session."));
     }
     if (receipt.status === "waiting_inputs") {
-      return record(result("waiting_input", "SESSION_INPUTS", "Supply the missing inputs to the original session."));
+      return record(result("waiting_input", "SESSION_INPUTS", receipt.wait?.reason === "builder_input"
+        ? "Resolve the builder request and start a new plan." : "Supply the missing inputs to the original session."));
     }
     if (receipt.status !== "passed") {
       const code = state.operatorActions?.includes("reject") ? "APPROVAL_REJECTED" :

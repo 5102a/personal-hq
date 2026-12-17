@@ -8,6 +8,11 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+### Fixed
+
+- A local CLI builder can report missing input with `SF_WAITING_INPUTS` on the first line. A clean build stops before verification. Resolve the request and start a new run. Partial edits remain available for inspection.
+- Streaming verifier output refreshes the watchdog heartbeat without copying check or holdout text into the trace.
+
 ## [0.11.0] - 2026-12-17
 
 ### Added
