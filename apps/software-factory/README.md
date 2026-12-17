@@ -31,6 +31,15 @@ Personal HQ 多应用架构下的独立开源应用：**零模型 API Key 配置
    - **MCP Server**：Stdio JSON-RPC 2.0（`sf mcp`）与 Streamable HTTP（`POST /mcp`），支持 Personal HQ 个人总管按项目一键建单派活
    - **HTTP REST + WebSocket/SSE 服务 & 零构建 Web 控制面板**：默认绑定 `127.0.0.1:18920`，写操作强制校验动态 Bearer Token（`~/.software-factory/daemon.json`）与同源保护，内置项目/流水线/共享能力管理、按项目筛选会话与可交互 SVG A2A 拓扑图。
 
+## 升级到 0.10.0
+
+先核对运行中的任务并备份工厂目录。更新 CLI 和守护进程后，运行 `sf version check --no-peers` 核对本机构建，再重新连接 MCP。
+
+- 只检查已提交的代码时使用 [`sf verify-revision`](#核验两个已提交的版本)。普通 `sf run` 在 `commitMode: verify-only` 下仍可能派发开发任务。
+- 检查和评审需要支持[独立隔离](#独立评审的材料范围)。升级前请核对必检命令的写入目录、网络依赖和评审路线。缺少所需能力时，核验会停止。
+- 计划预览需用 `--continue-plan` 显式继续。授权默认使用 `audit`，启用 `strict` 前先接入受信宿主。
+- [失联核对](#核对失去归属的运行)默认使用 `manual`。先执行 `sf session reconcile <runId> --factory <id>` 查看阻塞项，确认现场后再处理。
+
 ## 快速开始
 
 ```bash
