@@ -1,6 +1,7 @@
 import { sessionLabel, checkOwner } from "./session-status.js";
 import { eventTitle, failureSummary, label, outputSummary, taskName } from "./labels.js";
 import { createTraceBoard } from "./trace.js";
+import { createFlowBoard } from "./compositions.js";
 import { createDeliveryBoard } from "./delivery.js";
 import { createGlobalConsole } from "./global.js";
 
@@ -73,7 +74,8 @@ async function api(method, pathname, body, opts = {}) {
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.error || `HTTP ${resp.status}`);
+    const code = pathname.startsWith("/api/v2/") && data.code ? data.code + " · " : "";
+    throw new Error(code + (data.error || `HTTP ${resp.status}`));
   }
   return data;
 }
@@ -142,6 +144,7 @@ async function loadFactories() {
     await selectFactory(state.selectedFactoryId);
   } else {
     trace.reset(null);
+    flows.reset(null);
     delivery.reset(null);
     delivery.setProjects([]);
   }
@@ -207,6 +210,7 @@ function renderFactoryList() {
 
 async function selectFactory(factoryId) {
   trace.reset(factoryId);
+  flows.reset(factoryId);
   delivery.reset(factoryId);
   state.selectedFactoryId = factoryId;
   state.specs = [];
@@ -278,6 +282,7 @@ async function selectFactory(factoryId) {
   }
 
   trace.setProjects(state.projects);
+  flows.setProjects(state.projects);
   delivery.setProjects(state.projects);
 
   if (pipelinesRes.status === "fulfilled") {
@@ -2222,6 +2227,8 @@ function switchMainTab(name, runId, projectId) {
   trace.toggle(name === "trace", runId, projectId);
   if (name === "global") {
     void globalConsole.refresh();
+  } else if (name === "flows") {
+    void flows.load();
   } else if (name === "delivery") {
     void delivery.load();
   } else if (name === "memory") {
@@ -2243,6 +2250,7 @@ function connectWebSocket() {
     badge.textContent = "实时更新";
     badge.className = "pill pill-ok";
     ws.send(JSON.stringify({ type: "subscribe" }));
+    flows.onUpdate();
   });
 
   ws.addEventListener("message", (ev) => {
@@ -2250,6 +2258,7 @@ function connectWebSocket() {
       const msg = JSON.parse(ev.data);
       if (msg.type === "event" && msg.event) {
         const evt = msg.event;
+        if (evt.type === "flow.updated") return flows.onUpdate(evt);
         void refreshHealth();
         globalConsole.onWsEvent(evt);
         if (
@@ -2726,18 +2735,21 @@ function openTrace(runId, projectId) {
   switchMainTab("trace", runId, projectId);
 }
 
+function openProjectSession(runId, projectId) {
+  globalConsole.setDrill({
+    ...(state.selectedFactoryId ? { factoryId: state.selectedFactoryId } : {}),
+    ...(projectId ? { projectId } : {}),
+    runId,
+  });
+  switchMainTab("sessions");
+  void selectSession(runId, projectId);
+}
+
+const flows = createFlowBoard({ api, esc, fmtTime, canWrite: !!DAEMON_TOKEN, openSession: openProjectSession });
+
 const delivery = createDeliveryBoard({
-  openTrace,
+  openTrace, openSession: openProjectSession,
   api, esc, fmtTime, showToast, openCreateSpecModal,
-  openSession(runId, projectId) {
-    globalConsole.setDrill({
-      ...(state.selectedFactoryId ? { factoryId: state.selectedFactoryId } : {}),
-      ...(projectId ? { projectId } : {}),
-      runId,
-    });
-    switchMainTab("sessions");
-    void selectSession(runId, projectId);
-  },
 });
 
 const globalConsole = createGlobalConsole({

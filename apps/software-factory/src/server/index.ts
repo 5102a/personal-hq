@@ -1,4 +1,5 @@
 import { revisionRequest } from "../workspace/revision.js";
+import { handleFlowRequest } from "./compositions.js";
 import type { ApprovalDecision } from "../delivery/approvals.js";
 import { createTraceStreams, traceError, traceIdParam, traceQuery, watchTraceRecovery } from "../trace/http.js";
 import crypto from "node:crypto";
@@ -346,6 +347,13 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
           return;
         }
         sendJson(res, 200, rpcResp);
+        return;
+      }
+
+      if (pathname.startsWith("/api/v2/")) {
+        if (!checkWriteAuth(req, res)) return;
+        const { status, body } = await handleFlowRequest(kernel, method, url, () => readJsonBody(req));
+        sendJson(res, status, body);
         return;
       }
 

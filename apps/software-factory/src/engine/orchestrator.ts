@@ -1,3 +1,4 @@
+import { activeOwner, sessionOwner, withSpecAdmission } from "../compositions/ownership.js";
 import crypto from "node:crypto";
 import { withTimeout } from "../exec/deadline.js";
 import { checkoutRevision, inspectRevision, revisionRequest } from "../workspace/revision.js";
@@ -5,6 +6,9 @@ import { slugifyFactoryId } from "../kernel/registry.js";
 import { waitingActions } from "../delivery/availability.js";
 import { pinWorkflow } from "../delivery/workflows.js";
 import { claimApproval, currentReceipt, isApprovalReplay, strictApproval } from "../state/authorization.js";
+import { checkpointGuard, type DevelopmentGuard } from "../delivery/checkpoints.js";
+import { candidateFiles } from "../delivery/candidate.js";
+import { flowDigest } from "../compositions/definition.js";
 import { matchesWaitingReceipt, preapproval, recordApprovalRequest, recordApprovalDecision, traceApproval } from "../delivery/approvals.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -86,6 +90,8 @@ export type PipelineEventCallback = (
 ) => void;
 
 export interface RunWorkOrderOptions {
+  [checkpointGuard]?: DevelopmentGuard;
+  [sessionOwner]?: string;
   specPath: string;
   configPath: string;
   homeDir?: string;
@@ -103,6 +109,7 @@ export interface RunWorkOrderOptions {
 }
 
 export interface ResumeRunOptions {
+  [checkpointGuard]?: DevelopmentGuard;
   grantRef?: string;
   continuePlan?: boolean;
   comparedRunId?: string;
@@ -493,6 +500,9 @@ export function checkDependencies(
 ) {
   return dependencyRuns(runDir, state, upstream => {
     try {
+      if (state.checkpoint && (upstream.checkpoint?.cycleId !== state.checkpoint.cycleId ||
+          upstream.checkpoint.requestId !== state.checkpoint.requestId ||
+          upstream.checkpoint.subjectDigest !== state.checkpoint.subjectDigest)) return false;
       const { spec, project, pipeline } = resolveEffectiveWorkOrder(upstream.specPath, config, { projectsDir, pipelinesDir });
       const { versions, gaps } = resolveInputs(spec, project);
       const receipt = JSON.parse(fs.readFileSync(path.join(path.dirname(runDir), upstream.runId, "receipt.json"), "utf8"));
@@ -518,6 +528,17 @@ export function checkRunId(id: string) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(id)) throw new Error("Invalid run id");
 }
 
+function verifyDevelopment(state: RunState, config: FactoryConfig, guard?: DevelopmentGuard) {
+  if (!config.runtime.approvalMode && !state.checkpoint) return;
+  const { factoryId, projectId, requirementId, specId, specPath, runId, baseSha } = state;
+  if (!guard || !factoryId || !projectId || !requirementId || !config.runtime.approvalMode) {
+    throw new Error("Development checkpoint requires the registered host and work order.");
+  }
+  const current = guard({ factoryId, projectId, requirementId, specId, runId, specPath, baseSha });
+  if (state.checkpoint && flowDigest(current) !== flowDigest(state.checkpoint)) throw new Error("Development checkpoint changed.");
+  state.checkpoint = current;
+}
+
 async function executePipeline(
   state: RunState,
   spec: WorkOrder,
@@ -534,6 +555,7 @@ async function executePipeline(
     projectsDir: string;
     pipelinesDir: string;
     verifierReady?: boolean;
+    guard?: DevelopmentGuard;
     resumedFrom?: string;
   }
 ): Promise<RunReceipt> {
@@ -576,6 +598,7 @@ async function executePipeline(
       projectsDir: runtimeMeta?.projectsDir, pipelinesDir: runtimeMeta?.pipelinesDir,
     });
     const latest = resolveInputs(fresh.spec, fresh.project);
+    verifyDevelopment(state, freshConfig, runtimeMeta?.guard);
     checkDependencies(runDir, state, freshConfig, runtimeMeta?.projectsDir, runtimeMeta?.pipelinesDir);
     if (resource && !matchingResources(freshConfig, resource.capabilities).includes(state.resourceId!)) {
       throw new Error("Assigned resource is no longer available");
@@ -1069,6 +1092,10 @@ async function executePipeline(
 
     checkExecution();
     const { versions, gaps } = resolveInputs(spec, runtimeMeta?.project);
+    const beforeDispatch = () => {
+      checkExecution();
+      if (state.checkpoint) assertFresh(state.inputDigest!, versions);
+    };
     if (gaps.length) return pause("external_inputs", gaps);
     if (revision && spec.gates.holdout?.some(h => h.type === "aap-recipe")) {
       throw new Error("Read-only isolation unavailable for AAP recipes. Required checks cannot be skipped.");
@@ -1106,7 +1133,7 @@ async function executePipeline(
       checkExecution();
       if (confirmation.status !== "confirmed") return pause("node_review", [], node.id);
     }
-    if (spec.metadata.riskLevel === "yellow" && !state.approved) return pause("yellow_gate_approval");
+    if (spec.metadata.riskLevel === "yellow" && !state.approved && !state.checkpoint) return pause("yellow_gate_approval");
     if (resource) {
       const startedAt = new Date().toISOString();
       lease = reserveResource(effectiveHomeDir, matchingResources(config, resource.capabilities));
@@ -1249,7 +1276,7 @@ async function executePipeline(
           stage: state.repairRound === 0 ? "build" : "repair",
           round: roundNumber,
           trace,
-          checkExecution,
+          checkExecution: beforeDispatch,
           route: repairRoute,
           pool,
           scopeCtx,
@@ -1379,8 +1406,11 @@ async function executePipeline(
       saveRunState(runDir, state);
       emit("stage.changed", { stage: "verify", round: roundNumber });
 
-      if (resource) assertFresh(state.inputDigest, versions);
+      if (resource || state.checkpoint) assertFresh(state.inputDigest, versions);
       const reviewEnabled = spec.gates.review?.enabled !== false;
+      const verifiedCandidate = state.checkpoint
+        ? flowDigest(candidateFiles(state.worktreePath, await getChangedFiles(state.worktreePath, gitCtx), state.baseSha!))
+        : undefined;
       const verification = await runVerificationSuite({
         captureChange: reviewEnabled && !revision
           ? async files => reviewChange(state, files, specView, reviewerDef.roleContext) : undefined,
@@ -1396,7 +1426,7 @@ async function executePipeline(
         signal: executionSignal,
         inputVersions: versions,
         resourceId: state.resourceId,
-        checkExecution,
+        checkExecution: beforeDispatch,
         silentExecMode: config.runtime.silentExecMode,
         pythonwPath: config.runtime.pythonwPath,
         roleWriteDirs: builderDef.roleContext.capabilities.writeDirs,
@@ -1476,7 +1506,7 @@ async function executePipeline(
             stage: "review",
             round: roundNumber,
             trace,
-            checkExecution,
+            checkExecution: beforeDispatch,
             pool,
             scopeCtx,
             roleId: reviewerRole,
@@ -1612,6 +1642,10 @@ async function executePipeline(
         if (reviewEnabled) requireReviewProof(runDir, state, roundNumber, state.lastReview, verifyNode.verificationRef);
         assertFresh(state.inputDigest, versions);
         checkExecution();
+        if (state.checkpoint) {
+          state.checkpoint.candidateDigest = flowDigest(candidateFiles(state.worktreePath, changedFiles, state.baseSha!));
+          if (state.checkpoint.candidateDigest !== verifiedCandidate) throw new Error("Candidate changed after verification began.");
+        }
         if (!revision && config.runtime.commitMode === "commit") {
           state.commitSha = await commitWorktree(
             state.worktreePath,
@@ -1873,8 +1907,6 @@ async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionReques
     })
     : undefined;
   const runDir = path.join(runsDir, runId);
-  fs.mkdirSync(runsDir, { recursive: true });
-  fs.mkdirSync(runDir);
 
   const branchPrefix = spec.target.branchPrefix ?? "factory/";
   const worktreeBranch = revision ? "HEAD" : `${branchPrefix}${runId}`;
@@ -1906,7 +1938,7 @@ async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionReques
     status: "running",
     currentStage: "intake",
     approvalProvenance: config.runtime.approvalProvenance ?? "audit",
-    approved: opts.approve === true && config.runtime.approvalProvenance !== "strict",
+    approved: !config.runtime.approvalMode && opts.approve === true && config.runtime.approvalProvenance !== "strict",
     startedAt: now,
     updatedAt: now,
     targetRepo,
@@ -1928,9 +1960,21 @@ async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionReques
     error: null,
   };
 
-  const releaseOwner = claimTraceOwner(runDir);
+  if (!opts.dryRunPlanOnly && spec.metadata.riskLevel !== "red") verifyDevelopment(state, config, opts[checkpointGuard]);
+  const releaseOwner = withSpecAdmission(runsDir, spec.metadata.id, () => {
+    const owner = activeOwner(runsDir, opts.factoryId, spec.metadata.id);
+    if (owner?.rootRunId !== opts[sessionOwner]) throw new Error("Work order belongs to a different composition.");
+    fs.mkdirSync(runDir);
+    const release = claimTraceOwner(runDir);
+    try {
+      saveRunState(runDir, state);
+      return release;
+    } catch (error) {
+      release();
+      throw error;
+    }
+  });
   try {
-    saveRunState(runDir, state);
     emitEngine(runDir, { kind: "run", type: "run.created", spanId: "run", status: "running",
       occurredAt: now, relatedRunId: state.previousRunId, local: "pending" });
     try {
@@ -1956,6 +2000,7 @@ async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionReques
       opts.signal,
       {
         homeDir: opts.homeDir,
+        guard: opts[checkpointGuard],
         projectsDir, pipelinesDir,
         project: resolved.project,
         pipeline: resolved.pipeline,
@@ -2042,6 +2087,7 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
     if (preview && !opts.continuePlan && !(state.approvalProvenance !== "strict" && opts.approve && spec.metadata.riskLevel === "yellow")) {
       throw new Error("Plan preview requires explicit --continue-plan");
     }
+    verifyDevelopment(state, config, opts[checkpointGuard]);
     const { gaps } = await checkApprovalSnapshot(runDir, state, config, { spec, project, pipeline });
     const deps = checkDependencies(runDir, state, config, projectsDir, pipelinesDir);
     if (deps.missing.length) throw new StillWaiting("Upstream work orders are not ready");
@@ -2127,7 +2173,7 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
         started = true;
         try {
           return await executePipeline(state, spec, config, configDir, runDir, false, opts.onEvent, opts.signal, {
-            homeDir: opts.homeDir, projectsDir, pipelinesDir, project, pipeline, verifierReady, resumedFrom,
+            homeDir: opts.homeDir, projectsDir, pipelinesDir, project, pipeline, verifierReady, resumedFrom, guard: opts[checkpointGuard],
           });
         } finally {
           releaseOwner();

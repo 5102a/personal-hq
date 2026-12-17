@@ -140,6 +140,17 @@
     "finishedAt": { "type": "string" },
     "durationMs": { "type": "number" },
     "requirementId": { "type": "string" },
+    "checkpoint": {
+      "type": "object",
+      "required": ["cycleId", "requestId", "subjectDigest"],
+      "additionalProperties": false,
+      "properties": {
+        "cycleId": { "type": "string", "minLength": 1 },
+        "requestId": { "type": "string", "minLength": 1 },
+        "subjectDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "candidateDigest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
     "executionMs": { "type": "number", "minimum": 0 },
     "waitingMs": { "type": "number", "minimum": 0 },
     "revision": {

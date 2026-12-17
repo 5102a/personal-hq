@@ -1520,13 +1520,14 @@ summary:focus-visible {
   flex-wrap: wrap;
   gap: var(--space-2);
 }
-#panel-delivery {
+#panel-flows, #panel-delivery {
   container-type: inline-size;
 }
-#panel-delivery .select-sm { max-width: min(100%, 340px); }
+:is(#panel-flows, #panel-delivery) .select-sm { max-width: min(100%, 340px); }
+#panel-flows [hidden], #flow-notice:empty,
 #panel-delivery [hidden],
 #delivery-notice:empty { display: none; }
-[data-delivery][aria-pressed="true"] {
+:is([data-flow-view], [data-delivery])[aria-pressed="true"] {
   color: var(--accent);
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 8%, var(--surface));
@@ -1537,11 +1538,11 @@ summary:focus-visible {
   align-items: start;
   gap: var(--space-4);
 }
-#delivery-list {
+:is(#flow-list, #delivery-list) {
   max-height: 60vh;
   overflow-y: auto;
 }
-#delivery-list button {
+:is(#flow-list, #delivery-list) button {
   display: grid;
   text-align: start;
   font: inherit;
@@ -1554,24 +1555,24 @@ summary:focus-visible {
   border-top: 1px solid var(--border);
   cursor: pointer;
 }
-#delivery-list button:hover { background: var(--surface-hover); }
-#delivery-list button:focus-visible {
+:is(#flow-list, #delivery-list) button:hover { background: var(--surface-hover); }
+:is(#flow-list, #delivery-list) button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
-#delivery-list [aria-current="true"] {
+:is(#flow-list, #delivery-list) [aria-current="true"] {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 7%, var(--surface));
   box-shadow: inset 3px 0 var(--accent);
 }
-#delivery-detail {
+#flow-detail, #delivery-detail {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--space-3);
   padding: var(--space-4);
 }
-#panel-delivery, #sd-nodes, #delivery-scope { overflow-wrap: anywhere; }
-#delivery-detail h4 {
+#panel-flows, #panel-delivery, #sd-nodes, #delivery-scope { overflow-wrap: anywhere; }
+#flow-detail h4, #delivery-detail h4 {
   font-size: 13px;
   border-top: 1px solid var(--border);
   padding-top: var(--space-3);
@@ -1598,7 +1599,7 @@ summary:focus-visible {
 .delivery-run { border-top: 1px solid var(--border); }
 .delivery-run > :not(summary) { margin-top: 8px; }
 .delivery-run summary { padding-top: 8px; }
-#delivery-detail summary, #sd-nodes summary { cursor: pointer; }
+#flow-detail summary, #delivery-detail summary, #sd-nodes summary { cursor: pointer; }
 .delivery-wait { color: var(--warn); margin-top: 4px; }
 .delivery-nodes, #delivery-detail .delivery-nodes {
   list-style: none;
@@ -1624,7 +1625,51 @@ summary:focus-visible {
 }
 @container (max-width: 740px) {
   .delivery-layout { grid-template-columns: minmax(0, 1fr); }
-  #delivery-list { max-height: 220px; }
+  :is(#flow-list, #delivery-list) { max-height: 220px; }
+}
+
+#flow-detail [data-jump] {
+  height: auto;
+  min-height: 26px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+#flow-detail .tg-viewport { height: clamp(190px, 31vh, 360px); }
+#flow-detail .tg-neighbors { padding-inline: 2px; }
+#flow-detail .tg-toolbar { padding: 0 2px 8px; }
+#flow-detail .tg-actions { margin-inline-start: 0; }
+#flow-detail .tg-legend { margin-inline-start: auto; }
+#flow-detail .form-field, #flow-detail .form-field input { min-width: 0; }
+.flow-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr));
+  gap: var(--space-3);
+}
+.flow-issue {
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: var(--surface-subtle);
+}
+.flow-issue[data-status="failed"] { border-color: var(--err); }
+
+#flow-checkpoints .card-header { flex-wrap: wrap; }
+#flow-checkpoints .card-body { max-height: 44vh; overflow: auto; }
+#flow-checkpoints summary { cursor: pointer; }
+.flow-checkpoint { border-top: 1px solid var(--border); padding-top: var(--space-2); }
+.flow-checkpoint summary > span { margin-inline-start: var(--space-2); }
+.flow-checkpoint-stages {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: var(--space-2);
+  padding: 0;
+  margin: var(--space-2) 0;
+}
+.flow-checkpoint-stages li {
+  padding: var(--space-3);
+  background: var(--surface-subtle);
+  border-radius: var(--radius-md);
 }
 
 .verify-revision summary { cursor: pointer; font-size: 13px; }

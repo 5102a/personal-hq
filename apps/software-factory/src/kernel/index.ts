@@ -1,6 +1,20 @@
 export * from "../types.js";
 export { visualCaptureDigest } from "../delivery/visual.js";
 export type { VisualAcceptance, VisualCapture, VisualDecision, VisualEvidence, VisualHost, VisualOrder } from "../delivery/visual.js";
+export type { CheckpointHost, CheckpointMaterial, CheckpointProgress, CheckpointTarget, CheckpointView } from "../delivery/checkpoints.js";
+export type { CheckpointScope, CheckpointStage, CheckpointRecord, CheckpointDecision, CheckpointState } from "../delivery/checkpoint-store.js";
+export type { RequirementScope, CheckpointSnapshot } from "../delivery/checkpoint-material.js";
+export type { CandidateFile } from "../delivery/candidate.js";
+export { evaluateAutonomy, autonomyAdrDigest, type AutonomyPolicy, type AutonomyInput, type AutonomyResult } from "../decision/autonomy.js";
+export type { ObservationAutonomy, ObservationBinding, ObservationException } from "../decision/observation.js";
+export { sessionIdFor } from "../compositions/session.js";
+export * from "../compositions/types.js";
+export type { PipelineDefinition, FlowCatalogItem, DefinitionNode } from "../compositions/definition.js";
+export type { CompositionHost, FlowApproval, FlowApprovalBinding, FlowObserver, FlowObservation, FlowReviewBinding, FlowReleaseBinding } from "../compositions/host.js";
+export type { FlowExplanation, FlowDiagnostic, FlowTraceEntry } from "../compositions/runtime.js";
+export type { FlowRecommendationRequest, FlowRecommendation } from "../compositions/recommend.js";
+export type { FlowSessionHost, FlowSessionBinding } from "../compositions/session.js";
+export type { StartFlow } from "../compositions/api.js";
 export type { TraceInput, TraceEvent, TraceStatus, TraceKind, TraceCoverage, TraceJournal } from "../trace/model.js";
 export { projectTrace, type TraceProjection, type TraceSpan } from "../trace/project.js";
 export {

@@ -1,3 +1,6 @@
+import { sessionOwner, activeOwner } from "../compositions/ownership.js";
+import { createCompositionApi } from "../compositions/api.js";
+import type { CompositionHost } from "../compositions/host.js";
 import {
   getDaemonStatus,
   readDaemonDescriptor,
@@ -26,6 +29,7 @@ import {
 } from "../delivery/decompose.js";
 import { createDeliveryApi } from "../delivery/api.js";
 import { decorateDelivery } from "../delivery/target.js";
+import { checkpointGuard, createCheckpointApi, type CheckpointHost } from "../delivery/checkpoints.js";
 import { decorateNodes } from "../delivery/nodes.js";
 import { createParallelApi } from "../parallel/service.js";
 import { createOptimizationApi } from "../optimization/service.js";
@@ -233,12 +237,15 @@ export interface CreateWorkOrderInput {
 export interface FactoryKernelOptions {
   recoveryHost?: RecoveryHost;
   approvalHost?: ApprovalHost;
+  checkpointHost?: CheckpointHost;
+  compositionHost?: CompositionHost;
   homeDir?: string;
   autoSeedDefaultFactory?: boolean;
   defaultConfigPath?: string;
 }
 
 export interface StartSessionOptions {
+  [sessionOwner]?: string;
   previousRunId?: string;
   factoryId?: string;
   specPath: string;
@@ -353,6 +360,8 @@ function sanitizeProvidersForView(
 }
 
 export class SoftwareFactoryKernel {
+  readonly checkpoints: ReturnType<typeof createCheckpointApi>;
+  readonly compositions: ReturnType<typeof createCompositionApi>;
   readonly registry: FactoryRegistryStore;
   readonly eventBus: FactoryEventBus;
   readonly pool: GlobalPoolRuntime;
@@ -377,6 +386,8 @@ export class SoftwareFactoryKernel {
       defaultConfigPath: opts?.defaultConfigPath,
     });
     this.eventBus = new FactoryEventBus();
+    this.checkpoints = createCheckpointApi(this, opts?.checkpointHost);
+    this.compositions = createCompositionApi(this, opts?.compositionHost);
     this.pool = new GlobalPoolRuntime({ homeDir: this.homeDir });
     this.exceptions = new ExceptionCenter({
       kernel: this,
@@ -1712,13 +1723,26 @@ export class SoftwareFactoryKernel {
     const spec = resolved.spec;
     if (revision && revision.projectId && resolved.projectId !== revision.projectId) throw new Error("Wrong revision project");
     const runsDir = resolveRunsDirForConfig(config, entry.configPath, dirs.runsDirOverride);
-    const sessionId = opts.runId ?? generateSessionId(spec.metadata.id);
+    const grouped = !revision && config.runtime.approvalMode && opts.mode !== "plan" && spec.metadata.riskLevel !== "red";
+    const scope = { factoryId: entry.id, projectId: spec.project ?? "", requirementId: spec.metadata.requirementId ?? "" };
+    const sessionId = opts.runId ?? (grouped
+      ? this.checkpoints.runId(scope, spec.metadata.id)
+      : generateSessionId(spec.metadata.id));
     checkRunId(sessionId);
     const runDir = path.join(runsDir, sessionId);
     if (this.activeSessions.has(sessionId) || fs.existsSync(runDir)) throw new Error("Session already exists");
+    if (!revision && activeOwner(runsDir, entry.id, spec.metadata.id)?.rootRunId !== opts[sessionOwner]) {
+      throw new Error("Work order belongs to a different composition.");
+    }
+    // Detached clients must not receive a running acknowledgement for a refused development request.
+    if (grouped && opts.wait === false) {
+      this.checkpoints[checkpointGuard]({ ...scope, specId: spec.metadata.id, specPath: absSpec, runId: sessionId });
+    }
 
     const controller = new AbortController();
     const options = {
+      [checkpointGuard]: this.checkpoints[checkpointGuard],
+      [sessionOwner]: opts[sessionOwner],
       specPath: absSpec,
       configPath: entry.configPath,
       homeDir: this.homeDir,
@@ -1967,6 +1991,7 @@ export class SoftwareFactoryKernel {
       const dirs = this.getFactoryDirs(loc.entry);
       const controller = new AbortController();
       const execute = await prepareResume({
+        [checkpointGuard]: this.checkpoints[checkpointGuard],
         runId: sessionId,
         configPath: loc.entry.configPath,
         homeDir: this.homeDir,
@@ -2665,7 +2690,8 @@ export function createConfiguredScheduler(
 ): AutonomousScheduler {
   return new AutonomousScheduler({
     kernel,
-    poolCheck: ({ factoryId }) => {
+    poolCheck: ({ factoryId, requiresProvider }) => {
+      if (requiresProvider === false) return { available: true };
       try {
         const entry = kernel.registry.getEntry(factoryId);
         if (!entry) return { available: true };

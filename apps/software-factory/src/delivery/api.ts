@@ -46,7 +46,14 @@ export function createDeliveryApi(kernel: SoftwareFactoryKernel) {
       const specs = kernel.factories.listSpecs(factory.id)
         .filter(spec => spec.valid && spec.projectId === projectId)
         .map(spec => ({ projectId, requirementId: spec.requirementId ?? spec.id, specId: spec.id }));
-      return buildRequirements(factory.id, await details(projectId, factory.id), metadata, specs);
+      const items = buildRequirements(factory.id, await details(projectId, factory.id), metadata, specs);
+      const cycles = kernel.checkpoints.list({ projectId, factoryId: factory.id });
+      for (const item of items) {
+        for (const cycle of cycles) {
+          if (item.requirementId === cycle.requirementId) item.interventionCount += cycle.additionalInterventions;
+        }
+      }
+      return items;
     },
     get: async (requirementId: string, projectId: string, factoryId?: string) => {
       const result = (await requirements.list(projectId, factoryId)).find(it => it.requirementId === requirementId);

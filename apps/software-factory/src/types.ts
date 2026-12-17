@@ -613,6 +613,8 @@ export interface FactoryConfig {
     commitMode?: "verify-only" | "commit";
     approvalProvenance?: "audit" | "strict";
     recoveryMode?: "inspect" | "manual" | "startup";
+    /** One human review for the whole requirement at development, merge and production. */
+    approvalMode?: "three-gates";
     ledgerPath?: string;
     /** Enforces a single unified execution track so local agents are never duplicated across direct CLI + AetherDesk Hub. */
     transportMode?: TransportMode;
@@ -959,6 +961,7 @@ export interface RevisionSubject extends RevisionRequest {
 export interface WorkItemExecution {
   /** When present the run can only verify this pair of commits. */
   revision?: RevisionRequest & { changeDigest?: string };
+  checkpoint?: { cycleId: string; requestId: string; subjectDigest: string; candidateDigest?: string };
   dependencyRuns?: Record<string, string>;
   resourceId?: string;
   executionNodes?: ExecutionNode[];
@@ -1189,6 +1192,7 @@ export interface SpecSummary {
 }
 
 export type FactoryEventType =
+  | "flow.updated"
   | "session.created"
   | "stage.changed"
   | "provider.invoked"

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { runFlowCommand, flowCliError } from "./compositions/cli.js";
 import { configuredTraces } from "./trace/api.js";
 import { traceError, traceFilters, traceIdParam } from "./trace/http.js";
 import { AetherHubClient } from "./aether/hub-client.js";
@@ -105,6 +106,10 @@ function parseCliArgs(argv: string[]): ParsedArgs {
     const token = argv[i]!;
     if (token.startsWith("--")) {
       const eq = token.indexOf("=");
+      if (command === "flow") {
+        const key = token.slice(2, eq > 2 ? eq : undefined);
+        if (!/^[a-z][a-z-]*$/.test(key) || Object.hasOwn(flags, key)) throw new Error("Invalid or repeated flow flag");
+      }
       if (command === "trace" && Object.hasOwn(flags, token.slice(2, eq > 2 ? eq : undefined))) {
         throw new Error("Repeated trace flag");
       }
@@ -166,6 +171,18 @@ Usage:
     sf project remove <project-id> [--factory <id>]
     sf pipeline list [--factory <id>]
     sf pipeline show <pipeline-id> [--factory <id>]
+
+  Compositions (each command requires --factory <id> --project <id>):
+    sf flow list|runs
+    sf flow show <ref>
+    sf flow diff <from-ref> <to-ref>
+    sf flow recommend --goal <goal> --requirement <id> [--workflow-version <id>] [--spec <id>] [--inputs <json>]
+    sf flow preview <ref> --goal inspect|develop|review|verify|acceptance|delivery|live --requirement <id> [--spec <id>] [--inputs <json>]
+    sf flow start <ref> --goal <goal> --requirement <id> --plan-digest <digest> --request-id <id> [--spec <id>] [--inputs <json>] [--previous-run <id>]
+    sf flow status <root-run-id>
+    sf flow explain <root-run-id> [--node <path>]
+    sf flow resume|cancel <root-run-id> --revision <number> --request-id <id>
+    sf flow retry <root-run-id> --node <path> [--execute --revision <number> --retry-digest <digest> --request-id <id>]
 
   5-Scope Persistence, ADRs, Fast Decisions & Workspaces:
     sf scope show|memory|context <global|factory|project|pipeline|role> [id] [--factory <id>] [--set <text> | --append <text> | --file <path>]
@@ -1865,6 +1882,17 @@ async function main(): Promise<void> {
 
   if (parsed.command === "version") {
     await handleVersionCommand(parsed, homeDir);
+    return;
+  }
+
+  if (parsed.command === "flow") {
+    const kernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
+    try {
+      const result = await runFlowCommand(kernel.compositions, parsed.positionals, parsed.flags);
+      console.log(JSON.stringify(result, null, 2));
+    } catch (err) {
+      throw flowCliError(err);
+    }
     return;
   }
 

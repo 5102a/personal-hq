@@ -113,6 +113,8 @@ describe("v0.8 Hard Gate 2: Parallel DAG Wiring, Auto-Integration, Selective Rol
       transportMode: "local-only",
       setDefault: true,
     });
+    fs.writeFileSync(factory.configPath,
+      fs.readFileSync(factory.configPath, "utf8").replace(/runtime:\r?\n/, "runtime:\n  commitMode: commit\n"));
 
     kernel.projects.upsert(
       {
@@ -688,6 +690,8 @@ describe("v0.8 Hard Gate 2: Parallel DAG Wiring, Auto-Integration, Selective Rol
       transportMode: "local-only",
       setDefault: true,
     });
+    fs.writeFileSync(factory.configPath,
+      fs.readFileSync(factory.configPath, "utf8").replace(/runtime:\r?\n/, "runtime:\n  commitMode: commit\n"));
     kernel.projects.upsert(
       {
         id: "sec-app",
