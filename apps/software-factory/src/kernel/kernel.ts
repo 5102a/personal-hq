@@ -209,6 +209,7 @@ export interface UpsertProjectInput {
 }
 
 export interface CreateWorkOrderInput {
+  visualAcceptance?: WorkOrder["visualAcceptance"];
   executionNodes?: WorkOrder["executionNodes"];
   requirementId?: string;
   id: string;
@@ -915,6 +916,7 @@ export class SoftwareFactoryKernel {
       const rawDoc: Record<string, unknown> = {
         apiVersion: "software-factory/v1",
         kind: "WorkOrder",
+        ...(input.visualAcceptance !== undefined ? { visualAcceptance: input.visualAcceptance } : {}),
         ...(input.executionNodes !== undefined ? { executionNodes: input.executionNodes } : {}),
         metadata: {
           id,
@@ -1798,6 +1800,13 @@ export class SoftwareFactoryKernel {
   }
 
   readonly sessions = {
+    syncVisual: async (sessionId: string, host: import("../delivery/visual.js").VisualHost, factoryId?: string) => {
+      const loc = this.findSessionLocation(sessionId, factoryId);
+      await this.checkEvidence(sessionId, loc.entry.id);
+      await updateProgress(loc.runDir, loc.config, { visual: host, recheck: () => this.checkEvidence(sessionId, loc.entry.id) }, this.targetContext(loc.entry));
+      return (await this.sessions.get(sessionId, loc.entry.id, { skipExtras: true })).progress!.visualAcceptance!;
+    },
+
     signal: async (input: SessionSignal, host: SignalHost = {}): Promise<SignalResult> => {
       const signal = structuredClone(input);
       const loc = this.findSessionLocation(signal.runId, signal.factoryId);

@@ -19,6 +19,18 @@
         "tags": { "type": "array", "items": { "type": "string" } }
       }
     },
+    "visualAcceptance": {
+      "type": "object",
+      "required": ["required"],
+      "additionalProperties": false,
+      "properties": {
+        "required": { "const": true },
+        "states": {
+          "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$" }
+        }
+      }
+    },
     "executionNodes": {
       "type": "array",
       "items": {

@@ -199,6 +199,8 @@ export const MCP_TOOLS = [
         title: { type: "string" },
         requirementId: { type: "string" },
         executionNodes: { type: "array", items: { type: "object" } },
+        visualAcceptance: { type: "object", required: ["required"], additionalProperties: false,
+          properties: { required: { const: true }, states: { type: "array", items: { type: "string" } } } },
         project: { type: "string" },
         pipeline: { type: "string" },
         reasoningEffort: {
@@ -1211,6 +1213,7 @@ async function callMcpTool(
           title: str("title"),
           requirementId: str("requirementId"),
           executionNodes: args.executionNodes as ExecutionNode[] | undefined,
+          visualAcceptance: args.visualAcceptance as import("../delivery/visual.js").VisualOrder | undefined,
           project: str("project"),
           pipeline: str("pipeline"),
           reasoningEffort: str("reasoningEffort") as ReasoningEffort | undefined,

@@ -609,7 +609,10 @@ export function createGlobalConsole({
         const heading = r.title && r.title !== r.requirementId ? r.title
           : orders.length === 1 ? titleFor({ ...r, specId: orders[0].specId }) : r.requirementId;
         const totalOrders = Math.max(1, orders.length);
-        const passedOrders = orders.filter((w) => (w.runs || []).some((run) => run.status === "passed")).length;
+        const passedOrders = orders.filter(w => {
+          const latest = w.runs?.[0];
+          return latest?.status === "passed" && !latest.stale && latest.visualAcceptance?.cleared !== false;
+        }).length;
         const pct = Math.round((passedOrders / totalOrders) * 100);
         const localCls = r.local === "passed" ? "pill-ok" : r.local === "failed" ? "pill-err" : "pill-warn";
         const costText = r.costUsd == null ? "成本未上报" : `$${Number(r.costUsd).toFixed(2)}`;

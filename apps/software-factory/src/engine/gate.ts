@@ -1,5 +1,6 @@
 import { targetProof } from "../delivery/target.js";
 import { randomUUID } from "node:crypto";
+import { initialVisual } from "../delivery/visual.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { RunReceipt, RunState, WorkOrder } from "../types.js";
@@ -113,6 +114,7 @@ export function writeRunReceipt(
   const finalStatus: Exclude<RunState["status"], "running"> =
     state.status === "running" ? "failed_error" : state.status;
 
+  const visualAcceptance = initialVisual(state, changedFiles);
   const receipt: RunReceipt = {
     apiVersion: "software-factory/v1",
     kind: "RunReceipt",
@@ -157,7 +159,10 @@ export function writeRunReceipt(
     repairRounds: state.repairRound,
     providersUsed: Array.from(new Set(state.providersUsed)),
     warnings: state.warnings,
-    nextAction: computeNextAction(state, spec),
+    ...(visualAcceptance ? { visualAcceptance } : {}),
+    nextAction: visualAcceptance?.required && state.status === "passed"
+      ? "Local verification passed. Delivery blocked until lane screenshots are compared with UX and reviewed by a human."
+      : computeNextAction(state, spec),
   };
 
   writeJsonAtomic(path.join(runDir, "receipt.json"), receipt);

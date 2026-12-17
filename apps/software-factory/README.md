@@ -450,6 +450,12 @@ env:
 
 锁与确认记录只在本机有效。平台侧幂等、跨设备互斥和真实授权由适配器与宿主负责。工厂不会自动对任意 shell 命令或模型工具调用套用此接口。
 
+## 泳道实拍对照 UX
+
+新 `feature-dev` 工单按实际变更自动判定。页面、组件、样式改动或工单显式指定视觉验收时，本地 `passed` 后仍须取得本轮泳道实拍、逐状态设计对照和人工决定。缺证据时等待，真实失败或未解决 blocker 阻断。只有人工可豁免，豁免和 mock 均不能记作真实 E2E 通过。纯后端等非页面改动在回执中给出路径依据。
+
+在工单中使用 `visualAcceptance: { required: true, states: [desktop, mobile] }`。交付前让受信宿主刷新证据，执行 `sf visual-check <run-id> --factory <id>`，非零退出即停止。CLI、控制台和 SDK 区分本地结果与交付状态。参见 [工单模板](docs/visual-order.yaml) 和 [实拍、审批及 SDK 接入流程](docs/visual-acceptance.md)。
+
 ## 通用执行节点
 
 `PipelineConfig` 和 `WorkOrder` 顶层都可以声明 `executionNodes`。流水线节点在前，工单可追加节点，不能覆盖同名节点。没有该字段时沿用原有流程。旧引擎会忽略此字段，含节点的工单须使用支持它的引擎，回退前请隔离新版工单和运行目录。

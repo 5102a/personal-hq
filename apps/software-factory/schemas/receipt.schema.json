@@ -19,7 +19,106 @@
     "providersUsed",
     "nextAction"
   ],
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$" },
+    "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "capture": {
+      "type": "object", "additionalProperties": false,
+      "required": ["state", "navigationId", "entryUrl", "tenantId", "profileId", "viewport", "capturedAt", "screenshotRef", "screenshotSha256", "uxRef", "comparison", "comparisonRef"],
+      "properties": {
+        "state": { "$ref": "#/$defs/id" },
+        "navigationId": { "$ref": "#/$defs/id" },
+        "entryUrl": { "type": "string", "format": "uri", "pattern": "^https://[^@?#]+$" },
+        "tenantId": { "$ref": "#/$defs/id" },
+        "profileId": { "$ref": "#/$defs/id" },
+        "viewport": {
+          "type": "object", "additionalProperties": false, "required": ["width", "height"],
+          "properties": { "width": { "type": "integer", "minimum": 1 }, "height": { "type": "integer", "minimum": 1 } }
+        },
+        "capturedAt": { "type": "string", "format": "date-time" },
+        "screenshotRef": { "$ref": "#/$defs/id" },
+        "screenshotSha256": { "$ref": "#/$defs/hash" },
+        "uxRef": { "$ref": "#/$defs/id" },
+        "comparison": { "enum": ["real-pass", "real-fail", "mock-pending"] },
+        "comparisonRef": { "$ref": "#/$defs/id" }
+      }
+    },
+    "visualEvidence": {
+      "type": "object", "additionalProperties": false,
+      "required": ["runId", "requirementId", "receiptDigest", "source", "deploymentStatus", "mrSha", "scmCommit", "scmVersion", "deploymentId", "channelId", "feEnv", "backendLane", "deployedAt", "scmRef", "deploymentRef", "pageRef", "resourceHashes", "captures", "blockers"],
+      "properties": {
+        "runId": { "type": "string" },
+        "requirementId": { "type": "string" },
+        "receiptDigest": { "$ref": "#/$defs/hash" },
+        "source": { "const": "readback" },
+        "deploymentStatus": { "const": "success" },
+        "mrSha": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "scmCommit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "scmVersion": { "$ref": "#/$defs/id" },
+        "deploymentId": { "type": "integer", "minimum": 1 },
+        "channelId": { "type": "integer", "minimum": 1 },
+        "feEnv": { "$ref": "#/$defs/id" },
+        "backendLane": { "$ref": "#/$defs/id" },
+        "deployedAt": { "type": "string", "format": "date-time" },
+        "scmRef": { "$ref": "#/$defs/id" },
+        "deploymentRef": { "$ref": "#/$defs/id" },
+        "pageRef": { "$ref": "#/$defs/id" },
+        "resourceHashes": { "type": "object", "required": ["main"], "propertyNames": { "$ref": "#/$defs/id" }, "additionalProperties": { "$ref": "#/$defs/hash" } },
+        "captures": { "type": "array", "maxItems": 128, "items": { "$ref": "#/$defs/capture" } },
+        "blockers": { "type": "array", "items": { "$ref": "#/$defs/id" } },
+        "missing": { "enum": ["login", "tenant", "data", "capture"] }
+      }
+    },
+    "visualDecision": {
+      "type": "object", "additionalProperties": false,
+      "required": ["runId", "requirementId", "receiptDigest", "evidenceDigest", "source", "role", "actorId", "decidedAt", "basisRef", "decision"],
+      "properties": {
+        "runId": { "type": "string" }, "requirementId": { "type": "string" },
+        "receiptDigest": { "$ref": "#/$defs/hash" }, "evidenceDigest": { "$ref": "#/$defs/hash" },
+        "source": { "const": "human" }, "role": { "enum": ["owner", "qa"] },
+        "actorId": { "$ref": "#/$defs/id" }, "decidedAt": { "type": "string", "format": "date-time" },
+        "basisRef": { "$ref": "#/$defs/id" }, "decision": { "enum": ["approved", "change-requested", "waived"] }
+      }
+    }
+  },
   "properties": {
+    "visualAcceptance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["required", "states", "basis", "status", "reason", "cleared", "realE2E"],
+      "properties": {
+        "required": { "type": "boolean" },
+        "states": { "type": "array", "minItems": 1, "maxItems": 128, "uniqueItems": true, "items": { "$ref": "#/$defs/id" } },
+        "basis": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "status": { "enum": ["waiting_human", "blocked", "approved", "waived", "exempt"] },
+        "reason": { "type": "string" },
+        "cleared": { "type": "boolean" },
+        "realE2E": { "type": "boolean" },
+        "evidenceDigest": { "$ref": "#/$defs/hash" },
+        "evidence": { "$ref": "#/$defs/visualEvidence" },
+        "decision": { "$ref": "#/$defs/visualDecision" }
+      },
+      "oneOf": [
+        { "properties": { "status": { "enum": ["waiting_human", "blocked"] }, "cleared": { "const": false }, "realE2E": { "const": false } } },
+        { "properties": { "status": { "const": "exempt" }, "required": { "const": false }, "cleared": { "const": true }, "realE2E": { "const": false } } },
+        {
+          "required": ["decision", "evidence", "evidenceDigest"],
+          "properties": {
+            "status": { "const": "approved" }, "required": { "const": true }, "cleared": { "const": true }, "realE2E": { "const": true },
+            "decision": { "properties": { "decision": { "const": "approved" } } },
+            "evidence": { "properties": { "blockers": { "maxItems": 0 }, "captures": { "minItems": 1, "items": { "properties": { "comparison": { "const": "real-pass" } } } } }, "not": { "required": ["missing"] } }
+          }
+        },
+        {
+          "required": ["decision", "evidence", "evidenceDigest"],
+          "properties": {
+            "status": { "const": "waived" }, "required": { "const": true }, "cleared": { "const": true }, "realE2E": { "const": false },
+            "decision": { "properties": { "decision": { "const": "waived" } } },
+            "evidence": { "properties": { "blockers": { "maxItems": 0 }, "captures": { "items": { "properties": { "comparison": { "not": { "const": "real-fail" } } } } } } }
+          }
+        }
+      ]
+    },
     "apiVersion": { "const": "software-factory/v1" },
     "kind": { "const": "RunReceipt" },
     "runId": { "type": "string" },

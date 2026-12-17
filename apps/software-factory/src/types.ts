@@ -805,6 +805,7 @@ export interface WorkOrderPipelineInline {
 }
 
 export interface WorkOrder {
+  visualAcceptance?: import("./delivery/visual.js").VisualOrder;
   executionNodes?: ExecutionNode[];
   apiVersion: "software-factory/v1";
   kind: "WorkOrder";
@@ -968,7 +969,7 @@ export interface WorkItemExecution {
 export interface NodeInstance {
   runId: string;
   nodeId: string;
-  kind: ExecutionNode["kind"] | PipelineNodeKind;
+  kind: ExecutionNode["kind"] | PipelineNodeKind | "visual";
   status: string;
   executor?: string;
   attempts: number;
@@ -981,6 +982,7 @@ export interface NodeInstance {
 }
 
 export interface RunState extends WorkItemExecution {
+  visualPolicy?: { required: boolean; states: string[] };
   previousRunId?: string;
   workflowVersion?: string;
   approvalProvenance?: "audit" | "strict";
@@ -1035,6 +1037,7 @@ export interface RunState extends WorkItemExecution {
 
 export interface RunReceipt extends WorkItemExecution {
   targetProof?: import("./delivery/target.js").TargetProof;
+  visualAcceptance?: import("./delivery/visual.js").VisualAcceptance;
   workflowVersion?: string;
   executionMs?: number;
   waitingMs?: number;
@@ -1289,6 +1292,7 @@ export type NodeObservation = {
 export type Intervention = { id: string; kind: "clarification" | "unblock" | "retry" | "other" };
 
 export interface RunProgress {
+  visualAcceptance?: import("./delivery/visual.js").VisualAcceptance;
   receiptDigest?: string;
   pipeline?: Array<{
     nodeId: string;
@@ -1298,6 +1302,7 @@ export interface RunProgress {
   delivery: "unknown" | "pending" | "confirmed" | "failed" | "review";
   live: "unknown" | "confirmed" | "failed" | "rolled_back" | "review";
   observations: Array<{
+    visualDigest?: string;
     event: NodeObservation; confirmation?: NodeConfirmation; startedAt?: string; finishedAt?: string;
     reviewedAt?: string; reviewBasis?: string; reviewExpiresAt?: string;
     authorization?: import("./state/authorization.js").Authorization;

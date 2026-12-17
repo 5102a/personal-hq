@@ -1110,6 +1110,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
               id: String(body.id ?? ""),
               title: typeof body.title === "string" ? body.title : undefined,
               executionNodes: body.executionNodes as ExecutionNode[] | undefined,
+              visualAcceptance: body.visualAcceptance as import("../delivery/visual.js").VisualOrder | undefined,
               requirementId: typeof body.requirementId === "string" ? body.requirementId : undefined,
               project: typeof body.project === "string" ? body.project : undefined,
               pipeline: typeof body.pipeline === "string" ? body.pipeline : undefined,

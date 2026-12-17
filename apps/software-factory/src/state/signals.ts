@@ -1,3 +1,4 @@
+import { finalVisualNode } from "../delivery/visual.js";
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -128,8 +129,14 @@ async function advanceNodes(dir: string, config: FactoryConfig, signal: SessionS
   let priorRevision = 0;
   let refresh = !!receipt.targetProof;
   for (const node of chain) {
-    const rows = runProgress(dir, state, receipt).observations.filter(o => o.event.receiptDigest === receiptDigest);
-    const prior = rows.findLast(o => o.event.nodeId === node.id);
+    const progress = runProgress(dir, state, receipt);
+    const visual = progress.visualAcceptance;
+    if (finalVisualNode(node) && visual?.required && !visual.cleared) {
+      return { outcome: "waiting", status: state.status, nodeId: "visual-acceptance" };
+    }
+    const rows = progress.observations.filter(o => o.event.receiptDigest === receiptDigest);
+    const prior = rows.findLast(o => o.event.nodeId === node.id &&
+      (!finalVisualNode(node) || !visual?.required || o.visualDigest === visual.evidenceDigest));
     // A newer upstream observation invalidates all older descendants.
     refresh ||= node.id === target.id || prior?.confirmation?.status !== "confirmed" || prior.event.revision <= priorRevision;
     if (!refresh && prior) { priorRevision = prior.event.revision; continue; }

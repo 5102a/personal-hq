@@ -31,7 +31,9 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
     stale: "证据已失效", live: "已生效", delivered: "已交付", pipeline: "流水线", delivery: "交付",
     matched: "回放一致", mismatch: "回放不一致", unverified: "未验证",
     waiting: "等待中", blocked: "阻塞", succeeded: "成功", skipped: "已跳过",
-    compare: "待比较", unavailable: "待核实", approved: "已批准", rejected: "已拒绝", superseded: "已失效", judged: "已判断",
+    compare: "待比较", unavailable: "待核实",
+    waiting_human: "待人工验收", waived: "人工豁免", exempt: "无页面变更", visual: "泳道实拍",
+    approved: "已批准", rejected: "已拒绝", superseded: "已失效", judged: "已判断",
     model: "模型", human: "人工", host: "宿主核验", intake: "接单", plan: "规划",
     build: "构建", verify: "验证", repair: "修复", gate: "门禁",
   }));
@@ -239,6 +241,7 @@ export function createDeliveryBoard({ api, esc, fmtTime, openSession, openTrace,
     const wait = run.wait;
     return `<details class="delivery-run" data-run="${esc(run.runId)}">
       <summary>${pill(sessionLabel(run))} <strong>${esc(label(run.currentStage))}</strong> · ${time(run.startedAt)}
+        ${run.visualAcceptance ? `泳道实拍 ${pill(run.visualAcceptance.status)}` : ""}
         ${meta([run.runId, run.revision?.unitId, run.revision?.headSha?.slice(0, 12), run.selected === false ? "历史" : "计入汇总"].filter(Boolean).join(" · "))}
         ${run.previousRunId ? meta("前次运行 · " + run.previousRunId) : ""}
         ${run.stale ? `<div class="delivery-wait">上游输入已变更，需重新核验证据。</div>` : ""}

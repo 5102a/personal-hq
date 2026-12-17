@@ -1,4 +1,6 @@
 export * from "../types.js";
+export { visualCaptureDigest } from "../delivery/visual.js";
+export type { VisualAcceptance, VisualCapture, VisualDecision, VisualEvidence, VisualHost, VisualOrder } from "../delivery/visual.js";
 export type { TraceInput, TraceEvent, TraceStatus, TraceKind, TraceCoverage, TraceJournal } from "../trace/model.js";
 export { projectTrace, type TraceProjection, type TraceSpan } from "../trace/project.js";
 export {

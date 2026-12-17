@@ -1025,7 +1025,9 @@ function buildAgentSummaryItems(detail, outputEntries) {
         : isWarn
           ? label(sessionLabel(summary))
           : receipt?.nextAction || failureSummary(st.error) || label(summary.status);
-    const bodyParts = [`<div>${esc(summary.actions?.nextAction || receipt?.nextAction || gateText)}</div>`];
+    const visual = isOk && detail.progress?.visualAcceptance;
+    const visualText = visual && `泳道实拍对照 UX · ${label(visual.status)} · ${visual.reason}`;
+    const bodyParts = [`<div>${esc(visualText || summary.actions?.nextAction || receipt?.nextAction || gateText)}</div>`];
     if (st.commitSha) {
       bodyParts.push(`<div><strong>Commit：</strong><span class="mono">${esc(st.commitSha)}</span></div>`);
     }
@@ -1036,9 +1038,9 @@ function buildAgentSummaryItems(detail, outputEntries) {
       id: "gate",
       stage: "GATE",
       agent: "交付门禁",
-      status: isOk ? "ok" : isWarn ? "warn" : "err",
-      metric: label(sessionLabel(summary)),
-      text: gateText,
+      status: visual && !visual.cleared ? "warn" : isOk ? "ok" : isWarn ? "warn" : "err",
+      metric: visual ? label(visual.status) : label(sessionLabel(summary)),
+      text: visual ? gateText + " · " + visualText : gateText,
       ts: receipt?.finishedAt || st.updatedAt,
       bodyHtml: bodyParts.join(""),
     });
@@ -1327,7 +1329,8 @@ function renderSessionDetail(detail) {
   const curIdx = STAGES.indexOf(st.currentStage);
   document.getElementById("sd-stages").innerHTML = STAGES.map((stage, i) => {
     const cls =
-      summary.status === "passed" || i < curIdx ? "done" : i === curIdx ? "current" : "";
+      stage === "gate" && detail.progress?.visualAcceptance?.cleared === false ? "current"
+      : summary.status === "passed" || i < curIdx ? "done" : i === curIdx ? "current" : "";
     return `<li class="stage-step ${cls}">${esc(label(stage))}</li>`;
   }).join("");
 

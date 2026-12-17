@@ -5,6 +5,7 @@ const labels = new Map(Object.entries({
   failed_scope_violation: "变更超出范围", failed_exhausted: "修复次数已用尽", failed_error: "执行出错",
   running: "执行中", passed: "通过", failed: "失败", cancelled: "已取消", unknown: "待核实",
   pending: "待处理", delivered: "已交付", live: "已生效", waiting: "等待中", blocked: "已阻塞",
+  waiting_human: "待人工验收", waived: "人工豁免", exempt: "无页面变更", approved: "已批准",
   approval_required: "待审批", needs_reconciliation: "待对账", run_failed: "运行失败", circuit_open: "执行器熔断",
   blocked_wait: "等待超时", watchdog_stall: "进度异常",
   critical: "严重", warning: "注意", info: "提示", skipped: "已跳过", succeeded: "已完成",

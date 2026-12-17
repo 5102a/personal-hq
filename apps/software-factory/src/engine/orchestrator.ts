@@ -1705,6 +1705,7 @@ async function executePipeline(
         const receipt = finish(writeRunReceipt(runDir, state, spec, changedFiles, [], ledgerPath));
         emit("session.completed", {
           status: "passed",
+          ...(receipt.visualAcceptance?.required ? { visualAcceptance: receipt.visualAcceptance.status } : {}),
           commitSha: state.commitSha,
           changedFilesCount: changedFiles.length,
         });
@@ -1888,6 +1889,9 @@ async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionReques
     revision,
     runId,
     ...(opts.previousRunId ? { previousRunId: opts.previousRunId } : {}),
+    ...(resolved.pipelineId === "feature-dev" || spec.visualAcceptance ? {
+      visualPolicy: { required: !!spec.visualAcceptance, states: spec.visualAcceptance?.states ?? ["default"] },
+    } : {}),
     ...(opts.factoryId ? { factoryId: opts.factoryId } : {}),
     ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
     ...(resolved.pipelineId ? { pipelineId: resolved.pipelineId } : {}),

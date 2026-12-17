@@ -23,7 +23,7 @@ kind: PipelineConfig
 metadata:
   id: feature-dev
   name: Feature Development Pipeline
-  description: Standard contract-first feature delivery with deterministic checks and independent review.
+  description: Local checks and independent review, then mandatory lane screenshot comparison and human acceptance for UI changes.
   tags: [official, feature]
 stages:
   - intake

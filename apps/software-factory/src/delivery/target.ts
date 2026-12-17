@@ -145,6 +145,9 @@ export async function decorateDelivery(detail: SessionDetail, dir: string, conte
   if (guarded && current && issue) {
     detail.evidenceStale = true;
     if (progress) {
+      if (progress.visualAcceptance) Object.assign(progress.visualAcceptance, {
+        status: "blocked", cleared: false, realE2E: false, reason: "stale_verification",
+      });
       progress.delivery = progress.live = "unknown";
       progress.pipeline = progress.pipeline?.map(({ nodeId }) => ({ nodeId, status: "blocked" }));
     }
