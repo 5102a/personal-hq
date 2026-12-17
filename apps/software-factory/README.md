@@ -453,8 +453,9 @@ runtime:
 - 工厂默认使用 `runtime.commitMode: verify-only`。本地验证通过后保留工作树，即使 `cleanupWorktreeOnPass: true` 也不会清理未提交的改动。宿主在工厂的 `factory.yaml` 显式配置 `runtime.commitMode: commit` 才允许引擎在隔离分支提交，使用 Git 当前身份和 hooks。该设置适用于整个工厂，请只给可信项目启用。工单批准不授予提交权限。外部 CLI、Agent 和检查命令自身的权限仍由宿主隔离。
 - `runtime.worktreesDir` 可指定工作树根目录。相对路径基于工厂配置目录，子目录名为 runId。缺省保留原来的 `runs/<runId>/worktree`。已有目录会阻止创建。
 - 可给不同工单设置相同的 `metadata.requirementId`，或在 `sf init` 时传入 `--requirement demo-1`。未指定时使用工单 ID。调用本地 SDK 的 `kernel.sessions.byRequirement("demo-1")` 按工厂、项目和工单查看各次运行。
-- 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者按 `summary.actions` 选择操作，真实待批项使用 `sf resume <runId> --approve`，若回执含 `wait.approvalId` 还需加 `--approval-id <id>`，严格模式还需 `--grant <ref>`。后者补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，追踪补录不会自动恢复这些任务。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单若缺少快照，须重新规划。
+- 只有 `paused_for_approval` 和 `waiting_inputs` 可恢复。前者按 `summary.actions` 选择操作，真实待批项使用 `sf resume <runId> --approve`，若回执含 `wait.approvalId` 还需加 `--approval-id <id>`，严格模式还需 `--grant <ref>`。后者在构建前缺少输入时，补齐条件后执行 `sf resume <runId>`。两种黄灯策略均需明确批准。重启后可从 `sf status` 查看等待项，追踪补录不会自动恢复这些任务。运行中断、失败、取消、红灯或完成后先核对副作用，需要重试时创建新运行。旧暂停单若缺少快照，须重新规划。
 - 恢复会核对当前工单、计划、有效角色、工厂配置、目标与 Git 基线。已绑定的输入版本变化时须重新规划。审批和执行时限分别使用 `governance.approvalExpiresAt` 和 `limits.deadlineAt`，均填写带时区的 ISO 时间，继承时取最早值。执行预算 `maxTotalMinutes` 排除审批等已记录的暂停时间，并约束正在运行的执行者和检查命令。模型调用取剩余预算、工单截止时间、有效审批期限、步骤和供应方超时中的最短时限。检查命令保留显式超时，未指定时使用步骤时限。回执保留总耗时 `durationMs`、累计等待 `waitingMs` 和执行耗时 `executionMs`。
+- 本机 `local-cli` Builder 缺少输入或审批时，须在修改前停止，首行单独输出 `SF_WAITING_INPUTS`，随后说明待确认项。SF 核对工作树无变更且 HEAD 仍是基线后进入 `waiting_inputs`（`builder_input`），停止后续验证。查看 Builder 结果并补齐依据后，取消旧等待项，重新规划并按原规则审批。已派发的工作树不能用 `resume` 重放。有改动时保留现场并报错。
 - `aap-recipe` 在构建前探测 `aap recipe --help`。缺少明确的 run 子命令时进入 `waiting_inputs`，不触发修复。若宿主使用其他适配器，请在项目中声明受支持的 `type: command` 检查，变更契约后重新规划。
 
 ### 独立评审的材料范围

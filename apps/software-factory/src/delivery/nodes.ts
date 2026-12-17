@@ -18,7 +18,8 @@ export function nodeInstances(state: RunState, progress?: RunProgress, stale = f
     if (decisionResult) evidenceRefs.push("decisions/intake-1.json");
     if (nodeId === "gate" && state.commitSha) evidenceRefs.push(state.commitSha);
     if (nodeId === "verify-r" + (state.repairRound + 1) && state.lastChecks.length) evidenceRefs.push("state.json#lastChecks");
-    const waiting = wait?.reason === "decision_gate_escalation" && nodeId === "decision:intake";
+    const waiting = (wait?.reason === "decision_gate_escalation" && nodeId === "decision:intake") ||
+      (wait?.reason === "builder_input" && nodeId === wait.nodeId);
     return {
       runId, nodeId, kind, startedAt, finishedAt, evidenceRefs,
       status: stale && (node.stage === "verify" || node.stage === "gate") ? "stale" : node.status,

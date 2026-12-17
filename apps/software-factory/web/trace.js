@@ -29,7 +29,7 @@ const reasons = new Map(Object.entries({
   review_evidence_invalid: "评审证据或隔离证明待独立核证，未派修复",
   yellow_gate_approval: "黄灯门禁，需要人工审批", decision_gate_escalation: "决策升级，需要人工裁定",
   blocked_red_gate: "红灯门禁阻止继续执行", node_review: "等待人工复核节点",
-  dry_run_plan_only: "仅预览计划，尚未执行", external_inputs: "等待外部输入",
+  dry_run_plan_only: "仅预览计划，尚未执行", builder_input: "开发执行体等待补充信息", external_inputs: "等待外部输入",
   verifier_environment: "验证环境未就绪", dependencies: "等待上游依赖", resources: "等待资源释放",
   provider_timeout: "执行者响应超时", timeout: "执行超时", provider_unavailable: "执行者不可用",
   provider_unconfirmed: "尚未确认执行结果，请先核对", execution_error: "执行出错",

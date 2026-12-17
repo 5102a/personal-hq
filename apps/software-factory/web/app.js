@@ -1285,7 +1285,7 @@ function renderSessionDetail(detail) {
   if (!checkOwner(summary) && available?.kind !== "superseded" && ["running", "paused_for_approval", "waiting_inputs"].includes(summary.status)) {
     actions.push(`<button class="btn btn-danger btn-sm" id="act-cancel" type="button">取消</button>`);
   }
-  if (summary.status === "waiting_inputs") {
+  if (summary.status === "waiting_inputs" && st.wait?.reason !== "builder_input") {
     actions.push(`<button class="btn btn-primary btn-sm" id="act-resume" type="button">断点恢复</button>`);
   }
   const actBox = document.getElementById("sd-actions");

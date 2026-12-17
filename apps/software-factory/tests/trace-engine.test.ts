@@ -270,6 +270,78 @@ test("resume freezes a v0.5 waiting snapshot without an event bus or a second pl
   assert.deepEqual(readTrace(dir).events, events);
 });
 
+function localBuilder(t: TestContext, script: string) {
+  const run = fixture(t);
+  const config = JSON.parse(fs.readFileSync(run.options.configPath, "utf8"));
+  config.providers.local = {
+    kind: "local-cli", preset: "custom", command: process.execPath, args: ["-e", script], stdinPrompt: true,
+  };
+  config.roles.builder.primary = "local";
+  fs.writeFileSync(run.options.configPath, JSON.stringify(config));
+  return run;
+}
+
+test("a clean builder requesting input stops before checks and cannot be replayed as an approval", async t => {
+  const { options, journal } = localBuilder(t, `
+    const prompt = require("node:fs").readFileSync(0, "utf8");
+    console.log("SF_WAITING_INPUTS\\nprivate-question");
+    if (!prompt.includes("SF_WAITING_INPUTS")) process.exitCode = 2;
+  `);
+  const receipt = await runWorkOrder({ ...options, approve: true });
+  assert.equal(receipt.status, "waiting_inputs", receipt.nextAction);
+  assert.equal(receipt.wait?.reason, "builder_input");
+  assert.deepEqual(receipt.checks, []);
+  assert.deepEqual(receipt.workspace.changedFiles, []);
+  assert.doesNotMatch(JSON.stringify(receipt), /private-question/);
+  const dir = path.join(options.homeDir, "runs", receipt.runId);
+  const state = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+  assert.equal(state.approved, false);
+  assert.equal(state.nodes.find((n: { nodeId: string }) => n.nodeId === "build").status, "waiting_inputs");
+  const events = journal(receipt.runId);
+  assert.ok(events.some(e => e.type === "agent.blocked" && e.reason === "builder_input"));
+  assert.ok(!events.some(e => e.providerId === "second" || e.stage === "verify" || e.stage === "review"));
+  assert.equal(events.at(-1)?.status, "waiting");
+  await assert.rejects(resumeRun({ ...options, runId: receipt.runId, approve: true }), /new run/i);
+  assert.deepEqual(journal(receipt.runId), events);
+});
+
+test("a builder input signal cannot hide a partial write or trigger fallback", async t => {
+  const { options, journal } = localBuilder(t, `
+    require("node:fs").writeFileSync("partial.txt", "private-write");
+    console.log("SF_WAITING_INPUTS");
+  `);
+  const receipt = await runWorkOrder(options);
+  assert.equal(receipt.status, "failed_scope_violation");
+  assert.deepEqual(receipt.workspace.changedFiles, ["partial.txt"]);
+  assert.equal(receipt.workspace.scopeViolations.length, 1);
+  assert.ok(!journal(receipt.runId).some(e => e.providerId === "second" || e.stage === "verify"));
+});
+
+test("a request for input after an in-scope edit retains the worktree for inspection", async t => {
+  const { options } = localBuilder(t, `
+    const fs = require("node:fs");
+    fs.mkdirSync("src");
+    fs.writeFileSync("src/result.txt", "unfinished");
+    console.log("SF_WAITING_INPUTS");
+  `);
+  const receipt = await runWorkOrder(options);
+  assert.equal(receipt.status, "failed_error");
+  assert.deepEqual(receipt.workspace.changedFiles, ["src/result.txt"]);
+  assert.deepEqual(receipt.checks, []);
+});
+
+test("mentioning the input marker in ordinary output does not stop a build", async t => {
+  const { options, journal } = localBuilder(t, `
+    const fs = require("node:fs");
+    fs.mkdirSync("src");
+    fs.writeFileSync("src/result.txt", "ok");
+    console.log("Tests for SF_WAITING_INPUTS passed");
+  `);
+  const receipt = await runWorkOrder(options);
+  assert.equal(receipt.status, "passed", receipt.nextAction);
+  assert.ok(journal(receipt.runId).some(e => e.stage === "verify"));
+});
+
 test("the total execution budget interrupts an in-flight CLI without a second dispatch", async t => {
   const { options, journal } = fixture(t);
   const config = JSON.parse(fs.readFileSync(options.configPath, "utf8"));

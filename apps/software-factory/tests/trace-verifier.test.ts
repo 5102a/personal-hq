@@ -47,6 +47,22 @@ async function fixture(t: TestContext): Promise<VerifyOptions & { trace: NonNull
   };
 }
 
+test("only real verifier output refreshes activity without forwarding private text", async t => {
+  const opts = await fixture(t);
+  opts.silentExecMode = "node-hidden";
+  const activity: unknown[][] = [];
+  opts.trace.onActivity = (...args: unknown[]) => { activity.push(args); };
+  opts.spec.gates.deterministic = [{ name: "silent", command: 'node -e "process.exit(0)"' }];
+  await runVerificationSuite(opts);
+  assert.deepEqual(activity, []);
+  opts.trace.attempt++;
+  opts.spec.gates = { holdout: [{ name: "private", type: "command",
+    command: `node -e "console.error('private-output');console.log('private-output')"` }] };
+  await runVerificationSuite(opts);
+  assert.deepEqual(activity, [[]]);
+  assert.doesNotMatch(JSON.stringify(readTrace(opts.trace.runDir).events), /private-output/);
+});
+
 test("verification links blocked checks without launching them, runs independent checks and shields holdouts", async t => {
   const opts = await fixture(t);
   opts.spec.gates = {

@@ -371,6 +371,7 @@ export type PipelineNodeStatus =
   | "pending"
   | "running"
   | "waiting_approval"
+  | "waiting_inputs"
   | "passed"
   | "degraded_passed"
   | "failed"
@@ -647,7 +648,7 @@ export interface ExternalInput {
 
 export interface RunWait {
   approvalId?: string;
-  reason: "yellow_gate_approval" | "decision_gate_escalation" | "dry_run_plan_only" | "external_inputs" | "verifier_environment" | "dependencies" | "resources" | "recovery" | "node_review";
+  reason: "yellow_gate_approval" | "decision_gate_escalation" | "dry_run_plan_only" | "external_inputs" | "builder_input" | "verifier_environment" | "dependencies" | "resources" | "recovery" | "node_review";
   nodeId?: string;
   since: string;
   gaps: Array<{ owner: string; inputs: string[] }>;
@@ -897,6 +898,7 @@ export interface FileOperation {
 }
 
 export interface BuildOutcome {
+  needsInput?: boolean;
   providerId: string;
   model?: string;
   reasoningEffort?: ConcreteReasoningEffort;

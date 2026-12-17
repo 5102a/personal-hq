@@ -1,5 +1,6 @@
 import { activeOwner, sessionOwner, withSpecAdmission } from "../compositions/ownership.js";
 import crypto from "node:crypto";
+import { evaluateScope } from "../workspace/scope.js";
 import { withTimeout } from "../exec/deadline.js";
 import { checkoutRevision, inspectRevision, revisionRequest } from "../workspace/revision.js";
 import { slugifyFactoryId } from "../kernel/registry.js";
@@ -326,7 +327,9 @@ async function runWithProviderFallback<T extends { model?: string; approved?: bo
     stageCtx.pool.recordSuccess(poolKey);
     syncRoleCooldown(stageCtx.scopeCtx, stageCtx.roleId, target.provider, resolvedModel, null, null);
     const rejected = result.approved === false;
-    const spanId = attempt.finish(rejected ? "rejected" : "passed", rejected ? "review_rejected" : undefined, undefined, result);
+    const spanId = "needsInput" in result && result.needsInput
+      ? attempt.finish("blocked", "builder_input", undefined, result)
+      : attempt.finish(rejected ? "rejected" : "passed", rejected ? "review_rejected" : undefined, undefined, result);
     return { result, providerId: target.provider, target, execution, index: i, spanId };
   }
   throw lastError instanceof Error
@@ -1217,6 +1220,16 @@ async function executePipeline(
     let activeBuilderTargets = builderTargets;
     let builderTargetsResolved = false;
 
+    const failScope = () => {
+      trace.gateStatus("blocked", "scope_violation");
+      state.status = "failed_scope_violation";
+      state.currentStage = "gate";
+      saveRunState(runDir, state);
+      const receipt = finish(writeRunReceipt(runDir, state, spec, changedFiles, scopeViolations, ledgerPath));
+      emit("session.failed", { status: state.status, scopeViolations });
+      return receipt;
+    };
+
     const buildRound = async (roundNumber: number) => {
       const buildNodeId = state.repairRound === 0 ? "build" : `repair-${roundNumber}`;
       state.currentStage = state.repairRound === 0 ? "build" : "repair";
@@ -1322,7 +1335,7 @@ async function executePipeline(
           worktreePath: state.worktreePath,
         },
       });
-      recordRoleInvocation(scopeCtx, {
+      if (!built.result.needsInput) recordRoleInvocation(scopeCtx, {
         factoryId,
         roleId: builderRole,
         runId: state.runId,
@@ -1353,12 +1366,12 @@ async function executePipeline(
           summary: `Builder round ${roundNumber} log (${built.providerId})`,
         });
       }
-      upsertNodeState(state, {
+      const buildNode = upsertNodeState(state, {
         nodeId: buildNodeId,
         stage: state.currentStage,
         kind: "agent",
         roleId: builderRole,
-        status: built.index > startBuilderIdx ? "degraded_passed" : "passed",
+        status: built.result.needsInput ? "running" : built.index > startBuilderIdx ? "degraded_passed" : "passed",
         assignedProvider: built.providerId,
         assignedModel: built.execution.model ?? built.result.model,
         assignedEffort: built.execution.reasoningEffort ?? built.result.reasoningEffort,
@@ -1368,7 +1381,7 @@ async function executePipeline(
           providerId: built.providerId,
           model: built.execution.model ?? built.result.model,
           reasoningEffort: built.execution.reasoningEffort ?? built.result.reasoningEffort,
-          status: "passed",
+          status: built.result.needsInput ? "review" : "passed",
           durationMs: built.result.durationMs,
           artifactDir: buildArtDir,
           ts: new Date().toISOString(),
@@ -1384,6 +1397,23 @@ async function executePipeline(
         round: roundNumber,
         durationMs: built.result.durationMs,
       });
+      if (built.result.needsInput) {
+        changedFiles = await getChangedFiles(state.worktreePath, gitCtx);
+        if (changedFiles.length || await resolveBase(state.worktreePath, "HEAD", gitCtx) !== state.baseSha) {
+          const { writeDirs, denyDirs } = builderDef.roleContext.capabilities;
+          scopeViolations = evaluateScope(changedFiles, spec.scope.allowedPaths, spec.scope.forbiddenPaths ?? [],
+            writeDirs, denyDirs).violations.map(v => `${v.path} (${v.reason})`);
+          if (scopeViolations.length) {
+            buildNode.status = "failed";
+            trace.finishStage("failed", "scope_violation");
+            return failScope();
+          }
+          throw new Error("Builder requested input after changes. Inspect the worktree before a new run.");
+        }
+        trace.finishStage("blocked", "builder_input", ["result:" + digest(built.result)]);
+        buildNode.status = "waiting_inputs";
+        return pause("builder_input", [{ owner: "human", inputs: ["See builder result for missing decision"] }], buildNodeId);
+      }
       trace.finishStage("passed", undefined, ["result:" + digest(built.result)]);
       touchHeartbeat(state.currentStage, buildNodeId);
       return built.spanId;
@@ -1396,6 +1426,7 @@ async function executePipeline(
       if (state.repairRound) assertFresh(state.inputDigest, versions);
       const roundNumber = state.repairRound + 1;
       const candidateSpan = revision ? workspaceSpan : await buildRound(roundNumber);
+      if (typeof candidateSpan !== "string") return candidateSpan;
       checkExecution();
       state.currentStage = "verify";
       const verifyNodeId = `verify-r${roundNumber}`;
@@ -1416,7 +1447,8 @@ async function executePipeline(
           ? async files => reviewChange(state, files, specView, reviewerDef.roleContext) : undefined,
         revision: subject && checkout ? { ...subject, scratch: checkout.scratch } : undefined,
         onEvidence: ref => { verifyNode.verificationRef = ref; },
-        trace: { runDir, parentSpanId: verificationSpan, nodeId: verifyNodeId, attempt: roundNumber, links: [candidateSpan] },
+        trace: { runDir, parentSpanId: verificationSpan, nodeId: verifyNodeId, attempt: roundNumber,
+          links: [candidateSpan], onActivity: () => touchHeartbeat("verify", verifyNodeId) },
         spec,
         runId: state.runId,
         worktreePath: state.worktreePath,
@@ -1453,15 +1485,7 @@ async function executePipeline(
       });
 
       // Hard-stop on scope violation (defense in depth)
-      if (!verification.scopePassed) {
-        trace.gateStatus("blocked", "scope_violation");
-        state.status = "failed_scope_violation";
-        state.currentStage = "gate";
-        saveRunState(runDir, state);
-        const receipt = finish(writeRunReceipt(runDir, state, spec, changedFiles, scopeViolations, ledgerPath));
-        emit("session.failed", { status: state.status, scopeViolations });
-        return receipt;
-      }
+      if (!verification.scopePassed) return failScope();
 
       checkExecution();
       let reviewApproved = true;
@@ -2061,6 +2085,9 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
     }
     if (state.status !== "paused_for_approval" && state.status !== "waiting_inputs") {
       throw new Error(`Run is not waiting (${state.status}). Inspect any side effects before starting a new run.`);
+    }
+    if (state.wait?.reason === "builder_input") {
+      throw new StillWaiting("Resolve the builder request and replan as a new run. The existing workspace cannot be replayed.");
     }
     if (!state.wait || !state.inputDigest || !state.inputVersions || !state.baseSha ||
         !Number.isFinite(Date.parse(state.wait.since)) || !(state.revision ? ["plan", "verify"] : ["plan", "build"]).includes(state.currentStage)) {

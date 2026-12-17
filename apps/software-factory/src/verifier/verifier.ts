@@ -13,6 +13,7 @@ import { getChangedFiles } from "../workspace/git-worktree.js";
 import { evaluateScope } from "../workspace/scope.js";
 
 interface VerifyTrace {
+  onActivity?: () => void;
   runDir: string;
   parentSpanId: string;
   nodeId: string;
@@ -303,8 +304,17 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
   }
 
   await capture(changedFiles);
+  let nextHeartbeat = 0;
+  // Only signal real output, without exposing verification or holdout text.
+  const activity = () => {
+    const now = Date.now();
+    if (now < nextHeartbeat) return;
+    nextHeartbeat = now + 500;
+    opts.trace?.onActivity?.();
+  };
+  const output = { onStdout: activity, onStderr: activity };
   const command = (line: string, cwd: string, timeoutSec: number, root: string) => {
-    const args = { cwd, env, signal: opts.signal, timeoutSec, mode: opts.silentExecMode, pythonwPath: opts.pythonwPath };
+    const args = { ...output, cwd, env, signal: opts.signal, timeoutSec, mode: opts.silentExecMode, pythonwPath: opts.pythonwPath };
     if (!opts.revision) return execShellSilent(line, args);
     if (!inside(root, cwd) || !inside(fs.realpathSync(root), fs.realpathSync(cwd))) {
       throw new Error("Check directory is outside the verification root");
@@ -360,7 +370,7 @@ async function verify(opts: VerifyOptions, trace: ReturnType<typeof verification
       }
       args.push("--json");
       res = await trace.tool("aap-recipe", () => execSilent({
-        command: "aap", killProcessGroup: true,
+        ...output, command: "aap", killProcessGroup: true,
         args,
         cwd: fs.existsSync(opts.holdoutBaseDir) ? opts.holdoutBaseDir : path.dirname(opts.holdoutBaseDir),
         env,
