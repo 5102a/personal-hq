@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { reviewCommand } from "../exec/review.js";
 import { readOnlyCommand } from "../exec/read-only.js";
 import { cliUsage } from "./cli-usage.js";
+import { isAgyPermissionDeniedError } from "./agy-contract.js";
 import { ReviewEvidenceError, InvalidReviewDecision, invalidReviewDiagnostic } from "./review.js";
 import { execSilent, type SilentExecOptions, type SilentExecResult } from "../exec/silent-exec.js";
 import type { TraceInput, TraceStatus } from "../trace/model.js";
@@ -138,14 +139,15 @@ export class ToolCall {
     if (result.timedOut || result.exitCode === 124) return this.fail(error, "provider_timeout");
     if ([137, 143].includes(result.exitCode)) return this.fail(error, "provider_interrupted");
     const diagnostic = error instanceof Error ? error.message : result.stderr;
-    if (this.context.runtime.reviewIsolation && /permission denied or provider rejected/.test(diagnostic)) {
+    if (this.context.runtime.reviewIsolation && (/permission denied or provider rejected/.test(diagnostic) || isAgyPermissionDeniedError(error))) {
       this.context.runtime.reviewIsolation.denied = "provider_denied";
       return this.fail(new ReviewEvidenceError("provider_denied"), "review_evidence_invalid");
     }
     if (this.context.stage === "verify" && (error instanceof InvalidReviewDecision || invalidReviewDiagnostic(diagnostic))) {
       return this.fail(new InvalidReviewDecision(), "review_invalid_decision");
     }
-    const rejected = /Read-only CLI contract failed \((?:provider status|provider rejected|permission denied|invalid decision)|review_rejected\./.test(diagnostic);
+    const rejected = isAgyPermissionDeniedError(error) ||
+      /Read-only CLI contract failed \((?:provider status|provider rejected|permission denied|invalid decision)|review_rejected\./.test(diagnostic);
     return this.fail(error, rejected ? "provider_rejected" : "provider_failed");
   }
 

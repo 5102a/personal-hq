@@ -68,6 +68,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --test dist/tests/*.test.js",
     "test:all": "pnpm run typecheck && pnpm run build && pnpm run test",
+    "agy:check": "node scripts/agy-headless-contract-check.mjs",
     "prepack": "pnpm run build",
     "sf": "node dist/src/cli.js"
   },

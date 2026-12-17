@@ -2,6 +2,11 @@ import { roleLogPath, writeRoleLog } from "./logs.js";
 import fs from "node:fs";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import {
+  AgyHeadlessPermissionError,
+  detectAgyHeadlessDenial,
+  unwrapAgyEnvelopeText,
+} from "./agy-contract.js";
 import { parseReviewDecision, parseReviewObject } from "./review.js";
 import { tracedExec } from "./trace.js";
 import { compileRoleForLocalCli, type CompiledStage } from "../profiles/compiler.js";
@@ -46,24 +51,32 @@ function fallbackRoleContext(roleName: string): ResolvedRoleContext {
 /**
  * Unwraps envelope formats produced by CLI `--output-format json` (e.g. agy/claude)
  * when the inner payload is stored under `result`, `response`, or `text`.
+ *
+ * Kept as an exported alias so callers/tests can exercise the exact envelope policy;
+ * the agy 1.5.32 headless auto-deny contract lives in {@link unwrapAgyEnvelopeText}.
  */
-function unwrapCliTextOutput(raw: string, stage: CompiledStage): string {
+export function unwrapCliTextOutput(raw: string, stage: CompiledStage = "plan"): string {
   const trimmed = raw.trim();
   if (!trimmed.startsWith("{")) return trimmed;
-  let parsed: Record<string, unknown>;
-  if (stage === "review") parsed = parseReviewObject(trimmed);
-  else {
-    try { parsed = JSON.parse(trimmed); } catch { return trimmed; }
+  if (stage !== "review") {
+    return unwrapAgyEnvelopeText(raw);
   }
-  if (parsed.is_error === true || [parsed.denied_actions, parsed.permission_denials].some(
-    denied => Array.isArray(denied) && denied.length > 0
-  )) throw new Error("Read-only CLI contract failed (permission denied or provider rejected)");
+  const parsed = parseReviewObject(trimmed);
+  const denial = detectAgyHeadlessDenial(parsed);
+  if (denial && (denial.deniedActions.length > 0 || denial.permissionDenials.length > 0)) {
+    throw new AgyHeadlessPermissionError(denial);
+  }
+  if (denial?.isError) {
+    throw new Error("Read-only CLI contract failed (permission denied or provider rejected)");
+  }
   const fields = [parsed.result, parsed.response, parsed.text].filter(
     (field): field is string => typeof field === "string" && !!field.trim());
-  if (stage === "review" && (Object.hasOwn(parsed, "approved") ||
-      Object.hasOwn(parsed, "structured_output") || fields.length > 1)) return trimmed;
+  if (Object.hasOwn(parsed, "approved") ||
+      Object.hasOwn(parsed, "structured_output") || fields.length > 1) return trimmed;
   return fields[0] ?? trimmed;
 }
+
+export { AgyHeadlessPermissionError };
 
 /**
  * First-class local CLI adapter supporting `agy`, `codex`, `claude`, and `custom` presets.
@@ -158,20 +171,8 @@ export class LocalCliAdapter implements AgentAdapter {
         if (!extracted) throw new Error("Codex returned an empty last message");
       }
 
-      const unwrapped = unwrapCliTextOutput(extracted, stage);
-      if (!streamedAny && unwrapped.trim()) {
-        runtime.onOutput?.({
-          stage: outStage,
-          role: role.roleName,
-          providerId: this.providerId,
-          ...(execution?.model ? { model: execution.model } : {}),
-          ...(execution?.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
-          stream: "text",
-          text: unwrapped,
-          final: true,
-        });
-      }
-
+      // Persist the raw exchange before parsing so a contract/denial failure still
+      // leaves full command/stdout/stderr evidence for diagnosis.
       const logFile = roleLogPath(runtime, logName);
       writeRoleLog(
         logFile,
@@ -192,6 +193,20 @@ export class LocalCliAdapter implements AgentAdapter {
           result.stderr,
         ].join("\n")
       );
+
+      const unwrapped = unwrapCliTextOutput(extracted, stage);
+      if (!streamedAny && unwrapped.trim()) {
+        runtime.onOutput?.({
+          stage: outStage,
+          role: role.roleName,
+          providerId: this.providerId,
+          ...(execution?.model ? { model: execution.model } : {}),
+          ...(execution?.reasoningEffort ? { reasoningEffort: execution.reasoningEffort } : {}),
+          stream: "text",
+          text: unwrapped,
+          final: true,
+        });
+      }
 
       if (result.stoppedBy) throw new Error("CLI process stopped: " + result.stoppedBy);
       if (result.timedOut) {
