@@ -1,6 +1,6 @@
 {
   "name": "@5102a/software-factory",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Declarative AI-era Agentic Software Factory with SDK, CLI, MCP Server, HTTP/WS daemon, and Web Control Panel",
   "license": "Apache-2.0",
   "author": "5102a",

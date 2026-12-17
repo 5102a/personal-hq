@@ -18,7 +18,7 @@
 - **零模型密钥配置**：通过单一传输轨道编排异构 Agent（默认 `aether-hub` 统一经由 [AetherDesk](https://github.com/5102a/aether-desk) A2A Hub 调度本机与跨设备 Agent；或切换 `local-only` 直连本机 `agy` / `codex` / `claude` CLI）。
 - **单包多界面（内核 SDK + CLI + MCP + HTTP/WS 服务 + 零构建 Web 控制台）**：支持 `@5102a/software-factory/sdk`、`/server`、`/mcp`、`/cli` 子路径导出、项目/流水线管理与原生 SVG A2A 拓扑可视化。
 
-[0.10.0 升级说明](apps/software-factory/README.md#升级到-0100)涵盖固定提交核验、分轮检查和独立评审、授权溯源及失联恢复。核验已提交代码时使用 `sf verify-revision`，普通 `sf run` 仍可派发开发任务。
+[0.11.0 升级说明](apps/software-factory/README.md#升级到-0110)涵盖可组合流水线（`sf flow`）、三门禁检查点、UI 强制视觉验收门禁、Claude 流式评审与脱敏诊断、以及可配置 Watchdog 静默超时（默认 `300s`）。核验已提交代码时使用 `sf verify-revision`，普通 `sf run` 仍可派发开发任务。
 
 通过[运行追踪与历史回放](apps/software-factory/README.md#运行追踪与历史回放)查看首个失败与后续尝试。回放不会重派任务。需求看板分别展示本地核验、流水线、投递与生效的证据。
 
