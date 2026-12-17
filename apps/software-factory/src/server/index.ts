@@ -40,7 +40,7 @@ import {
 import type { ParallelFailurePolicy, ParallelTaskInput, ScopeOverlapPolicy } from "../kernel/index.js";
 import { type NotificationCategory } from "../runtime/notifier.js";
 import { reconcileOnStartup } from "../runtime/recovery.js";
-import { isActiveSession, TaskWatchdog } from "../runtime/watchdog.js";
+import { isActiveSession, resolveWatchdogSilentTimeoutMs, TaskWatchdog } from "../runtime/watchdog.js";
 import { findPackageRoot } from "../kernel/registry.js";
 import { handleMcpJsonRpc, type JsonRpcRequest } from "../mcp/handler.js";
 import type { CompiledStage } from "../profiles/compiler.js";
@@ -207,7 +207,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
   const watchdog = new TaskWatchdog({
     kernel,
     intervalMs: opts?.watchdogIntervalMs,
-    silentTimeoutMs: opts?.watchdogSilentTimeoutMs,
+    silentTimeoutMs: resolveWatchdogSilentTimeoutMs(opts?.watchdogSilentTimeoutMs),
     onEscalate: (alert) => {
       const kind =
         alert.status === "owner_dead"

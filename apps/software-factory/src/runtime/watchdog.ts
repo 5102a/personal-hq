@@ -11,7 +11,39 @@ import { readTrace } from "../trace/store.js";
 import type { FactoryConfig, RunHealth, RunState, StageName } from "../types.js";
 
 export const HEARTBEAT_FILENAME = "heartbeat.json";
-export const DEFAULT_SILENT_TIMEOUT_MS = 120_000;
+export const DEFAULT_SILENT_TIMEOUT_MS = 300_000;
+export const MIN_SILENT_TIMEOUT_MS = 1_000;
+export const MAX_SILENT_TIMEOUT_MS = 86_400_000;
+export const WATCHDOG_SILENT_TIMEOUT_ENV = "SF_WATCHDOG_SILENT_TIMEOUT_MS";
+
+export function parseWatchdogSilentTimeoutMs(raw: string, label = WATCHDOG_SILENT_TIMEOUT_ENV): number {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${label}: expected integer milliseconds in [${MIN_SILENT_TIMEOUT_MS}, ${MAX_SILENT_TIMEOUT_MS}]`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < MIN_SILENT_TIMEOUT_MS || value > MAX_SILENT_TIMEOUT_MS) {
+    throw new Error(`Invalid ${label}: expected integer milliseconds in [${MIN_SILENT_TIMEOUT_MS}, ${MAX_SILENT_TIMEOUT_MS}]`);
+  }
+  return value;
+}
+
+export function resolveWatchdogSilentTimeoutMs(
+  explicitMs?: number,
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  if (explicitMs !== undefined) {
+    if (!Number.isFinite(explicitMs) || explicitMs <= 0 || explicitMs > MAX_SILENT_TIMEOUT_MS) {
+      throw new Error(`Invalid watchdog silentTimeoutMs: ${String(explicitMs)}`);
+    }
+    return explicitMs;
+  }
+  const envVal = env[WATCHDOG_SILENT_TIMEOUT_ENV];
+  if (envVal !== undefined && envVal.trim() !== "") {
+    return parseWatchdogSilentTimeoutMs(envVal, WATCHDOG_SILENT_TIMEOUT_ENV);
+  }
+  return DEFAULT_SILENT_TIMEOUT_MS;
+}
 
 export interface RunHeartbeat {
   updatedAt: string;
@@ -329,7 +361,7 @@ export class TaskWatchdog {
   constructor(opts: TaskWatchdogOptions) {
     this.kernel = opts.kernel;
     this.intervalMs = opts.intervalMs ?? 5000;
-    this.silentTimeoutMs = opts.silentTimeoutMs ?? DEFAULT_SILENT_TIMEOUT_MS;
+    this.silentTimeoutMs = resolveWatchdogSilentTimeoutMs(opts.silentTimeoutMs);
     this.stageTimeoutMs = opts.stageTimeoutMs;
     this.factoryIds = opts.factoryIds ? new Set(opts.factoryIds) : undefined;
     this.now = opts.now ?? (() => new Date());

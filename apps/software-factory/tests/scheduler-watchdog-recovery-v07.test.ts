@@ -13,8 +13,12 @@ import {
   resolveSchedulerLockPath,
 } from "../src/runtime/scheduler.js";
 import {
+  DEFAULT_SILENT_TIMEOUT_MS,
   TaskWatchdog,
+  WATCHDOG_SILENT_TIMEOUT_ENV,
+  parseWatchdogSilentTimeoutMs,
   readRunHeartbeat,
+  resolveWatchdogSilentTimeoutMs,
   writeRunHeartbeat,
   type WatchdogAlert,
 } from "../src/runtime/watchdog.js";
@@ -864,5 +868,26 @@ describe("v0.7-M2: Autonomous Scheduler, Task Watchdog & Startup Crash Recovery"
 
     // Clean up git worktree created for dirtyRunId before temp dir removal
     fa.git("worktree", "remove", "--force", dirtyWorktree);
+  });
+
+  it("resolves watchdog silent timeout default (300s), env var, and strict bounds", () => {
+    assert.equal(DEFAULT_SILENT_TIMEOUT_MS, 300_000);
+    assert.equal(resolveWatchdogSilentTimeoutMs(undefined, {}), 300_000);
+    assert.equal(
+      resolveWatchdogSilentTimeoutMs(undefined, { [WATCHDOG_SILENT_TIMEOUT_ENV]: "180000" }),
+      180_000
+    );
+    assert.equal(
+      resolveWatchdogSilentTimeoutMs(45_000, { [WATCHDOG_SILENT_TIMEOUT_ENV]: "180000" }),
+      45_000
+    );
+    assert.equal(parseWatchdogSilentTimeoutMs("300000", "--watchdog-silent-timeout-ms"), 300_000);
+    for (const bad of ["", "0", "999", "-100", "1.5", "abc", "86400001"]) {
+      assert.throws(() => parseWatchdogSilentTimeoutMs(bad, "--watchdog-silent-timeout-ms"));
+    }
+    assert.throws(() => resolveWatchdogSilentTimeoutMs(0, {}));
+    assert.throws(() =>
+      resolveWatchdogSilentTimeoutMs(undefined, { [WATCHDOG_SILENT_TIMEOUT_ENV]: "500" })
+    );
   });
 });

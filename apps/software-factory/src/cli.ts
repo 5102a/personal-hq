@@ -29,6 +29,7 @@ import type { DecomposeTaskInput } from "./delivery/decompose.js";
 import { listSessionSummariesInRunsDir, loadSessionDetail } from "./kernel/session-store.js";
 import { decorateDelivery, type DeliveryEvidence } from "./delivery/target.js";
 import { PENDING_RECOVERY } from "./runtime/recovery-check.js";
+import { parseWatchdogSilentTimeoutMs } from "./runtime/watchdog.js";
 import { decorateNodes } from "./delivery/nodes.js";
 import { checkRunId, resumeRun, runWorkOrder, verifyRevision } from "./engine/orchestrator.js";
 import {
@@ -227,8 +228,8 @@ Usage:
     sf session cancel <session-id>
 
   Service & Protocol Interfaces:
-    sf serve [--host 127.0.0.1] [--port 18920] [--home <dir>]
-    sf daemon status|start|stop|restart [--host 127.0.0.1] [--port 18920] [--home <dir>] [--json]
+    sf serve [--host 127.0.0.1] [--port 18920] [--home <dir>] [--watchdog-silent-timeout-ms <ms>]
+    sf daemon status|start|stop|restart [--host 127.0.0.1] [--port 18920] [--home <dir>] [--watchdog-silent-timeout-ms <ms>] [--json]
     sf version check|history|rollback [--id <snapshot-id>] [--version <ver>] [--dry-run] [--home <dir>] [--json]
     sf mcp [--home <dir>]
     sf --version [--json]
@@ -1640,6 +1641,11 @@ async function handleServeCommand(
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(`Invalid port: ${String(parsed.flags.port)}`);
   }
+  const watchdogSilentTimeoutRaw = getStringFlag(parsed.flags, "watchdog-silent-timeout-ms");
+  const watchdogSilentTimeoutMs =
+    watchdogSilentTimeoutRaw !== undefined
+      ? parseWatchdogSilentTimeoutMs(watchdogSilentTimeoutRaw, "--watchdog-silent-timeout-ms")
+      : undefined;
 
   let resolveWait!: () => void;
   const waitUntilClosed = new Promise<void>((resolve) => {
@@ -1650,6 +1656,7 @@ async function handleServeCommand(
     kernel,
     host,
     port,
+    watchdogSilentTimeoutMs,
     onShutdown: resolveWait,
   });
 
@@ -1695,11 +1702,17 @@ async function handleDaemonCommand(parsed: ParsedArgs, homeDir?: string): Promis
         throw new Error(`Invalid port: ${String(parsed.flags.port)}`);
       }
       const waitReadyMs = parsed.flags["wait-ms"] ? Number(parsed.flags["wait-ms"]) : undefined;
+      const watchdogSilentTimeoutRaw = getStringFlag(parsed.flags, "watchdog-silent-timeout-ms");
+      const watchdogSilentTimeoutMs =
+        watchdogSilentTimeoutRaw !== undefined
+          ? parseWatchdogSilentTimeoutMs(watchdogSilentTimeoutRaw, "--watchdog-silent-timeout-ms")
+          : undefined;
       const status = await startDaemonDetached({
         homeDir,
         host,
         port,
         waitReadyMs,
+        watchdogSilentTimeoutMs,
       });
       console.log(JSON.stringify(status, null, 2));
       return;
@@ -1719,11 +1732,17 @@ async function handleDaemonCommand(parsed: ParsedArgs, homeDir?: string): Promis
         throw new Error(`Invalid port: ${String(parsed.flags.port)}`);
       }
       const stopTimeoutMs = parsed.flags.timeout ? Number(parsed.flags.timeout) : undefined;
+      const watchdogSilentTimeoutRaw = getStringFlag(parsed.flags, "watchdog-silent-timeout-ms");
+      const watchdogSilentTimeoutMs =
+        watchdogSilentTimeoutRaw !== undefined
+          ? parseWatchdogSilentTimeoutMs(watchdogSilentTimeoutRaw, "--watchdog-silent-timeout-ms")
+          : undefined;
       const res = await restartDaemon({
         homeDir,
         host,
         port,
         stopTimeoutMs,
+        watchdogSilentTimeoutMs,
       });
       console.log(JSON.stringify(res, null, 2));
       return;

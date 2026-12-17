@@ -294,8 +294,13 @@ export {
 export {
   DEFAULT_SILENT_TIMEOUT_MS,
   HEARTBEAT_FILENAME,
+  MAX_SILENT_TIMEOUT_MS,
+  MIN_SILENT_TIMEOUT_MS,
   TaskWatchdog,
+  WATCHDOG_SILENT_TIMEOUT_ENV,
+  parseWatchdogSilentTimeoutMs,
   readRunHeartbeat,
+  resolveWatchdogSilentTimeoutMs,
   writeRunHeartbeat,
   type RemotePeerProbe,
   type RemotePeerProbeContext,
