@@ -1,0 +1,37 @@
+apiVersion: software-factory/v1
+kind: WorkOrder
+metadata:
+  id: account-card
+  requirementId: account-card-ux
+  title: Align account card with the reviewed design
+  riskLevel: yellow
+target:
+  repo: ../../..
+  baseBranch: main
+pipeline:
+  ref: feature-dev
+  roleOverrides:
+    builder:
+      capabilities:
+        directories:
+          write: ["apps/demo-web/src/**"]
+          deny: [".env*", "**/.env*", "holdout/**"]
+intent:
+  goal: Compare the deployed account card to design revision account-card-v3.
+  requirements:
+    - Match the desktop layout and the expanded mobile card on the test lane.
+scope:
+  allowedPaths: ["apps/demo-web/src/**"]
+  forbiddenPaths: [".env*", "**/.env*", "holdout/**"]
+visualAcceptance:
+  required: true
+  states: [desktop-default, mobile-expanded]
+gates:
+  deterministic:
+    - name: card-tests
+      command: pnpm --dir apps/demo-web test
+  review: { enabled: true, requireApprove: true }
+governance:
+  onYellow: pause_for_approval
+  onRed: block
+  autoMergeOnGreen: false

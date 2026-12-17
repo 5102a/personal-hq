@@ -1,3 +1,4 @@
+import { finalVisualNode, readVisual, visualProgress, type VisualHost, type VisualRecord } from "../delivery/visual.js";
 import fs from "node:fs";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -17,7 +18,7 @@ export interface TraceOutbox {
   traceOutbox?: { events: TraceInput[]; checksum: string };
 }
 
-type History = Pick<RunProgress, "observations" | "interventions"> & TraceOutbox;
+type History = Pick<RunProgress, "observations" | "interventions"> & TraceOutbox & { visualHistory?: VisualRecord[] };
 
 function seal(state: RunState, events: TraceInput[]) {
   return digest([state.factoryId, state.projectId, state.runId, events]);
@@ -84,6 +85,7 @@ function visibleHistory(dir: string): History {
 
 export function interventionCount(dir: string, state: RunState, data = visibleHistory(dir)): number {
   return (state.operatorActions?.length ?? 0) + data.interventions.length +
+    (data.visualHistory?.filter(row => row.decision).length ?? 0) +
     data.observations.filter(o => o.confirmation?.source === "human" && o.confirmation.status !== "review").length;
 }
 
@@ -132,6 +134,24 @@ function projectProgress(dir: string, state: RunState, receipt: RunReceipt | nul
     previous = event.revision;
   }
   if (receipt?.targetProof && !nodes.some(node => node.kind === "pipeline" && node.live)) progress.live = "unknown";
+  if (receipt?.visualAcceptance) {
+    const visual = visualProgress(receipt, progress, data.visualHistory?.at(-1))!;
+    progress.visualAcceptance = { ...visual };
+    if (visual.required && receipt.status === "passed") {
+      const current = (row: typeof delivery[number]) => visual.cleared && row?.visualDigest === visual.evidenceDigest;
+      if (!visual.cleared || delivery.some(row => row && !current(row))) {
+        if (progress.delivery !== "failed") progress.delivery = "review";
+      }
+      for (const node of nodes.filter(finalVisualNode)) {
+        const step = progress.pipeline?.find(item => item.nodeId === node.id);
+        if (step && !current(latest.get(node.id)) && !["failed", "rolled_back"].includes(step.status)) {
+          step.status = "blocked";
+          delete step.evidenceRef;
+          if (progress.live === "confirmed") progress.live = "review";
+        }
+      }
+    }
+  }
   return progress;
 }
 
@@ -212,11 +232,30 @@ function traceProgress(
 }
 
 export type ProgressUpdate =
+  | { visual: VisualHost; recheck: () => Promise<void> }
   | { observation: NodeObservation; startedAt?: string; signalSpanId?: string }
   | { intervention: Intervention }
   | { review: { eventId: string; decision: "confirm" | "reject"; approval?: ApprovalDecision } };
 
+// A host can spend seconds reading screenshots. Do not hold progress.lock across that I/O.
+async function queryVisual(dir: string, update: Extract<ProgressUpdate, { visual: VisualHost }>) {
+  const state = loadRunState(dir);
+  const receipt: RunReceipt = JSON.parse(fs.readFileSync(path.join(dir, "receipt.json"), "utf8"));
+  if (state.status !== "passed" || receipt.status !== "passed" || !receipt.visualAcceptance?.required ||
+      !state.visualPolicy || receipt.runId !== state.runId || receipt.specId !== state.specId ||
+      receipt.factoryId !== state.factoryId || receipt.projectId !== state.projectId ||
+      receipt.requirementId !== state.requirementId) throw new Error("No matching visual gate");
+  const data = history(dir);
+  const current = projectProgress(dir, state, receipt, data);
+  const prior = data.visualHistory?.at(-1);
+  const expected = digest([current.receiptDigest, current.observations, prior]);
+  const row = await readVisual(receipt, current, update.visual, prior);
+  await update.recheck();
+  return { expected, row };
+}
+
 export async function updateProgress(dir: string, config: FactoryConfig, update: ProgressUpdate, context?: TargetContext) {
+  const readback = "visual" in update ? await queryVisual(dir, update) : undefined;
   const unlock = "review" in update ? claimApproval(dir, "progress") : claim(path.join(dir, "progress.lock"));
   try {
     const state = loadRunState(dir);
@@ -246,6 +285,28 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
       await assertDeliveryTarget(dir, state, receipt, context);
       const before = projectProgress(dir, state, receipt, data);
       const hash = digest(receipt);
+      if ("visual" in update) {
+        const prior = data.visualHistory?.at(-1);
+        if (!readback || readback.expected !== digest([hash, before.observations, prior])) {
+          throw new Error("Stale visual readback. Query the current deployment again.");
+        }
+        const { row } = readback;
+        if (prior && (isDeepStrictEqual(prior, row) || (row.error && row.evidenceDigest === prior.evidenceDigest))) return;
+        (data.visualHistory ??= []).push(row);
+        const after = projectProgress(dir, state, receipt, data);
+        const visual = after.visualAcceptance!;
+        const spanId = "visual:" + data.visualHistory.length;
+        stageTrace(data, state, [{
+          spanId, parentSpanId: "run", nodeId: "visual-acceptance", sourceEventId: spanId,
+          kind: row.decision ? "approval" : "observation", source: row.decision ? "human" : "progress",
+          type: "visual." + visual.status, reason: visual.reason, inputDigest: row.evidenceDigest,
+          delivery: after.delivery, live: after.live, progressRevision: after.observations.length + after.interventionCount,
+          status: visual.cleared ? "confirmed" : visual.status === "blocked" ? "blocked" : "waiting",
+        }]);
+        writeJsonAtomic(path.join(dir, "progress.json"), data);
+        flushTrace(dir, data, state, true);
+        return;
+      }
       let changed: RunProgress["observations"][number];
       if ("review" in update) {
         const { eventId, decision } = update.review;
@@ -253,6 +314,11 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
         if (!row || row.event.receiptDigest !== hash ||
             data.observations.findLast(o => o.event.nodeId === row.event.nodeId) !== row ||
             !["confirm", "reject"].includes(decision)) throw new Error("Invalid or stale review");
+        const target = receipt.executionNodes?.find(n => n.id === row.event.nodeId);
+        if (target && finalVisualNode(target) && before.visualAcceptance?.required &&
+            (!before.visualAcceptance.cleared || row.visualDigest !== before.visualAcceptance.evidenceDigest)) {
+          throw new Error("Visual acceptance required");
+        }
         const { approval } = update.review;
         if (strictApproval(state, config)) state.approvalProvenance = "strict";
         if (state.approvalProvenance === "strict" && !approval?.grantRef) throw new Error("Verified observation authorization required");
@@ -300,6 +366,10 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
         const allowed = ["eventId", "runId", "nodeId", "receiptDigest", "revision", "evidenceRef", "kind", "status",
           ...(e.kind === "delivery" ? ["target"] : ["version", "environment"])];
         if (Object.keys(e).some(k => !allowed.includes(k))) throw new Error("Unexpected evidence field");
+        const gated = finalVisualNode(node) && before.visualAcceptance?.required;
+        if (gated && !before.visualAcceptance?.cleared && ["delivered", "succeeded", "live"].includes(e.status)) {
+          throw new Error("Visual acceptance required");
+        }
         const prior = data.observations.find(o => o.event.eventId === e.eventId);
         if (prior) {
           if (!isDeepStrictEqual(prior.event, e)) throw new Error("Conflicting observation");
@@ -325,6 +395,7 @@ export async function updateProgress(dir: string, config: FactoryConfig, update:
         }
         if (node.decisionGate) await assertDeliveryTarget(dir, state, receipt, context);
         changed = { event: e, confirmation, startedAt, finishedAt: new Date().toISOString() };
+        if (gated && before.visualAcceptance?.cleared) changed.visualDigest = before.visualAcceptance.evidenceDigest;
         data.observations.push(changed);
       }
       traceProgress(event => batch.push(event), changed, before, projectProgress(dir, state, receipt, data), "review" in update);

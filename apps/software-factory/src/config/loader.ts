@@ -1,3 +1,4 @@
+import { validVisualOrder } from "../delivery/visual.js";
 import fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import os from "node:os";
@@ -1236,6 +1237,10 @@ export function validateWorkOrder(
     issues.push({ path: "kind", message: "Must equal 'WorkOrder'" });
   }
 
+  if (raw.visualAcceptance !== undefined && !validVisualOrder(raw.visualAcceptance)) {
+    issues.push({ path: "visualAcceptance", message: "Expected required: true and optional unique state IDs. Decisions belong to the trusted host." });
+  }
+
   // Optional Project reference
   let projectId: string | undefined;
   let project: ProjectConfig | undefined = resolveOpts?.project;
@@ -1442,6 +1447,9 @@ export function validateWorkOrder(
     issues.push({ path: "executionNodes", message: "Cannot replace pipeline nodes" });
   }
   for (const node of executionNodes) {
+    if (node.id === "visual-acceptance" && (pipelineId === "feature-dev" || raw.visualAcceptance)) {
+      issues.push({ path: "executionNodes", message: "visual-acceptance is a reserved human gate" });
+    }
     if (node.kind === "work_order" && isRecord(raw.metadata) &&
         (!isNonEmptyString(raw.metadata.requirementId) || node.specId === raw.metadata.id)) {
       issues.push({ path: "executionNodes", message: "Dependencies require a requirementId and another work order id" });
@@ -1582,6 +1590,7 @@ export function validateWorkOrder(
   if (issues.length) return { valid: false, issues };
 
   const spec: WorkOrder = {
+    ...(validVisualOrder(raw.visualAcceptance) ? { visualAcceptance: raw.visualAcceptance } : {}),
     apiVersion: "software-factory/v1",
     kind: "WorkOrder",
     ...(executionNodes.length ? { executionNodes } : {}),

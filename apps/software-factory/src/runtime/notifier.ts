@@ -310,6 +310,15 @@ export class QuietNotifier {
 
     if (event.type === "session.completed") {
       if (payload.status !== undefined && payload.status !== "passed") return null;
+      if (payload.visualAcceptance === "waiting_human") {
+        return this.notify({
+          category: "human_intervention_required", kind: "visual_acceptance", severity: "warning",
+          title: "Lane screenshot review required",
+          message: `Run '${runId ?? "unknown"}' passed local checks. Compare the deployed UI with UX before delivery.`,
+          dedupeKey: `visual:${event.factoryId}:${runId ?? specId ?? "unknown"}`,
+          factoryId: event.factoryId, projectId, requirementId, specId, runId, source: "event_bus", nowMs,
+        });
+      }
       return this.notify({
         category: "delivery_completed",
         kind: "session.completed",

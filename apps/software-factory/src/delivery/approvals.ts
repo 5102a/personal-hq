@@ -181,7 +181,8 @@ export function observationRequests(
     if (confirmation.status !== "review" && confirmation.source !== "human") continue;
     const node = receipt.executionNodes?.find(n => n.id === nodeId);
     const validTarget = event.kind === "delivery"
-      ? node?.kind === "delivery" && event.target === node.target && event.status === "delivered"
+      ? node?.kind === "delivery" && event.target === node.target && event.status === "delivered" &&
+        (!progress.visualAcceptance?.required || (progress.visualAcceptance.cleared && row.visualDigest === progress.visualAcceptance.evidenceDigest))
       : node?.kind === "pipeline" && event.version === node.version && event.environment === node.environment &&
         (event.status === "succeeded" || (node.live && event.status === "live")) &&
         progress.pipeline?.some(p => p.nodeId === nodeId && p.status === "review" && p.evidenceRef === evidenceRef);

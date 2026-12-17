@@ -177,7 +177,7 @@ Usage:
     sf artifact list [--factory <id>] [--run <run-id>] [--project <id>] [--role <role>] [--limit <n>]
 
   WorkOrder Dispatch & Execution (pass --factory <id> to target any factory):
-    sf init <spec-id> [--requirement <id>] [--factory <id>] [--project <project-id>] [--pipeline <pipeline-id>] [--effort auto|low|medium|high|xhigh|max] [--repo <path>] [--title <title>] [--goal <goal>] [--risk green|yellow|red] [--test <cmd>] [--holdout]
+    sf init <spec-id> [--requirement <id>] [--factory <id>] [--project <project-id>] [--pipeline <pipeline-id>] [--effort auto|low|medium|high|xhigh|max] [--repo <path>] [--title <title>] [--goal <goal>] [--risk green|yellow|red] [--test <cmd>] [--holdout] [--visual-states <id,id>]
     sf validate <spec-path-or-id> [--factory <id> | --config <factory.yaml>]
     sf agents [--factory <id> | --config <factory.yaml>]
     sf discover [--factory <id> | --config <factory.yaml>]
@@ -188,6 +188,7 @@ Usage:
     sf resume <run-id> [--continue-plan | --approve [--compared-run <id>]] [--approval-id <id>] [--grant <ref>] [--effort <level>] [--factory <id> | --config <factory.yaml>]
     sf signals --factory <id>  (foreground, one input-readiness event per JSON line on stdin)
     sf status [run-id] [--factory <id> | --config <factory.yaml>]
+    sf visual-check <run-id> --factory <id>  (read only; exits nonzero until cleared)
     sf clean <run-id> [--factory <id> | --config <factory.yaml>] [--delete-branch]
     sf doctor [--factory <id> | --config <factory.yaml>] [--live]
 
@@ -265,6 +266,9 @@ function cmdInit(
   const factoryId = getStringFlag(flags, "factory");
   const created = kernel.factories.createSpec(factoryId, {
     id: specId,
+    ...(flags["visual-states"] !== undefined ? {
+      visualAcceptance: { required: true, states: splitCsv(getStringFlag(flags, "visual-states")) ?? [] },
+    } : {}),
     requirementId: getStringFlag(flags, "requirement"),
     project: getStringFlag(flags, "project"),
     pipeline: getStringFlag(flags, "pipeline"),
@@ -330,7 +334,7 @@ async function cmdStatusExplicitConfig(runId: string | undefined, configPath: st
     const detail = await loadSessionDetail({ runDir: dir, config, factoryId: config.metadata.name, homeDir, live: false, skipExtras: true });
     decorateNodes(detail, dir, config);
     await decorateDelivery(detail, dir, { configPath: absConfig, homeDir });
-    printStatus(detail.state, detail.receipt, detail.summary.actions, detail.summary.health, detail.deliveryEvidence);
+    printStatus(detail.state, detail.receipt, detail.summary.actions, detail.summary.health, detail.deliveryEvidence, detail.progress?.visualAcceptance);
     return;
   }
   const summary = listSessionSummariesInRunsDir(config.metadata.name, runsDir, new Set(), homeDir)
@@ -339,9 +343,24 @@ async function cmdStatusExplicitConfig(runId: string | undefined, configPath: st
   console.log(JSON.stringify(summary, null, 2));
 }
 
-function printStatus(state: RunState, receipt: RunReceipt | null, actions?: SessionSummary["actions"], health?: SessionSummary["health"], deliveryEvidence?: DeliveryEvidence) {
+function printStatus(
+  state: RunState,
+  receipt: RunReceipt | null,
+  actions?: SessionSummary["actions"],
+  health?: SessionSummary["health"],
+  deliveryEvidence?: DeliveryEvidence,
+  visualAcceptance?: RunReceipt["visualAcceptance"]
+) {
   const current = receipt?.status === state.status && receipt.runId === state.runId ? receipt : state;
-  console.log(JSON.stringify({ ...current, health, actions, deliveryEvidence, ...(actions && { nextAction: actions.nextAction }) }, null, 2));
+  const nextAction = visualAcceptance?.cleared && visualAcceptance.required
+    ? "Visual gate cleared. Check delivery and live evidence."
+    : actions?.nextAction;
+  console.log(JSON.stringify({
+    ...current,
+    ...(visualAcceptance ? { visualAcceptance } : {}),
+    health, actions, deliveryEvidence,
+    ...(nextAction ? { nextAction } : {}),
+  }, null, 2));
 }
 
 async function handlePresetCommand(
@@ -2188,13 +2207,22 @@ async function main(): Promise<void> {
       }
       return;
     }
+    case "visual-check": {
+      const runId = parsed.positionals[0];
+      if (!runId || !target.factoryId) throw new Error("Expected run ID and registered factory");
+      const detail = await kernel.sessions.get(runId, target.factoryId, { skipExtras: true });
+      const visualAcceptance = detail.progress?.visualAcceptance;
+      console.log(JSON.stringify({ runId, visualAcceptance: visualAcceptance ?? null }, null, 2));
+      if (detail.state.status !== "passed" || !visualAcceptance?.cleared) process.exitCode = 1;
+      return;
+    }
     case "status": {
       const runId = parsed.positionals[0];
-      if (parsed.flags.config) {
+      if (parsed.flags.config && (!runId || !target.factoryId)) {
         await cmdStatusExplicitConfig(runId, path.resolve(String(parsed.flags.config)), kernel.homeDir);
       } else if (runId) {
         const detail = await kernel.sessions.get(runId, target.factoryId);
-        printStatus(detail.state, detail.receipt, detail.summary.actions, detail.summary.health, detail.deliveryEvidence);
+        printStatus(detail.state, detail.receipt, detail.summary.actions, detail.summary.health, detail.deliveryEvidence, detail.progress?.visualAcceptance);
       } else {
         console.log(JSON.stringify(kernel.sessions.list({ factoryId: target.factoryId }), null, 2));
       }

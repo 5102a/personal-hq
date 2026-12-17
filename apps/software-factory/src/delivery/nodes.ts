@@ -43,7 +43,9 @@ export function nodeInstances(state: RunState, progress?: RunProgress, stale = f
       const latest = observations.at(-1);
       const effective = progress?.pipeline?.find(p => p.nodeId === nodeId);
       const review = latest?.confirmation?.status;
-      const status = stale ? "stale" : state.status !== "passed" ? "blocked"
+      const held = kind === "delivery" && progress?.visualAcceptance?.required &&
+        (!progress.visualAcceptance.cleared || (latest && latest.visualDigest !== progress.visualAcceptance.evidenceDigest));
+      const status = stale ? "stale" : state.status !== "passed" || held ? "blocked"
         : kind === "pipeline" ? effective?.status ?? "waiting"
         : review && review !== "confirmed" ? review : latest?.event.status ?? "waiting";
       const waiting = ["blocked", "waiting", "review", "unknown", "running", "stale"].includes(status) ||
@@ -78,6 +80,13 @@ export function nodeInstances(state: RunState, progress?: RunProgress, stale = f
         : node.kind === "work_order" ? [node.specId] : wait.gaps.map(g => g.owner) } : {}),
     });
   }
+  const visual = progress?.visualAcceptance;
+  if (visual) rows.push({
+    runId, nodeId: "visual-acceptance", kind: "visual", status: stale ? "stale" : visual.status,
+    attempts: visual.decision ? 1 : 0, executor: visual.decision?.actorId,
+    evidenceRefs: stale ? [] : visual.evidence?.captures.map(c => c.screenshotRef) ?? [],
+    ...(!visual.cleared ? { waitReason: visual.reason, waitingFor: ["human"] } : {}),
+  });
   return rows;
 }
 
@@ -96,6 +105,9 @@ export function decorateNodes(detail: Pick<SessionDetail, "state" | "progress" |
   }
   detail.evidenceStale = stale;
   if (stale && progress) {
+    if (progress.visualAcceptance) Object.assign(progress.visualAcceptance, {
+      status: "blocked", cleared: false, realE2E: false, reason: "stale_verification",
+    });
     progress.delivery = progress.live = "unknown";
     progress.pipeline = progress.pipeline?.map(({ nodeId }) => ({ nodeId, status: "blocked" }));
   }

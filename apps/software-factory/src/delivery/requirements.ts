@@ -35,6 +35,7 @@ export interface RequirementRun extends DeliverySummary,
   selected?: boolean;
   deliveryEvidence?: DeliveryEvidence;
   workflowVersion: string | null;
+  visualAcceptance?: RunProgress["visualAcceptance"];
   wait?: RunWait;
   nextAction: string;
   stale: boolean;
@@ -116,7 +117,12 @@ function projectRun({ summary, state, receipt, progress, staleChecks, evidenceSt
   const live = confirmedRun ? progress?.live ?? "unknown" : "unknown";
   const wait = summary.wait ?? state.wait;
   const nextAction = summary.health?.status === "needs_reconciliation" || summary.health?.status === "unconfirmed"
-    ? "Check execution ownership and outstanding effects. Do not replay." : stale ? "Revalidate changed inputs."
+    ? "Check execution ownership and outstanding effects. Do not replay."
+    : stale ? "Revalidate changed inputs."
+    : confirmedRun && progress?.visualAcceptance && !progress.visualAcceptance.cleared
+      ? "Visual acceptance required: " + progress.visualAcceptance.reason
+    : confirmedRun && progress?.visualAcceptance?.required && delivery === "unknown" && live === "unknown"
+      ? "Visual gate cleared. Check delivery and live evidence."
     : delivery === "review" || live === "review" ? "Review the pending observation."
     : delivery === "failed" || live === "failed" || live === "rolled_back" ? "Investigate external evidence."
     : delivery === "confirmed" && live === "confirmed" ? "Delivery and live evidence confirmed."
@@ -128,6 +134,7 @@ function projectRun({ summary, state, receipt, progress, staleChecks, evidenceSt
     runId: sessionId, specId, status, currentStage, startedAt, updatedAt, stale,
     previousRunId: state.previousRunId, deliveryEvidence, pipeline: deliveryEvidence?.pipeline ?? "unknown",
     health: summary.health, actions: summary.actions, revision: summary.revision,
+    ...(progress?.visualAcceptance ? { visualAcceptance: progress.visualAcceptance } : {}),
     workflowVersion: state.workflowVersion ?? null,
     wait,
     nextAction,
