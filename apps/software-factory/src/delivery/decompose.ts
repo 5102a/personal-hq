@@ -297,6 +297,7 @@ export async function decomposeRequirement(input: DecomposeRequirementInput): Pr
   detectDependencyCycle(dependencyGraph);
 
   const factoryConfig = loadFactoryConfig(factory.configPath, { homeDir: input.kernel.homeDir });
+  const grouped = factoryConfig.runtime.approvalMode === "three-gates";
   const defaultRiskLevel: RiskLevel = input.riskLevel ?? project.defaults?.riskLevel ?? "yellow";
   const defaultAllowedPaths =
     project.defaults?.scope?.allowedPaths && project.defaults.scope.allowedPaths.length > 0
@@ -390,7 +391,7 @@ export async function decomposeRequirement(input: DecomposeRequirementInput): Pr
 
     const yamlText = stringifyYaml(rawDoc);
 
-    if (taskRisk === "green") {
+    if (taskRisk === "green" || (grouped && taskRisk === "yellow")) {
       const specPath = path.join(factory.specsDir, `${specId}.yaml`);
       if (fs.existsSync(specPath) && !input.overwrite) {
         throw new Error(`Spec already exists: ${specPath}`);
@@ -411,7 +412,7 @@ export async function decomposeRequirement(input: DecomposeRequirementInput): Pr
       }
 
       let queuePath: string | undefined;
-      if (input.autoEnqueue !== false) {
+      if (!grouped && input.autoEnqueue !== false) {
         const queueDir = path.join(factory.runsDir, ".requirements", "queue");
         queuePath = path.join(queueDir, `${digest([factory.id, input.projectId, requirementId, specId])}.json`);
         const queueRecord: QueuedWorkOrderRecord = {
@@ -439,8 +440,8 @@ export async function decomposeRequirement(input: DecomposeRequirementInput): Pr
         specId,
         title,
         goal: task.goal.trim(),
-        riskLevel: "green",
-        status: input.autoEnqueue !== false ? "enqueued" : "created",
+        riskLevel: taskRisk,
+        status: queuePath ? "enqueued" : "created",
         specPath,
         ...(queuePath ? { queuePath } : {}),
         dependsOn: deps,
@@ -496,7 +497,7 @@ export async function decomposeRequirement(input: DecomposeRequirementInput): Pr
     projectId: input.projectId,
     requirementId,
     riskLevel: defaultRiskLevel,
-    requiresApproval: candidates.length > 0,
+    requiresApproval: grouped || candidates.length > 0,
     autoEnqueued: queued.length > 0,
     specs,
     queued,

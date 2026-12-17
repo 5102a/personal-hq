@@ -115,7 +115,7 @@ export function renderAdrMarkdown(record: AdrRecord): string {
 }
 
 function extractSection(body: string, heading: string): string {
-  const re = new RegExp(`^##\\s+${heading}[^\\n]*\\r?\\n([\\s\\S]*?)(?=^##\\s+|$)`, "im");
+  const re = new RegExp(`^##[ \\t]+${heading}[^\\n]*\\n([\\s\\S]*?)(?=^##[ \\t]+|(?![\\s\\S]))`, "im");
   const m = body.match(re);
   return m ? m[1]!.trim() : "";
 }

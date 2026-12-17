@@ -118,6 +118,7 @@ export function writeRunReceipt(
   const receipt: RunReceipt = {
     apiVersion: "software-factory/v1",
     kind: "RunReceipt",
+    ...(state.checkpoint ? { checkpoint: state.checkpoint } : {}),
     requirementId: state.requirementId,
     revision: state.revision,
     targetProof: targetProof(state),

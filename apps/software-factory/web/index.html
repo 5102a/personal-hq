@@ -68,6 +68,7 @@
         <button id="tab-projects" class="tab" data-tab="projects" role="tab" aria-selected="false" type="button">
           项目与流水线 <span id="tab-projects-count" class="count-badge">0</span>
         </button>
+        <button id="tab-flows" class="tab" data-tab="flows" role="tab" aria-controls="panel-flows" aria-selected="false" type="button">组合流水线</button>
         <button id="tab-delivery" class="tab" data-tab="delivery" role="tab" aria-controls="panel-delivery" aria-selected="false" type="button">需求交付</button>
         <button id="tab-trace" class="tab" data-tab="trace" role="tab" aria-controls="panel-trace" aria-selected="false" type="button">执行追踪</button>
         <button id="tab-config" class="tab" data-tab="config" role="tab" aria-selected="false" type="button">工厂配置与角色</button>
@@ -181,6 +182,33 @@
               </div>
             </section>
           </section>
+        </div>
+      </section>
+
+      <section id="panel-flows" class="tab-panel" role="tabpanel" aria-labelledby="tab-flows">
+        <div class="delivery-toolbar">
+          <div class="action-group">
+            <label for="flow-project">项目</label>
+            <select id="flow-project" class="select-sm" disabled></select>
+            <button class="btn" id="flow-refresh" type="button" disabled>刷新</button>
+          </div>
+          <div class="action-group" role="group" aria-label="组合流水线视图">
+            <button class="btn" type="button" data-flow-view="flows" aria-pressed="true">可复用流水线</button>
+            <button class="btn" type="button" data-flow-view="recommend" aria-pressed="false">推荐组合</button>
+            <button class="btn" type="button" data-flow-view="flow-runs" aria-pressed="false">运行记录</button>
+          </div>
+        </div>
+        <div id="flow-notice" class="meta-text" role="status"></div>
+        <section id="flow-checkpoints" class="card" aria-label="需求审批进度" hidden></section>
+        <div class="delivery-layout">
+          <section class="card" aria-labelledby="flow-heading">
+            <div class="card-header">
+              <h3 id="flow-heading">可复用流水线</h3>
+              <span id="flow-count" class="count-badge">0</span>
+            </div>
+            <div id="flow-list"></div>
+          </section>
+          <section id="flow-detail" class="card card-body" aria-label="流水线详情"></section>
         </div>
       </section>
 

@@ -471,6 +471,10 @@ export function validateFactoryConfig(raw: unknown): {
   if (runtimeRaw.commitMode !== undefined && runtimeRaw.commitMode !== "verify-only" && runtimeRaw.commitMode !== "commit") {
     issues.push({ path: "runtime.commitMode", message: "Expected verify-only or commit" });
   }
+  if (runtimeRaw.approvalMode !== undefined &&
+      (runtimeRaw.approvalMode !== "three-gates" || runtimeRaw.commitMode === "commit")) {
+    issues.push({ path: "runtime.approvalMode", message: "three-gates requires verify-only execution" });
+  }
   if (runtimeRaw.worktreesDir !== undefined && !isNonEmptyString(runtimeRaw.worktreesDir)) {
     issues.push({ path: "runtime.worktreesDir", message: "Expected a directory" });
   }
@@ -665,6 +669,7 @@ export function validateFactoryConfig(raw: unknown): {
       ...(runtimeRaw.approvalProvenance === "strict" || runtimeRaw.approvalProvenance === "audit"
         ? { approvalProvenance: runtimeRaw.approvalProvenance } : {}),
       commitMode: runtimeRaw.commitMode === "commit" ? "commit" : "verify-only",
+      ...(runtimeRaw.approvalMode === "three-gates" ? { approvalMode: "three-gates" } : {}),
       ...(isNonEmptyString(runtimeRaw.worktreesDir) ? { worktreesDir: runtimeRaw.worktreesDir } : {}),
       runsDir: isNonEmptyString(runtimeRaw.runsDir) ? String(runtimeRaw.runsDir) : "./runs",
       ledgerPath: isNonEmptyString(runtimeRaw.ledgerPath) ? String(runtimeRaw.ledgerPath) : undefined,

@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { advanceFlow } from "../compositions/api.js";
+import { sessionIdFor } from "../compositions/session.js";
+import { FlowStore } from "../compositions/store.js";
 import { isPidAlive } from "../daemon/lock.js";
 import { writeJsonAtomic } from "../engine/gate.js";
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
@@ -10,6 +13,7 @@ import type { SignalResult } from "../state/signals.js";
 import type { FactoryEvent, FactoryEventType, FactorySummary, RunWait, SessionSummary } from "../types.js";
 import { isActiveSession } from "./watchdog.js";
 import { PENDING_RECOVERY } from "./recovery-check.js";
+import { readFactoryQueueFile } from "./queue.js";
 import { hasReconciliationMarker } from "./recovery.js";
 
 export const DEFAULT_SCHEDULER_INTERVAL_MS = 5000;
@@ -22,6 +26,7 @@ const SCHEDULER_EVENT_TYPES: FactoryEventType[] = [
   "project.upserted",
   "session.created",
   "session.paused",
+  "flow.updated",
   "parallel.planned",
   "parallel.task_updated",
 ];
@@ -44,6 +49,7 @@ function isResumableWaitReason(reason: RunWait["reason"] | undefined): reason is
 }
 
 export interface PoolCheckContext {
+  requiresProvider?: boolean;
   factoryId: string;
   runningCount: number;
   maxConcurrentRuns: number;
@@ -56,7 +62,8 @@ export interface PoolCheckResult {
 }
 
 export interface DispatchPolicyContext {
-  kind: "resume_waiting" | "queued_run" | "queued_spec" | "parallel_task";
+  requiresProvider?: boolean;
+  kind: "resume_waiting" | "queued_run" | "queued_spec" | "parallel_task" | "flow_node";
   factoryId: string;
   runId?: string;
   planId?: string;
@@ -85,7 +92,7 @@ export interface QueuedCandidate {
 }
 
 export interface SchedulerDispatchResult {
-  kind: "resume_waiting" | "queued_run" | "queued_spec" | "parallel_task";
+  kind: "resume_waiting" | "queued_run" | "queued_spec" | "parallel_task" | "flow_node";
   factoryId: string;
   runId: string;
   planId?: string;
@@ -172,31 +179,6 @@ function normalizeDispatchPolicy(res: DispatchPolicyDecision | boolean): Dispatc
   return res;
 }
 
-function readFactoryQueueFile(factoryRoot: string): {
-  filePath: string;
-  isWrapped: boolean;
-  items: QueuedCandidate[];
-} | null {
-  const filePath = path.join(factoryRoot, "queue.json");
-  if (!fs.existsSync(filePath)) return null;
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    if (Array.isArray(parsed)) {
-      return { filePath, isWrapped: false, items: parsed as QueuedCandidate[] };
-    }
-    if (parsed && typeof parsed === "object" && Array.isArray((parsed as { items?: unknown }).items)) {
-      return {
-        filePath,
-        isWrapped: true,
-        items: (parsed as { items: QueuedCandidate[] }).items,
-      };
-    }
-  } catch {
-    // Ignore malformed queue.json
-  }
-  return null;
-}
-
 function markFactoryQueueItemDispatched(
   queueInfo: { filePath: string; isWrapped: boolean; items: QueuedCandidate[] },
   candidate: QueuedCandidate,
@@ -241,6 +223,7 @@ export class AutonomousScheduler {
 
   private tickPromise: Promise<SchedulerTickSummary> | null = null;
   private pendingEvents: Array<FactoryEvent | undefined> = [];
+  private readonly flowChildren = new Map<string, string>();
   private readonly inFlightTasks = new Map<string, Promise<void>>();
   private readonly dispatchedQueuedDirs = new Set<string>();
 
@@ -497,6 +480,7 @@ export class AutonomousScheduler {
       const poolRes = normalizePoolCheck(
         await this.poolCheck({
           factoryId: ctx.factoryId,
+          ...(ctx.requiresProvider !== undefined ? { requiresProvider: ctx.requiresProvider } : {}),
           runningCount: ctx.runningCount,
           maxConcurrentRuns: ctx.maxConcurrentRuns,
         })
@@ -539,7 +523,7 @@ export class AutonomousScheduler {
     this.activeFactories = factories.map((f) => f.id);
 
     const rowsByFactory = new Map<string, SessionSummary[]>();
-    const activeKeys = new Set<string>(this.inFlightTasks.keys());
+    const activeKeys = new Set([...this.inFlightTasks.keys()].map(key => this.flowChildren.get(key) ?? key));
     const held = new Set<string>();
     for (const factory of factories) {
       const rows = this.kernel.sessions.list({ factoryId: factory.id });
@@ -886,7 +870,10 @@ export class AutonomousScheduler {
           stateById[node.id] = planRec.tasks[node.id]?.status ?? node.status ?? "pending";
         }
         const readyNodes = getReadyTasks(planRec.plan, stateById);
-        if (readyNodes.length === 0) continue;
+        const settledChild = Object.values(planRec.tasks).some(t => t.status === "blocked" && t.sessionId &&
+          rowsByFactory.get(factory.id)?.some(row => row.sessionId === t.sessionId &&
+            !row.live && !["running", "paused_for_approval", "waiting_inputs"].includes(row.status)));
+        if (!readyNodes.length && !settledChild) continue;
 
         const planKey = `parallel:${factory.id}:${planRec.plan.planId}`;
         if (this.inFlightTasks.has(planKey)) continue;
@@ -919,7 +906,7 @@ export class AutonomousScheduler {
         }
 
         const availableSlots = Math.max(1, this.maxConcurrentRuns - runningCount);
-        const reserved = Math.min(readyNodes.length, availableSlots);
+        const reserved = settledChild ? availableSlots : Math.min(readyNodes.length, availableSlots);
         runningCount += reserved;
 
         const task = (async () => {
@@ -971,6 +958,51 @@ export class AutonomousScheduler {
         });
 
         this.inFlightTasks.set(planKey, task);
+        launchedThisTick.push(task);
+      }
+    }
+
+    // A composition enters this queue only after an explicit start. Never dispatch a preview.
+    for (const factory of factories) {
+      const flows = new FlowStore(factory.runsDir).listFactory(factory.id);
+      for (const run of flows) {
+        if (["cancelled", "succeeded", "skipped"].includes(run.status)) continue;
+        if (run.status === "failed" && !run.nodes.some(n => n.status.startsWith("waiting_"))) continue;
+        const { factoryId, projectId, rootRunId: runId } = run;
+        const taskKey = "flow:" + factoryId + ":" + runId;
+        if (this.inFlightTasks.has(taskKey)) continue;
+        const ctx = { kind: "flow_node", factoryId, projectId, runId, specId: run.plan.request.specId } as const;
+        const requiresProvider = run.plan.nodes.some((n, i) => n.op === "session.v1" && !run.nodes[i]?.attempts.length);
+        const admission = run.cancelRequested ? { allowed: true } : await this.checkDispatchAdmission({
+          ...ctx, requiresProvider, runningCount, maxConcurrentRuns: this.maxConcurrentRuns,
+        });
+        if (!admission.allowed) {
+          const item: SchedulerDispatchResult = { ...ctx, outcome: "deferred", reason: admission.reason };
+          this.deferredCount++;
+          deferred.push(item);
+          await this.emitDispatch(item);
+          continue;
+        }
+        let claimed = false;
+        const task = this.kernel.compositions[advanceFlow]({ factoryId, projectId, rootRunId: runId }, node => {
+          claimed = true;
+          if (node.op !== "join" && !run.cancelRequested) runningCount++;
+          if (node.op === "session.v1") this.flowChildren.set(taskKey, factoryId + ":" + sessionIdFor(run, node));
+        })
+          .then(async () => {
+            if (!claimed) return;
+            const item: SchedulerDispatchResult = { ...ctx, outcome: "dispatched" };
+            this.dispatchedCount++;
+            dispatched.push(item);
+            await this.emitDispatch(item);
+          }).catch(async err => {
+            this.onError?.(err);
+            await this.emitDispatch({ ...ctx, outcome: "error", error: "Flow dispatch failed." });
+          }).finally(() => {
+            this.inFlightTasks.delete(taskKey);
+            this.flowChildren.delete(taskKey);
+          });
+        this.inFlightTasks.set(taskKey, task);
         launchedThisTick.push(task);
       }
     }

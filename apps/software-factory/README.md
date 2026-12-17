@@ -307,6 +307,136 @@ const { project, report } = await checkProject(tree, {
 
 已登记项目使用 `kernel.projects.check(projectId, tree, { history, replay: holdout, runChecks: true }, factoryId)`。两种 SDK 入口均返回独立配置和报告。保密的 `project` 不应作为报告发送。宿主探测需绑定 projectId、treeDigest、id、kind 和 environment，返回 available、missing_environment、missing_adapter 或 manual。证据失配会标记 unknown。历史审批与宿主可用性均不会授予本次操作权限。
 
+## 可组合流水线
+
+`sf flow` 和 Web 的「组合流水线」共用 `kernel.compositions`。原 `PipelineConfig`、`sf pipeline` 和六阶段工单可继续使用。已有 `executionNodes.kind: pipeline` 表示外部状态读回。嵌套调用使用 `uses`。已有 `sf parallel plan` 会创建真实调度计划，只查看执行图请用 `sf flow preview`。
+
+### 从一个项目开始
+
+工厂目录中的 `compositions/shared/` 放通用定义，`compositions/projects/<projectId>/` 放该项目的定义。目录只读取普通 YAML 或 JSON 文件。入口可引用固定版本的组件，组件也能独立预览和执行。最多展开两层和 256 个叶节点。同一组件多次引用时，调用别名决定独立的节点路径。
+
+已有 `requiredGates` 的项目自动得到 `project/verify-only@1` 组件。它直接引用原检查名和 `requires`。以下入口存放在合成项目的 `compositions/projects/sample/preflight.yaml` 中。
+
+```yaml
+apiVersion: software-factory/v2
+kind: PipelineDefinition
+id: preflight
+revision: 1
+level: entry
+nodes:
+  - id: verify
+    uses: project/verify-only@1
+  - id: complete
+    op: join
+    needs: [verify]
+```
+
+```bash
+sf flow list --factory demo --project sample
+sf flow recommend --factory demo --project sample --requirement example --goal verify
+sf flow preview project/preflight@1 --factory demo --project sample --requirement example --goal verify
+```
+
+预览不创建执行记录或锁，不调用模型、验证脚本或外部查询。审阅目标、Git 版本、门禁及缺口后，给启动请求传入预览返回的 `planDigest` 和一个新的 `requestId`。使用原幂等键和原参数可找回同一次运行。显式启动才进入既有调度器，离线可用隔离的 `SF_HOME` 运行 `sf scheduler tick`。该命令会检查这个主目录中的其他已启用工厂。
+
+```bash
+sf flow start project/preflight@1 --factory demo --project sample --requirement example --goal verify \
+  --plan-digest "$PLAN_DIGEST" --request-id example-start
+sf flow runs --factory demo --project sample
+sf flow status "$RUN" --factory demo --project sample
+sf flow explain "$RUN" --node verify/unit --factory demo --project sample
+sf flow retry "$RUN" --node verify/unit --factory demo --project sample
+sf flow retry "$RUN" --node verify/unit --factory demo --project sample \
+  --execute --revision "$REVISION" --retry-digest "$RETRY_DIGEST" --request-id example-retry
+```
+
+`retry` 默认只预览，列出重做、保留、等待和受阻的节点。执行须带本次修订和重试摘要。等待中的节点用 `resume` 或宿主的 `signal` 重新核对，已明确失败的节点不能靠普通通知重新执行。取消使用 `cancel`。`resume` 和 `cancel` 都要传入 `--revision` 与 `--request-id`。执行结果不明时先确认原进程、原会话或外部事实。过期通知不能覆盖新回执。
+
+### 目标和证据
+
+| `--goal` | 可采信的结果 |
+| --- | --- |
+| `inspect` | 只诊断选定检查或观察项，保留其前置约束，不签发项目准出、交付或生效证明 |
+| `verify` | 在工厂主目录的 `checkouts/<rootRunId>` 验证固定 Git 基线，覆盖全部项目必验和绑定工单附加项，不含项目当前工作区的未提交改动 |
+| `develop` | 通过受信宿主绑定一张已有工单并执行原六阶段。只接受本次独立评审、检查和变更证据，保持 `verify-only` |
+| `review` | 读取独立评审证据，同时核对基线、候选摘要、作者和评审人。未决讨论阻止通过 |
+| `acceptance` | 对已绑定环境读取验收证明。测试环境通过不会更新正式环境状态 |
+| `delivery` | 核对目标、报告内容摘要、确认时间和外部回执 ID。只生成报告时继续等待 |
+| `live` | 核对同一发布标识、目标比例、实际运行版本与生效证据。回滚事件会唤醒重新查询 |
+
+`check` 只能选用项目登记的命令。仓库内的附加必验必须先在工厂侧核准。命令在单独的检出目录和精简的离线环境运行，仅使用可信脚本。临时目录无法提供操作系统级隔离，网络和文件权限由宿主负责。命令盲测应绑定 `--spec`，使用该工单的私有 `holdout/<specId>/`。不支持的盲测环境会等待，不会作为成功计入。检查脚本、基线或策略发生实质变化时，预览新运行并通过 `--previous-run` 关联旧记录。
+
+`observe` 仅读取宿主回执，`needs` 表示顺序，`with` 声明实际消费的输入或上游输出。只在 `with` 中使用 `input.<端口>` 或 `<直接依赖>.<输出>`。`--inputs` 接收由不透明引用组成的 JSON 对象。可选观察项的 `when` 支持对声明过的 Boolean 或 Enum 输入作等值判断，例如 `{ input: input.mobile, equals: "true" }`。宿主须明确允许可选，Enum 值须在其白名单中。缺值时等待，不能条件跳过门禁或消费可能被跳过的输出。
+
+```yaml
+apiVersion: software-factory/v2
+kind: PipelineDefinition
+id: acceptance-only
+revision: 1
+level: component
+inputs: { target: TargetRef }
+nodes:
+  - id: deployment
+    op: observe
+    capability: environment
+    with: { target: input.target }
+    outputs: { proof: EnvironmentProof }
+  - id: samples
+    op: observe
+    capability: acceptance
+    needs: [deployment]
+    with: { environment: deployment.proof }
+    outputs: { report: ReportRef }
+outputs: { report: samples.report }
+```
+
+### 宿主与兼容会话
+
+在 `createFactoryKernel({ homeDir, compositionHost })` 注入本地受信绑定。配置文件、HTTP、MCP 和普通通知均不能提供可执行函数或签发批准。独立 CLI 进程不会自动加载其他进程中的宿主回调。
+
+- `observers(request)` 只读取本机能力表。每个 `FlowObserver` 绑定 `node`、`contract` 和 `queryNode`。契约包含输入输出类型、版本、可用性，以及可选的 `requires`、`milestone` 和 `proves`。前例的 `acceptance` 应声明 `requires: ["environment"]` 与 `proves: "acceptance"`。回执必须匹配本次查询的运行、节点、事件、修订、计划摘要和目标版本。宿主只能返回安全证据标识。外部账号及原文留在项目侧。
+- `approval(binding)` 仅读取当前有效的决定。决定须匹配工厂、项目、根运行、目标、计划和输入摘要，并携带证据、决定及有效期。红灯阻断。普通事件只触发重新查询。检查在超时或中断后仍有进程存活时保持 `reconciling`，只有可信 `confirmedExit` 核对相同尝试后才能恢复。
+- `session.authorize(binding)` 只能授予指定既有工单的启动许可。使用 `{ id: build, op: session.v1, pipeline: feature-dev }`，配合 `--goal develop --spec <id>`。审批、修复预算和独立评审仍由原会话执行。一次组合最多绑定一个子会话，不重复套用本地检查。恢复读取原 `sessionId`，未核实的中断不会另派任务。
+- 读取资料用 `list / get / diff / recommend / preview / listRuns / getRun / explain / previewRetry`，变更用 `start / resume / retry / cancel / signal`。HTTP 位于 `/api/v2/factories/<factoryId>/projects/<projectId>/flows` 和同级 `flow-runs`，所有请求校验令牌及来源。MCP 仅提供 `sf_flow_list`、`sf_flow_preview`、`sf_flow_get` 和 `sf_flow_explain`。
+- 推荐只比较当前定义与同项目的工作流、SOP、回放和差异。可传 `--workflow-version` 查看指定版本。候选须人工审阅。原流程回放匹配不能证明新编排已验收，推荐不会激活流程、训练策略或启动任务。
+- 冻结计划、状态和回执保存在工厂运行目录的 `.compositions/`。发布新定义时递增 `revision`。旧运行继续使用原图。回退前停止接纳新任务、核对在途执行、保留原记录，使用隔离的运行目录。原 `parallel` 自动提交、集成和回滚须由工厂显式设置 `runtime.commitMode: commit`。缺少集成 QA 回执时无法通过。
+
+### 按需求设置三个固定人工关口
+
+在受信工厂的 `factory.yaml` 选择以下策略。未声明 `approvalMode` 的工厂保留原有审批方式。启用新模式后，只允许仅验证的执行方式，自定义并行执行器无法绕开工单进入开发。
+
+```yaml
+runtime:
+  approvalMode: three-gates
+  commitMode: verify-only
+```
+
+每次交付由工厂、项目、`requirementId`、`cycleId` 共同标识。完整交付正常需要三次人工决定。只做本地验证的任务无需合码或发布批准。程序先核对事实，缺前置材料时等待补齐，保留没有依赖的工作。红灯仍阻断。工单上已有的独立强制审批和平台权限仍单独生效。
+
+| 关口 | 人确认的材料 | 系统再次核验的内容 |
+| --- | --- | --- |
+| 开发前 `development` | 全部工单的目标、非目标、路径范围、验收标准、依赖及版本、基线和执行清单 | 绑定每个 Spec 与本周期唯一的 runId。绿灯和黄灯共用本次决定。每次派发前复核，范围或审批改变即停止 |
+| 合码前 `merge` | 本期实际差异、目标分支、候选提交、CI、独立评审、逐条验收和是否具备上线条件 | 候选的文件、原始字节摘要、删除和执行位与本地验证结果逐项一致。目标更新、未关闭讨论、模拟验收和待处理的验收例外都会阻止准出 |
+| 上线前 `release` | 已合入提交、制品摘要、目标环境、发布标识、灰度阶梯和回滚方案 | 只接受绑定本次合码决定的合入回执。制品或灰度改变时只重审上线关。实际生效还须有同版运行时证据 |
+
+受信宿主用 `createFactoryKernel({ homeDir, compositionHost, checkpointHost })` 接入。先用 `kernel.requirements.save` 登记验收标准和工单清单，再注册工单或调用 `requirements.decompose`。此模式下绿灯、黄灯工单落为待执行 Spec，不会直接入队或逐张申请。红灯任务保持阻断。
+
+- `checkpointHost.snapshot(scope)` 返回当前 `CheckpointSnapshot`。每个工单分配独立的 `runs[specId]`，组合开发使用导出的 `sessionIdFor(run, node)`。外部输入声明的版本必须有同版的前置依赖证据。没有外部依赖时明确传 `prerequisites: []`。宿主只提供可信的本地快照，项目逻辑与访问凭据留在宿主侧。
+- `kernel.checkpoints.sync(scope)` 根据权威读回推进状态。绑定的组合运行在调度时也会核对待决关口。宿主收到状态变化时复调 `sync`，通知本身不能包含决定。预览、`inspect(scope)`、`list({factoryId, projectId})`、`get({ ...scope, cycleId })` 不创建审批。读取 `material` 查看完整待审内容。Web 在「组合流水线」显示只读摘要与成组例外。项目级 `GET /api/v2/factories/<factoryId>/projects/<projectId>/checkpoints` 不返回审批人和原始回执。
+- `checkpointHost.readDecision(request, material)` 只读回经身份验证的当次人工决定，未决定返回 `undefined`。未消费的批准每次使用都需能复核。决定须准确绑定 `approverId`、范围、关口、请求、材料摘要和有效期。不得从请求内容自动生成肯定答复。模型、历史意见、启动许可、CLI 的 `--approve` 和 Web 请求均不能代签。
+- `kernel.checkpoints.ready(target)` 在合码或上线前重新核对精确目标及当前回执。它只表示是否具备条件，不提供写入权限。软件工厂不会由此提交、推送、合码、放量或回滚。已经发生的动作还须由宿主独立读回 `requestId`、`approvalEvidenceRef` 和 `executedAt`。有效期内执行、过期后才送达的回执只能用于确认完成。结果未知时先核实，只有证明未执行的 `unapplied` 才允许重开已过期的外部决定。
+- 记录保存在工厂运行目录 `.checkpoints/`。变更只失效相关关口及后续凭据。已经完成的合码保留执行证据，过期的旧 CI 不会触发重复合码。回滚或缺失生产读回不能作为当前生效证明。候选完整性检查会扫描受跟踪文件，暂不接受符号链接、子模块、稀疏检出、部分暂存冲突等不明确的候选。
+
+### 普通节点的 Auto ADR
+
+`check` 由程序核实。普通 `observe` 在读回与版本匹配后，可由受信宿主设置 `FlowObserver.autonomy`。未配置的观察项沿用原行为。独立评审、合码、放量、生产节点和三个人工关口不能使用 Auto ADR 代替审批或证据。
+
+1. 宿主将审核过的规则绑定到具体观察项，显式设置 `policy.enabled`、`policy.pins` 和当前 `adrs`。用 `autonomyAdrDigest(record)` 获得版本摘要，保存审阅时的值。每次读取都重新生成许可清单会破坏版本约束。只有手工登记的有效 `auto_allow`，且工厂、项目、流水线、角色、阶段和标签符合规则时才能自动处理。
+2. `auto_deny` 直接阻断。规则冲突、版本变动、未命中、`ask_human` 或 `escalate_human` 交由人复核。缺失、失败或模拟的证据不能靠裁判判绿。普通节点需要语义判断时，指定 `policy.agent` 的门禁、单元和阈值，注入 `agent(binding, signal)` 返回绑定当前证据摘要的结构化裁判结果。
+3. 同一尝试的相同证据在低置信转人后不会反复调用模型。宿主的 `exception(binding)` 只能返回该节点的当次人工决定。同一批处理可复用 `interventionRef` 计一次干预，每项仍需独立校验绑定。自动处理、轮询和重放不计入人工干预。重新运行时，只有明确关联原运行且计划摘要一致的成功结果才能解除原计划的阻断。换一个目标验收通过不会覆盖之前的拒绝。
+
+可运行 `pnpm run build` 后执行 `node --test dist/tests/composition-session.test.js dist/tests/checkpoint-*.test.js dist/tests/autonomy.test.js dist/tests/observation-*.test.js`。示例使用隔离 Git 仓库和合成角色、平台回执与人工决定，只用于本地工程验证。
+
 ## 等待、恢复和本地验证
 
 旧版 v1 配置仍可加载。升级时请先核对以下行为变化。

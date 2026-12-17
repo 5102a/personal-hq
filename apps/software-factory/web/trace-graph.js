@@ -3,12 +3,12 @@ import { label } from "./labels.js";
 // Geometry is computed only from that prefix, never from relative timestamps.
 const relations = { dispatch: "派单", call: "调用", link: "依赖", previous: "前次尝试", parent: "归属" };
 const kinds = {
-  run: "调度", stage: "阶段", dispatch: "派单", agent: "执行者", tool: "工具", check: "检查",
+  "session.v1": "六阶段会话", join: "汇合", run: "调度", stage: "阶段", dispatch: "派单", agent: "执行者", tool: "工具", check: "检查",
   gate: "门禁", approval: "审批", wait: "等待", signal: "信号", decision: "决策",
   observation: "观测", intervention: "干预", artifact: "产物",
 };
 const statuses = {
-  queued: "◷ 排队", running: "▶ 执行中", waiting: "◷ 等待", passed: "✓ 通过", failed: "× 失败",
+  preview: "未运行", ready: "已就绪", pending: "未开始", queued: "◷ 排队", running: "▶ 执行中", waiting: "◷ 等待", passed: "✓ 通过", failed: "× 失败",
   cancelled: "⊘ 已取消", skipped: "↷ 跳过", unknown: "? 未知", blocked: "Ⅱ 阻塞", rejected: "× 拒绝",
   confirmed: "✓ 已确认", rolled_back: "↶ 已回滚", review: "◷ 待复核", stale: "◴ 已过期",
 };
@@ -231,7 +231,7 @@ function card(node, selected, onSelect, reasonText) {
   if (/timeout|timed_out/i.test(reason) && s.status === "failed") status = "× 超时";
   if (s.type === "dispatch.sent") status = "✓ 已发出";
   if (s.type === "dispatch.selected") status = "▶ 已选定";
-  const elapsed = s.durationMs == null && s.waitingMs != null ? "等待 " + duration(s.waitingMs) : duration(s.durationMs);
+  const elapsed = s.status === "preview" ? "" : s.durationMs == null && s.waitingMs != null ? "等待 " + duration(s.waitingMs) : duration(s.durationMs);
   const bottom = element("span", "tg-row");
   bottom.append(element("strong", "tg-status", status), element("span", "", elapsed));
   const evidence = s.evidenceRefs?.length ? "证据 " + s.evidenceRefs.length : "";
@@ -353,7 +353,7 @@ export function renderTraceGraph(target, options) {
   const current = running.find(s => s.kind !== "run" && s.kind !== "stage") || running[0];
   const selection = projection.spans.find(s => s.spanId === selectedSpanId) || current || projection.spans[0];
   if (selection.kind === "tool") state.fold = false;
-  const overview = !state.full && !state.nearby;
+  const overview = !options.dependenciesOnly && !state.full && !state.nearby;
   const graph = buildTraceGraph(projection, state.fold, state.nearby ? selection.spanId : undefined,
     overview ? selection.spanId : undefined);
   const visible = graph.columns.flat();
@@ -411,7 +411,8 @@ export function renderTraceGraph(target, options) {
   }
   bounds.append(canvas);
   viewport.append(bounds);
-  toolbar.append(modes, actions, legend);
+  if (!options.dependenciesOnly) toolbar.append(modes);
+  toolbar.append(actions, legend);
   shell.append(toolbar, viewport, neighbors(selected, choose, onJump, graph.overviewEdges));
   target.replaceChildren(shell);
 

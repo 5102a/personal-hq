@@ -1,13 +1,20 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { findStructuredFileById, loadFactoryConfig, parseStructuredFile, resolveEffectiveWorkOrder } from "../config/loader.js";
+import { resolveInputs } from "../engine/inputs.js";
+import { runSnapshot } from "../engine/snapshot.js";
+import { claim, digest } from "../state/actions.js";
 import { writeJsonAtomic } from "../engine/gate.js";
 import { execSilent } from "../exec/silent-exec.js";
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
 import type {
   DeterministicCheck,
   HoldoutCheck,
+  ProjectConfig,
   RiskLevel,
+  RunWait,
   SilentExecMode,
 } from "../types.js";
 import {
@@ -85,6 +92,7 @@ export interface ParallelTaskRuntime {
   status: DagTaskStatus;
   specPath?: string;
   sessionId?: string;
+  wait?: RunWait;
   branch?: string;
   worktreePath?: string;
   commitSha?: string;
@@ -125,6 +133,7 @@ export interface ParallelPlanRecord {
   validation: DagValidationResult;
   criticalPath: CriticalPathAnalysis;
   repoPath: string;
+  standaloneRepo?: boolean;
   baseSha: string;
   tasks: Record<string, ParallelTaskRuntime>;
   integration?: IntegrationReceipt;
@@ -325,7 +334,30 @@ async function resolveWorktreeHeadSha(worktreePath: string, ctx: GitExecContext)
   return res.exitCode === 0 ? res.stdout.trim() : undefined;
 }
 
+function mergedChecks<T extends { name: string }>(required: T[] = [], additional: T[] = []): T[] {
+  const checks = new Map<string, T>();
+  for (const check of [...required, ...additional]) {
+    const prior = checks.get(check.name);
+    if (prior && !isDeepStrictEqual(prior, check)) throw new Error("Cannot override project check " + check.name);
+    checks.set(check.name, check);
+  }
+  return [...checks.values()];
+}
+
 export function createParallelApi(kernel: SoftwareFactoryKernel) {
+  const versions = new WeakMap<ParallelPlanRecord, string>();
+
+  function canCommit(factoryId: string) {
+    return kernel.factories.getConfig(factoryId).config.runtime.commitMode === "commit";
+  }
+
+  function assertCurrent(file: string, record: ParallelPlanRecord) {
+    const previous = versions.get(record);
+    if (previous ? digest(readParallelPlanRecord(file)) !== previous : fs.existsSync(file)) {
+      throw new Error("Concurrent parallel plan update. Reload the current plan.");
+    }
+  }
+
   function getFactoryInfo(factoryId?: string) {
     const summary = kernel.factories.get(factoryId);
     const configView = kernel.factories.getConfig(summary.id);
@@ -364,6 +396,7 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
         } catch {
           // Use default silent exec context
         }
+        versions.set(record, digest(record));
         return { record, filePath, factory, gitCtx };
       }
     }
@@ -371,10 +404,17 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
   }
 
   function savePlanRecord(filePath: string, record: ParallelPlanRecord): ParallelPlanRecord {
-    record.updatedAt = new Date().toISOString();
-    syncNodeStatuses(record);
-    writeJsonAtomic(filePath, record);
-    return record;
+    const release = claim(filePath + ".write.lock");
+    try {
+      assertCurrent(filePath, record);
+      record.updatedAt = new Date().toISOString();
+      syncNodeStatuses(record);
+      writeJsonAtomic(filePath, record);
+      versions.set(record, digest(record));
+      return record;
+    } finally {
+      release();
+    }
   }
 
   function computeAggregatePlanStatus(record: ParallelPlanRecord): ParallelPlanStatus {
@@ -382,7 +422,7 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
       return "conflict_escalated";
     }
     const statuses = Object.values(record.tasks).map((t) => t.status);
-    if (statuses.some((s) => s === "running")) {
+    if (statuses.includes("running") || Object.values(record.tasks).some(t => t.status === "blocked" && t.sessionId)) {
       return "running";
     }
     if (statuses.length > 0 && statuses.every((s) => s === "passed")) {
@@ -430,11 +470,51 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
     return acquiredKeys;
   }
 
+  async function refreshSession(task: ParallelTaskRuntime, { factory, record, gitCtx }: ReturnType<typeof locatePlan>) {
+    if (!task.sessionId) return;
+    if (!task.specPath && task.specId) task.specPath = kernel.factories.validateSpec(factory.id, task.specId).specPath;
+    if (!task.specPath) return;
+    const detail = await kernel.sessions.get(task.sessionId, factory.id, { skipExtras: true });
+    const { state, receipt } = detail;
+    if (state.status === "running" || state.status === "paused_for_approval" || state.status === "waiting_inputs") {
+      task.wait = state.wait;
+      return;
+    }
+    if (!receipt || state.status !== receipt.status) return;
+    const config = loadFactoryConfig(factory.configPath, { homeDir: kernel.homeDir });
+    const { spec, pipeline, project } = resolveEffectiveWorkOrder(task.specPath, config, factory);
+    const { versions, gaps } = resolveInputs(spec, project);
+    if (state.status !== "passed" || receipt.kind !== "RunReceipt" || receipt.evidence?.local !== "passed" ||
+        [state, receipt].some(item => item.runId !== task.sessionId || item.factoryId !== factory.id ||
+          item.specId !== spec.metadata.id || item.requirementId !== record.plan.requirementId ||
+          item.projectId !== spec.project || item.workflowVersion !== state.workflowVersion) ||
+        (task.specId && task.specId !== spec.metadata.id) || (spec.project && spec.project !== record.plan.projectId) ||
+        path.resolve(task.specPath) !== state.specPath || state.configPath !== factory.configPath ||
+        state.baseSha !== record.baseSha || state.targetRepo !== receipt.workspace.targetRepo ||
+        fs.realpathSync(state.targetRepo) !== fs.realpathSync(record.repoPath) ||
+        receipt.workspace.commitSha !== state.commitSha || receipt.workspace.worktreePath !== state.worktreePath ||
+        receipt.workspace.worktreeBranch !== state.worktreeBranch || !isDeepStrictEqual(state.lastChecks, receipt.checks) ||
+        !receipt.checks.length || receipt.checks.some(c => !c.passed) || detail.evidenceStale || gaps.length ||
+        !isDeepStrictEqual(state.inputVersions, versions) || runSnapshot(state, spec, config, pipeline) !== state.inputDigest ||
+        await resolveBase(record.repoPath, state.baseBranch, gitCtx) !== record.baseSha) {
+      task.status = "failed";
+      task.error = "Session failed, mismatched or stale. Check the original receipt before retrying.";
+    } else {
+      task.status = "passed";
+      task.commitSha = state.commitSha ?? undefined;
+      task.branch = state.worktreeBranch;
+      task.worktreePath = state.worktreePath;
+      delete task.error;
+    }
+    delete task.wait;
+    task.finishedAt = receipt.finishedAt;
+  }
+
   const parallel = {
     plan: async (input: CreateParallelPlanInput): Promise<CreateParallelPlanResult> => {
       const projectId = typeof input.projectId === "string" ? input.projectId.trim() : "";
       const requirementId = typeof input.requirementId === "string" ? input.requirementId.trim() : "";
-      if (!projectId) throw new Error("Missing projectId for parallel plan");
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/.test(projectId)) throw new Error("Invalid projectId for parallel plan");
       if (!requirementId) throw new Error("Missing requirementId for parallel plan");
       if (!Array.isArray(input.nodes) || input.nodes.length === 0) {
         throw new Error("Parallel plan requires a non-empty nodes array");
@@ -444,8 +524,11 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
       let repoPath: string;
       let defaultBaseBranch = "HEAD";
       let projectRisk: RiskLevel | undefined;
+      const standaloneRepo = !!input.repoPath && !findStructuredFileById(factory.projectsDir, projectId);
 
-      try {
+      if (standaloneRepo) {
+        repoPath = path.resolve(input.repoPath!);
+      } else {
         const proj = kernel.projects.get(projectId, factory.id);
         repoPath = input.repoPath
           ? path.resolve(input.repoPath)
@@ -454,11 +537,10 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
             : path.resolve(factory.rootDir, proj.config.target.repo);
         defaultBaseBranch = proj.config.target.baseBranch ?? "HEAD";
         projectRisk = proj.config.defaults?.riskLevel;
-      } catch (err) {
-        if (!input.repoPath) {
-          throw err;
+        if (proj.config.metadata.id !== projectId ||
+            fs.realpathSync(repoPath) !== fs.realpathSync(path.resolve(factory.rootDir, proj.config.target.repo))) {
+          throw new Error("Parallel plan does not match the registered project");
         }
-        repoPath = path.resolve(input.repoPath);
       }
 
       const inspection = await inspectRepo(repoPath, gitCtx);
@@ -548,6 +630,7 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
         validation: finalValidation,
         criticalPath,
         repoPath,
+        ...(standaloneRepo ? { standaloneRepo } : {}),
         baseSha,
         tasks,
         createdAt: nowIso,
@@ -627,11 +710,23 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
       const loc = locatePlan(planId, factoryId);
       const { record, filePath, factory, gitCtx } = loc;
 
+      const policy = kernel.factories.getConfig(factory.id).config.runtime;
+      if (opts?.taskExecutor && policy.approvalMode) {
+        throw new Error("Development checkpoint requires a registered work order.");
+      }
       if (record.status === "conflict_escalated" || record.conflict?.requiresHumanDecision) {
         throw new Error(
           `Parallel plan '${planId}' has an escalated human merge conflict and cannot advance automatically.`
         );
       }
+
+      if (Object.values(record.tasks).some(task => task.status === "running")) {
+        return {
+          record, dispatchedTaskIds: [], completedTaskIds: [], failedTaskIds: [], blockedTaskIds: [],
+          deferredTaskIds: getReadyTasks(record.plan, buildStateById(record)).map(node => node.id), done: false,
+        };
+      }
+      const allowCommit = policy.commitMode === "commit";
 
       if (opts?.retryFailedOrRolledBack) {
         for (const task of Object.values(record.tasks)) {
@@ -644,25 +739,46 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
         savePlanRecord(filePath, record);
       }
 
+      const completedTaskIds: string[] = [];
+      const failedTaskIds: string[] = [];
+      const blockedTaskIds: string[] = [];
+      for (const task of Object.values(record.tasks)) {
+        if (task.status !== "blocked" || !task.sessionId) continue;
+        try {
+          await refreshSession(task, loc);
+        } catch {
+          task.error = "Cannot verify the original session. Restore the required evidence.";
+        }
+        if (task.status === "blocked") blockedTaskIds.push(task.taskId);
+        else if (task.status === "passed") completedTaskIds.push(task.taskId);
+        else failedTaskIds.push(task.taskId);
+      }
       const stateById = buildStateById(record);
       const readyNodes = getReadyTasks(record.plan, stateById);
+      if (policy.approvalMode && readyNodes.length) {
+        const { projectId, requirementId } = record.plan;
+        const checkpoint = kernel.checkpoints.sync({ factoryId: factory.id, projectId, requirementId });
+        if (checkpoint.state.current.development?.status !== "approved") {
+          return { record, dispatchedTaskIds: [], completedTaskIds, failedTaskIds, blockedTaskIds,
+            deferredTaskIds: readyNodes.map(node => node.id), done: false };
+        }
+      }
       const maxConcurrency = Math.max(1, opts?.maxConcurrency ?? 4);
-      const currentlyRunning = Object.values(record.tasks).filter((t) => t.status === "running").length;
-      const availableSlots = Math.max(0, maxConcurrency - currentlyRunning);
 
       const lockManager = new ScopeLockManager(kernel.homeDir);
       const lockTtlMs = opts?.lockTtlMs ?? 5 * 60 * 1000;
 
-      const dispatched: Array<{ node: DagTaskNode; task: ParallelTaskRuntime }> = [];
+      const ownerRunId = record.plan.planId + ":" + crypto.randomUUID();
+      const dispatched: Array<{ node: DagTaskNode; task: ParallelTaskRuntime; keys: string[] }> = [];
       const deferredTaskIds: string[] = [];
 
       for (const node of readyNodes) {
-        if (dispatched.length >= availableSlots) {
+        if (dispatched.length >= maxConcurrency) {
           deferredTaskIds.push(node.id);
           continue;
         }
         const task = record.tasks[node.id]!;
-        const acquired = acquireTaskMutexes(lockManager, record.plan.planId, node, lockTtlMs);
+        const acquired = acquireTaskMutexes(lockManager, ownerRunId, node, lockTtlMs);
         if (!acquired) {
           deferredTaskIds.push(node.id);
           continue;
@@ -670,21 +786,35 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
         task.status = "running";
         task.startedAt = new Date().toISOString();
         task.error = undefined;
-        dispatched.push({ node, task });
+        dispatched.push({ node, task, keys: acquired });
       }
 
       if (dispatched.length > 0) {
         record.status = "running";
-        savePlanRecord(filePath, record);
+        try {
+          savePlanRecord(filePath, record);
+        } catch (error) {
+          lockManager.releaseOwnerLocks(ownerRunId);
+          throw error;
+        }
       }
 
-      const completedTaskIds: string[] = [];
-      const failedTaskIds: string[] = [];
-      const blockedTaskIds: string[] = [];
-
-      await Promise.allSettled(
-        dispatched.map(async ({ node, task }) => {
+      await Promise.all(
+        dispatched.map(async ({ node, task, keys }) => {
+          let held = true;
+          function renew() {
+            try {
+              held &&= keys.every(key => lockManager.renewScopeLock({ key, ownerRunId, taskId: node.id }).renewed);
+            } catch { held = false; }
+          }
+          function checkLease() {
+            renew();
+            if (!held) throw new Error("Lost parallel task lease. Reconcile before retrying.");
+            assertCurrent(filePath, record);
+          }
+          const timer = setInterval(renew, Math.max(1, Math.floor(lockTtlMs / 3)));
           try {
+            checkLease();
             if (opts?.taskExecutor) {
               const safePlan = sanitizeSegment(record.plan.planId);
               const safeTask = sanitizeSegment(node.id);
@@ -699,6 +829,7 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
               task.branch = branch;
               task.worktreePath = worktreePath;
 
+              checkLease();
               const outcome = await opts.taskExecutor({
                 plan: record.plan,
                 node,
@@ -709,6 +840,7 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
                 worktreePath,
               });
 
+              checkLease();
               if (outcome.branch) task.branch = outcome.branch;
               if (outcome.worktreePath) task.worktreePath = outcome.worktreePath;
               if (outcome.sessionId) task.sessionId = outcome.sessionId;
@@ -720,7 +852,8 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
 
               if (outcome.commitSha) {
                 task.commitSha = outcome.commitSha;
-              } else if (resolvedStatus === "passed" && task.worktreePath && fs.existsSync(task.worktreePath)) {
+              } else if (allowCommit && resolvedStatus === "passed" && task.worktreePath && fs.existsSync(task.worktreePath) && canCommit(factory.id)) {
+                checkLease();
                 const autoCommit = await commitWorktree(
                   task.worktreePath,
                   `feat(${node.id}): parallel task completion`,
@@ -745,12 +878,18 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
                   task.error = `No specPath, specId, or taskExecutor configured for parallel task '${node.id}'`;
                 }
               } else {
+                if (policy.approvalMode) {
+                  const { spec } = kernel.factories.resolveSpec(factory.id, specPath);
+                  if (spec.project !== record.plan.projectId || spec.metadata.requirementId !== record.plan.requirementId ||
+                      task.specId && task.specId !== spec.metadata.id) throw new Error("Parallel work order does not match checkpoint.");
+                }
                 const sessionRes = await kernel.sessions.start({
                   factoryId: factory.id,
                   specPath,
                   approve: opts?.approve,
                   wait: true,
                 });
+                task.specPath = specPath;
                 task.sessionId = sessionRes.sessionId;
                 if (sessionRes.receipt) {
                   task.branch = sessionRes.receipt.workspace.worktreeBranch || task.branch;
@@ -761,6 +900,7 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
                   task.status = "passed";
                 } else if (sessionRes.status === "paused_for_approval" || sessionRes.status === "waiting_inputs") {
                   task.status = "blocked";
+                  task.wait = sessionRes.receipt?.wait;
                   task.error = `Session '${sessionRes.sessionId}' paused with status '${sessionRes.status}'`;
                 } else {
                   task.status = "failed";
@@ -770,12 +910,14 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
                 }
               }
             }
+            checkLease();
           } catch (err) {
             task.status = "failed";
             task.error = err instanceof Error ? err.message : String(err);
           } finally {
             task.finishedAt = new Date().toISOString();
-            lockManager.releaseOwnerLocks({ ownerRunId: record.plan.planId, taskId: node.id });
+            clearInterval(timer);
+            lockManager.releaseOwnerLocks({ ownerRunId, taskId: node.id });
             if (task.status === "passed") completedTaskIds.push(node.id);
             else if (task.status === "blocked") blockedTaskIds.push(node.id);
             else failedTaskIds.push(node.id);
@@ -800,7 +942,7 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
 
       const remainingReady = getReadyTasks(record.plan, buildStateById(record));
       const anyRunning = Object.values(record.tasks).some((t) => t.status === "running");
-      const done = remainingReady.length === 0 && !anyRunning;
+      const done = remainingReady.length === 0 && !anyRunning && blockedTaskIds.length === 0;
 
       return {
         record,
@@ -846,7 +988,7 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
       }
 
       let integration: IntegrationReceipt | undefined;
-      if (opts?.autoIntegrate && lastRecord.status === "ready_to_integrate") {
+      if (opts?.autoIntegrate && lastRecord.status === "ready_to_integrate" && canCommit(initial.factory.id)) {
         integration = await parallel.integrate(planId, factoryId, opts.integrateOptions);
         lastRecord = locatePlan(planId, factoryId).record;
       }
@@ -869,11 +1011,36 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
       const loc = locatePlan(planId, factoryId);
       const { record, filePath, factory, gitCtx } = loc;
 
+      if (!canCommit(factory.id)) throw new Error("Integration requires runtime.commitMode=commit");
       if (record.status === "conflict_escalated" && record.conflict?.requiresHumanDecision && !opts?.prepareFresh) {
         throw new Error(
           `Parallel plan '${planId}' has an unresolved escalate_human conflict on task '${record.conflict.taskId}'. Human decision or explicit rollback is required before re-integration.`
         );
       }
+
+      function readProject() {
+        const id = record.plan.projectId;
+        if (record.standaloneRepo && !findStructuredFileById(factory.projectsDir, id)) return;
+        const { config, summary } = kernel.projects.get(id, factory.id);
+        const registered = parseStructuredFile(summary.projectPath) as ProjectConfig;
+        for (const layer of ["deterministic", "holdout"] as const) {
+          const trusted = [...registered.requiredGates?.[layer] ?? [], ...registered.defaults?.gates?.[layer] ?? []];
+          if (config.requiredGates?.[layer]?.some(check => !trusted.some(candidate => isDeepStrictEqual(candidate, check)))) {
+            throw new Error("Register all required integration checks in the factory project first");
+          }
+        }
+        if (config.metadata.id !== id ||
+            fs.realpathSync(path.resolve(factory.rootDir, config.target.repo)) !== fs.realpathSync(record.repoPath)) {
+          throw new Error("Parallel plan does not match the registered project");
+        }
+        return config;
+      }
+      const project = readProject();
+      const deterministicChecks = mergedChecks(project?.requiredGates?.deterministic, opts?.deterministicChecks);
+      const holdoutChecks = mergedChecks<HoldoutCheck>(project?.requiredGates?.holdout, opts?.holdoutChecks);
+      const gates = { deterministic: deterministicChecks, holdout: holdoutChecks };
+      const { gaps, versions } = resolveInputs({ gates }, project);
+      if (gaps.length) throw new Error("Missing or expired project check inputs");
 
       const coordinator = new IntegrationCoordinator({
         silentExecMode: opts?.silentExecMode ?? gitCtx.silentExecMode,
@@ -942,13 +1109,21 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
         highRiskPaths: opts?.highRiskPaths,
         mechanicalFileThreshold: opts?.mechanicalFileThreshold,
         qaRunner: opts?.qaRunner,
-        deterministicChecks: opts?.deterministicChecks,
-        holdoutChecks: opts?.holdoutChecks,
+        deterministicChecks,
+        holdoutChecks,
         holdoutDir: opts?.holdoutDir,
         reviewHook: opts?.reviewHook,
         defaultTimeoutSec: opts?.defaultTimeoutSec,
       });
 
+      if (receipt.ok) {
+        const current = readProject();
+        const fresh = resolveInputs({ gates }, current);
+        if (!canCommit(factory.id) || fresh.gaps.length || !isDeepStrictEqual(versions, fresh.versions) ||
+            !isDeepStrictEqual(project?.requiredGates, current?.requiredGates)) {
+          throw new Error("Integration policy or evidence changed during verification");
+        }
+      }
       record.integration = receipt;
       record.plan.integrationBranch = receipt.integrationBranch;
 
@@ -1043,6 +1218,7 @@ export function createParallelApi(kernel: SoftwareFactoryKernel) {
       const loc = locatePlan(planId, factoryId);
       const { record, filePath, factory, gitCtx } = loc;
 
+      if (!canCommit(factory.id)) throw new Error("Rollback requires runtime.commitMode=commit");
       if (!record.tasks[failedTaskId]) {
         throw new Error(`Task '${failedTaskId}' not found in parallel plan '${planId}'`);
       }

@@ -5,7 +5,7 @@ export function currentVersion(input?: ExternalInput): string | undefined {
   return input.version;
 }
 
-export function resolveInputs(spec: WorkOrder, project?: ProjectConfig) {
+export function resolveInputs(spec: Pick<WorkOrder, "gates">, project?: ProjectConfig) {
   const ids = new Set([...(spec.gates.deterministic ?? []), ...(spec.gates.holdout ?? [])].flatMap(c => c.inputs ?? []));
   const versions: Record<string, string> = {};
   const missing = new Map<string, string[]>();

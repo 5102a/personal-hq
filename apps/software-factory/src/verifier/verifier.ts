@@ -8,7 +8,7 @@ import type { TraceInput, TraceStatus } from "../trace/model.js";
 import { appendTrace } from "../trace/store.js";
 import { readOnlyCommand } from "../exec/read-only.js";
 import { execShellSilent, execSilent, type SilentExecResult } from "../exec/silent-exec.js";
-import type { CheckResult, SilentExecMode, WorkOrder } from "../types.js";
+import type { CheckResult, DeterministicCheck, HoldoutCheck, SilentExecMode, WorkOrder } from "../types.js";
 import { getChangedFiles } from "../workspace/git-worktree.js";
 import { evaluateScope } from "../workspace/scope.js";
 
@@ -185,6 +185,39 @@ export async function hasVerifierCapabilities(
     emit("failed", "execution_error");
     throw error;
   }
+}
+
+export function runCheckCommand(
+  check: DeterministicCheck | HoldoutCheck,
+  options: Pick<VerifyOptions, "worktreePath" | "runId" | "defaultTimeoutSec" | "silentExecMode" | "pythonwPath"> & {
+    specId: string;
+    holdoutDir: string;
+    env?: Record<string, string | undefined>;
+    signal?: AbortSignal;
+  },
+) {
+  const { worktreePath, holdoutDir, specId, runId, env, signal } = options;
+  const timeoutSec = check.timeoutSec ?? options.defaultTimeoutSec;
+  const common = {
+    timeoutSec, env, signal, killProcessGroup: true, mode: options.silentExecMode, pythonwPath: options.pythonwPath,
+  };
+  if (!("type" in check)) {
+    const cwd = path.resolve(worktreePath, check.cwd ?? ".");
+    return { cwd, label: check.command, tool: "shell", execute: () => execShellSilent(check.command, { ...common, cwd }) };
+  }
+  if (check.type === "aap-recipe") {
+    const args = ["recipe", "run", check.recipeId!, ...(check.profile ? ["--profile", check.profile] : []), "--json"];
+    const base = path.dirname(holdoutDir);
+    const cwd = fs.existsSync(base) ? base : path.dirname(base);
+    return { cwd, label: "aap " + args.join(" "), tool: "aap-recipe",
+      execute: () => execSilent({ ...common, command: "aap", args, cwd }) };
+  }
+  const cwd = fs.existsSync(holdoutDir) ? holdoutDir : path.dirname(holdoutDir);
+  const label = (check.command ?? "").replaceAll("{{worktree}}", () => worktreePath)
+    .replaceAll("{{holdoutDir}}", () => holdoutDir)
+    .replaceAll("{{specId}}", () => specId)
+    .replaceAll("{{runId}}", () => runId);
+  return { cwd, label, tool: "shell", execute: () => execShellSilent(label, { ...common, cwd }) };
 }
 
 export async function runVerificationSuite(opts: VerifyOptions): Promise<VerificationSummary> {

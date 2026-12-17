@@ -774,6 +774,11 @@ export async function runPostIntegrationQa(
   const execMode = opts.silentExecMode ?? "node-hidden";
 
   for (const det of opts.deterministicChecks ?? []) {
+    const blocked = det.requires?.filter(name => !checks.some(c => c.layer === "deterministic" && c.name === name && c.passed));
+    if (blocked?.length) {
+      checks.push({ layer: "deterministic", name: det.name, passed: false, exitCode: -1, summary: "Blocked by " + blocked.join(", ") });
+      continue;
+    }
     const cwd = det.cwd
       ? path.resolve(opts.integrationWorktree, det.cwd)
       : opts.integrationWorktree;
@@ -882,14 +887,13 @@ export async function runPostIntegrationQa(
     }
   }
 
-  const allChecksPassed = checks.every((c) => c.passed);
+  const allChecksPassed = checks.length > 0 && checks.every(c => c.passed === true && !c.timedOut && (c.exitCode ?? 0) === 0);
   const passed = runnerPassed && allChecksPassed && (reviewResult ? reviewResult.approved : true);
   const failedNames = checks.filter((c) => !c.passed).map((c) => c.name);
   const summary =
-    runnerSummary ||
-    (checks.length === 0
-      ? "No post-integration QA checks configured; integrated tree verified."
-      : passed
+    checks.length === 0
+      ? "Missing post-integration QA evidence."
+      : runnerSummary || (passed
         ? `Post-integration QA passed (${checks.length} check(s)).`
         : `Post-integration QA failed on: ${failedNames.join(", ") || "qa-runner"}`);
 

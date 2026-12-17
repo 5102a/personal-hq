@@ -1,4 +1,5 @@
 import { revisionRequest } from "../workspace/revision.js";
+import { FLOW_GOALS, FlowError, isFlowGoal } from "../compositions/types.js";
 import { traceError, traceIdParam, traceQuery } from "../trace/http.js";
 import type { DecomposeTaskInput } from "../delivery/decompose.js";
 import {
@@ -54,6 +55,50 @@ export interface JsonRpcResponse {
 }
 
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
+
+const flowScope = { factoryId: { type: "string" }, projectId: { type: "string" } };
+const flowRunScope = { ...flowScope, rootRunId: { type: "string" } };
+
+const flowTools = [
+  {
+    name: "sf_flow_list",
+    description: "List the pinned flow definitions and references visible in a project.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["factoryId", "projectId"], properties: flowScope,
+    },
+  },
+  {
+    name: "sf_flow_preview",
+    description: "Preview a pinned flow and its gaps without scheduling, acquiring locks or requesting approval.",
+    inputSchema: {
+      type: "object", additionalProperties: false,
+      required: ["factoryId", "projectId", "ref", "goal", "requirementId"],
+      properties: {
+        ...flowScope,
+        ref: { type: "string", description: "Pinned reference such as project/verify-only@1" },
+        goal: { type: "string", enum: FLOW_GOALS,
+          description: "inspect 为只读诊断（不作为准出），review 仅读取独立评审证据，develop 必须提供已登记的 specId" },
+        requirementId: { type: "string" }, specId: { type: "string" },
+        inputs: { type: "object", additionalProperties: { type: "string" }, description: "Non-secret input references only" },
+      },
+    },
+  },
+  {
+    name: "sf_flow_get",
+    description: "Read a scoped flow run, its frozen graph and attempt history.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["factoryId", "projectId", "rootRunId"], properties: flowRunScope,
+    },
+  },
+  {
+    name: "sf_flow_explain",
+    description: "Explain current flow failures, waits, evidence and next steps, optionally for one node.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["factoryId", "projectId", "rootRunId"],
+      properties: { ...flowRunScope, nodePath: { type: "string" } },
+    },
+  },
+] as const;
 
 export const MCP_TOOLS = [
   {
@@ -187,6 +232,7 @@ export const MCP_TOOLS = [
       },
     },
   },
+  ...flowTools,
   {
     name: "sf_workorder_create",
     description: "Create a declarative WorkOrder YAML inside a factory's specs/ directory (optionally referencing a project and pipeline).",
@@ -1206,6 +1252,40 @@ async function callMcpTool(
         factoryId: str("factoryId") ?? kernel.factories.getDefaultId() ?? null,
         pipelines: kernel.pipelines.list(str("factoryId")),
       });
+    case "sf_flow_list":
+    case "sf_flow_preview":
+    case "sf_flow_get":
+    case "sf_flow_explain": {
+      const schema = flowTools.find(tool => tool.name === name)!.inputSchema;
+      if (typeof args !== "object" || Array.isArray(args) ||
+          schema.required.some(key => !Object.hasOwn(args, key) || !str(key)) ||
+          Object.keys(args).some(key => !Object.hasOwn(schema.properties, key) || (key !== "inputs" && !str(key)))) {
+        throw new Error("Invalid flow arguments");
+      }
+      const { goal, inputs } = args;
+      const scope = { factoryId: str("factoryId")!, projectId: str("projectId")! };
+      try {
+        const service = kernel.compositions;
+        if (name === "sf_flow_list") return textResult({ flows: await service.list(scope) });
+        if (name === "sf_flow_preview") {
+          if ((goal === "develop" && !str("specId")) ||
+              !isFlowGoal(goal) ||
+              (inputs !== undefined && (!inputs || typeof inputs !== "object" || Array.isArray(inputs) ||
+                Object.values(inputs).some(value => typeof value !== "string")))) {
+            throw new FlowError("INVALID_REQUEST", "Invalid flow goal or inputs.");
+          }
+          return textResult(await service.preview({
+            ...scope, ref: str("ref")!, goal, requirementId: str("requirementId")!, specId: str("specId"),
+            inputs: inputs as Record<string, string> | undefined,
+          }));
+        }
+        const run = { ...scope, rootRunId: str("rootRunId")! };
+        if (name === "sf_flow_get") return textResult(await service.getRun(run));
+        return textResult(await service.explain({ ...run, nodePath: str("nodePath") }));
+      } catch (err) {
+        throw new Error(err instanceof FlowError ? err.code + ": " + err.message : "Unable to process flow request");
+      }
+    }
     case "sf_workorder_create":
       return textResult(
         kernel.factories.createSpec(str("factoryId"), {
