@@ -1,3 +1,4 @@
+import { label } from "./labels.js";
 // The projection owns causal references and their first declaration sequences.
 // Geometry is computed only from that prefix, never from relative timestamps.
 const relations = { dispatch: "派单", call: "调用", link: "依赖", previous: "前次尝试", parent: "归属" };
@@ -180,8 +181,8 @@ function heading(span) {
       if (span.type === "dispatch.blocked") return "暂停派单";
       return span.nodeId || span.type;
     case "agent":
-    case "dispatch": return span.providerId || "执行者未知";
-    default: return span.nodeId || span.stage || span.type;
+    case "dispatch": return label(span.providerId || "执行者未知");
+    default: return label(span.nodeId || span.stage || span.type);
   }
 }
 
@@ -237,7 +238,7 @@ function card(node, selected, onSelect, reasonText) {
   const previous = node.incoming.find(e => e.type === "previous" && !e.issue)?.from;
   const handoff = previous ? (previous.span.providerId && s.providerId && previous.span.providerId !== s.providerId
     ? "改派自 " + heading(previous.span) : "前次 #" + previous.span.startSeq) : "";
-  const meta = s.kind === "run" ? s.specId : s.role || s.stage || s.model;
+  const meta = s.kind === "run" ? s.specId : label(s.role || s.stage || s.model || "");
   const issue = node.incoming.find(e => e.issue)?.issue;
   const why = s.previousSpanId && reason === "provider_failed" ? "前次执行失败"
     : reason && reason !== s.status ? reasonText?.(reason) || reason : "";
@@ -245,7 +246,7 @@ function card(node, selected, onSelect, reasonText) {
   const detail = [issue, s.superseded ? "旧修订" : "", handoff, meta, why, evidence]
     .filter(item => item && item !== title && item !== category && item !== s.status);
   const subtitle = [...new Set(detail)].join(" · ");
-  const fallback = s.kind === "agent" ? s.model || kinds[s.kind] : s.type === title ? "事件 #" + s.seq : s.type;
+  const fallback = s.kind === "agent" ? s.model || kinds[s.kind] : s.type === title ? "事件 #" + s.seq : label(s.type);
   el.append(top, element("b", "tg-name", title), element("span", "tg-detail", subtitle || fallback), bottom);
   el.title = [top.textContent, title, subtitle || fallback, status, elapsed, s.spanId].join(" · ");
   return el;

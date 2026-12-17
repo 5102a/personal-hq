@@ -16,15 +16,14 @@
       <span class="brand-mark" aria-hidden="true">SF</span>
       <div class="brand-title">
         <h1>Software Factory 控制台</h1>
-        <span class="subtitle">Multi-Factory · Projects · Pipelines · A2A</span>
       </div>
     </div>
     <div class="topbar-status">
       <div id="topbar-peers" class="topbar-peers" aria-label="节点状态"></div>
       <button id="version-coherence-badge" class="pill pill-muted btn-pill" type="button" title="点击查看多端版本一致性">版本检查</button>
       <button id="btn-notifications-bell" class="btn btn-sm notification-bell" type="button" aria-label="通知中心">🔔 <span id="notifications-unread-count" class="count-badge">0</span></button>
-      <span id="ws-badge" class="pill pill-muted">WS 连接中</span>
-      <span id="health-summary" class="meta-text num">加载中...</span>
+      <span id="ws-badge" class="pill pill-muted">连接中</span>
+      <span id="health-summary" class="error-text" role="status"></span>
       <button id="btn-refresh-all" class="btn" type="button">刷新</button>
       <button id="btn-open-register" class="btn" type="button">注册外部</button>
       <button id="btn-open-create-factory" class="btn btn-primary" type="button">+ 新建工厂</button>
@@ -49,8 +48,11 @@
             <span id="current-factory-mode" class="pill pill-muted hidden">--</span>
             <span id="current-factory-default-badge" class="pill pill-info hidden">默认</span>
           </div>
-          <p id="current-factory-desc" class="meta-text clamp-1"></p>
-          <p id="current-factory-path" class="mono-path clamp-1"></p>
+          <details class="meta-text">
+            <summary>工厂说明与配置位置</summary>
+            <p id="current-factory-desc"></p>
+            <div id="current-factory-path" class="mono-path"></div>
+          </details>
         </div>
         <div class="banner-actions">
           <button id="btn-set-default" class="btn hidden" type="button">设为默认</button>
@@ -252,43 +254,15 @@
 
         <div id="global-kpis" class="global-kpi-grid" aria-label="全局关键指标"></div>
 
-        <section id="global-topology-section" class="card">
-          <div class="card-header">
-            <h3>全局实时调度拓扑（SF → 工厂 → Agent 池 → 运行任务）</h3>
-            <span class="meta-text">点击节点下钻查看详情</span>
-          </div>
-          <div class="card-body">
-            <div id="global-topology-canvas" class="global-topo-canvas">
-              <div class="empty-state">加载全局调度拓扑中...</div>
-            </div>
-          </div>
+        <section id="global-running" class="card" hidden>
+          <div class="card-header"><h3>正在执行</h3></div>
+          <div id="global-running-body" class="card-body stack"></div>
         </section>
-
-        <div class="section-grid">
-          <section id="global-pool-section" class="card">
-            <div class="card-header">
-              <h3>Agent 资源池与熔断器</h3>
-              <span class="meta-text">容量租约 · 冷却倒计时 · 手动重置</span>
-            </div>
-            <div id="global-pool-body" class="card-body stack"></div>
-          </section>
-
-          <section id="global-requirements-section" class="card">
-            <div class="card-header">
-              <div class="banner-title-row">
-                <h3>需求交付进度</h3>
-                <span id="global-requirements-count" class="count-badge">0</span>
-              </div>
-              <span class="meta-text">点击下钻 Factory → Project → Requirement</span>
-            </div>
-            <div id="global-requirements-body" class="card-body stack"></div>
-          </section>
-        </div>
 
         <section id="global-attention-section" class="card">
           <div class="card-header">
             <div class="banner-title-row">
-              <h3>需要我处理（异常与审批中心）</h3>
+              <h3>需要我处理</h3>
               <span id="global-attention-count" class="count-badge">0</span>
             </div>
             <div class="action-group" role="group" aria-label="异常筛选">
@@ -302,21 +276,52 @@
           <div id="global-attention-body" class="card-body stack"></div>
         </section>
 
+          <section id="global-requirements-section" class="card">
+            <div class="card-header">
+              <div class="banner-title-row">
+                <h3>需求交付进度</h3>
+                <span id="global-requirements-count" class="count-badge">0</span>
+              </div>
+              <span class="meta-text">打开需求查看工单和验证结果</span>
+            </div>
+            <div id="global-requirements-body" class="card-body stack"></div>
+          </section>
         <section id="global-parallel-section" class="card">
           <div class="card-header">
             <div class="banner-title-row">
-              <h3>并行 DAG 泳道与集成门禁（Parallel Plans）</h3>
+              <h3>并行任务与合并检查</h3>
               <span id="global-parallel-count" class="count-badge">0</span>
             </div>
-            <span class="meta-text">静态域锁 · 拓扑泳道 · 合并门禁 · 选择性回滚</span>
           </div>
           <div id="global-parallel-body" class="card-body stack"></div>
         </section>
 
+        <details class="card" id="global-diagnostics">
+          <summary class="card-header clickable">调度拓扑、资源池与优化策略</summary>
+        <section id="global-topology-section" class="card">
+          <div class="card-header">
+            <h3>任务调度关系</h3>
+            <span class="meta-text">点击节点下钻查看详情</span>
+          </div>
+          <div class="card-body">
+            <div id="global-topology-canvas" class="global-topo-canvas">
+              <div class="empty-state">加载全局调度拓扑中...</div>
+            </div>
+          </div>
+        </section>
+
+          <section id="global-pool-section" class="card">
+            <div class="card-header">
+              <h3>Agent 资源池与熔断器</h3>
+              <span class="meta-text">容量租约 · 冷却倒计时 · 手动重置</span>
+            </div>
+            <div id="global-pool-body" class="card-body stack"></div>
+          </section>
+
         <section id="global-optimization-section" class="card">
           <div class="card-header">
             <div class="banner-title-row">
-              <h3>自优化与策略中心 (Self-Learning &amp; Optimization)</h3>
+              <h3>优化策略</h3>
               <span id="global-opt-readiness-badge" class="pill pill-muted">检测中</span>
             </div>
             <div class="action-group">
@@ -328,6 +333,8 @@
             <div class="empty-state">加载自优化与策略中心数据中...</div>
           </div>
         </section>
+
+        </details>
 
         <footer id="global-footer-summary" class="global-footer-bar" aria-label="全局成本与交付汇总"></footer>
       </section>
@@ -366,22 +373,19 @@
 
       <!-- Tab 1: Configuration & Roles & Specs -->
       <section id="panel-config" class="tab-panel">
+        <div class="card">
+          <div class="card-header">
+            <h3>角色分工与接替顺序</h3>
+            <span id="roles-count" class="count-badge">0</span>
+          </div>
+          <div id="roles-list" class="card-body roles-grid"></div>
+        </div>
+
         <div class="section-grid">
           <div class="card">
             <div class="card-header">
               <div class="banner-title-row">
-                <h3>Providers（执行引擎 · 含全局共享 Agent 池）</h3>
-                <span id="shared-pool-badge" class="pill pill-info hidden">共享池</span>
-              </div>
-              <span id="providers-count" class="count-badge">0</span>
-            </div>
-            <div id="providers-list" class="card-body stack"></div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <div class="banner-title-row">
-                <h3>WorkOrder Specs（声明式工单）</h3>
+                <h3>工单</h3>
                 <span id="specs-count" class="count-badge">0</span>
               </div>
               <button id="btn-open-create-spec" class="btn btn-primary btn-sm" type="button">+ 新建工单</button>
@@ -390,13 +394,13 @@
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-header">
-            <h3>Roles 能力矩阵（Persona · Tools · MCP · Skills · 目录边界）</h3>
-            <span id="roles-count" class="count-badge">0</span>
-          </div>
-          <div id="roles-list" class="card-body roles-grid"></div>
-        </div>
+        <details class="card">
+          <summary class="card-header clickable">
+            <span>执行器连接详情 <span id="shared-pool-badge" class="pill pill-info hidden">共享池</span></span>
+            <span id="providers-count" class="count-badge">0</span>
+          </summary>
+          <div id="providers-list" class="card-body stack"></div>
+        </details>
 
         <details class="card raw-yaml-card">
           <summary class="card-header clickable">
@@ -550,10 +554,11 @@
               <div class="detail-header">
                 <div>
                   <div class="banner-title-row">
-                    <h3 id="sd-id" class="mono"></h3>
+                    <h3 id="sd-id"></h3>
                     <span id="sd-status" class="pill"></span>
                   </div>
                   <p id="sd-meta" class="meta-text"></p>
+                  <details class="meta-text" id="sd-info"><summary>运行编号与分支</summary><div id="sd-tech" class="mono"></div></details>
                 </div>
                 <div id="sd-actions" class="action-group"></div>
               </div>

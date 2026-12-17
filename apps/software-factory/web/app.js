@@ -1,4 +1,5 @@
 import { sessionLabel, checkOwner } from "./session-status.js";
+import { eventTitle, failureSummary, label, outputSummary, taskName } from "./labels.js";
 import { createTraceBoard } from "./trace.js";
 import { createDeliveryBoard } from "./delivery.js";
 import { createGlobalConsole } from "./global.js";
@@ -111,9 +112,8 @@ function attachLightDismissFallback(dialog) {
 
 async function refreshHealth() {
   try {
-    const h = await api("GET", "/api/v1/health");
-    document.getElementById("health-summary").textContent =
-      `v${h.version} · ${h.factoryCount} 工厂 · ${h.sessionCount} 会话 (${h.activeSessions} 运行中)`;
+    await api("GET", "/api/v1/health");
+    document.getElementById("health-summary").textContent = "";
   } catch (err) {
     document.getElementById("health-summary").textContent = `服务异常: ${err.message}`;
   }
@@ -169,7 +169,7 @@ function renderFactoryList() {
             <span class="factory-item-name">${esc(f.name)}</span>
             ${badge}
           </div>
-          <div class="tag-row">${defaultTag}${modeTag}${f.preset ? `<span class="tag">preset:${esc(f.preset)}</span>` : ""}</div>
+          <div class="tag-row">${defaultTag}${modeTag}</div>
           <div class="factory-item-meta">
             <span>${f.projectCount ?? 0} 项目</span>
             <span>${f.pipelineCount ?? 0} 流水线</span>
@@ -209,6 +209,8 @@ async function selectFactory(factoryId) {
   trace.reset(factoryId);
   delivery.reset(factoryId);
   state.selectedFactoryId = factoryId;
+  state.specs = [];
+  renderSpecs([]);
   state.selectedSessionId = null;
   state.sessionDetail = null;
   document.getElementById("session-detail-body").classList.add("hidden");
@@ -230,7 +232,7 @@ async function selectFactory(factoryId) {
   if (modePill) {
     modePill.textContent =
       summary.storageMode === "managed"
-        ? `本机托管${summary.preset ? ` · ${summary.preset}` : ""}`
+        ? "本机托管"
         : "外部挂接";
     modePill.classList.remove("hidden");
   }
@@ -241,7 +243,9 @@ async function selectFactory(factoryId) {
     .getElementById("btn-set-default")
     ?.classList.toggle("hidden", Boolean(summary.isDefault));
 
-  document.getElementById("current-factory-desc").textContent = summary.description || summary.error || "";
+  const description = document.getElementById("current-factory-desc");
+  description.textContent = summary.error || summary.description || "";
+  description.closest("details").open = !summary.valid;
   document.getElementById("current-factory-path").textContent = summary.configPath;
 
   const [cfgRes, specsRes, projectsRes, pipelinesRes] = await Promise.allSettled([
@@ -515,9 +519,9 @@ function renderFactoryConfig(cfgView) {
         .map((t, idx) => {
           const rankLabel = idx === 0 ? "主" : `备${idx}`;
           const cls = idx === 0 ? "route-step route-step-primary" : "route-step";
-          const modelStr = t.model ? ` · ${t.model}` : "";
-          const effortStr = t.reasoningEffort ? ` · ${t.reasoningEffort}` : "";
-          return `<span class="${cls} mono"><strong>${rankLabel}</strong> ${esc(t.provider)}${esc(modelStr)}${esc(effortStr)}</span>`;
+          const modelStr = t.model ? ` · ${label(t.model)}` : "";
+
+          return `<span class="${cls}"><strong>${rankLabel}</strong> ${esc(label(t.provider))}${esc(modelStr)}</span>`;
         })
         .join(`<span class="route-arrow" aria-hidden="true">→</span>`);
       const allowTags = (cap.toolsAllow || []).map((t) => `<span class="tag tag-allow">+${esc(t)}</span>`).join("");
@@ -531,13 +535,15 @@ function renderFactoryConfig(cfgView) {
       return `
         <div class="item-box">
           <div class="item-box-row">
-            <strong>${esc(role)} · ${esc(roleContext.persona?.title || "")}</strong>
+            <strong>${esc(roleContext.persona?.title || label(role))}</strong>
             <button class="btn btn-sm" data-compile-role="${esc(role)}" type="button">编译预览</button>
           </div>
           <div class="route-chain" aria-label="主备降级路由链">${routeChainHtml}</div>
-          <div class="meta-text">${esc(roleContext.persona?.background || "")}</div>
+          <details class="meta-text"><summary>角色说明与权限</summary>
+          <div>${esc(role)} · ${esc(roleContext.persona?.background || "")}</div>
+          <div>${resolvedTargets.map(t => esc([t.provider, t.model, t.reasoningEffort].filter(Boolean).join(" · "))).join(" → ")}</div>
           <div class="tag-row">${allowTags}${denyTags}${mcpTags}${skillTags}</div>
-          <div class="meta-text mono">${esc(dirInfo)}</div>
+          <div class="meta-text mono">${esc(dirInfo)}</div></details>
         </div>
       `;
     })
@@ -565,18 +571,17 @@ function renderSpecs(specs) {
       return `
         <div class="item-box">
           <div class="item-box-row">
-            <strong>${esc(s.id)}</strong>
+            <strong>${esc(s.title || s.id)}</strong>
             <div class="action-group">
               ${s.projectId ? `<span class="tag tag-allow">project:${esc(s.projectId)}</span>` : ""}
               ${s.pipelineId ? `<span class="tag">pipeline:${esc(s.pipelineId)}</span>` : ""}
               <span class="pill ${riskCls}">${esc(s.riskLevel)}</span>
             </div>
           </div>
-          <div class="meta-text">${esc(s.title)}</div>
-          <div class="meta-text mono">目标仓: ${esc(s.repo || "(未配置)")}</div>
+          <details class="meta-text"><summary>工单信息</summary>${esc(s.id)} · ${esc(s.fileName)} · ${esc(s.repo || "未配置仓库")}</details>
           <div class="meta-text">确定性门禁 ${s.deterministicChecksCount} · Holdout ${s.holdoutChecksCount} · Review ${s.reviewEnabled ? "开" : "关"}</div>
           <div class="item-box-row">
-            <span class="meta-text mono">${esc(s.fileName)}</span>
+
             <div class="action-group">
               <select class="select-sm" data-spec-effort="${esc(s.specPath)}" aria-label="本次执行思考强度">
                 <option value="">默认思考</option>
@@ -587,7 +592,7 @@ function renderSpecs(specs) {
                 <option value="xhigh">effort: xhigh</option>
                 <option value="max">effort: max</option>
               </select>
-              <button class="btn btn-sm" data-run-spec="${esc(s.specPath)}" data-mode="plan" type="button">Plan</button>
+              <button class="btn btn-sm" data-run-spec="${esc(s.specPath)}" data-mode="plan" type="button">生成方案</button>
               <button class="btn btn-primary btn-sm" data-run-spec="${esc(s.specPath)}" data-mode="run" type="button">Run</button>
             </div>
           </div>
@@ -686,12 +691,11 @@ function renderSessionsList() {
       return `
         <button class="session-card ${active}" data-session-id="${esc(s.sessionId)}" type="button">
           <div class="item-box-row">
-            <strong class="mono">${esc(s.specId)}</strong>
-            <span class="pill ${sessionPill(s)}">${esc(sessionLabel(s))}</span>
+            <strong>${esc(taskName(state.specs, s))}</strong>
+            <span class="pill ${sessionPill(s)}">${esc(label(sessionLabel(s)))}</span>
           </div>
-          ${s.projectId || s.pipelineId ? `<div class="tag-row">${s.projectId ? `<span class="tag tag-allow">project:${esc(s.projectId)}</span>` : ""}${s.pipelineId ? `<span class="tag">pipeline:${esc(s.pipelineId)}</span>` : ""}</div>` : ""}
-          <div class="meta-text mono">${esc(s.sessionId)}</div>
-          <div class="meta-text">阶段: ${esc(s.currentStage)} · 修复轮次: ${s.repairRound} · ${esc(fmtTime(s.health?.lastActivityAt || s.updatedAt))}</div>
+          <div class="meta-text">${esc([s.projectId, s.pipelineId && label(s.pipelineId), label(s.currentStage), s.repairRound && "第 " + s.repairRound + " 次修复"].filter(Boolean).join(" · "))}</div>
+          <div class="meta-text">${esc(fmtTime(s.health?.lastActivityAt || s.updatedAt))}</div>
         </button>
       `;
     })
@@ -827,16 +831,7 @@ function extractCleanSummaryFromRawText(rawText) {
           : "";
     if (summary) return { summary, files, steps };
   }
-  const lines = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l && !l.startsWith("```") && l !== "{" && l !== "}");
-  const firstLine = lines[0] || raw;
-  return {
-    summary: firstLine.length > 160 ? firstLine.slice(0, 159) + "…" : firstLine,
-    files: [],
-    steps: [],
-  };
+  return { summary: outputSummary(raw), files: [], steps: [] };
 }
 
 function buildAgentSummaryItems(detail, outputEntries) {
@@ -860,14 +855,13 @@ function buildAgentSummaryItems(detail, outputEntries) {
     const planFailed = !st.plan && summary.status.startsWith("failed") && st.currentStage === "plan";
     const provider = st.plan?.providerId || planLatest?.providerId || "planner";
     const planModel = st.plan?.model || planLatest?.model || "";
-    const planEffort = st.plan?.reasoningEffort || planLatest?.reasoningEffort || "";
-    const planAgentLabel = [provider, planModel, planEffort ? `effort:${planEffort}` : ""].filter(Boolean).join(" · ");
+    const planAgentLabel = [provider, planModel].filter(Boolean).map(label).join(" · ");
     const parsedFallback = planGroups.length ? extractCleanSummaryFromRawText(planGroups[planGroups.length - 1].text) : null;
     const summaryLine = st.plan?.summary
       ? st.plan.summary
       : planRunning
-        ? planLatest?.text?.trim().split(/\r?\n/).pop()?.slice(0, 140) || "正在分析需求并生成执行计划…"
-        : parsedFallback?.summary || (st.error ? st.error.slice(0, 140) : "规划阶段结束");
+        ? parsedFallback?.summary || "正在分析需求并生成执行计划…"
+        : parsedFallback?.summary || (st.error ? failureSummary(st.error) : "规划阶段结束");
     const metric = st.plan
       ? `${(st.plan.steps || []).length} 步 · ${(st.plan.plannedFiles || []).length} 文件`
       : planRunning
@@ -907,14 +901,14 @@ function buildAgentSummaryItems(detail, outputEntries) {
     buildGroups.forEach((g, idx) => {
       const parsed = extractCleanSummaryFromRawText(g.text);
       const files = parsed.files.length > 0 ? parsed.files : idx === buildGroups.length - 1 ? changedFiles : [];
-      const stageLabel = g.stage === "repair" ? `REPAIR #${idx}` : `BUILD #${idx + 1}`;
+      const stageLabel = g.stage === "repair" ? `修复 #${idx + 1}` : `开发 #${idx + 1}`;
       items.push({
         id: `build-${idx}`,
         stage: stageLabel,
-        agent: [g.providerId, g.model, g.reasoningEffort ? `effort:${g.reasoningEffort}` : ""].filter(Boolean).join(" · "),
+        agent: [g.providerId, g.model].filter(Boolean).map(label).join(" · "),
         status: isRunning && idx === buildGroups.length - 1 && (st.currentStage === "build" || st.currentStage === "repair") ? "running" : "ok",
-        metric: files.length > 0 ? `变更 ${files.length} 文件` : `${g.text.length} 字符`,
-        text: parsed.summary || `已完成 ${stageLabel} 实现`,
+        metric: files.length > 0 ? `变更 ${files.length} 文件` : "",
+        text: parsed.summary || "暂无文字摘要，可展开查看执行记录",
         ts: g.ts,
         bodyHtml:
           (files.length > 0
@@ -927,12 +921,12 @@ function buildAgentSummaryItems(detail, outputEntries) {
     const activeBuild = isRunning && (st.currentStage === "build" || st.currentStage === "repair");
     items.push({
       id: "build-live",
-      stage: st.repairRound > 0 ? `REPAIR #${st.repairRound}` : "BUILD",
-      agent: buildLatest?.providerId || "builder",
+      stage: st.repairRound > 0 ? `修复 #${st.repairRound}` : "BUILD",
+      agent: label(buildLatest?.providerId || "builder"),
       status: activeBuild ? "running" : "ok",
       metric: changedFiles.length > 0 ? `变更 ${changedFiles.length} 文件` : activeBuild ? "编码中" : "",
       text: activeBuild
-        ? buildLatest?.text?.trim().split(/\r?\n/).pop()?.slice(0, 140) || "正在隔离 Worktree 中编写代码…"
+        ? "正在隔离工作区编写代码…"
         : `已完成代码变更（${changedFiles.length} 个文件）`,
       ts: buildLatest?.ts || st.updatedAt,
       bodyHtml:
@@ -1009,9 +1003,9 @@ function buildAgentSummaryItems(detail, outputEntries) {
     items.push({
       id: "review",
       stage: "REVIEW",
-      agent: [rev.providerId, rev.model, rev.reasoningEffort ? `effort:${rev.reasoningEffort}` : ""].filter(Boolean).join(" · "),
+      agent: [rev.providerId, rev.model].filter(Boolean).map(label).join(" · "),
       status: rev.approved ? "ok" : "err",
-      metric: proof?.invalidatedBy || proof?.status === "needs_verification" ? "拒绝 · 待独立核证" : `${rev.approved ? "APPROVED" : "REJECTED"} · ${rev.durationMs}ms`,
+      metric: proof?.invalidatedBy || proof?.status === "needs_verification" ? "拒绝 · 待独立核证" : `${rev.approved ? "通过" : "未通过"} · ${rev.durationMs}ms`,
       text: rev.summary || (rev.approved ? "独立代码评审通过" : "独立代码评审未通过"),
       ts: receipt?.finishedAt || st.updatedAt,
       bodyHtml: bodyParts.join(""),
@@ -1029,8 +1023,8 @@ function buildAgentSummaryItems(detail, outputEntries) {
       : summary.status === "waiting_inputs"
         ? "等待外部输入或验证工具就绪"
         : isWarn
-          ? sessionLabel(summary)
-          : receipt?.nextAction || st.error || `会话结束（状态：${summary.status}）`;
+          ? label(sessionLabel(summary))
+          : receipt?.nextAction || failureSummary(st.error) || label(summary.status);
     const bodyParts = [`<div>${esc(summary.actions?.nextAction || receipt?.nextAction || gateText)}</div>`];
     if (st.commitSha) {
       bodyParts.push(`<div><strong>Commit：</strong><span class="mono">${esc(st.commitSha)}</span></div>`);
@@ -1043,7 +1037,7 @@ function buildAgentSummaryItems(detail, outputEntries) {
       stage: "GATE",
       agent: "交付门禁",
       status: isOk ? "ok" : isWarn ? "warn" : "err",
-      metric: isOk && st.commitSha ? st.commitSha.slice(0, 10) : sessionLabel(summary),
+      metric: label(sessionLabel(summary)),
       text: gateText,
       ts: receipt?.finishedAt || st.updatedAt,
       bodyHtml: bodyParts.join(""),
@@ -1097,7 +1091,7 @@ function renderAgentSummaryList() {
           <summary>
             <div class="summary-lead">
               <i class="dot ${dotCls}" aria-hidden="true"></i>
-              <span class="summary-stage-chip">${esc(item.stage)}</span>
+              <span class="summary-stage-chip">${esc(label(item.stage.toLowerCase()))}</span>
             </div>
             <div class="summary-main">
               <div class="summary-title-line">
@@ -1205,11 +1199,11 @@ function renderEventsTimeline() {
           .map(
             (e) => `
         <div class="event-row">
-          <div class="item-box-row">
-            <strong class="mono">#${e.seq} ${esc(e.type)}</strong>
-            <span class="meta-text num">${esc(fmtTime(e.ts))}</span>
-          </div>
-          <div class="meta-text mono clamp-2">${esc(JSON.stringify(e.payload))}</div>
+          <details>
+            <summary><strong>${esc(eventTitle(e))}</strong> · <span class="meta-text num">${esc(fmtTime(e.ts))}</span></summary>
+            <div class="meta-text mono">#${esc(e.seq)} ${esc(e.type)}</div>
+            <pre class="code-block">${esc(JSON.stringify(e.payload, null, 2))}</pre>
+          </details>
         </div>`
           )
           .join("");
@@ -1229,12 +1223,17 @@ function renderSessionDetail(detail) {
   document.getElementById("session-detail-body").classList.remove("hidden");
 
   const { summary, state: st, receipt, events, logs, diffSnippet } = detail;
-  document.getElementById("sd-id").textContent = summary.sessionId;
+  document.getElementById("sd-id").textContent = taskName(state.specs, summary);
+  const info = document.getElementById("sd-info");
+  if (info.dataset.run !== summary.sessionId) info.open = false;
+  info.dataset.run = summary.sessionId;
+  document.getElementById("sd-tech").textContent =
+    [summary.sessionId, summary.specId, st.worktreeBranch, st.commitSha].filter(Boolean).join(" · ");
   const stEl = document.getElementById("sd-status");
-  stEl.textContent = sessionLabel(summary);
+  stEl.textContent = label(sessionLabel(summary));
   stEl.className = `pill ${sessionPill(summary)}`;
   document.getElementById("sd-meta").textContent =
-    `${summary.projectId ? `Project: ${summary.projectId} · ` : ""}${summary.pipelineId ? `Pipeline: ${summary.pipelineId} · ` : ""}Spec: ${summary.specId} · 开始: ${fmtTime(summary.startedAt)} · 分支: ${st.worktreeBranch}${st.commitSha ? ` · Commit: ${st.commitSha.slice(0, 10)}` : ""}`;
+    [summary.projectId, summary.pipelineId && label(summary.pipelineId), "开始于 " + fmtTime(summary.startedAt)].filter(Boolean).join(" · ");
 
   if (st.revision) {
     document.getElementById("sd-meta").textContent +=
@@ -1254,7 +1253,7 @@ function renderSessionDetail(detail) {
     const { interventionCount } = detail.progress;
     const { delivery, live } = detail.deliveryEvidence ?? detail.progress;
     document.getElementById("sd-meta").textContent +=
-      ` · 人工干预 ${interventionCount} 次 · 投递 ${delivery} · 生效 ${live}`;
+      ` · 人工干预 ${interventionCount} 次 · 投递 ${label(delivery)} · 生效 ${label(live)}`;
   }
   const actions = ['<button class="btn btn-sm" type="button" id="act-trace">执行追踪</button>'];
   const available = summary.actions;
@@ -1329,7 +1328,7 @@ function renderSessionDetail(detail) {
   document.getElementById("sd-stages").innerHTML = STAGES.map((stage, i) => {
     const cls =
       summary.status === "passed" || i < curIdx ? "done" : i === curIdx ? "current" : "";
-    return `<li class="stage-step ${cls}">${esc(stage)}</li>`;
+    return `<li class="stage-step ${cls}">${esc(label(stage))}</li>`;
   }).join("");
 
   const external = document.getElementById("sd-external");
@@ -1348,7 +1347,7 @@ function renderSessionDetail(detail) {
   const alertBlocks = [];
   if (st.error) {
     alertBlocks.push(
-      `<div class="alert-box alert-err"><strong>执行失败原因（阶段：${esc(st.currentStage)}）</strong><div class="mono">${esc(st.error)}</div></div>`
+      `<div class="alert-box alert-err"><strong>执行失败原因（阶段：${esc(label(st.currentStage))}）</strong><div>${esc(failureSummary(st.error))}</div><details><summary>原始错误</summary><pre class="code-block">${esc(st.error)}</pre></details></div>`
     );
   }
   if (detail.staleChecks?.length) {
@@ -2238,7 +2237,7 @@ function connectWebSocket() {
   state.ws = ws;
 
   ws.addEventListener("open", () => {
-    badge.textContent = "WS 实时已连";
+    badge.textContent = "实时更新";
     badge.className = "pill pill-ok";
     ws.send(JSON.stringify({ type: "subscribe" }));
   });
@@ -2287,7 +2286,7 @@ function connectWebSocket() {
   });
 
   ws.addEventListener("close", () => {
-    badge.textContent = "WS 断开，重连中";
+    badge.textContent = "更新中断，重连中";
     badge.className = "pill pill-warn";
     setTimeout(connectWebSocket, 2500);
   });
@@ -2708,6 +2707,7 @@ function initEventBindings() {
 
 const trace = createTraceBoard({
   token: DAEMON_TOKEN,
+  titleFor: run => taskName(run.factoryId === state.selectedFactoryId ? state.specs : [], run),
   esc,
   onDrillChange(patch) {
     globalConsole.setDrill(patch);
