@@ -13,6 +13,7 @@ export interface StartDaemonDetachedOptions {
   port?: number;
   entryPath?: string;
   waitReadyMs?: number;
+  watchdogSilentTimeoutMs?: number;
   env?: Record<string, string | undefined>;
 }
 
@@ -341,6 +342,9 @@ export async function startDaemonDetached(
     host,
     "--port",
     String(port),
+    ...(opts?.watchdogSilentTimeoutMs !== undefined
+      ? ["--watchdog-silent-timeout-ms", String(opts.watchdogSilentTimeoutMs)]
+      : []),
   ];
 
   const child = spawn(process.execPath, args, {
@@ -408,6 +412,7 @@ export async function restartDaemon(
     port,
     entryPath: opts?.entryPath,
     waitReadyMs: opts?.waitReadyMs,
+    watchdogSilentTimeoutMs: opts?.watchdogSilentTimeoutMs,
     env: opts?.env,
   });
 

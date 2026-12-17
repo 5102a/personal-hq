@@ -23,9 +23,135 @@ export function backoffMs(base: number, retry: number) {
 
 type Decision = { approved: boolean; summary: string; blockers: string[]; suggestions: string[] };
 
+const REQUIRED_DECISION_KEYS = ["approved", "summary", "blockers", "suggestions"] as const;
+
+export type ReviewDecisionErrorKind =
+  | "missing_payload"
+  | "empty_structured_with_result"
+  | "invalid_json"
+  | "not_object"
+  | "schema_mismatch"
+  | "approved_with_blockers";
+
+export interface ReviewDecisionDiagnostic {
+  source: "structured_output" | "result" | "none";
+  hasStructuredOutput: boolean;
+  structuredOutputType: string;
+  hasResult: boolean;
+  resultType: string;
+  emptyStructuredWithResult: boolean;
+  errorKind: ReviewDecisionErrorKind;
+  missingFields: string[];
+  invalidFields: string[];
+  extraFieldCount: number;
+}
+
+function valueKind(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+
+function isEmptyPayload(value: unknown): boolean {
+  if (value === undefined || value === null) return true;
+  if (typeof value === "string") return value.trim().length === 0;
+  if (Array.isArray(value)) return value.length === 0;
+  if (typeof value === "object") return Object.keys(value as Record<string, unknown>).length === 0;
+  return false;
+}
+
+export function diagnoseReviewDecisionFailure(final: Record<string, unknown>): ReviewDecisionDiagnostic {
+  const hasStructuredOutput = Object.hasOwn(final, "structured_output") && final.structured_output !== undefined;
+  const hasResult = Object.hasOwn(final, "result") && final.result !== undefined;
+  const structuredOutputType = valueKind(final.structured_output);
+  const resultType = valueKind(final.result);
+  const emptyStructuredWithResult =
+    hasStructuredOutput && isEmptyPayload(final.structured_output) && hasResult && !isEmptyPayload(final.result);
+
+  const source: ReviewDecisionDiagnostic["source"] = hasStructuredOutput
+    ? "structured_output"
+    : hasResult
+      ? "result"
+      : "none";
+  const raw = hasStructuredOutput ? final.structured_output : final.result;
+
+  const base = {
+    source,
+    hasStructuredOutput,
+    structuredOutputType,
+    hasResult,
+    resultType,
+    emptyStructuredWithResult,
+    missingFields: [] as string[],
+    invalidFields: [] as string[],
+    extraFieldCount: 0,
+  };
+
+  if (emptyStructuredWithResult) {
+    return { ...base, errorKind: "empty_structured_with_result" };
+  }
+  if (raw === undefined || raw === null || (typeof raw === "string" && !raw.trim())) {
+    return { ...base, errorKind: "missing_payload" };
+  }
+
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      parsed = JSON.parse(raw.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1"));
+    } catch {
+      return { ...base, errorKind: "invalid_json" };
+    }
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ...base, errorKind: "not_object" };
+  }
+
+  const record = parsed as Record<string, unknown>;
+  const requiredSet = new Set<string>(REQUIRED_DECISION_KEYS);
+  const missingFields = REQUIRED_DECISION_KEYS.filter((key) => !Object.hasOwn(record, key));
+  const extraFieldCount = Object.keys(record).filter((key) => !requiredSet.has(key)).length;
+  const invalidFields: string[] = [];
+
+  if (Object.hasOwn(record, "approved") && typeof record.approved !== "boolean") {
+    invalidFields.push("approved");
+  }
+  if (Object.hasOwn(record, "summary") && (typeof record.summary !== "string" || !record.summary.trim())) {
+    invalidFields.push("summary");
+  }
+  if (
+    Object.hasOwn(record, "blockers") &&
+    (!Array.isArray(record.blockers) || !record.blockers.every((s) => typeof s === "string"))
+  ) {
+    invalidFields.push("blockers");
+  }
+  if (
+    Object.hasOwn(record, "suggestions") &&
+    (!Array.isArray(record.suggestions) || !record.suggestions.every((s) => typeof s === "string"))
+  ) {
+    invalidFields.push("suggestions");
+  }
+
+  const approvedWithBlockers =
+    missingFields.length === 0 &&
+    invalidFields.length === 0 &&
+    extraFieldCount === 0 &&
+    record.approved === true &&
+    Array.isArray(record.blockers) &&
+    record.blockers.length > 0;
+
+  return {
+    ...base,
+    errorKind: approvedWithBlockers ? "approved_with_blockers" : "schema_mismatch",
+    missingFields: [...missingFields],
+    invalidFields,
+    extraFieldCount,
+  };
+}
+
 function decision(raw: unknown): Decision {
   const d = typeof raw === "string" ? JSON.parse(raw.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1")) : raw;
-  if (!d || typeof d.approved !== "boolean" || typeof d.summary !== "string" || !d.summary.trim() ||
+  if (!d || typeof d !== "object" || Array.isArray(d) || typeof d.approved !== "boolean" || typeof d.summary !== "string" || !d.summary.trim() ||
       ![d.blockers, d.suggestions].every(a => Array.isArray(a) && a.every(s => typeof s === "string")) ||
       Object.keys(d).length !== 4 || (d.approved && d.blockers.length)) throw new Error("invalid decision");
   return d;
@@ -129,8 +255,26 @@ async function attempt(child: ChildProcessWithoutNullStreams, input: string, idl
     const reason = providerError(stderr + "\n" + JSON.stringify([final?.error, final?.errors, final?.result]));
     return { reason: reason === "provider_failed" && failure ? failure : reason };
   }
-  try { return { value: decision(final.structured_output ?? final.result) }; }
-  catch { return { reason: "invalid_decision" }; }
+  const candidate = Object.hasOwn(final, "structured_output") && final.structured_output !== undefined
+    ? final.structured_output
+    : final.result;
+  try { return { value: decision(candidate) }; }
+  catch {
+    const diag = diagnoseReviewDecisionFailure(final);
+    log("invalid_decision_diag", {
+      source: diag.source,
+      hasStructuredOutput: diag.hasStructuredOutput ? 1 : 0,
+      structuredOutputType: diag.structuredOutputType,
+      hasResult: diag.hasResult ? 1 : 0,
+      resultType: diag.resultType,
+      emptyStructuredWithResult: diag.emptyStructuredWithResult ? 1 : 0,
+      errorKind: diag.errorKind,
+      missingFields: diag.missingFields.join(","),
+      invalidFields: diag.invalidFields.join(","),
+      extraFieldCount: diag.extraFieldCount,
+    });
+    return { reason: "invalid_decision" };
+  }
 }
 
 export async function runReview(start: Start, input: string, limits: ReturnType<typeof reviewLimits>, write: (line: string) => void) {

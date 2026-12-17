@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { test } from "node:test";
-import { backoffMs, reviewLimits, runReview } from "../src/adapters/claude-review.js";
+import { backoffMs, diagnoseReviewDecisionFailure, reviewLimits, runReview } from "../src/adapters/claude-review.js";
 
 const policy = { idleMs: 600, deadlineMs: 5000, retries: 3, baseMs: 25 };
 const delta = 'console.log(JSON.stringify({type:"stream_event",event:{type:"content_block_delta",delta:"private-body"}}))';
@@ -92,4 +92,77 @@ test("provider retry exhaustion is bounded and auth takes precedence over 429", 
   const invalid = simulate([error("HTTP 401 after 429")]);
   await assert.rejects(invalid.result, /review_rejected/);
   assert.equal(invalid.count(), 1);
+});
+
+test("invalid review decisions stay fail-closed and log desensitized diagnostics", async () => {
+  const secretToken = "TOP_SECRET_REVIEW_BODY_12345";
+  const validResultJson = JSON.stringify({
+    approved: true,
+    summary: secretToken,
+    blockers: [],
+    suggestions: [],
+  });
+
+  // 1. Empty structured_output object alongside valid result must stay fail-closed and never leak result text
+  const emptyObjDiag = diagnoseReviewDecisionFailure({
+    structured_output: {},
+    result: validResultJson,
+  });
+  assert.equal(emptyObjDiag.source, "structured_output");
+  assert.equal(emptyObjDiag.emptyStructuredWithResult, true);
+  assert.equal(emptyObjDiag.errorKind, "empty_structured_with_result");
+
+  const conflictScript = "console.log(" + JSON.stringify(JSON.stringify({
+    type: "result", subtype: "success", is_error: false, permission_denials: [],
+    structured_output: {},
+    result: validResultJson,
+  })) + ")";
+  const conflictLogs: string[] = [];
+  await assert.rejects(
+    runReview(
+      () => spawn(process.execPath, ["-e", "process.stdin.resume();" + conflictScript], { detached: true, windowsHide: true }),
+      "review",
+      policy,
+      (line) => conflictLogs.push(line)
+    ),
+    /review_invalid_decision/
+  );
+  for (const line of conflictLogs) {
+    assert.doesNotMatch(line, new RegExp(secretToken));
+  }
+  const diagLine = conflictLogs.map((l) => JSON.parse(l)).find((e) => e.event === "invalid_decision_diag");
+  assert.ok(diagLine, "expected invalid_decision_diag event");
+  assert.equal(diagLine.errorKind, "empty_structured_with_result");
+  assert.equal(diagLine.emptyStructuredWithResult, 1);
+
+  // 2. Null structured_output alongside valid result must also fail-closed
+  const nullStructDiag = diagnoseReviewDecisionFailure({
+    structured_output: null,
+    result: validResultJson,
+  });
+  assert.equal(nullStructDiag.emptyStructuredWithResult, true);
+  assert.equal(nullStructDiag.errorKind, "empty_structured_with_result");
+
+  // 3. Approved with blockers
+  const contradictionDiag = diagnoseReviewDecisionFailure({
+    structured_output: { approved: true, summary: secretToken, blockers: ["blocking-issue"], suggestions: [] },
+  });
+  assert.equal(contradictionDiag.errorKind, "approved_with_blockers");
+  assert.deepEqual(contradictionDiag.missingFields, []);
+  assert.deepEqual(contradictionDiag.invalidFields, []);
+
+  // 4. Schema mismatch reports only schema field names and extra count, never raw values or extra key names
+  const mismatchDiag = diagnoseReviewDecisionFailure({
+    result: JSON.stringify({ approved: "yes", summary: "", [secretToken]: "value" }),
+  });
+  assert.equal(mismatchDiag.errorKind, "schema_mismatch");
+  assert.deepEqual(mismatchDiag.missingFields, ["blockers", "suggestions"]);
+  assert.deepEqual(mismatchDiag.invalidFields, ["approved", "summary"]);
+  assert.equal(mismatchDiag.extraFieldCount, 1);
+  assert.doesNotMatch(JSON.stringify(mismatchDiag), new RegExp(secretToken));
+
+  // 5. Invalid JSON string
+  const badJsonDiag = diagnoseReviewDecisionFailure({ result: `not-json-${secretToken}` });
+  assert.equal(badJsonDiag.errorKind, "invalid_json");
+  assert.doesNotMatch(JSON.stringify(badJsonDiag), new RegExp(secretToken));
 });

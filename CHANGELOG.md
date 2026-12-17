@@ -8,6 +8,21 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-17
+
+### Added
+
+- **Composable Pipelines, Three-Gate Checkpoints & Observation Autonomy**: Added `sf flow` (`list|runs|show|diff|recommend|preview|start|status|explain|resume|cancel|retry`), composition compiler/runtime/recovery, three-gate delivery checkpoints, and observation-driven autonomy controls.
+- **Mandatory Visual Acceptance Gate (`sf visual-check`)**: Added deterministic visual acceptance verification for UI changes before delivery sign-off.
+- **Configurable Watchdog Silent Timeout**: Raised default `TaskWatchdog` silent timeout from `120s` to `300s` (`DEFAULT_SILENT_TIMEOUT_MS = 300_000`), and exposed `--watchdog-silent-timeout-ms <ms>` on `sf serve` / `sf daemon start|restart` plus `SF_WATCHDOG_SILENT_TIMEOUT_MS` env override with strict bounds validation.
+- **Claude Review Streaming Wrapper & Desensitized Decision Diagnostics**: Added `scripts/claude-review.mjs` and `src/adapters/claude-review.ts` streaming idle/deadline guard, and added `diagnoseReviewDecisionFailure()` emitting desensitized `invalid_decision_diag` events (including fail-closed detection of empty `structured_output` alongside non-empty `result`).
+
+### Fixed
+
+- **Antigravity (`agy >= 1.5.32`) Headless Permission Denial Envelopes**: Detect `denied_actions` / `permission_denials` with empty responses explicitly and surface actionable read-only sandbox remediation (`scripts/agy-headless-contract-check.mjs`).
+- **Web Console Readability**: Humanized web console labels, badges, and status summaries across session, exception, and composition views.
+- **macOS Sandbox Preflight Docs**: Documented `sandbox-exec` read-only preflight troubleshooting.
+
 ## [0.10.0] - 2026-12-17
 
 ### Added

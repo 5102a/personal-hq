@@ -31,6 +31,14 @@ Personal HQ 多应用架构下的独立开源应用：**零模型 API Key 配置
    - **MCP Server**：Stdio JSON-RPC 2.0（`sf mcp`）与 Streamable HTTP（`POST /mcp`），支持 Personal HQ 个人总管按项目一键建单派活
    - **HTTP REST + WebSocket/SSE 服务 & 零构建 Web 控制面板**：默认绑定 `127.0.0.1:18920`，写操作强制校验动态 Bearer Token（`~/.software-factory/daemon.json`）与同源保护，内置项目/流水线/共享能力管理、按项目筛选会话与可交互 SVG A2A 拓扑图。
 
+## 升级到 0.11.0
+
+先核对运行中的任务并备份工厂目录。更新 CLI 和守护进程后，运行 `sf version check --no-peers` 核对本机构建，再重新连接 MCP。
+
+- 新增可组合流水线 `sf flow`、三门禁检查点与 UI 改动强制视觉验收门禁（`sf visual-check`）。
+- Watchdog 默认静默超时由 `120s` 调整为 `300s`，可通过 `sf serve` / `sf daemon start|restart` 的 `--watchdog-silent-timeout-ms <ms>` 或环境变量 `SF_WATCHDOG_SILENT_TIMEOUT_MS` 自定义（有效范围 `1000`–`86400000` ms）。
+- 内置 `scripts/claude-review.mjs` 流式评审包装与脱敏决议诊断（`invalid_decision_diag`），遇到 `structured_output` 为空而 `result` 非空时保持 fail-closed 并记录脱敏错误分类；适配 `agy >= 1.5.32` 无头权限拒绝信封检测。
+
 ## 升级到 0.10.0
 
 先核对运行中的任务并备份工厂目录。更新 CLI 和守护进程后，运行 `sf version check --no-peers` 核对本机构建，再重新连接 MCP。
