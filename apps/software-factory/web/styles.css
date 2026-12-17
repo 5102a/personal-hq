@@ -177,14 +177,6 @@ h1, h2, h3, h4, p {
   white-space: nowrap;
 }
 
-.subtitle {
-  font-size: 11px;
-  color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .topbar-status {
   display: flex;
   align-items: center;
@@ -1500,12 +1492,19 @@ summary:focus-visible {
   font-size: 12px;
 }
 
+@media (max-width: 1220px) {
+  .topbar { height: auto; min-height: 52px; flex-wrap: wrap; padding-block: 8px; }
+  .topbar-status { max-width: 100%; flex-wrap: wrap; }
+}
 @media (max-width: 960px) {
-  .subtitle {
-    display: none;
-  }
+  .topbar { height: auto; padding: 10px 12px; flex-wrap: wrap; gap: 8px; position: static; }
+  .topbar-status { flex-wrap: wrap; flex-shrink: 1; }
+  .sidebar { min-width: 0; }
+  .factory-list { flex-direction: row; overflow-x: auto; }
+  .factory-item { flex: 0 0 min(290px, 90%); }
+  .section-grid, .roles-grid, .sessions-layout { grid-template-columns: minmax(0, 1fr); }
+  #sessions-list { max-height: 32vh; overflow-y: auto; }
   .workspace,
-  .sessions-layout,
   .logs-layout,
   .topo-shell {
     grid-template-columns: 1fr;
@@ -1632,3 +1631,25 @@ summary:focus-visible {
 .verify-revision form { margin-top: 10px; }
 .verify-revision input { width: 100%; min-width: 0; }
 .check-evidence { overflow-wrap: anywhere; }
+
+summary { cursor: pointer; }
+summary.card-header.clickable::after { content: "展开"; color: var(--muted); font-size: 12px; }
+details[open] > summary.card-header.clickable::after { content: "收起"; }
+.raw-yaml-card > summary.card-header.clickable::after { display: none; }
+#panel-global .card-header, #sd-actions { flex-wrap: wrap; }
+#global-attention-body, #global-running-body, #sd-tech, #roles-list, .trace-record { overflow-wrap: anywhere; }
+#global-attention-body { max-height: 48vh; overflow-y: auto; }
+#panel-config .route-chain { row-gap: 6px; }
+#global-diagnostics > section { margin: 12px; }
+#global-diagnostics > summary, #panel-config > details > summary { font-size: 13px; font-weight: 600; }
+#approval-action-meta { white-space: pre-line; overflow-wrap: anywhere; max-height: 35vh; overflow: auto; }
+
+@media (max-width: 680px) {
+  .main-panel { padding: 10px; gap: 10px; }
+  .card-header, .action-group { flex-wrap: wrap; }
+  .stage-bar { grid-template-columns: repeat(3, 1fr); }
+  #global-kpis { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
+  #global-kpis .kpi-card { padding: 8px 4px; align-items: center; }
+  #global-kpis .kpi-sub { display: none; }
+}
+#health-summary:empty { display: none; }

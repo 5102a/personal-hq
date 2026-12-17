@@ -1,4 +1,5 @@
 import { sessionLabel, checkOwner } from "./session-status.js";
+import { failureSummary, label, taskName } from "./labels.js";
 /**
  * Global Scheduling Center (v0.7-M3 + v0.8 Parallel Swimlanes) — zero-build vanilla ES module.
  * Discovers nodes/peers dynamically from /api/v1/global/overview, never hardcodes hostnames,
@@ -34,6 +35,8 @@ export function createGlobalConsole({
     workflowAdvice: null,
   };
   let sessions = [];
+  const factorySpecs = new Map();
+  const titleFor = run => taskName(factorySpecs.get(run.factoryId) || [], run);
   let attentionFilter = "all";
   let countdownTimer = null;
   let refreshPending = null;
@@ -72,14 +75,14 @@ export function createGlobalConsole({
     const el = document.getElementById("global-drill-breadcrumb");
     if (!el) return;
     const levels = [
-      { key: "global", label: "Global", active: true },
-      ...(drill.factoryId ? [{ key: "factory", label: `Factory: ${drill.factoryId}` }] : []),
-      ...(drill.projectId ? [{ key: "project", label: `Project: ${drill.projectId}` }] : []),
-      ...(drill.requirementId ? [{ key: "requirement", label: `Requirement: ${drill.requirementId}` }] : []),
-      ...(drill.specId ? [{ key: "workorder", label: `WorkOrder: ${drill.specId}` }] : []),
-      ...(drill.runId ? [{ key: "run", label: `Run: ${drill.runId.slice(0, 18)}` }] : []),
-      ...(drill.traceId ? [{ key: "trace", label: `Trace: ${drill.traceId.slice(0, 14)}` }] : []),
-      ...(drill.spanId ? [{ key: "tool", label: `Tool Call: ${drill.spanId}` }] : []),
+      { key: "global", label: "全部工厂", active: true },
+      ...(drill.factoryId ? [{ key: "factory", label: `工厂 ${drill.factoryId}` }] : []),
+      ...(drill.projectId ? [{ key: "project", label: `项目 ${drill.projectId}` }] : []),
+      ...(drill.requirementId ? [{ key: "requirement", label: `需求 ${drill.requirementId}` }] : []),
+      ...(drill.specId ? [{ key: "workorder", label: `工单 ${drill.specId}` }] : []),
+      ...(drill.runId ? [{ key: "run", label: "运行详情" }] : []),
+      ...(drill.traceId ? [{ key: "trace", label: "执行追踪" }] : []),
+      ...(drill.spanId ? [{ key: "tool", label: "调用详情" }] : []),
     ];
 
     el.innerHTML = levels
@@ -220,7 +223,7 @@ export function createGlobalConsole({
     const cards = [
       { key: "running", label: "运行中", value: running, sub: `待核对 ${sess.ownerChecks ?? 0} · 总会话 ${sess.total ?? 0}`, cls: running > 0 ? "kpi-info" : "" },
       { key: "queued", label: "排队中", value: queued, sub: `调度器 ${ov?.scheduler?.running ? "运行" : "待机"}`, cls: "" },
-      { key: "blocked", label: "阻塞", value: blocked, sub: `waiting_inputs / red_gate`, cls: blocked > 0 ? "kpi-warn" : "" },
+      { key: "blocked", label: "阻塞", value: blocked, sub: "等待输入或触发红灯", cls: blocked > 0 ? "kpi-warn" : "" },
       { key: "approval", label: "待审批", value: approval, sub: `预览 ${sess.planPreviews ?? 0} · 待比较 ${sess.comparisonRequired ?? 0}`, cls: approval > 0 ? "kpi-warn" : "" },
       { key: "exceptions", label: "异常", value: exceptions, sub: critical > 0 ? `严重 ${critical} 项` : "异常与告警中心", cls: exceptions > 0 ? "kpi-err" : "kpi-ok" },
     ];
@@ -252,8 +255,28 @@ export function createGlobalConsole({
           renderAttention(overview);
           document.getElementById("global-attention-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
         } else if (k === "queued") {
+          document.getElementById("global-diagnostics").open = true;
           document.getElementById("global-topology-section")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
         }
+      });
+    });
+  }
+
+  function renderRunning() {
+    const running = sessions.filter(s => s.status === "running");
+    document.getElementById("global-running").hidden = !running.length;
+    const body = document.getElementById("global-running-body");
+    body.innerHTML = running.map((s, index) => `
+      <button type="button" class="req-progress-row" data-running="${index}">
+        <div class="item-box-row"><strong>${esc(titleFor(s))}</strong>
+          <span class="pill ${checkOwner(s) ? "pill-warn" : "pill-info"}">${esc(checkOwner(s) ? sessionLabel(s) : label(s.currentStage))}</span></div>
+        <div class="meta-text">${esc(s.factoryId)} · ${esc(fmtTime(s.updatedAt))} 更新</div>
+      </button>`).join("");
+    body.querySelectorAll("[data-running]").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const run = running[Number(btn.dataset.running)];
+        await selectFactory(run.factoryId);
+        if (getSelectedFactoryId() === run.factoryId) openSession(run.sessionId, run.projectId);
       });
     });
   }
@@ -365,8 +388,8 @@ export function createGlobalConsole({
         nodes.push({
           id: nid,
           col: 3,
-          title: s.specId || s.sessionId,
-          sub: `${sessionLabel(s)} · ${s.currentStage}`,
+          title: titleFor(s),
+          sub: `${label(sessionLabel(s))} · ${label(s.currentStage)}`,
           status: st,
           factoryId: s.factoryId,
           projectId: s.projectId,
@@ -583,6 +606,8 @@ export function createGlobalConsole({
       .slice(0, 12)
       .map((r) => {
         const orders = r.workOrders || [];
+        const heading = r.title && r.title !== r.requirementId ? r.title
+          : orders.length === 1 ? titleFor({ ...r, specId: orders[0].specId }) : r.requirementId;
         const totalOrders = Math.max(1, orders.length);
         const passedOrders = orders.filter((w) => (w.runs || []).some((run) => run.status === "passed")).length;
         const pct = Math.round((passedOrders / totalOrders) * 100);
@@ -591,10 +616,10 @@ export function createGlobalConsole({
         return `
         <button type="button" class="req-progress-row" data-drill-req="${esc(r.requirementId)}" data-drill-factory="${esc(r.factoryId)}" data-drill-project="${esc(r.projectId)}">
           <div class="item-box-row">
-            <strong>${esc(r.title || r.requirementId)}</strong>
+            <strong>${esc(heading)}</strong>
             <div class="action-group">
               <span class="tag">${esc(r.factoryId)} / ${esc(r.projectId)}</span>
-              <span class="pill ${localCls}">${esc(r.local || "unknown")}</span>
+              <span class="pill ${localCls}">${esc(label(r.local))}</span>
             </div>
           </div>
           <div class="pool-bar-track"><div class="pool-bar-fill" style="width:${pct}%"></div></div>
@@ -666,10 +691,17 @@ export function createGlobalConsole({
       return;
     }
 
+    const expanded = new Set([...body.querySelectorAll("details[open]")].map(el => el.dataset.diagnostic));
     body.innerHTML = filtered
       .map((item) => {
         const sevCls = item.severity === "critical" ? "pill-err" : item.severity === "warning" ? "pill-warn" : "pill-info";
         const diag = item.runId && item.factoryId ? diagnosisCache.get(`${item.factoryId}:${item.runId}`) : null;
+        const run = sessions.find(s => s.factoryId === item.factoryId && s.sessionId === item.runId);
+        const title = item.specId ? titleFor(item) : item.summary;
+        const hint = item.metadata?.newerPassedRunId ? "同一工单已有后续运行通过本地验证，请先对比两次结果。"
+          : item.category === "approval_required" && item.runId && item.metadata?.kind !== "parallel_merge_conflict"
+            ? `${run ? label(run.currentStage) + "前" : ""}需要人工决定，请核对方案与审批依据。`
+            : failureSummary(item.rootCauseHint);
         const diagHint = diag && !diag.healthy
           ? `自动诊断 [${diag.failureMode || "unknown"}]: ${diag.firstFailureSpan ? `${diag.firstFailureSpan.spanId} (${diag.firstFailureSpan.reason || diag.firstFailureSpan.status})` : ""} ${diag.remediationHints?.[0] ? "· " + diag.remediationHints[0] : ""}`
           : "";
@@ -690,10 +722,10 @@ export function createGlobalConsole({
           actions.push(`<button type="button" class="btn btn-danger btn-sm" data-exc-resolve="${esc(item.id)}" data-exc-action="discard_reconciliation">丢弃并标为已处理</button>`);
         }
         if (item.runId && item.factoryId && item.factoryId !== "_global") {
-          actions.push(`<button type="button" class="btn btn-sm" data-exc-trace="${esc(item.runId)}" data-exc-factory="${esc(item.factoryId)}" data-exc-project="${esc(item.projectId || "")}">查看 Trace 诊断</button>`);
+          actions.push(`<button type="button" class="btn btn-sm" data-exc-trace="${esc(item.runId)}" data-exc-factory="${esc(item.factoryId)}" data-exc-project="${esc(item.projectId || "")}">查看诊断</button>`);
         }
         if (!item.acknowledged) {
-          actions.push(`<button type="button" class="btn btn-sm" data-exc-ack="${esc(item.id)}">确认 (Ack)</button>`);
+          actions.push(`<button type="button" class="btn btn-sm" data-exc-ack="${esc(item.id)}">确认已读</button>`);
         }
         if (item.category !== "approval_required" && item.category !== "needs_reconciliation") {
           actions.push(`<button type="button" class="btn btn-sm" data-exc-resolve="${esc(item.id)}" data-exc-action="acknowledge">关闭</button>`);
@@ -703,18 +735,22 @@ export function createGlobalConsole({
         <article class="attention-item severity-${esc(item.severity)}">
           <div class="item-box-row">
             <div class="action-group">
-              <span class="pill ${sevCls}">${esc(item.severity)}</span>
-              <span class="tag">${esc(item.category)}</span>
-              <strong>${esc(item.summary)}</strong>
+              <span class="pill ${sevCls}">${esc(label(item.severity))}</span>
+              <span class="tag">${esc(label(item.category))}</span>
+              <strong>${esc(title)}</strong>
             </div>
             <span class="meta-text mono">${esc(item.factoryId)}${item.projectId ? ` / ${esc(item.projectId)}` : ""} · ${fmtTime(item.createdAt)}</span>
           </div>
           <div class="diagnosis-hint">
-            <div><strong>根因提示：</strong>${esc(item.rootCauseHint)}</div>
-            ${diagHint ? `<div class="meta-text" style="margin-top:3px;">${esc(diagHint)}</div>` : ""}
+            <div>${esc(hint)}</div>
+            <details class="meta-text" data-diagnostic="${esc(item.id)}" ${expanded.has(item.id) ? "open" : ""}>
+              <summary>原始记录与诊断</summary>
+              <div>${esc(item.summary)}</div><div>${esc(item.rootCauseHint)}</div>
+              <div>${esc(diagHint)}</div>
+            </details>
           </div>
           <div class="item-box-row">
-            <span class="meta-text">${item.acknowledged ? "已确认" : "未确认"}${item.runId ? ` · Run: ${esc(item.runId)}` : ""}</span>
+            <span class="meta-text">${item.acknowledged ? "已确认" : "未确认"}${run ? ` · ${esc(label(run.currentStage))}` : ""}</span>
             <div class="action-group">${actions.join("")}</div>
           </div>
         </article>`;
@@ -806,7 +842,8 @@ export function createGlobalConsole({
       );
       const wait = detail.state?.wait;
       document.getElementById("approval-action-meta").textContent =
-        `工厂: ${factoryId} · 会话: ${runId} · 阶段: ${detail.state?.currentStage || "--"} · 审批ID: ${wait?.approvalId || "无"}`;
+        [titleFor({ ...detail.summary, factoryId }), detail.state?.plan?.summary, ...(detail.state?.plan?.risks || []),
+          `工厂 ${factoryId} · ${label(detail.state?.currentStage)} · 运行 ${runId} · 审批编号 ${wait?.approvalId || "无"}`].filter(Boolean).join("\n");
       const form = document.getElementById("form-approval-action");
       form.dataset.factoryId = factoryId;
       form.dataset.runId = runId;
@@ -882,6 +919,7 @@ export function createGlobalConsole({
   function renderParallelPlans(plans) {
     const body = document.getElementById("global-parallel-body");
     const cnt = document.getElementById("global-parallel-count");
+    document.getElementById("global-parallel-section").hidden = !plans.length;
     if (cnt) cnt.textContent = String(plans.length);
     if (!body) return;
     if (!plans.length) {
@@ -967,12 +1005,18 @@ export function createGlobalConsole({
   }
 
   async function loadAllRequirements(factories) {
+    factorySpecs.clear();
     const tasks = [];
     for (const f of factories) {
       if (!f.valid || f.enabled === false) continue;
       tasks.push(
         (async () => {
-          const pData = await api("GET", `/api/v1/factories/${encodeURIComponent(f.id)}/projects`);
+          const root = `/api/v1/factories/${encodeURIComponent(f.id)}`;
+          const [pData, specData] = await Promise.all([
+            api("GET", root + "/projects"),
+            api("GET", root + "/specs").catch(() => null),
+          ]);
+          factorySpecs.set(f.id, specData?.specs || []);
           const projs = pData.projects || [];
           const reqs = await Promise.allSettled(
             projs.map((p) =>
@@ -1038,6 +1082,7 @@ export function createGlobalConsole({
         renderTopbar(overview);
         renderBreadcrumb();
         renderKpis(overview);
+        renderRunning();
         renderGlobalTopology(overview, sessions);
         renderPool(overview);
         renderRequirements(requirements);

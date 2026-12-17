@@ -1,3 +1,4 @@
+import { label } from "./labels.js";
 import { renderTraceGraph } from "./trace-graph.js";
 import { TraceHistory, consumeTraceStream, traceLanes, abnormal, retryIndex, followSpan, applyLiveHealth, handleTraceKey } from "./trace-stream.js";
 
@@ -46,11 +47,11 @@ const reasons = new Map(Object.entries({
 }));
 const reasonText = value => reasons.get(value) ?? statusName(value);
 const shortId = value => !value ? "未知" : (value.length > 26 ? value.slice(0, 12) + "…" + value.slice(-6) : value);
-const nodeName = span => [span.providerId || span.role || span.tool || span.nodeId || kinds.get(span.kind),
+const nodeName = span => [label(span.providerId || span.role || span.tool || span.nodeId || span.stage || kinds.get(span.kind) || "执行记录"),
   span.attempt != null ? "第 " + span.attempt + " 次" : ""].filter(Boolean).join(" · ");
 const pageSize = 10;
 const statusName = value => statuses.get(value) ?? value ?? "未知";
-const actor = e => e.providerId || e.role || e.tool || e.source;
+const actor = e => label(e.providerId || e.role || e.tool || e.source);
 const dispatch = e => e.kind === "dispatch" || Boolean(e.previousSpanId);
 const stamp = t => t ? new Date(t).toLocaleString("zh-CN", { hour12: false }) : "未知";
 const elapsed = value => value == null ? "未知" : value < 1000 ? `${value} 毫秒` : `${value / 1000} 秒`;
@@ -66,7 +67,7 @@ function coverageText(c) {
   return issues.join(" · ") || (c.complete ? "事件序号连续" : "部分记录不可用");
 }
 
-export function createTraceBoard({ token, esc, onDrillChange }) {
+export function createTraceBoard({ token, esc, onDrillChange, titleFor }) {
   const panel = document.getElementById("panel-trace");
   const views = panel.querySelectorAll("[data-trace-view]");
   const headers = token ? { Authorization: `Bearer ${token}` } : {};
@@ -215,11 +216,14 @@ export function createTraceBoard({ token, esc, onDrillChange }) {
       archiveRows = traces.slice(0, pageSize);
       note(archiveRows.length ? "" : "没有匹配的运行，请检查项目和筛选条件。");
       $("results").innerHTML = archiveRows.map((r, i) => `<article class="trace-record">
-        <div><strong>${esc(r.specId)}</strong><div>${esc(r.projectId || "无项目")} · 需求 ${esc(r.requirementId || "未记录")}</div></div>
-        <div><strong>${esc(r.runId)}</strong><div>Trace ${esc(r.traceId)}</div>
-          ${r.previousRunId ? `<div>源自 ${esc(r.previousRunId)}</div>` : ""}</div>
+        <div><strong>${esc(titleFor(r))}</strong><div>${esc(r.projectId || "无项目")}</div></div>
+        <details><summary>运行信息</summary>
+          <div>工单 ${esc(r.specId)} · 需求 ${esc(r.requirementId || "未记录")}</div>
+          <div>运行 ${esc(r.runId)} · 追踪 ${esc(r.traceId)}</div>
+          <div>流程版本 ${esc(r.workflowVersion || "未知")}</div>
+          ${r.previousRunId ? `<div>源自 ${esc(r.previousRunId)}</div>` : ""}</details>
         <div>${badge(r.liveness === "unconfirmed" ? "unknown" : r.status)}<div>${esc(coverageText(r.coverage))}${r.liveness === "unconfirmed" ? " · 进程待核对" : ""}</div></div>
-        <div>${esc(stamp(r.startedAt))}<div>流程 ${esc(r.workflowVersion?.slice(0, 12) || "未知")}</div></div>
+        <div>${esc(stamp(r.startedAt))}<div>${esc(r.stopReason ? reasonText(r.stopReason) : "")}</div></div>
         <div class="action-group">
           <button type="button" class="btn btn-sm" data-record="${i}" aria-label="查看 ${esc(r.runId)}">查看</button>
           <button type="button" class="btn btn-primary btn-sm" data-record="${i}" data-replay aria-label="回放 ${esc(r.runId)}">回放</button>
@@ -365,12 +369,14 @@ export function createTraceBoard({ token, esc, onDrillChange }) {
     const current = events.at(-1);
     const expanded = $("context").querySelector("details")?.open;
     $("context").innerHTML = `<div class="action-group">
-        <h3>${esc(s.specId)}</h3>${badge(projection.status)}
+        <h3>${esc(titleFor(s))}</h3>${badge(projection.status)}
         <span class="pill pill-info">${live ? "跟随现场" : playTimer ? "历史回放中" : "历史快照"}</span>
-        ${s.previousRunId ? `<button class="btn btn-sm" type="button" data-origin>源自 ${esc(s.previousRunId)}</button>` : ""}
+        ${s.previousRunId ? `<button class="btn btn-sm" type="button" data-origin>查看上一次运行</button>` : ""}
       </div>
-      <div class="meta-text">${esc(factoryId)} / ${esc(s.projectId || "无项目")} · 需求 ${esc(s.requirementId || "未知")} · 运行 ${esc(shortId(s.runId))}</div>
-      <details class="trace-tech" ${expanded ? "open" : ""}><summary>流程 ${esc(shortId(s.workflowVersion))} · Trace ${esc(shortId(s.traceId))}</summary>
+      <div class="meta-text">${esc(factoryId)} / ${esc(s.projectId || "无项目")} · 开始于 ${esc(stamp(s.startedAt))}</div>
+      <details class="trace-tech" ${expanded ? "open" : ""}><summary>运行编号与流程版本</summary>
+        <div>工单 ${esc(s.specId)} · 需求 ${esc(s.requirementId || "未记录")}</div>
+        ${s.previousRunId ? `<div>上次运行 ${esc(s.previousRunId)}</div>` : ""}
         <div>运行 ID ${esc(s.runId)}</div><div>流程版本 ${esc(s.workflowVersion || "未知")}</div><div>Trace ID ${esc(s.traceId)}</div></details>`;
     $("outcomes").innerHTML = `回执记录 · 本地验证 ${badge(projection.local)} 投递 ${badge(projection.delivery)} 生效 ${badge(projection.live)}
       <div class="meta-text">这里保留当时的记录，当前版本与证据有效性请看会话详情。</div>`;
@@ -585,7 +591,7 @@ export function createTraceBoard({ token, esc, onDrillChange }) {
     $("count").textContent = `事件序列 · ${rows.length} 条`;
     $("rows").innerHTML = page.map(e => `<button type="button" class="trace-row" data-jump="${e.seq}" aria-pressed="${e.seq === chosen}">
       <code>#${e.seq}</code><time title="${esc(e.ts)}">${esc(stamp(e.ts))}</time>
-      <strong>${esc(actor(e))}</strong><span>${esc(e.type)}${e.previousSpanId ? " · 改派" : ""}${e.reason ? ` · ${esc(e.previousSpanId && e.reason === "provider_failed" ? "前次执行失败" : reasonText(e.reason))}` : ""}</span>${badge(e.status)}</button>`).join("")
+      <strong>${esc(actor(e))}</strong><span>${esc(label(e.type))}${e.previousSpanId ? " · 改派" : ""}${e.reason ? ` · ${esc(e.previousSpanId && e.reason === "provider_failed" ? "前次执行失败" : reasonText(e.reason))}` : ""}</span>${badge(e.status)}</button>`).join("")
       || `<div class="empty-state">当前范围没有匹配的事件。</div>`;
     pager("event-pages", eventPage, (eventPage + 1) * pageSize < rows.length);
     if (focus) {
@@ -747,8 +753,8 @@ export function createTraceBoard({ token, esc, onDrillChange }) {
                 <div class="trace-analytics-card">
                   <strong>首个故障点</strong>
                   ${d.firstFailureSpan
-                    ? `<div><button type="button" class="trace-text" data-span="${esc(d.firstFailureSpan.spanId)}">${esc(d.firstFailureSpan.spanId)}</button> · ${esc(d.firstFailureSpan.status)}${d.firstFailureSpan.reason ? ` (${esc(d.firstFailureSpan.reason)})` : ""}</div>
-                       <div class="meta-text">阶段: ${esc(d.firstFailureSpan.stage || "--")} · 执行者: ${esc(d.firstFailureSpan.providerId || d.firstFailureSpan.role || "--")}</div>`
+                    ? `<div><button type="button" class="trace-text" data-span="${esc(d.firstFailureSpan.spanId)}">${esc(nodeName(d.firstFailureSpan))}</button> · ${esc(statusName(d.firstFailureSpan.status))}${d.firstFailureSpan.reason ? ` (${esc(reasonText(d.firstFailureSpan.reason))})` : ""}</div>
+                       <div class="meta-text">阶段: ${esc(label(d.firstFailureSpan.stage || "--"))} · 执行者: ${esc(label(d.firstFailureSpan.providerId || d.firstFailureSpan.role || "--"))}</div>`
                     : `<div class="meta-text">未定位到具体失败 Span</div>`}
                 </div>
                 <div class="trace-analytics-card">
@@ -785,7 +791,7 @@ export function createTraceBoard({ token, esc, onDrillChange }) {
               <strong>关键路径 Span (Top ${cp.criticalPath.spans.length})</strong>
               ${cp.criticalPath.spans.slice(0, 6).map(s =>
                 `<div class="item-box-row">
-                  <button type="button" class="trace-text" data-span="${esc(s.spanId)}">${esc(s.spanId)}</button>
+                  <button type="button" class="trace-text" data-span="${esc(s.spanId)}" title="${esc(s.spanId)}">${esc(nodeName(s))}</button>
                   <span class="num">${elapsed(s.totalMs)} (${Math.round((s.shareOfCriticalPath || 0) * 100)}%)</span>
                 </div>`).join("") || `<div class="meta-text">暂无计时 Span</div>`}
             </div>
@@ -830,7 +836,7 @@ export function createTraceBoard({ token, esc, onDrillChange }) {
     const diff = await read(path(null, "/compare", { runA, runB, projectId }));
     if (analyticsMode !== "compare") return;
     const options = others.map(r =>
-      `<option value="${esc(r.runId)}" ${r.runId === runA ? "selected" : ""}>${esc(r.runId)} (${esc(statusName(r.status))})</option>`
+      `<option value="${esc(r.runId)}" ${r.runId === runA ? "selected" : ""}>${esc(titleFor(r))} · ${esc(stamp(r.startedAt))} (${esc(statusName(r.status))})</option>`
     ).join("");
     box.innerHTML = `
       <div class="trace-bar">
