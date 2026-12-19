@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Run a deterministic, size-balanced shard of the compiled node:test suite.
+// Run a deterministic, runtime-weighted shard of the compiled node:test suite.
 // CI uses this to split the slow Windows suite across runners without changing
 // per-runner test concurrency. Every compiled test file belongs to exactly one shard.
 import { spawn } from "node:child_process";
@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const defaultTestsDir = path.join(packageRoot, "dist", "tests");
+const defaultWeightsPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "test-shard-weights.json");
 
 export function parseShardArgs(args) {
   if (args.length !== 2) {
@@ -35,6 +36,34 @@ export function discoverTestFiles(testsDir) {
   });
 }
 
+export function loadShardWeights(weightsPath = defaultWeightsPath) {
+  const raw = JSON.parse(fs.readFileSync(weightsPath, "utf8"));
+  const secondsByFile = raw?.secondsByFile;
+  const fallbackSecondsPerKb = raw?.fallbackSecondsPerKb;
+  if (!secondsByFile || typeof secondsByFile !== "object" || Array.isArray(secondsByFile)) {
+    throw new Error("shard weights file must define secondsByFile");
+  }
+  if (typeof fallbackSecondsPerKb !== "number" || !Number.isFinite(fallbackSecondsPerKb) || fallbackSecondsPerKb <= 0) {
+    throw new Error("shard weights file must define a positive fallbackSecondsPerKb");
+  }
+  for (const [name, seconds] of Object.entries(secondsByFile)) {
+    if (!name.endsWith(".test.js")) {
+      throw new Error(`shard weight key must be a compiled test file: ${name}`);
+    }
+    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+      throw new Error(`shard weight for ${name} must be a positive number`);
+    }
+  }
+  return { secondsByFile, fallbackSecondsPerKb };
+}
+
+export function weightTestFiles(files, weights) {
+  return files.map((file) => ({
+    ...file,
+    weight: weights.secondsByFile[file.path] ?? (file.size / 1024) * weights.fallbackSecondsPerKb,
+  }));
+}
+
 export function assignShards(files, total) {
   if (!Number.isInteger(total) || total < 1) {
     throw new Error("shard total must be a positive integer");
@@ -42,7 +71,12 @@ export function assignShards(files, total) {
   if (files.length < total) {
     throw new Error("not enough test files to fill every shard");
   }
-  const ordered = [...files].sort((a, b) => b.size - a.size || a.path.localeCompare(b.path));
+  for (const file of files) {
+    if (typeof file.weight !== "number" || !Number.isFinite(file.weight) || file.weight <= 0) {
+      throw new Error(`test file weight must be a positive number: ${file.path}`);
+    }
+  }
+  const ordered = [...files].sort((a, b) => b.weight - a.weight || a.path.localeCompare(b.path));
   const shards = Array.from({ length: total }, () => ({ weight: 0, files: [] }));
   for (const file of ordered) {
     let target = shards[0];
@@ -50,7 +84,7 @@ export function assignShards(files, total) {
       if (shard.weight < target.weight) target = shard;
     }
     target.files.push(file.path);
-    target.weight += file.size;
+    target.weight += file.weight;
   }
   return shards.map((shard) => shard.files.sort());
 }
@@ -74,7 +108,8 @@ function main() {
   }
   let selected;
   try {
-    selected = assignShards(files, parsed.total)[parsed.index - 1];
+    const weighted = weightTestFiles(files, loadShardWeights());
+    selected = assignShards(weighted, parsed.total)[parsed.index - 1];
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 2;
