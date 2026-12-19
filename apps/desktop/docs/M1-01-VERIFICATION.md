@@ -5,10 +5,11 @@
 - 基线提交：`e1e7de46fcb2c0aaaf225ffb319f9cb6a6f71e9d`
 - 本地分支：`feat/desktop-m1-skeleton`（保留原 worktree 与提交历史，本地重命名，未 push）
 - 对应复核：`REVIEW-M1-01.md`（Conditional Pass，无 P0）与 `REVIEW-M1-01-R2.md`（Conditional Pass，P1-R2）
+- R3 复核：`REVIEW-M1-01-R3.md`（Fail，P1-R3 换行敏感契约测试；本提交已修复）
 
 ## 1. 模型回执核对
 
-`orca orchestration worker-show --dispatch ctx_4e947ac2b3b5 --json` 回执：
+R2 修复派单 `orca orchestration worker-show --dispatch ctx_4e947ac2b3b5 --json` 与 R3 修复派单 `orca orchestration worker-show --dispatch ctx_47548371f286 --json` 回执：
 
 - 派单与协调者标签为 `codex`；
 - `settings.configured`：`model=deepseek-v4.1-flash`，`effort=high`；
@@ -75,6 +76,12 @@ exit 0
 - 零弹窗检查：Python runner 及其拉起的 Vite/Cargo 子进程均使用 `CREATE_NO_WINDOW`；默认 release 与冒烟二进制均为 PE `Subsystem=2` GUI 子系统。未观测到控制台窗口。
 - 未新增 npm/Cargo crate 版本；`pnpm-lock.yaml` 与 `Cargo.lock` 保持锁定公开 registry 来源。
 
+### 2.5 P1-R3：契约测试换行归一化
+
+- 复核在 `core.autocrlf=true` 的独立检出中复现失败：`git ls-files --eol` 显示测试文件为 `i/lf w/crlf`，`m1-01-contract.test.ts` 第 184-187 行使用原始字符串拼接 `\n` 做紧邻断言，遇 CRLF 时 `test:contract` 与 `test` 均 exit 1。
+- 最小修复：仅为 `apps/desktop/src/test/m1-01-contract.test.ts` 的 `read()` 增加 `.replace(/\r\n/g, "\n")` 换行归一化；未修改任何安全断言、生产代码或 feature gate。
+- 修复验证：在全新、独立的 `core.autocrlf=true` 克隆（检出确认为 `i/lf w/crlf`）中，`test:contract` 6/6 通过且 exit 0、`test` 11/11 通过且 exit 0；原 worktree 的 `w/lf` 状态同样为 exit 0。
+
 ## 3. 依赖、feature 与锁文件
 
 - `src-tauri/Cargo.toml` 的 `[dev-dependencies]` 增加 `tauri = { version = "2", features = ["test", "tray-icon"] }`，用于对真实运行时配置/托盘资源查询的测试；R2 追加 `[features] default = []` 与 `tray-smoke = []`，用于隔离烟测构建。未引入新 crate 版本、私有包、付费包或全局安装。
@@ -88,12 +95,12 @@ exit 0
 | `pnpm --dir apps/desktop install --frozen-lockfile --prefer-offline` | 0 | 已是最新，冻结安装通过（335ms） |
 | `pnpm --dir apps/desktop run typecheck` | 0 | `tsc --noEmit` 通过 |
 | `pnpm --dir apps/desktop run lint` | 0 | ESLint 通过 |
-| `pnpm --dir apps/desktop run test` | 0 | 2 个测试文件，11 个用例通过 |
-| `pnpm --dir apps/desktop run test:contract` | 0 | 6 个契约用例通过 |
+| `pnpm --dir apps/desktop run test` | 0 | 2 个测试文件，11 个用例通过；LF 工作树与 `core.autocrlf=true` 独立克隆均通过 |
+| `pnpm --dir apps/desktop run test:contract` | 0 | 6 个契约用例通过；LF 工作树与 `core.autocrlf=true` 独立克隆均通过 |
 | `pnpm --dir apps/desktop run test:rust` | 0 | 6 个 Rust 单测通过，另 doc/main 0 |
 | `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml -q` | 0 | 锁文件约束下 6 个单测通过 |
 | `cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check` | 0 | Rust 格式通过 |
-| `pnpm --dir apps/desktop run build` | 0 | Vite 与 Tauri release 构建通过，`vite v6.4.6` 产物成功，release 编译 21.22s |
+| `pnpm --dir apps/desktop run build` | 0 | Vite 与 Tauri release 构建通过，`vite v6.4.6` 产物成功，release 首次编译 21.22s（P1-R3 复跑增量 33.30s） |
 | `pnpm --dir apps/desktop run test:tray`（显式 `tray-smoke` feature，隔离 `target-tray-smoke`） | 0 | 独立 feature 构建 + 真实托盘隐藏/恢复/关闭拦截/退出冒烟通过，详见 §2.1 |
 | `pnpm --dir apps/desktop run test:release-security` | 0 | PE GUI 检查通过；默认 release 无烟测环境变量/driver/report 字符串；环境变量触发行为检查通过；显式 feature 二进制可检出标记 |
 | PE 头只读解析（Python `struct`，由 `test:release-security` 执行） | 0 | 详情与真实输出见下方说明 |
@@ -107,6 +114,7 @@ PE 与安全扫描：默认 release 产物位于 `apps/desktop/src-tauri/target/
 
 1. 初始托盘烟测调用 Python `Popen(..., windowsHide=True)` 返回 exit 1（`TypeError: Popen.__init__() got an unexpected keyword argument 'windowsHide'`）；改用 `CREATE_NO_WINDOW` 后重新构建并复跑，最终 exit 0。
 2. 初次契约测试同步阶段因前端 camelCase 与 Rust snake_case 名称不一致出现一次 exit 1；已修正契约断言后重跑，最终 exit 0。
+3. R3 在 `core.autocrlf=true` 的独立克隆中复现 `test`/`test:contract` 均 exit 1（`m1-01-contract.test.ts:184` CRLF 紧邻断言）；已在 `read()` 归一化换行并在 CRLF 独立克隆复验 exit 0。
 
 ## 5. Windows 零弹窗检查结论与边界
 
