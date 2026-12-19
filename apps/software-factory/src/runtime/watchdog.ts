@@ -4,6 +4,7 @@ import { loadFactoryConfig } from "../config/loader.js";
 import { spawnSync } from "node:child_process";
 import { resourceLockPath } from "../engine/execution-nodes.js";
 import { hasReconciliationMarker } from "./recovery.js";
+import { isProcessInstanceAlive, isProcessInstanceToken } from "./process-instance.js";
 import { loadRunState, writeJsonAtomic } from "../engine/gate.js";
 import { readSessionEvents } from "../kernel/event-bus.js";
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
@@ -259,9 +260,10 @@ export function inspectOwnerProcess(runDir: string, heartbeat = readRunHeartbeat
     if (!stat) return result("owner_missing");
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024) return result("owner_invalid");
     const marker = fs.readFileSync(file, "utf8");
-    const { pid, nonce } = JSON.parse(marker);
+    const { pid, nonce, instanceId } = JSON.parse(marker);
     if (!Number.isSafeInteger(pid) || pid <= 0 || typeof nonce !== "string" ||
         !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(nonce)) return result("owner_invalid");
+    if (instanceId !== undefined && !isProcessInstanceToken(instanceId)) return result("owner_invalid");
     ownerPid = pid;
     if ((liveInKernel && pid !== process.pid) ||
         (heartbeat?.pid && heartbeat.pid !== pid && Date.parse(heartbeat.updatedAt) >= stat.mtimeMs)) {
@@ -272,6 +274,15 @@ export function inspectOwnerProcess(runDir: string, heartbeat = readRunHeartbeat
     } catch (error) {
       return result((error as NodeJS.ErrnoException).code === "ESRCH" && !liveInKernel &&
         fs.readFileSync(file, "utf8") === marker ? "owner_dead" : "owner_conflict");
+    }
+    if (instanceId) {
+      const instanceAlive = isProcessInstanceAlive(instanceId);
+      if (instanceAlive === false) {
+        return result(!liveInKernel && fs.readFileSync(file, "utf8") === marker ? "owner_dead" : "owner_conflict");
+      }
+      if (instanceAlive === true && fs.readFileSync(file, "utf8") === marker) {
+        return result("owner_present");
+      }
     }
     // Reject a reused PID whose current process started after this marker was written.
     const birth = pid === process.pid ? performance.timeOrigin : process.platform === "win32" ? NaN :
@@ -310,7 +321,7 @@ function inspectResourceLease(home: string | undefined, id: string | undefined, 
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!stat) return "missing";
     if (!stat.isFile() || stat.size > 128) return "unconfirmed";
-    const pid = /^(\d+)-[a-f0-9-]{36}$/i.exec(fs.readFileSync(file, "utf8"))?.[1];
+    const pid = /^(\d+)-[a-f0-9-]{36}(?:\.[a-f0-9]{48})?$/i.exec(fs.readFileSync(file, "utf8"))?.[1];
     return !pid ? "unconfirmed" : Number(pid) === ownerPid ? "owner_matches" : "conflict";
   } catch { return "unconfirmed"; }
 }
