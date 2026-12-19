@@ -1,4 +1,6 @@
-// From the SF package after build: node scripts/pa-soak.mjs --mode smoke|soak --out NEW_DIRECTORY
+// From the SF package after build:
+//   node scripts/pa-soak.mjs --mode smoke|soak --out NEW_DIRECTORY
+//   node scripts/pa-soak.mjs --mode summary --in EXISTING_DIRECTORY
 // This observes the synthetic loopback boundary only. It never dispatches a real executor.
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -7,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 
@@ -158,12 +160,19 @@ async function observeRound({ dist, root, anchor, round }) {
       exception: alerts.items[0].category, sequences: stream.map(e => e.seq), revokedStatus: await revoke(submit(id)),
     };
   });
-  fs.rmSync(home, { recursive: true, maxRetries: 3 });
+  fs.rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   return { anchor: fixed, evidence };
 }
 
-const roundTimeoutMs = 30_000;
-const maxGapMs = 90_000;
+export const SOAK_TARGET_MS = 72 * 60 * 60 * 1000;
+export const SOAK_INTERVAL_MS = 60_000;
+export const SMOKE_TARGET_MS = 1000;
+export const SMOKE_INTERVAL_MS = 1000;
+export const MAX_GAP_MS = 90_000;
+export const ROUND_TIMEOUT_MS = 30_000;
+
+const roundTimeoutMs = ROUND_TIMEOUT_MS;
+const maxGapMs = MAX_GAP_MS;
 const now = () => ({ wall: Date.now(), steady: performance.now() });
 
 // Sleep or a clock adjustment must not turn a short observation into a pass.
@@ -195,12 +204,13 @@ export async function runSoak(mode, out, dist = new URL("../dist/", import.meta.
   if (!["smoke", "soak"].includes(mode) || !out) throw Error("expected --mode smoke|soak --out NEW_DIRECTORY");
   const { writeJsonAtomic } = await import(dist + "src/engine/gate.js");
   fs.mkdirSync(out); // Exclusive reservation. Never resume, merge or overwrite an earlier observation.
-  const targetMs = mode === "soak" ? 72 * 60 * 60 * 1000 : 1000;
-  const intervalMs = mode === "soak" ? 60_000 : 1000;
+  const targetMs = mode === "soak" ? SOAK_TARGET_MS : SMOKE_TARGET_MS;
+  const intervalMs = mode === "soak" ? SOAK_INTERVAL_MS : SMOKE_INTERVAL_MS;
   const start = now();
   const report = {
     mode, status: "running", scope: "synthetic-loopback", pid: process.pid,
-    startedAt: new Date(start.wall).toISOString(), targetMs, intervalMs, maxGapMs, roundTimeoutMs,
+    startedAt: new Date(start.wall).toISOString(), firstRoundAt: null, lastRoundAt: null,
+    targetMs, intervalMs, maxGapMs, roundTimeoutMs,
     rounds: 0, largestGapMs: 0, lastRoundMs: 0, observedMs: 0, qualified72h: false,
   };
   function publish() {
@@ -218,15 +228,20 @@ export async function runSoak(mode, out, dist = new URL("../dist/", import.meta.
       const round = report.rounds + 1;
       const result = await boundedRound({ dist, root, anchor, round });
       const end = now();
+      const roundAt = new Date(end.wall).toISOString();
       report.lastRoundMs = checkedGap(begin, end, roundTimeoutMs);
       const gapMs = previous ? checkedGap(previous, end) : 0;
       report.largestGapMs = Math.max(report.largestGapMs, gapMs);
-      first ??= end;
+      if (!first) {
+        first = end;
+        report.firstRoundAt = roundAt;
+      }
+      report.lastRoundAt = roundAt;
       previous = end;
       anchor ??= result.anchor;
       report.observedMs = Math.floor(Math.min(end.wall - first.wall, end.steady - first.steady));
       fs.appendFileSync(path.join(out, "rounds.jsonl"), JSON.stringify({
-        round, at: new Date(end.wall).toISOString(), gapMs, durationMs: report.lastRoundMs,
+        round, at: roundAt, gapMs, durationMs: report.lastRoundMs,
         anchor: { status: anchor.snapshot.status, seq: anchor.snapshot.cursor.seq, owner: "original-owner",
           digest: createHash("sha256").update(JSON.stringify(result.anchor)).digest("hex") },
         ...result.evidence,
@@ -237,7 +252,11 @@ export async function runSoak(mode, out, dist = new URL("../dist/", import.meta.
       await delay(intervalMs);
     }
     report.status = "passed";
-    report.qualified72h = mode === "soak";
+    report.qualified72h =
+      mode === "soak" &&
+      report.observedMs >= SOAK_TARGET_MS &&
+      report.rounds >= 2 &&
+      report.largestGapMs <= maxGapMs;
     publish();
     return report;
   } catch (error) {
@@ -247,7 +266,339 @@ export async function runSoak(mode, out, dist = new URL("../dist/", import.meta.
     publish();
     throw error;
   } finally {
-    if (root) fs.rmSync(root, { recursive: true, maxRetries: 3 });
+    if (root) fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+function isValidAnchor(anchor) {
+  return Boolean(
+    anchor &&
+    typeof anchor === "object" &&
+    anchor.status === "running" &&
+    anchor.owner === "original-owner" &&
+    typeof anchor.seq === "number" &&
+    Number.isInteger(anchor.seq) &&
+    anchor.seq >= 1 &&
+    typeof anchor.digest === "string" &&
+    /^[a-f0-9]{64}$/.test(anchor.digest),
+  );
+}
+
+function anchorsEqual(a, b) {
+  return Boolean(a && b) &&
+    a.status === b.status &&
+    a.seq === b.seq &&
+    a.owner === b.owner &&
+    a.digest === b.digest;
+}
+
+function hasValidEvidence(row) {
+  return (
+    row.requirementId === "probe-" + row.round &&
+    row.attemptsBeforeReplay === 1 &&
+    row.redelivered === false &&
+    row.exception === "needs_reconciliation" &&
+    Array.isArray(row.sequences) &&
+    row.sequences.length === 3 &&
+    row.sequences[0] === 2 &&
+    row.sequences[1] === 3 &&
+    row.sequences[2] === 4 &&
+    row.revokedStatus === 401
+  );
+}
+
+// Strictly read-only audit of an observation directory. Never writes, mutates, or echoes raw local paths.
+export function summarizeSoak(dir, options = {}) {
+  if (!dir || typeof dir !== "string") {
+    throw Error("expected --mode summary --in EXISTING_DIRECTORY");
+  }
+  let stat;
+  try {
+    stat = fs.statSync(dir);
+  } catch {
+    throw Error("observation directory does not exist");
+  }
+  if (!stat.isDirectory()) {
+    throw Error("observation path is not a directory");
+  }
+
+  const nowMs = typeof options.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const violations = [];
+  const addViolation = code => {
+    if (!violations.includes(code)) violations.push(code);
+  };
+
+  let status = null;
+  const statusPath = path.join(dir, "status.json");
+  if (!fs.existsSync(statusPath)) {
+    addViolation("missing_status_json");
+  } else {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(statusPath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        status = parsed;
+      } else {
+        addViolation("invalid_status_json");
+      }
+    } catch {
+      addViolation("invalid_status_json");
+    }
+  }
+
+  const mode = status?.mode === "smoke" || status?.mode === "soak" ? status.mode : "unknown";
+  const scope = typeof status?.scope === "string" && status.scope ? status.scope : "unknown";
+  const reportedStatus = typeof status?.status === "string" ? status.status : null;
+  const reportedTargetMs = typeof status?.targetMs === "number" && Number.isFinite(status.targetMs) ? status.targetMs : null;
+  const reportedIntervalMs = typeof status?.intervalMs === "number" && Number.isFinite(status.intervalMs) ? status.intervalMs : null;
+  const reportedMaxGapMs = typeof status?.maxGapMs === "number" && Number.isFinite(status.maxGapMs) ? status.maxGapMs : null;
+  const reportedRoundTimeoutMs = typeof status?.roundTimeoutMs === "number" && Number.isFinite(status.roundTimeoutMs) ? status.roundTimeoutMs : null;
+  const reportedObservedMs = typeof status?.observedMs === "number" && Number.isFinite(status.observedMs) ? status.observedMs : 0;
+  const reportedRounds = typeof status?.rounds === "number" && Number.isInteger(status.rounds) && status.rounds >= 0 ? status.rounds : null;
+  const reportedLargestGapMs = typeof status?.largestGapMs === "number" && Number.isFinite(status.largestGapMs) ? status.largestGapMs : 0;
+
+  if (reportedMaxGapMs !== null && (reportedMaxGapMs <= 0 || reportedMaxGapMs > MAX_GAP_MS)) {
+    addViolation("invalid_max_gap_config");
+  }
+  if (reportedRoundTimeoutMs !== null && (reportedRoundTimeoutMs <= 0 || reportedRoundTimeoutMs > ROUND_TIMEOUT_MS)) {
+    addViolation("invalid_round_timeout_config");
+  }
+
+  const effectiveMaxGapMs = reportedMaxGapMs !== null && reportedMaxGapMs > 0 ? Math.min(reportedMaxGapMs, MAX_GAP_MS) : MAX_GAP_MS;
+  const effectiveRoundTimeoutMs = reportedRoundTimeoutMs !== null && reportedRoundTimeoutMs > 0 ? Math.min(reportedRoundTimeoutMs, ROUND_TIMEOUT_MS) : ROUND_TIMEOUT_MS;
+
+  const roundsPath = path.join(dir, "rounds.jsonl");
+  let samples = 0;
+  let firstRoundAt = null;
+  let lastRoundAt = null;
+  let firstRoundAtMs = null;
+  let lastRoundAtMs = null;
+  let prevAtMs = null;
+  let maxRecordedGapMs = 0;
+  let maxWallGapMs = 0;
+  let maxRoundDurationMs = 0;
+  let gapViolationCount = 0;
+  let firstAnchor = null;
+  let anchorConsistent = true;
+  let invariantsPassed = true;
+
+  if (!fs.existsSync(roundsPath)) {
+    if ((reportedRounds !== null && reportedRounds > 0) || reportedStatus === "passed") {
+      addViolation("missing_rounds_jsonl");
+      anchorConsistent = false;
+      invariantsPassed = false;
+    }
+  } else {
+    const raw = fs.readFileSync(roundsPath, "utf8");
+    const lines = raw.trim().length === 0 ? [] : raw.replace(/\r?\n$/, "").split(/\r?\n/);
+    for (const line of lines) {
+      let row;
+      try {
+        row = JSON.parse(line);
+      } catch {
+        addViolation("malformed_round_line");
+        anchorConsistent = false;
+        invariantsPassed = false;
+        continue;
+      }
+      if (!row || typeof row !== "object" || Array.isArray(row)) {
+        addViolation("malformed_round_line");
+        anchorConsistent = false;
+        invariantsPassed = false;
+        continue;
+      }
+      samples++;
+      if (row.round !== samples) {
+        addViolation("non_sequential_round");
+      }
+
+      const atMs = typeof row.at === "string" ? Date.parse(row.at) : Number.NaN;
+      if (!Number.isFinite(atMs)) {
+        addViolation("invalid_round_timestamp");
+      } else {
+        if (firstRoundAtMs === null) {
+          firstRoundAtMs = atMs;
+          firstRoundAt = row.at;
+        }
+        lastRoundAtMs = atMs;
+        lastRoundAt = row.at;
+        if (prevAtMs !== null) {
+          const wallDeltaMs = atMs - prevAtMs;
+          if (wallDeltaMs <= 0) {
+            addViolation("clock_non_monotonic");
+          } else {
+            maxWallGapMs = Math.max(maxWallGapMs, Math.ceil(wallDeltaMs));
+            if (wallDeltaMs > effectiveMaxGapMs) {
+              gapViolationCount++;
+              addViolation("wall_gap_exceeded");
+            }
+          }
+        }
+        prevAtMs = atMs;
+      }
+
+      if (typeof row.durationMs !== "number" || !Number.isFinite(row.durationMs) || row.durationMs <= 0 || row.durationMs > effectiveRoundTimeoutMs) {
+        addViolation("round_duration_out_of_bounds");
+      } else {
+        maxRoundDurationMs = Math.max(maxRoundDurationMs, row.durationMs);
+      }
+
+      if (samples === 1) {
+        if (row.gapMs !== 0) {
+          gapViolationCount++;
+          addViolation("warmup_round_nonzero_gap");
+        }
+      } else if (typeof row.gapMs !== "number" || !Number.isFinite(row.gapMs) || row.gapMs <= 0) {
+        gapViolationCount++;
+        addViolation("recorded_gap_invalid");
+      } else {
+        maxRecordedGapMs = Math.max(maxRecordedGapMs, row.gapMs);
+        if (row.gapMs > effectiveMaxGapMs) {
+          gapViolationCount++;
+          addViolation("recorded_gap_exceeded");
+        }
+      }
+
+      if (firstAnchor === null) {
+        if (!isValidAnchor(row.anchor)) {
+          anchorConsistent = false;
+          addViolation("invalid_anchor");
+        } else {
+          firstAnchor = row.anchor;
+        }
+      } else if (!isValidAnchor(row.anchor) || !anchorsEqual(firstAnchor, row.anchor)) {
+        anchorConsistent = false;
+        addViolation("anchor_drift");
+      }
+
+      if (!hasValidEvidence(row)) {
+        invariantsPassed = false;
+        addViolation("evidence_invariant_failed");
+      }
+    }
+  }
+
+  if (samples === 0) {
+    anchorConsistent = false;
+    invariantsPassed = false;
+  }
+
+  const warmupRounds = samples > 0 ? 1 : 0;
+  const effectiveSamples = Math.max(0, samples - warmupRounds);
+  const roundsWallSpanMs =
+    samples >= 2 && firstRoundAtMs !== null && lastRoundAtMs !== null
+      ? Math.max(0, Math.floor(lastRoundAtMs - firstRoundAtMs))
+      : 0;
+  const effectiveObservedMs = samples >= 2 ? Math.max(0, Math.min(reportedObservedMs, roundsWallSpanMs)) : 0;
+  const largestGapMs = Math.max(reportedLargestGapMs, maxRecordedGapMs, maxWallGapMs);
+
+  if (reportedRounds !== null && samples !== reportedRounds) {
+    addViolation("round_count_mismatch");
+  }
+  if (largestGapMs > effectiveMaxGapMs) {
+    addViolation("gap_limit_exceeded");
+  }
+  if (mode === "smoke" && status?.qualified72h === true) {
+    addViolation("smoke_cannot_qualify_72h");
+  }
+  if (status && mode === "unknown") {
+    addViolation("unknown_mode");
+  }
+
+  let derivedStatus;
+  if (!status) {
+    derivedStatus = "invalid";
+  } else if (reportedStatus === "running") {
+    const updatedMs = typeof status.updatedAt === "string" ? Date.parse(status.updatedAt) : Number.NaN;
+    if (!Number.isFinite(updatedMs) || nowMs - updatedMs > effectiveMaxGapMs) {
+      derivedStatus = "interrupted";
+      addViolation("run_interrupted_stale");
+    } else {
+      derivedStatus = "running";
+      addViolation("run_in_progress");
+    }
+  } else if (reportedStatus === "failed") {
+    derivedStatus = "failed";
+    addViolation("run_failed");
+  } else if (reportedStatus === "passed") {
+    if (samples < 2) {
+      addViolation("insufficient_samples");
+    }
+    if (mode === "smoke" && effectiveObservedMs < SMOKE_TARGET_MS) {
+      addViolation("smoke_duration_not_met");
+    }
+    if (mode === "soak") {
+      if (reportedTargetMs === null || reportedTargetMs < SOAK_TARGET_MS) {
+        addViolation("soak_target_below_72h");
+      }
+      if (effectiveObservedMs < SOAK_TARGET_MS) {
+        addViolation("soak_duration_not_met");
+      }
+      if (status.qualified72h !== true) {
+        addViolation("status_not_qualified_72h");
+      }
+    }
+    derivedStatus = violations.length === 0 ? "passed" : "invalid";
+  } else {
+    addViolation("unknown_status");
+    derivedStatus = "invalid";
+  }
+
+  const qualified72h =
+    mode === "soak" &&
+    derivedStatus === "passed" &&
+    status?.qualified72h === true &&
+    reportedTargetMs !== null &&
+    reportedTargetMs >= SOAK_TARGET_MS &&
+    effectiveObservedMs >= SOAK_TARGET_MS &&
+    samples >= 2 &&
+    samples === reportedRounds &&
+    largestGapMs <= MAX_GAP_MS &&
+    gapViolationCount === 0 &&
+    anchorConsistent &&
+    invariantsPassed &&
+    violations.length === 0;
+
+  return {
+    schemaVersion: "pa-soak-summary/v1",
+    readOnly: true,
+    mode,
+    scope,
+    status: derivedStatus,
+    reportedStatus,
+    startedAt: typeof status?.startedAt === "string" ? status.startedAt : null,
+    updatedAt: typeof status?.updatedAt === "string" ? status.updatedAt : null,
+    firstRoundAt,
+    lastRoundAt,
+    targetMs: reportedTargetMs,
+    intervalMs: reportedIntervalMs,
+    maxGapMs: reportedMaxGapMs,
+    roundTimeoutMs: reportedRoundTimeoutMs,
+    reportedObservedMs,
+    roundsWallSpanMs,
+    effectiveObservedMs,
+    warmupRounds,
+    samples,
+    effectiveSamples,
+    reportedRounds,
+    largestGapMs,
+    maxRecordedGapMs,
+    maxWallGapMs,
+    maxRoundDurationMs,
+    gapViolationCount,
+    anchorDigest: firstAnchor?.digest ?? null,
+    anchorConsistent,
+    invariantsPassed,
+    qualified72h,
+    violations,
+  };
+}
+
+function isEntrypoint() {
+  if (!isMainThread || !process.argv[1]) return false;
+  try {
+    return pathToFileURL(fs.realpathSync(process.argv[1])).href === pathToFileURL(fs.realpathSync(fileURLToPath(import.meta.url))).href;
+  } catch {
+    return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
   }
 }
 
@@ -261,7 +612,18 @@ if (!isMainThread && workerData?.task === "claim") {
   parentPort.postMessage(ledger.claim(scope, id, 1, "second"));
 } else if (!isMainThread && workerData?.task === "observe") {
   parentPort.postMessage(await observeRound(workerData));
-} else if (isMainThread && process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  const { values } = parseArgs({ options: { mode: { type: "string" }, out: { type: "string" } } });
-  console.log(JSON.stringify(await runSoak(values.mode, values.out)));
+} else if (isEntrypoint()) {
+  const { values } = parseArgs({
+    options: {
+      mode: { type: "string" },
+      out: { type: "string" },
+      in: { type: "string" },
+    },
+  });
+  if (values.mode === "summary") {
+    if (values.out) throw Error("summary mode is read-only; pass --in EXISTING_DIRECTORY without --out");
+    console.log(JSON.stringify(summarizeSoak(values.in)));
+  } else {
+    console.log(JSON.stringify(await runSoak(values.mode, values.out)));
+  }
 }
