@@ -96,10 +96,10 @@ exit 0
 | `pnpm --dir apps/desktop run build` | 0 | Vite 与 Tauri release 构建通过，`vite v6.4.6` 产物成功，release 编译 21.22s |
 | `pnpm --dir apps/desktop run test:tray`（显式 `tray-smoke` feature，隔离 `target-tray-smoke`） | 0 | 独立 feature 构建 + 真实托盘隐藏/恢复/关闭拦截/退出冒烟通过，详见 §2.1 |
 | `pnpm --dir apps/desktop run test:release-security` | 0 | PE GUI 检查通过；默认 release 无烟测环境变量/driver/report 字符串；环境变量触发行为检查通过；显式 feature 二进制可检出标记 |
-| PE 头只读解析（Node 读取 release EXE） | 0 | 详情与真实输出见下方说明 |
+| PE 头只读解析（Python `struct`，由 `test:release-security` 执行） | 0 | 详情与真实输出见下方说明 |
 | `git diff --check` | 0 | 无空白错误 |
-| `python -I -B scripts/check_pr.py` | 1（提交前验证） | 返回 `rejected dirty`（未提交工作区）；提交后须在该 worktree 复跑并记录最终 exit 0 |
-| `python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance` | 0（提交前验证） | `status=pass`，`scanned_files=426`，`finding_count=0`；提交后复跑记录最终 exit 0 |
+| `python -I -B scripts/check_pr.py` | 0 | 代码修复提交 `57c65b79da17416368f5019f0b9d0a92db52938e` 与最终文档提交 HEAD 均通过；代码提交输出 `passed head=57c65b79da17416368f5019f0b9d0a92db52938e commits=3 suites=2` |
+| `python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance` | 0 | 代码修复提交 `57c65b79da17416368f5019f0b9d0a92db52938e` 与最终文档提交 HEAD 均通过；代码提交输出 `status=pass`，`scanned_files=426`，`finding_count=0`，`findings=[]` |
 
 PE 与安全扫描：默认 release 产物位于 `apps/desktop/src-tauri/target/release/personal-hq-desktop.exe`，大小 8,802,304 bytes；PE Optional Header `Magic=523`（PE32+）、`Machine=34404`（AMD64）、`Subsystem=2`（Windows GUI）、`DllCharacteristics=0x8160`。禁用字符串扫描 `foundForbiddenMarkers=[]`；设置烟测环境变量启动默认 release 后 `aliveAfter3s=true`、`reportCreated=false`、`readyMarkerCreated=false`。显式 feature 产物位于 `apps/desktop/target-tray-smoke/release/personal-hq-desktop.exe`（9,485,824 bytes），`smokeBinaryHasExplicitFeature=true`。该检查仅证明可执行文件链接为 GUI 子系统且默认 release 未暴露烟测面，不等于整条业务子进程链已完成零弹窗现场观测。
 
