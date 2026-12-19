@@ -21,7 +21,7 @@ import {
   type PaProjectsDto,
 } from "../ipc";
 import { RENDERER_ERROR_CODES } from "../ipc/errors";
-import { isolateProjectScope } from "../store/queryClient";
+import { clearScopedProjectCaches, isolateProjectScope } from "../store/queryClient";
 import { globalQueryKey } from "../store/queryKeys";
 import { selectedScopeOf, useWorkbenchStore } from "../store/workbenchStore";
 import { NAV_SECTIONS, findNavSection } from "./navSections";
@@ -154,6 +154,8 @@ export default function ShellWorkbench() {
 
   useEffect(() => {
     if (selectedScope === null) {
+      // Clearing the selection must not leave project snapshots behind.
+      clearScopedProjectCaches(queryClient);
       return;
     }
     isolateProjectScope(queryClient, selectedScope);

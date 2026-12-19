@@ -10,43 +10,6 @@ import {
   toIpcErrorView,
 } from "./errors";
 
-/** Every code the Rust host can emit today (`lib.rs`, `pa_client.rs`, `ad_probe.rs`, `desktop_db.rs`). */
-const HOST_CODES_FROM_RUST = [
-  "PA_NODE_NOT_FOUND",
-  "PA_RUNTIME_VERSION_UNKNOWN",
-  "PA_RUNTIME_INCOMPATIBLE",
-  "PA_CLI_SCRIPT_MISSING",
-  "PA_REQUEST_TOO_LARGE",
-  "PA_CLI_SPAWN_FAILED",
-  "PA_CLI_PROCESS_FAILED",
-  "PA_CLI_TIMEOUT",
-  "PA_CLI_CANCELLED",
-  "PA_OUTPUT_TRUNCATED",
-  "PA_OUTPUT_EMPTY",
-  "PA_OUTPUT_MALFORMED",
-  "PA_CLI_REJECTED",
-  "PA_CLI_FAILED",
-  "AD_HUB_DESCRIPTOR_MISSING",
-  "AD_HUB_DESCRIPTOR_UNREADABLE",
-  "AD_HUB_DESCRIPTOR_UNSAFE_PATH",
-  "AD_HUB_DESCRIPTOR_TOO_LARGE",
-  "AD_HUB_DESCRIPTOR_MALFORMED",
-  "AD_HUB_SCHEMA_UNSUPPORTED",
-  "AD_HUB_DESCRIPTOR_UNKNOWN_FIELD",
-  "AD_HUB_BASE_URL_INVALID",
-  "AD_HUB_TOKEN_INVALID",
-  "AD_HUB_ENDPOINT_ID_INVALID",
-  "AD_HUB_OPTIONAL_FIELD_INVALID",
-  "DESKTOP_DB_MISSING",
-  "DESKTOP_DB_OPEN_FAILED",
-  "DESKTOP_DB_VERSION_TOO_NEW",
-  "DESKTOP_DB_SCHEMA_MISSING",
-  "DESKTOP_DB_BACKUP_FAILED",
-  "DESKTOP_DB_MIGRATION_FAILED",
-  "DESKTOP_DB_DATA_DIR_UNAVAILABLE",
-  "IPC_WINDOW_NOT_ALLOWED",
-] as const;
-
 const MALFORMED_REJECTIONS: readonly unknown[] = [null, undefined, 42, {}, ["code"], true];
 
 describe("toIpcErrorView", () => {
@@ -124,6 +87,16 @@ describe("presentIpcError", () => {
     expect(presentIpcError(toIpcErrorView({ code: "IPC_WINDOW_NOT_ALLOWED" })).kind).toBe("blocked");
   });
 
+  it("blocks a WAL-mode desktop.sqlite without implying it is readable or auto-rewritten", () => {
+    const presentation = presentIpcError(toIpcErrorView({ code: "DESKTOP_DB_WAL_UNSUPPORTED" }));
+    expect(presentation.kind).toBe("blocked");
+    expect(presentation.source).toBe("host");
+    expect(presentation.allowsManualRetry).toBe(false);
+    expect(presentation.title).toContain("WAL");
+    expect(presentation.detail).toContain("WAL");
+    expect(presentation.detail).toContain("不改写该库");
+  });
+
   it("marks a missing AD Hub descriptor as unavailable", () => {
     expect(presentIpcError(toIpcErrorView({ code: "AD_HUB_DESCRIPTOR_MISSING" })).kind).toBe(
       "unavailable",
@@ -165,10 +138,16 @@ describe("presentIpcError", () => {
 });
 
 describe("error-code registry", () => {
-  it("registers every code the Rust host can emit", () => {
-    for (const code of HOST_CODES_FROM_RUST) {
+  // The host code set itself is derived from the Rust sources in
+  // `errors.hostContract.test.ts`; here we only check registry self-consistency.
+  it("presents every registered host code as a known host error", () => {
+    for (const code of HOST_ERROR_CODES) {
       expect(isRegisteredErrorCode(code), code).toBe(true);
-      expect(HOST_ERROR_CODES, code).toContain(code);
+      const presentation = presentIpcError(toIpcErrorView({ code }));
+      expect(presentation.known, code).toBe(true);
+      expect(presentation.source, code).toBe("host");
+      expect(presentation.title.length, code).toBeGreaterThan(0);
+      expect(presentation.detail.length, code).toBeGreaterThan(0);
     }
   });
 

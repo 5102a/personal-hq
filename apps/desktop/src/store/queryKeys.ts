@@ -129,6 +129,11 @@ export function queryScopeOf(key: DesktopQueryKey): QueryScope | null {
   return { level, factoryId, projectId, runId, revision };
 }
 
+/** True when the key lives in the scoped namespace, well-formed or not. */
+export function isScopedKey(key: DesktopQueryKey): boolean {
+  return key[0] === SCOPED_QUERY_NAMESPACE;
+}
+
 /** True when the key belongs to the selected factory/project pair. */
 export function belongsToScope(key: DesktopQueryKey, target: ScopeSelector): boolean {
   const scope = queryScopeOf(key);
@@ -136,13 +141,17 @@ export function belongsToScope(key: DesktopQueryKey, target: ScopeSelector): boo
 }
 
 /**
- * True when the key is project-scoped and belongs to another project. Global
- * keys are never foreign; they are not project data.
+ * True when the key is project-scoped and belongs to another project, or is a
+ * malformed scoped key that cannot be attributed to the selected project.
+ * Global keys are never foreign; they are not project data.
  */
 export function isForeignScopedKey(key: DesktopQueryKey, target: ScopeSelector): boolean {
+  if (!isScopedKey(key)) {
+    return false;
+  }
   const scope = queryScopeOf(key);
   if (scope === null) {
-    return false;
+    return true;
   }
   return scope.factoryId !== target.factoryId || scope.projectId !== target.projectId;
 }

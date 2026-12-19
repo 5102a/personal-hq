@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { isForeignScopedKey, type ScopeSelector } from "./queryKeys";
+import { isForeignScopedKey, isScopedKey, type ScopeSelector } from "./queryKeys";
 
 export interface DesktopQueryClientOptions {
   readonly staleTime?: number;
@@ -42,4 +42,20 @@ export function isolateProjectScope(client: QueryClient, target: ScopeSelector):
     cache.remove(query);
   }
   return foreign.length;
+}
+
+/**
+ * Drops every project-scoped snapshot — including malformed scoped keys that
+ * cannot be attributed to a project — while keeping global data. Used when the
+ * project selection is cleared.
+ */
+export function clearScopedProjectCaches(client: QueryClient): number {
+  const cache = client.getQueryCache();
+  const scoped = cache.findAll({
+    predicate: (query) => isScopedKey(query.queryKey),
+  });
+  for (const query of scoped) {
+    cache.remove(query);
+  }
+  return scoped.length;
 }

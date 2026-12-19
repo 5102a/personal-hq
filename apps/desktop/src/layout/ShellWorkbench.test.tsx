@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RENDERER_ERROR_CODES, type AdHubSummaryDto, type DesktopDbStatus, type DesktopSkeletonStatus, type PaBriefDto, type PaProjectsDto } from "../ipc";
 import { createDesktopQueryClient } from "../store/queryClient";
+import { scopedQueryKey } from "../store/queryKeys";
 import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "../store/workbenchStore";
 import ShellWorkbench from "./ShellWorkbench";
 
@@ -92,10 +93,18 @@ function installHost(overrides: Readonly<Record<string, () => unknown>> = {}): v
 
 function renderWorkbench() {
   const client = createDesktopQueryClient();
-  return render(
+  const result = render(
     <QueryClientProvider client={client}>
       <ShellWorkbench />
     </QueryClientProvider>,
+  );
+  return { client, ...result };
+}
+
+function scopedKey(projectId: string) {
+  return scopedQueryKey(
+    { level: "project", factoryId: "factory-a", projectId, runId: null, revision: 1 },
+    "overview",
   );
 }
 
@@ -191,6 +200,23 @@ describe("ShellWorkbench with a healthy host", () => {
     expect(screen.queryByTestId("source-host")).not.toBeInTheDocument();
 
     expect(invokeMock.mock.calls.length).toBe(callsAfterLoad);
+  });
+
+  it("evicts cached project snapshots when the scope switches or is cleared", async () => {
+    const { client } = renderWorkbench();
+    await screen.findByTestId("scope-list");
+
+    const keyA = scopedKey("proj-a");
+    const keyB = scopedKey("proj-b");
+    client.setQueryData(keyA, { cached: "a" });
+    client.setQueryData(keyB, { cached: "b" });
+
+    fireEvent.click(screen.getByRole("button", { name: /proj-b/ }));
+    await waitFor(() => expect(client.getQueryData(keyA)).toBeUndefined());
+    expect(client.getQueryData(keyB)).toEqual({ cached: "b" });
+
+    fireEvent.click(screen.getByTestId("scope-clear"));
+    await waitFor(() => expect(client.getQueryData(keyB)).toBeUndefined());
   });
 
   it("renders untrusted host text as plain text", async () => {

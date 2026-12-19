@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
-import { createDesktopQueryClient, isolateProjectScope } from "./queryClient";
+import {
+  clearScopedProjectCaches,
+  createDesktopQueryClient,
+  isolateProjectScope,
+} from "./queryClient";
 import { globalQueryKey, scopedQueryKey, type QueryScope } from "./queryKeys";
 
 function projectScope(projectId: string, revision = 1): QueryScope {
@@ -64,5 +68,43 @@ describe("isolateProjectScope", () => {
     expect(client.getQueryData(scopedQueryKey(projectScope("proj-a"), "overview"))).toEqual({
       key: "cached",
     });
+  });
+
+  it("drops malformed scoped keys while keeping global data", () => {
+    const client = createDesktopQueryClient();
+    const malformed = ["scoped", "not-a-scope", "overview"];
+    const globalStatus = globalQueryKey("desktop-status");
+    client.setQueryData(malformed, { key: "cached" });
+    client.setQueryData(globalStatus, { key: "cached" });
+
+    expect(isolateProjectScope(client, { factoryId: "factory-a", projectId: "proj-a" })).toBe(1);
+    expect(client.getQueryData(malformed)).toBeUndefined();
+    expect(client.getQueryData(globalStatus)).toEqual({ key: "cached" });
+  });
+});
+
+describe("clearScopedProjectCaches", () => {
+  it("drops every scoped snapshot and keeps global data", () => {
+    const client = createDesktopQueryClient();
+    const own = scopedQueryKey(projectScope("proj-a"), "overview");
+    const other = scopedQueryKey(projectScope("proj-b"), "overview");
+    const malformed = ["scoped", "not-a-scope", "overview"];
+    const globalStatus = globalQueryKey("desktop-status");
+    for (const key of [own, other, malformed, globalStatus]) {
+      client.setQueryData(key, { key: "cached" });
+    }
+
+    expect(clearScopedProjectCaches(client)).toBe(3);
+    expect(client.getQueryData(own)).toBeUndefined();
+    expect(client.getQueryData(other)).toBeUndefined();
+    expect(client.getQueryData(malformed)).toBeUndefined();
+    expect(client.getQueryData(globalStatus)).toEqual({ key: "cached" });
+  });
+
+  it("is a no-op when only global snapshots are cached", () => {
+    const client = createDesktopQueryClient();
+    client.setQueryData(globalQueryKey("desktop-status"), { key: "cached" });
+    expect(clearScopedProjectCaches(client)).toBe(0);
+    expect(client.getQueryData(globalQueryKey("desktop-status"))).toEqual({ key: "cached" });
   });
 });

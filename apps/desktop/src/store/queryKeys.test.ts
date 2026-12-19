@@ -5,6 +5,7 @@ import {
   belongsToScope,
   globalQueryKey,
   isForeignScopedKey,
+  isScopedKey,
   queryScopeOf,
   scopedQueryKey,
   type QueryScope,
@@ -148,5 +149,14 @@ describe("scope predicates", () => {
     expect(isForeignScopedKey(otherFactoryKey, target)).toBe(true);
     expect(isForeignScopedKey(ownKey, target)).toBe(false);
     expect(isForeignScopedKey(globalKey, target)).toBe(false);
+  });
+
+  it("treats a malformed scoped key as foreign instead of leaving it cached", () => {
+    const malformed = ["scoped", "not-a-scope", "overview"];
+    expect(isScopedKey(ownKey)).toBe(true);
+    expect(isScopedKey(malformed)).toBe(true);
+    expect(isScopedKey(globalKey)).toBe(false);
+    expect(isForeignScopedKey(malformed, target)).toBe(true);
+    expect(belongsToScope(malformed, target)).toBe(false);
   });
 });

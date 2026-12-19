@@ -280,6 +280,14 @@ const ERROR_SPECS: Readonly<Record<string, ErrorSpec>> = {
       "检测到更高的 `user_version`；宿主 fail-closed，禁止旧版桌面端覆盖新版库，请升级桌面端。",
     allowsManualRetry: false,
   },
+  DESKTOP_DB_WAL_UNSUPPORTED: {
+    kind: "blocked",
+    source: "host",
+    title: "desktop.sqlite：只读面不支持 WAL 库格式",
+    detail:
+      "检测到 WAL 模式的桌面私有库；只读连接无法在不产生副作用的情况下读取 WAL 库，宿主在打开前 fail-closed 拒绝，不创建附属文件，也不改写该库。",
+    allowsManualRetry: false,
+  },
   DESKTOP_DB_SCHEMA_MISSING: {
     kind: "degraded",
     source: "host",
