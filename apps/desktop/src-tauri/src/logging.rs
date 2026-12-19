@@ -556,26 +556,32 @@ impl Logger {
     }
 }
 
+const MAX_REDACTION_DEPTH: usize = 6;
+
 struct Redactor {
     pem: Regex,
     file_uri: Regex,
-    authorization: Regex,
-    authorization_escaped: Regex,
-    cookie: Regex,
-    assignment_escaped: Regex,
-    assignment_double: Regex,
-    assignment_single: Regex,
-    assignment_bare: Regex,
-    cli_flag: Regex,
-    bearer: Regex,
+    url_credentials: Regex,
+    sensitive_field_exact: Regex,
+    cli_flag_name_exact: Regex,
+    digest_auth: Regex,
     secret_patterns: Vec<Regex>,
     email: Regex,
 }
 
 const SENSITIVE_FIELDS: &str = r"(?:proxy[-_]?)?authorization|(?:set[-_]?)?cookie|(?:[a-z0-9]+[-_])*(?:api[-_]?key|access[-_]?key|secret[-_]?key|private[-_]?key|account[-_]?key|encryption[-_]?key|master[-_]?key|shared[-_]?access[-_]?key|client[-_]?secret|webhook[-_]?secret|signing[-_]?secret|auth[-_]?token|access[-_]?token|refresh[-_]?token|session[-_]?token|id[-_]?token|bearer[-_]?token|token|secret|password|passwd|passphrase|credential|credentials|connection[-_]?string)";
 
+const CLI_SENSITIVE_FLAGS: &str = r"api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|session[-_]?token|token|password|passwd|passphrase|secret|client[-_]?secret|authorization|bearer[-_]?token";
+
 fn compile(pattern: &str) -> Result<Regex, RedactionInitError> {
     Regex::new(pattern).map_err(|_| RedactionInitError)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SensitiveKeyKind {
+    None,
+    Header,
+    Field,
 }
 
 impl Redactor {
@@ -602,29 +608,14 @@ impl Redactor {
                 r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
             )?,
             file_uri: compile(r#"(?i)(file://)([^\s"'<>|,;)\]}]+)"#)?,
-            authorization: compile(
-                r#"(?i)(\b(?:proxy[-_]?)?authorization\b["']?\s*[:=]\s*["']?)([^\r\n,;}"']+)"#,
+            url_credentials: compile(
+                r#"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^\s/?#"'<>\\,;){}]+)@"#,
             )?,
-            authorization_escaped: compile(
-                r#"(?i)(\\?["'](?:proxy[-_]?)?authorization\\?["']\s*[:=]\s*\\?["'])((?:\\?["']|[^\\"'\r\n])*?)(\\?["'])(\s*(?:[,}}\]]|$))"#,
+            sensitive_field_exact: compile(&format!(r"(?i)^(?:{SENSITIVE_FIELDS})$"))?,
+            cli_flag_name_exact: compile(&format!(r"(?i)^(?:{CLI_SENSITIVE_FLAGS})$"))?,
+            digest_auth: compile(
+                r#"(?i)^(digest\s+)(?:[a-z0-9_-]+\s*=\s*(?:"(?:\\.|[^"\r\n])*"|[^\s,;\r\n}]+)\s*,\s*)*(?:response|cnonce|nonce)\s*=\s*(?:"(?:\\.|[^"\r\n])*"|[^\s,;\r\n}]+)(?:\s*,\s*[a-z0-9_-]+\s*=\s*(?:"(?:\\.|[^"\r\n])*"|[^\s,;\r\n}]+))*"#,
             )?,
-            cookie: compile(r#"(?i)(\b(?:set[-_]?)?cookie\b["']?\s*[:=]\s*["']?)([^\r\n}"']+)"#)?,
-            assignment_escaped: compile(&format!(
-                r#"(?i)(\\?["'](?:{SENSITIVE_FIELDS})\\?["']\s*[:=]\s*\\?["'])((?:\\?["']|[^\\"'\r\n])*?)(\\?["'])(\s*(?:[,}}\]]|$))"#
-            ))?,
-            assignment_double: compile(&format!(
-                r#"(?i)(\b(?:{SENSITIVE_FIELDS})\b["']?\s*[:=]\s*")([^"\r\n]*)"#
-            ))?,
-            assignment_single: compile(&format!(
-                r#"(?i)(\b(?:{SENSITIVE_FIELDS})\b["']?\s*[:=]\s*')([^'\r\n]*)"#
-            ))?,
-            assignment_bare: compile(&format!(
-                r#"(?i)(\b(?:{SENSITIVE_FIELDS})\b["']?\s*[:=]\s*)([^\s,;}}\]\[{{"']+)"#
-            ))?,
-            cli_flag: compile(
-                r#"(?i)(--?(?:api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|session[-_]?token|token|password|passwd|passphrase|secret|client[-_]?secret|authorization|bearer[-_]?token)(?:=|\s+)"?)([^\s"',;}\]]+)"#,
-            )?,
-            bearer: compile(r#"(?i)(\bbearer\s+["']?)([^\s"',;\[\]{}]+)"#)?,
             secret_patterns,
             email: compile(r"(?i)\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")?,
         })
@@ -634,46 +625,397 @@ impl Redactor {
         if input.is_empty() {
             return String::new();
         }
+        self.redact_at_depth(input, 0)
+    }
+
+    fn redact_at_depth(&self, input: &str, depth: usize) -> String {
+        if input.is_empty() {
+            return String::new();
+        }
+        // Phase 1: Quote-aware structured redaction (headers, sensitive
+        // key-value assignments including Unicode-escaped keys, CLI flags, and
+        // Bearer tokens). Non-key quoted literals are skipped verbatim here so
+        // escaped JSON inside them is never corrupted before decoding.
+        let after_structured = self.redact_structured_constructs(input);
+
+        // Phase 2: Segment into quoted string literals vs plain-text gaps.
+        // Quoted literals are recursively decoded/redacted/re-escaped up to
+        // MAX_REDACTION_DEPTH; plain-text gaps handle bare escaped-JSON layers
+        // and text-level rules (PEM, file URIs, URL userinfo, Digest, secrets,
+        // absolute/UNC/tilde paths, and emails).
+        self.redact_segments(&after_structured, depth)
+    }
+
+    fn classify_key(&self, decoded_key: &str) -> SensitiveKeyKind {
+        let trimmed = decoded_key.trim();
+        if trimmed.is_empty() {
+            return SensitiveKeyKind::None;
+        }
+        if is_header_key(trimmed) {
+            return SensitiveKeyKind::Header;
+        }
+        if self.sensitive_field_exact.is_match(trimmed) {
+            return SensitiveKeyKind::Field;
+        }
+        SensitiveKeyKind::None
+    }
+
+    fn redact_structured_constructs(&self, input: &str) -> String {
+        let characters: Vec<char> = input.chars().collect();
+        let mut output = String::with_capacity(input.len());
+        let mut index = 0;
+
+        while index < characters.len() {
+            let character = characters[index];
+
+            // Quoted string: either a quoted key (`"api\u005fkey": ...`) or an
+            // opaque literal skipped here for Phase 2 recursion.
+            if is_opening_quote(&characters, index) {
+                if let Some(closing) = find_closing_quote(&characters, index, character) {
+                    if let Some((value_start, sep_char)) =
+                        scan_assignment_separator(&characters, closing + 1)
+                    {
+                        let raw_key: String = characters[index + 1..closing].iter().collect();
+                        let decoded_key = decode_json_string_content(&raw_key, character == '\'');
+                        let kind = self.classify_key(&decoded_key);
+                        if kind != SensitiveKeyKind::None {
+                            output.extend(characters[index..value_start].iter());
+                            index = self.redact_value_into(
+                                &characters,
+                                value_start,
+                                kind,
+                                true,
+                                sep_char,
+                                &mut output,
+                            );
+                            continue;
+                        }
+                    }
+                    // Not a sensitive key: copy the entire quoted literal
+                    // verbatim so Phase 2 can decode and redact it safely.
+                    output.extend(characters[index..=closing].iter());
+                    index = closing + 1;
+                    continue;
+                }
+            }
+
+            // CLI flags (`--token=...`, `--api-key "..."`, `-password ...`).
+            if character == '-' && is_cli_flag_boundary(&characters, index) {
+                if let Some(value_start) = self.match_cli_flag_prefix(&characters, index) {
+                    output.extend(characters[index..value_start].iter());
+                    index = self.redact_value_into(
+                        &characters,
+                        value_start,
+                        SensitiveKeyKind::Field,
+                        false,
+                        '=',
+                        &mut output,
+                    );
+                    continue;
+                }
+            }
+
+            // Standalone `Bearer <token>` outside quoted literals.
+            if (character == 'b' || character == 'B') && is_word_boundary_before(&characters, index)
+            {
+                if let Some(value_start) = match_bearer_prefix(&characters, index) {
+                    output.extend(characters[index..value_start].iter());
+                    index = redact_bearer_value_into(&characters, value_start, &mut output);
+                    continue;
+                }
+            }
+
+            // Standalone HTTP `Digest ...` parameter lists outside quoted literals.
+            if (character == 'd' || character == 'D') && is_word_boundary_before(&characters, index)
+            {
+                if let Some((prefix_len, total_len)) = self.match_digest_auth(&characters, index) {
+                    output.extend(characters[index..index + prefix_len].iter());
+                    output.push_str("[REDACTED]");
+                    index += total_len;
+                    continue;
+                }
+            }
+
+            // Unquoted key (`Authorization: ...`, `api_key=...`, `Set-Cookie: ...`).
+            if is_unquoted_key_start(&characters, index) {
+                if let Some((key_end, decoded_key)) = scan_unquoted_key(&characters, index) {
+                    let kind = self.classify_key(&decoded_key);
+                    if kind != SensitiveKeyKind::None {
+                        if let Some((value_start, sep_char)) =
+                            scan_assignment_separator(&characters, key_end)
+                        {
+                            // Preserve URL userinfo (`scheme://token:pass@host`) for
+                            // `url_credentials` so the host and path remain intact.
+                            if !(sep_char == ':'
+                                && is_inside_url_userinfo(&characters, index, value_start))
+                            {
+                                output.extend(characters[index..value_start].iter());
+                                index = self.redact_value_into(
+                                    &characters,
+                                    value_start,
+                                    kind,
+                                    false,
+                                    sep_char,
+                                    &mut output,
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    output.extend(characters[index..key_end].iter());
+                    index = key_end;
+                    continue;
+                }
+            }
+
+            output.push(character);
+            index += 1;
+        }
+
+        output
+    }
+
+    fn match_digest_auth(&self, characters: &[char], start: usize) -> Option<(usize, usize)> {
+        const DIGEST: [char; 6] = ['d', 'i', 'g', 'e', 's', 't'];
+        if start + DIGEST.len() >= characters.len() {
+            return None;
+        }
+        for (offset, expected) in DIGEST.iter().enumerate() {
+            if characters[start + offset].to_ascii_lowercase() != *expected {
+                return None;
+            }
+        }
+        if !matches!(characters[start + DIGEST.len()], ' ' | '\t') {
+            return None;
+        }
+        let mut line_end = start + DIGEST.len();
+        while line_end < characters.len() && !matches!(characters[line_end], '\r' | '\n') {
+            line_end += 1;
+        }
+        let line_slice: String = characters[start..line_end].iter().collect();
+        let captures = self.digest_auth.captures(&line_slice)?;
+        let full = captures.get(0)?;
+        let prefix = captures.get(1)?;
+        Some((
+            prefix.as_str().chars().count(),
+            full.as_str().chars().count(),
+        ))
+    }
+
+    fn match_cli_flag_prefix(&self, characters: &[char], start: usize) -> Option<usize> {
+        let mut cursor = start;
+        if cursor >= characters.len() || characters[cursor] != '-' {
+            return None;
+        }
+        cursor += 1;
+        if cursor < characters.len() && characters[cursor] == '-' {
+            cursor += 1;
+        }
+        let name_start = cursor;
+        while cursor < characters.len()
+            && (characters[cursor].is_ascii_alphanumeric()
+                || matches!(characters[cursor], '-' | '_'))
+        {
+            cursor += 1;
+        }
+        if cursor == name_start {
+            return None;
+        }
+        let name: String = characters[name_start..cursor].iter().collect();
+        if !self.cli_flag_name_exact.is_match(&name) {
+            return None;
+        }
+        if cursor >= characters.len() {
+            return None;
+        }
+        if characters[cursor] == '=' {
+            Some(cursor + 1)
+        } else if characters[cursor] == ' ' || characters[cursor] == '\t' {
+            while cursor < characters.len()
+                && (characters[cursor] == ' ' || characters[cursor] == '\t')
+            {
+                cursor += 1;
+            }
+            if cursor < characters.len() && !matches!(characters[cursor], '\r' | '\n') {
+                Some(cursor)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    fn redact_value_into(
+        &self,
+        characters: &[char],
+        value_start: usize,
+        kind: SensitiveKeyKind,
+        key_was_quoted: bool,
+        sep_char: char,
+        output: &mut String,
+    ) -> usize {
+        if value_start >= characters.len() {
+            return value_start;
+        }
+        let first = characters[value_start];
+        if first == '"' || first == '\'' {
+            let closing = find_closing_quote(characters, value_start, first);
+            if kind == SensitiveKeyKind::Header && !key_was_quoted && sep_char == ':' {
+                if let Some(close_idx) = closing {
+                    if unquoted_header_continues_after_quote(characters, close_idx + 1) {
+                        let end = scan_unquoted_header_end(characters, value_start);
+                        output.push_str("[REDACTED]");
+                        return end;
+                    }
+                }
+            }
+            output.push(first);
+            output.push_str("[REDACTED]");
+            return match closing {
+                Some(close_idx) => {
+                    output.push(first);
+                    close_idx + 1
+                }
+                None => characters.len(),
+            };
+        }
+
+        if kind == SensitiveKeyKind::Header {
+            let end = scan_unquoted_header_end(characters, value_start);
+            if end == value_start {
+                return value_start;
+            }
+            output.push_str("[REDACTED]");
+            return end;
+        }
+
+        // Sensitive field with an unquoted value: preserve JSON object/array
+        // openings so nested fields are redacted recursively without breaking
+        // syntax, while still keeping `[REDACTED]` idempotent.
+        if first == '{' {
+            return value_start;
+        }
+        if first == '[' {
+            const REDACTED_CHARS: [char; 10] = ['[', 'R', 'E', 'D', 'A', 'C', 'T', 'E', 'D', ']'];
+            if characters[value_start..].starts_with(&REDACTED_CHARS) {
+                let end = scan_unquoted_field_end(characters, value_start + REDACTED_CHARS.len());
+                output.push_str("[REDACTED]");
+                return end;
+            }
+            return value_start;
+        }
+
+        let end = scan_unquoted_field_end(characters, value_start);
+        if end == value_start {
+            return value_start;
+        }
+        output.push_str("[REDACTED]");
+        end
+    }
+
+    fn redact_segments(&self, input: &str, depth: usize) -> String {
+        let characters: Vec<char> = input.chars().collect();
+        let mut output = String::with_capacity(input.len());
+        let mut plain_start = 0;
+        let mut index = 0;
+
+        while index < characters.len() {
+            let quote = characters[index];
+            if is_opening_quote(&characters, index) {
+                if let Some(closing) = find_closing_quote(&characters, index, quote) {
+                    if plain_start < index {
+                        let plain: String = characters[plain_start..index].iter().collect();
+                        output.push_str(&self.redact_plain_segment(&plain, depth));
+                    }
+                    let raw_inner: String = characters[index + 1..closing].iter().collect();
+                    let rendered = self.redact_quoted_literal(&raw_inner, quote, depth);
+                    output.push(quote);
+                    output.push_str(&rendered);
+                    output.push(quote);
+                    index = closing + 1;
+                    plain_start = index;
+                    continue;
+                }
+            }
+            index += 1;
+        }
+
+        if plain_start < characters.len() {
+            let plain: String = characters[plain_start..].iter().collect();
+            output.push_str(&self.redact_plain_segment(&plain, depth));
+        }
+
+        output
+    }
+
+    fn redact_quoted_literal(&self, raw_inner: &str, quote: char, depth: usize) -> String {
+        if raw_inner.is_empty() || is_redaction_placeholder(raw_inner) {
+            return raw_inner.to_string();
+        }
+        if depth >= MAX_REDACTION_DEPTH {
+            return self.redact_text_rules(raw_inner);
+        }
+
+        let has_backslash = raw_inner.contains('\\');
+        let should_decode_escapes = if !has_backslash {
+            false
+        } else if quote == '"' {
+            is_valid_json_string_content(raw_inner)
+                || contains_escaped_quote(raw_inner, '"')
+                || contains_unicode_escape(raw_inner)
+        } else {
+            contains_escaped_quote(raw_inner, '"')
+                || contains_escaped_quote(raw_inner, '\'')
+                || contains_unicode_escape(raw_inner)
+                || raw_inner.contains("\\\\")
+        };
+
+        if should_decode_escapes {
+            let decoded = decode_json_string_content(raw_inner, quote == '\'');
+            let redacted = self.redact_at_depth(&decoded, depth + 1);
+            if redacted == decoded {
+                return raw_inner.to_string();
+            }
+            return escape_json_string_content(&redacted, quote);
+        }
+
+        let redacted = self.redact_at_depth(raw_inner, depth + 1);
+        if redacted == raw_inner {
+            raw_inner.to_string()
+        } else {
+            redacted
+        }
+    }
+
+    fn redact_plain_segment(&self, segment: &str, depth: usize) -> String {
+        if segment.is_empty() {
+            return String::new();
+        }
+        // Bare escaped-JSON layer (e.g. `{\"api_key\":\"double-secret\"}`
+        // after unwrapping an outer JSON string): peel one layer of escaping,
+        // redact recursively, and re-escape if modified.
+        if depth < MAX_REDACTION_DEPTH && looks_like_bare_escaped_layer(segment) {
+            let decoded = decode_json_string_content(segment, false);
+            if decoded != segment {
+                let redacted = self.redact_at_depth(&decoded, depth + 1);
+                if redacted != decoded {
+                    return escape_json_string_content(&redacted, '"');
+                }
+            }
+        }
+        self.redact_text_rules(segment)
+    }
+
+    fn redact_text_rules(&self, input: &str) -> String {
         let mut output = self
             .pem
             .replace_all(input, "<REDACTED_PEM_PRIVATE_KEY>")
             .into_owned();
         output = self.redact_file_uris(&output);
         output = self
-            .authorization
-            .replace_all(&output, "${1}[REDACTED]")
-            .into_owned();
-        output = self
-            .authorization_escaped
-            .replace_all(&output, "${1}[REDACTED]${3}${4}")
-            .into_owned();
-        output = self
-            .cookie
-            .replace_all(&output, "${1}[REDACTED]")
-            .into_owned();
-        output = self
-            .assignment_escaped
-            .replace_all(&output, "${1}[REDACTED]${3}${4}")
-            .into_owned();
-        output = self
-            .assignment_double
-            .replace_all(&output, "${1}[REDACTED]")
-            .into_owned();
-        output = self
-            .assignment_single
-            .replace_all(&output, "${1}[REDACTED]")
-            .into_owned();
-        output = self
-            .assignment_bare
-            .replace_all(&output, "${1}[REDACTED]")
-            .into_owned();
-        output = self
-            .cli_flag
-            .replace_all(&output, "${1}[REDACTED]")
-            .into_owned();
-        output = self
-            .bearer
-            .replace_all(&output, "${1}[REDACTED]")
+            .url_credentials
+            .replace_all(&output, "${1}[REDACTED]@")
             .into_owned();
         for pattern in &self.secret_patterns {
             output = pattern
@@ -706,11 +1048,510 @@ impl Redactor {
     }
 }
 
+fn is_header_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "proxy_authorization"
+            | "cookie"
+            | "set-cookie"
+            | "set_cookie"
+    )
+}
+
+fn is_redaction_placeholder(value: &str) -> bool {
+    matches!(
+        value,
+        "[REDACTED]"
+            | "[REDACTED_SECRET]"
+            | "[REDACTED_EMAIL]"
+            | "<HOME>"
+            | "<WORKTREE>"
+            | "<ABS_PATH>"
+            | "<SENSITIVE_PATH>"
+            | "<REDACTED_PEM_PRIVATE_KEY>"
+    )
+}
+
+fn is_opening_quote(characters: &[char], index: usize) -> bool {
+    let quote = characters[index];
+    if (quote != '"' && quote != '\'') || is_escaped_at(characters, index) {
+        return false;
+    }
+    if quote == '\'' && index > 0 && characters[index - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    true
+}
+
+fn is_word_boundary_before(characters: &[char], index: usize) -> bool {
+    index == 0 || !(characters[index - 1].is_ascii_alphanumeric() || characters[index - 1] == '_')
+}
+
+fn is_cli_flag_boundary(characters: &[char], index: usize) -> bool {
+    index == 0
+        || characters[index - 1].is_whitespace()
+        || matches!(characters[index - 1], '(' | '[' | '{' | ',' | ':' | ';')
+}
+
+fn is_unquoted_key_start(characters: &[char], index: usize) -> bool {
+    let character = characters[index];
+    if !(character.is_ascii_alphabetic()
+        || (character == '\\' && index + 5 < characters.len() && characters[index + 1] == 'u'))
+    {
+        return false;
+    }
+    index == 0
+        || !(characters[index - 1].is_ascii_alphanumeric()
+            || matches!(characters[index - 1], '_' | '-'))
+}
+
+fn scan_unquoted_key(characters: &[char], start: usize) -> Option<(usize, String)> {
+    let mut cursor = start;
+    let mut raw = String::new();
+    while cursor < characters.len() {
+        let character = characters[cursor];
+        if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
+            raw.push(character);
+            cursor += 1;
+            continue;
+        }
+        if character == '\\'
+            && cursor + 5 < characters.len()
+            && characters[cursor + 1] == 'u'
+            && characters[cursor + 2..cursor + 6]
+                .iter()
+                .all(|digit| digit.is_ascii_hexdigit())
+        {
+            raw.extend(characters[cursor..cursor + 6].iter());
+            cursor += 6;
+            continue;
+        }
+        break;
+    }
+    if cursor == start {
+        return None;
+    }
+    let decoded = if raw.contains('\\') {
+        decode_json_string_content(&raw, false)
+    } else {
+        raw
+    };
+    Some((cursor, decoded))
+}
+
+fn scan_assignment_separator(characters: &[char], start: usize) -> Option<(usize, char)> {
+    let mut cursor = start;
+    while cursor < characters.len() && (characters[cursor] == ' ' || characters[cursor] == '\t') {
+        cursor += 1;
+    }
+    if cursor >= characters.len() {
+        return None;
+    }
+    let sep = characters[cursor];
+    if sep != ':' && sep != '=' {
+        return None;
+    }
+    // Reject `://` so URL schemes like `secret://...` are not misread as assignments.
+    if sep == ':'
+        && cursor + 2 < characters.len()
+        && characters[cursor + 1] == '/'
+        && characters[cursor + 2] == '/'
+    {
+        return None;
+    }
+    cursor += 1;
+    while cursor < characters.len() && (characters[cursor] == ' ' || characters[cursor] == '\t') {
+        cursor += 1;
+    }
+    Some((cursor, sep))
+}
+
+fn is_inside_url_userinfo(characters: &[char], key_start: usize, value_start: usize) -> bool {
+    if key_start < 3
+        || characters[key_start - 3] != ':'
+        || characters[key_start - 2] != '/'
+        || characters[key_start - 1] != '/'
+    {
+        return false;
+    }
+    let mut cursor = value_start;
+    while cursor < characters.len() {
+        let character = characters[cursor];
+        if character == '@' {
+            return true;
+        }
+        if character.is_whitespace()
+            || matches!(
+                character,
+                '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '\\' | ',' | ';' | ')' | '{' | '}'
+            )
+        {
+            return false;
+        }
+        cursor += 1;
+    }
+    false
+}
+
+fn match_bearer_prefix(characters: &[char], start: usize) -> Option<usize> {
+    const BEARER: [char; 6] = ['b', 'e', 'a', 'r', 'e', 'r'];
+    if start + BEARER.len() >= characters.len() {
+        return None;
+    }
+    for (offset, expected) in BEARER.iter().enumerate() {
+        if characters[start + offset].to_ascii_lowercase() != *expected {
+            return None;
+        }
+    }
+    let mut cursor = start + BEARER.len();
+    if cursor >= characters.len() || !(characters[cursor] == ' ' || characters[cursor] == '\t') {
+        return None;
+    }
+    while cursor < characters.len() && (characters[cursor] == ' ' || characters[cursor] == '\t') {
+        cursor += 1;
+    }
+    if cursor >= characters.len() || matches!(characters[cursor], '\r' | '\n') {
+        return None;
+    }
+    Some(cursor)
+}
+
+fn redact_bearer_value_into(characters: &[char], value_start: usize, output: &mut String) -> usize {
+    let first = characters[value_start];
+    if first == '"' || first == '\'' {
+        output.push(first);
+        output.push_str("[REDACTED]");
+        return match find_closing_quote(characters, value_start, first) {
+            Some(close_idx) => {
+                output.push(first);
+                close_idx + 1
+            }
+            None => characters.len(),
+        };
+    }
+    const REDACTED_CHARS: [char; 10] = ['[', 'R', 'E', 'D', 'A', 'C', 'T', 'E', 'D', ']'];
+    if characters[value_start..].starts_with(&REDACTED_CHARS) {
+        let mut end = value_start + REDACTED_CHARS.len();
+        while end < characters.len()
+            && !characters[end].is_whitespace()
+            && !matches!(characters[end], '"' | '\'' | '[' | ']' | '{' | '}')
+        {
+            end += 1;
+        }
+        output.push_str("[REDACTED]");
+        return end;
+    }
+    let mut end = value_start;
+    while end < characters.len()
+        && !characters[end].is_whitespace()
+        && !matches!(characters[end], '"' | '\'' | '[' | ']' | '{' | '}')
+    {
+        end += 1;
+    }
+    if end == value_start {
+        return value_start;
+    }
+    output.push_str("[REDACTED]");
+    end
+}
+
+fn unquoted_header_continues_after_quote(characters: &[char], after_quote: usize) -> bool {
+    let mut cursor = after_quote;
+    while cursor < characters.len() && (characters[cursor] == ' ' || characters[cursor] == '\t') {
+        cursor += 1;
+    }
+    if cursor >= characters.len() || matches!(characters[cursor], '\r' | '\n' | '}' | ']') {
+        return false;
+    }
+    if characters[cursor] == ',' {
+        let mut next = cursor + 1;
+        while next < characters.len() && (characters[next] == ' ' || characters[next] == '\t') {
+            next += 1;
+        }
+        // JSON/object sibling entry like `"Authorization": "x", "ok": 1` does
+        // not belong to the header value.
+        if next < characters.len() && (characters[next] == '"' || characters[next] == '\'') {
+            return false;
+        }
+        return true;
+    }
+    true
+}
+
+fn scan_unquoted_header_end(characters: &[char], value_start: usize) -> usize {
+    let mut index = value_start;
+    let mut brace_depth = 0usize;
+    while index < characters.len() {
+        let character = characters[index];
+        if character == '\r' || character == '\n' {
+            break;
+        }
+        if character == '"' || character == '\'' {
+            if let Some(closing) = find_closing_quote(characters, index, character) {
+                index = closing + 1;
+                continue;
+            }
+            index = characters.len();
+            break;
+        }
+        if character == '{' || character == '[' {
+            brace_depth += 1;
+            index += 1;
+            continue;
+        }
+        if character == '}' || character == ']' {
+            if brace_depth == 0 {
+                break;
+            }
+            brace_depth -= 1;
+            index += 1;
+            continue;
+        }
+        index += 1;
+    }
+    while index > value_start && matches!(characters[index - 1], ' ' | '\t') {
+        index -= 1;
+    }
+    index
+}
+
+fn scan_unquoted_field_end(characters: &[char], value_start: usize) -> usize {
+    let mut index = value_start;
+    while index < characters.len()
+        && !matches!(
+            characters[index],
+            '\r' | '\n' | ' ' | '\t' | ',' | ';' | '}' | ']' | '[' | '{' | '"' | '\''
+        )
+    {
+        index += 1;
+    }
+    index
+}
+
 fn normalize_file_uri_target(target: &str) -> String {
     if target.starts_with('/') {
         return target.to_string();
     }
     format!("/{target}")
+}
+
+fn is_escaped_at(characters: &[char], index: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut cursor = index;
+    while cursor > 0 && characters[cursor - 1] == '\\' {
+        backslashes += 1;
+        cursor -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn find_closing_quote(characters: &[char], opening: usize, quote: char) -> Option<usize> {
+    let mut index = opening + 1;
+    while index < characters.len() {
+        if characters[index] == quote && !is_escaped_at(characters, index) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn is_valid_json_string_content(input: &str) -> bool {
+    let characters: Vec<char> = input.chars().collect();
+    let mut index = 0;
+    while index < characters.len() {
+        if characters[index] != '\\' {
+            index += 1;
+            continue;
+        }
+        if index + 1 >= characters.len() {
+            return false;
+        }
+        match characters[index + 1] {
+            '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {
+                index += 2;
+            }
+            'u' => {
+                if index + 5 >= characters.len()
+                    || !characters[index + 2..index + 6]
+                        .iter()
+                        .all(|digit| digit.is_ascii_hexdigit())
+                {
+                    return false;
+                }
+                index += 6;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn contains_escaped_quote(input: &str, quote: char) -> bool {
+    let characters: Vec<char> = input.chars().collect();
+    characters
+        .iter()
+        .enumerate()
+        .any(|(index, &ch)| ch == quote && is_escaped_at(&characters, index))
+}
+
+fn contains_unicode_escape(input: &str) -> bool {
+    let characters: Vec<char> = input.chars().collect();
+    let mut index = 0;
+    while index + 5 < characters.len() {
+        if characters[index] == '\\'
+            && characters[index + 1] == 'u'
+            && characters[index + 2..index + 6]
+                .iter()
+                .all(|digit| digit.is_ascii_hexdigit())
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn looks_like_bare_escaped_layer(segment: &str) -> bool {
+    if !segment.contains('\\') {
+        return false;
+    }
+    let characters: Vec<char> = segment.chars().collect();
+    let has_unescaped_double = characters
+        .iter()
+        .enumerate()
+        .any(|(index, &ch)| ch == '"' && !is_escaped_at(&characters, index));
+    if has_unescaped_double {
+        return false;
+    }
+    contains_escaped_quote(segment, '"') || contains_unicode_escape(segment)
+}
+
+fn parse_hex4(characters: &[char], start: usize) -> Option<u16> {
+    if start + 4 > characters.len() {
+        return None;
+    }
+    let mut value: u16 = 0;
+    for &digit in &characters[start..start + 4] {
+        let nibble = digit.to_digit(16)? as u16;
+        value = (value << 4) | nibble;
+    }
+    Some(value)
+}
+
+fn decode_json_string_content(input: &str, decode_single_quote: bool) -> String {
+    if !input.contains('\\') {
+        return input.to_string();
+    }
+    let characters: Vec<char> = input.chars().collect();
+    let mut output = String::with_capacity(input.len());
+    let mut index = 0;
+    while index < characters.len() {
+        if characters[index] != '\\' || index + 1 >= characters.len() {
+            output.push(characters[index]);
+            index += 1;
+            continue;
+        }
+        let next = characters[index + 1];
+        match next {
+            '"' => {
+                output.push('"');
+                index += 2;
+            }
+            '\'' if decode_single_quote => {
+                output.push('\'');
+                index += 2;
+            }
+            '\\' => {
+                output.push('\\');
+                index += 2;
+            }
+            '/' => {
+                output.push('/');
+                index += 2;
+            }
+            'b' => {
+                output.push('\u{0008}');
+                index += 2;
+            }
+            'f' => {
+                output.push('\u{000C}');
+                index += 2;
+            }
+            'n' => {
+                output.push('\n');
+                index += 2;
+            }
+            'r' => {
+                output.push('\r');
+                index += 2;
+            }
+            't' => {
+                output.push('\t');
+                index += 2;
+            }
+            'u' => {
+                if let Some(code_unit) = parse_hex4(&characters, index + 2) {
+                    if (0xD800..=0xDBFF).contains(&code_unit)
+                        && index + 11 < characters.len()
+                        && characters[index + 6] == '\\'
+                        && characters[index + 7] == 'u'
+                    {
+                        if let Some(low_unit) = parse_hex4(&characters, index + 8) {
+                            if (0xDC00..=0xDFFF).contains(&low_unit) {
+                                let scalar = 0x10000
+                                    + (((code_unit as u32 - 0xD800) << 10)
+                                        | (low_unit as u32 - 0xDC00));
+                                if let Some(ch) = char::from_u32(scalar) {
+                                    output.push(ch);
+                                    index += 12;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ch) = char::from_u32(code_unit as u32) {
+                        output.push(ch);
+                        index += 6;
+                        continue;
+                    }
+                }
+                output.push('\\');
+                output.push('u');
+                index += 2;
+            }
+            _ => {
+                output.push('\\');
+                output.push(next);
+                index += 2;
+            }
+        }
+    }
+    output
+}
+
+fn escape_json_string_content(input: &str, quote: char) -> String {
+    let mut output = String::with_capacity(input.len());
+    for character in input.chars() {
+        match character {
+            '\\' => output.push_str("\\\\"),
+            '"' if quote == '"' => output.push_str("\\\""),
+            '\'' if quote == '\'' => output.push_str("\\'"),
+            '\n' => output.push_str("\\n"),
+            '\r' => output.push_str("\\r"),
+            '\t' => output.push_str("\\t"),
+            '\u{0008}' => output.push_str("\\b"),
+            '\u{000C}' => output.push_str("\\f"),
+            ch if (ch as u32) < 0x20 => {
+                output.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            ch => output.push(ch),
+        }
+    }
+    output
 }
 
 fn target_is_tilde_or_unc(target: &str) -> bool {
@@ -748,6 +1589,7 @@ fn redact_absolute_and_tilde_paths(input: &str) -> String {
             output.push(characters[index + 1]);
             output.push(characters[index + 2]);
             index += 3;
+            let mut bracket_depth = 0usize;
             while index < characters.len() {
                 let character = characters[index];
                 if character == '\\'
@@ -757,6 +1599,18 @@ fn redact_absolute_and_tilde_paths(input: &str) -> String {
                     output.push(character);
                     output.push(characters[index + 1]);
                     index += 2;
+                    continue;
+                }
+                if character == '[' {
+                    bracket_depth += 1;
+                    output.push(character);
+                    index += 1;
+                    continue;
+                }
+                if character == ']' && bracket_depth > 0 {
+                    bracket_depth -= 1;
+                    output.push(character);
+                    index += 1;
                     continue;
                 }
                 if character.is_whitespace()
@@ -778,6 +1632,15 @@ fn redact_absolute_and_tilde_paths(input: &str) -> String {
             && index + 2 < characters.len()
             && !matches!(
                 characters[index + 2],
+                '\\' | '/' | '"' | '\'' | ' ' | '\t' | '\r' | '\n'
+            );
+        let starts_escaped_unc = characters[index] == '\\'
+            && index + 4 < characters.len()
+            && characters[index + 1] == '\\'
+            && characters[index + 2] == '\\'
+            && characters[index + 3] == '\\'
+            && !matches!(
+                characters[index + 4],
                 '\\' | '/' | '"' | '\'' | ' ' | '\t' | '\r' | '\n'
             );
         let starts_windows_absolute = index + 2 < characters.len()
@@ -813,7 +1676,11 @@ fn redact_absolute_and_tilde_paths(input: &str) -> String {
                         || matches!(*previous, '=' | ':' | '(' | '[' | '{' | '`' | '"' | '\'')
                 })
                 .unwrap_or(true);
-        if !(starts_unc || starts_windows_absolute || starts_posix_absolute || starts_tilde)
+        if !(starts_unc
+            || starts_escaped_unc
+            || starts_windows_absolute
+            || starts_posix_absolute
+            || starts_tilde)
             || !boundary_ok
         {
             output.push(characters[index]);
@@ -855,8 +1722,9 @@ fn redact_absolute_and_tilde_paths(input: &str) -> String {
         let matched: String = characters[start..end].iter().collect();
         if starts_tilde {
             output.push_str("<HOME>");
-        } else if starts_unc {
-            output.push_str(&classify_absolute_path(&format!("/{matched}")));
+        } else if starts_unc || starts_escaped_unc {
+            let normalized_unc = matched.replace('\\', "/");
+            output.push_str(&classify_absolute_path(&normalized_unc));
         } else {
             output.push_str(&classify_absolute_path(&matched));
         }
@@ -1243,9 +2111,11 @@ mod tests {
 
         let nested_url = r#"{"outer":"GET https://example.com/api/v1/items?token=secret-value"}"#;
         let nested = redact_sensitive(nested_url);
-        assert!(
-            nested.contains("https://example.com/api/v1/items"),
-            "{nested}"
+        let parsed_nested: serde_json::Value =
+            serde_json::from_str(&nested).expect("nested url remains valid json");
+        assert_eq!(
+            parsed_nested["outer"].as_str(),
+            Some("GET https://example.com/api/v1/items?token=[REDACTED]")
         );
         assert!(!nested.contains("secret-value"), "{nested}");
     }
@@ -1297,18 +2167,20 @@ mod tests {
         let msg = parsed["msg"].as_str().expect("msg");
         assert!(!msg.contains("Users"), "{msg}");
         assert!(!msg.contains("server"), "{msg}");
-        assert!(
-            msg.contains("<HOME>") || msg.contains("<ABS_PATH>"),
-            "{msg}"
-        );
+        assert!(msg.contains("<HOME>"), "{msg}");
+        assert!(msg.contains("<ABS_PATH>"), "{msg}");
         assert!(msg.contains("first"), "{msg}");
+        let inner_json: serde_json::Value =
+            serde_json::from_str(msg).expect("nested error remains valid json");
+        assert_eq!(
+            inner_json["error"].as_str(),
+            Some("first\n<HOME>\n<ABS_PATH>")
+        );
         let decoded = decode_json_string_layers(msg);
         assert!(!decoded.contains("sample"), "{decoded}");
         assert!(!decoded.contains("share"), "{decoded}");
-        assert!(
-            decoded.contains("<HOME>") || decoded.contains("<ABS_PATH>"),
-            "{decoded}"
-        );
+        assert!(decoded.contains("<HOME>"), "{decoded}");
+        assert!(decoded.contains("<ABS_PATH>"), "{decoded}");
     }
 
     #[test]
@@ -1555,5 +2427,455 @@ mod tests {
             .collect();
         assert!(files.iter().sum::<u64>() <= 160);
         assert!(!directory.path().join("desktop.3.log").exists());
+    }
+
+    #[test]
+    fn url_and_database_credentials_are_redacted_while_preserving_structure() {
+        let cases = [
+            (
+                "DATABASE_URL=postgres://user:urlpass@host/db",
+                "DATABASE_URL=postgres://[REDACTED]@host/db",
+                "urlpass",
+            ),
+            (
+                "postgres://user:urlpass@host/db",
+                "postgres://[REDACTED]@host/db",
+                "urlpass",
+            ),
+            (
+                "postgresql://admin:db-secret@db.internal:5432/app?sslmode=require",
+                "postgresql://[REDACTED]@db.internal:5432/app?sslmode=require",
+                "db-secret",
+            ),
+            (
+                "https://user:local-url-secret@localhost/api/v1/items",
+                "https://[REDACTED]@localhost/api/v1/items",
+                "local-url-secret",
+            ),
+            (
+                "https://user:ip-url-secret@127.0.0.1/api/v1/items",
+                "https://[REDACTED]@127.0.0.1/api/v1/items",
+                "ip-url-secret",
+            ),
+            (
+                "redis://:redis-url-secret@host:6379/0",
+                "redis://[REDACTED]@host:6379/0",
+                "redis-url-secret",
+            ),
+            (
+                "https://alice:url-secret@example.com/api/v1/items",
+                "https://[REDACTED]@example.com/api/v1/items",
+                "url-secret",
+            ),
+            (
+                "mongodb+srv://admin:p@ss@cluster0.example.net/prod",
+                "mongodb+srv://[REDACTED]@cluster0.example.net/prod",
+                "p@ss",
+            ),
+            (
+                "amqp://guest:broker-pass@203.0.113.10:5672/vhost",
+                "amqp://[REDACTED]@203.0.113.10:5672/vhost",
+                "broker-pass",
+            ),
+            (
+                "https://token:pw-secret@localhost/api?access_token=qs-secret",
+                "https://[REDACTED]@localhost/api?access_token=[REDACTED]",
+                "pw-secret",
+            ),
+        ];
+
+        let sink = Arc::new(MemorySink::new());
+        let logger = Logger::with_shared_sink(sink.clone());
+
+        for (index, (input, expected, secret)) in cases.iter().enumerate() {
+            let redacted = redact_sensitive(input);
+            assert_eq!(redacted, *expected, "direct mismatch for {input}");
+            assert!(!redacted.contains(secret), "{redacted}");
+            assert_eq!(
+                redact_sensitive(&redacted),
+                redacted,
+                "url redaction must be idempotent for {input}"
+            );
+
+            logger
+                .emit(
+                    LogLevel::Warn,
+                    LogLayer::Proxy,
+                    "proxy.url",
+                    &format!("corr-url-{index}"),
+                    input,
+                )
+                .expect("emit url");
+            let lines = sink.lines().expect("lines");
+            let line = lines.last().expect("last line");
+            assert!(!line.contains(secret), "emitted line leaked secret: {line}");
+            let parsed: serde_json::Value = serde_json::from_str(line).expect("valid jsonl");
+            assert_eq!(parsed["msg"].as_str(), Some(*expected));
+        }
+
+        // Non-userinfo emails inside query/path must not swallow the URL host.
+        assert_eq!(
+            redact_sensitive("https://example.com/users/alice@example.com?email=bob@example.com"),
+            "https://example.com/users/[REDACTED_EMAIL]?email=[REDACTED_EMAIL]"
+        );
+
+        // JSON-escaped slash URL credentials must also be redacted.
+        let json_url = r#"{"dsn":"postgres:\/\/user:slash-secret@host\/db"}"#;
+        let redacted_json_url = redact_sensitive(json_url);
+        assert!(
+            !redacted_json_url.contains("slash-secret"),
+            "{redacted_json_url}"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&redacted_json_url).expect("valid json");
+        assert_eq!(
+            parsed["dsn"].as_str(),
+            Some("postgres://[REDACTED]@host/db")
+        );
+    }
+
+    #[test]
+    fn double_escaped_and_backslash_json_secrets_are_redacted() {
+        let cases = [
+            (
+                r#"{"outer":"{\\\"api_key\\\":\\\"double-escaped-secret\\\"}"}"#,
+                "double-escaped-secret",
+            ),
+            (
+                r#"{"outer":"{\\\"password\\\":\\\"double-pass-secret\\\",\\\"safe\\\":\\\"visible\\\"}"}"#,
+                "double-pass-secret",
+            ),
+            (
+                r#"{"outer":"{\"inner\":\"{\\\"api_key\\\":\\\"nested-double-secret\\\"}\"}"}"#,
+                "nested-double-secret",
+            ),
+            (
+                r#"{"outer":"{\"api_key\":\"abc\\def-secret\"}"}"#,
+                "def-secret",
+            ),
+            (
+                r#"{"outer":"{\"api_key\":\"abc\\\\def-secret\"}"}"#,
+                "def-secret",
+            ),
+            (
+                r#"{"outer":"{\"Authorization\":\"Bearer abc\\def-auth-secret\"}"}"#,
+                "def-auth-secret",
+            ),
+            (
+                r#"{"outer":"{\"api_key\":\"abc\\\"quoted-secret\",\"ok\":1}"}"#,
+                "quoted-secret",
+            ),
+        ];
+
+        let sink = Arc::new(MemorySink::new());
+        let logger = Logger::with_shared_sink(sink.clone());
+
+        for (index, (input, secret)) in cases.iter().enumerate() {
+            let redacted = redact_sensitive(input);
+            assert!(!redacted.contains(secret), "direct leak: {redacted}");
+            assert!(redacted.contains("[REDACTED]"), "{redacted}");
+            assert_eq!(
+                redact_sensitive(&redacted),
+                redacted,
+                "escaped json redaction must be idempotent: {redacted}"
+            );
+            let parsed_direct: serde_json::Value =
+                serde_json::from_str(&redacted).expect("redacted outer remains valid json");
+            assert!(
+                parsed_direct["outer"]
+                    .as_str()
+                    .is_some_and(|inner| !inner.contains(secret) && inner.contains("[REDACTED]")),
+                "{redacted}"
+            );
+
+            logger
+                .emit(
+                    LogLevel::Warn,
+                    LogLayer::Ipc,
+                    "ipc.payload",
+                    &format!("corr-esc-{index}"),
+                    input,
+                )
+                .expect("emit escaped json");
+            let lines = sink.lines().expect("lines");
+            let line = lines.last().expect("last line");
+            assert!(!line.contains(secret), "logger leak: {line}");
+            let parsed_line: serde_json::Value = serde_json::from_str(line).expect("valid jsonl");
+            let msg = parsed_line["msg"].as_str().expect("msg");
+            assert!(!msg.contains(secret), "{msg}");
+            let parsed_msg: serde_json::Value =
+                serde_json::from_str(msg).expect("msg remains valid json");
+            assert!(parsed_msg["outer"].is_string(), "{msg}");
+        }
+
+        // Verify Authorization with backslash preserves full JSON structure cleanly.
+        let auth_bs =
+            redact_sensitive(r#"{"outer":"{\"Authorization\":\"Bearer abc\\def-auth-secret\"}"}"#);
+        let parsed: serde_json::Value = serde_json::from_str(&auth_bs).expect("valid outer json");
+        let inner: serde_json::Value =
+            serde_json::from_str(parsed["outer"].as_str().expect("outer str"))
+                .expect("valid inner json");
+        assert_eq!(inner["Authorization"].as_str(), Some("[REDACTED]"));
+    }
+
+    #[test]
+    fn unicode_escaped_json_keys_and_values_are_redacted() {
+        let cases = [
+            (
+                r#"{"outer":"{\"api\u005fkey\":\"unicode-escaped-secret\"}"}"#,
+                "unicode-escaped-secret",
+            ),
+            (
+                r#"{"outer":"{\"api\\u005fkey\":\"unicode-nested-secret\"}"}"#,
+                "unicode-nested-secret",
+            ),
+            (
+                r#"{"outer":"{\\\"api\\u005fkey\\\":\\\"unicode-double-secret\\\"}"}"#,
+                "unicode-double-secret",
+            ),
+            (
+                r#"{"api\u005fkey":"top-unicode-secret","safe":"ok"}"#,
+                "top-unicode-secret",
+            ),
+            (
+                r#"{"\u0041uthorization":"Bearer unicode-auth-secret","safe":"ok"}"#,
+                "unicode-auth-secret",
+            ),
+            (
+                r#"{"outer":"\u007b\"password\":\"unicode-brace-secret\"\u007d"}"#,
+                "unicode-brace-secret",
+            ),
+            (
+                r#"{"path":"\u005c\u005cserver\u005cshare\u005csecret.txt"}"#,
+                "server",
+            ),
+        ];
+
+        let sink = Arc::new(MemorySink::new());
+        let logger = Logger::with_shared_sink(sink.clone());
+
+        for (index, (input, secret)) in cases.iter().enumerate() {
+            let redacted = redact_sensitive(input);
+            assert!(!redacted.contains(secret), "direct leak: {redacted}");
+            assert_eq!(
+                redact_sensitive(&redacted),
+                redacted,
+                "unicode redaction must be idempotent: {redacted}"
+            );
+            let _: serde_json::Value =
+                serde_json::from_str(&redacted).expect("redacted unicode json remains valid");
+
+            logger
+                .emit(
+                    LogLevel::Warn,
+                    LogLayer::Ipc,
+                    "ipc.unicode",
+                    &format!("corr-uni-{index}"),
+                    input,
+                )
+                .expect("emit unicode json");
+            let lines = sink.lines().expect("lines");
+            let line = lines.last().expect("last line");
+            assert!(!line.contains(secret), "logger leak: {line}");
+            let parsed: serde_json::Value = serde_json::from_str(line).expect("valid jsonl");
+            assert!(
+                parsed["msg"]
+                    .as_str()
+                    .is_some_and(|msg| !msg.contains(secret)),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_escaped_unc_paths_are_redacted_in_direct_and_logger_calls() {
+        let cases = [
+            (r#"{"path":"\\\\server\\share\\secret.txt"}"#, "<ABS_PATH>"),
+            (
+                r#"{"path":"\\\\server\\share\\.ssh\\id_ed25519"}"#,
+                "<SENSITIVE_PATH>",
+            ),
+            (
+                r#"{"outer":"{\"path\":\"\\\\\\\\server\\\\share\\\\secret.txt\"}"}"#,
+                "<ABS_PATH>",
+            ),
+            (
+                r#"{"outer":"{\\\"path\\\":\\\"\\\\\\\\\\\\\\\\server\\\\\\\\share\\\\\\\\secret.txt\\\"}"}"#,
+                "<ABS_PATH>",
+            ),
+            (
+                r#"{"msg":"failed to read \\\\server\\share\\secret.txt on host"}"#,
+                "<ABS_PATH>",
+            ),
+        ];
+
+        let sink = Arc::new(MemorySink::new());
+        let logger = Logger::with_shared_sink(sink.clone());
+
+        for (index, (input, expected_tag)) in cases.iter().enumerate() {
+            let redacted = redact_sensitive(input);
+            assert!(!redacted.contains("server"), "direct leak: {redacted}");
+            assert!(!redacted.contains("share"), "direct leak: {redacted}");
+            assert!(!redacted.contains("secret.txt"), "direct leak: {redacted}");
+            assert!(redacted.contains(expected_tag), "{redacted}");
+            assert_eq!(
+                redact_sensitive(&redacted),
+                redacted,
+                "json unc redaction must be idempotent: {redacted}"
+            );
+            let _: serde_json::Value =
+                serde_json::from_str(&redacted).expect("redacted unc json remains valid");
+
+            logger
+                .emit(
+                    LogLevel::Warn,
+                    LogLayer::Proc,
+                    "proc.unc",
+                    &format!("corr-unc-{index}"),
+                    input,
+                )
+                .expect("emit unc");
+            let lines = sink.lines().expect("lines");
+            let line = lines.last().expect("last line");
+            assert!(!line.contains("server"), "logger leak: {line}");
+            assert!(!line.contains("share"), "logger leak: {line}");
+            let parsed: serde_json::Value = serde_json::from_str(line).expect("valid jsonl");
+            assert!(
+                parsed["msg"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains(expected_tag) && !msg.contains("server")),
+                "{line}"
+            );
+        }
+
+        // System paths inside JSON strings remain preserved across direct and logger calls.
+        let sys_json = r#"{"exe":"C:\\Windows\\System32\\cmd.exe"}"#;
+        assert_eq!(redact_sensitive(sys_json), sys_json);
+    }
+
+    #[test]
+    fn authorization_comma_semicolon_digest_and_cookie_headers_are_redacted() {
+        let direct_cases = [
+            (
+                "Authorization: Bearer abc,def-secret",
+                "Authorization: [REDACTED]",
+                "def-secret",
+            ),
+            (
+                "Authorization: Bearer abc;def-secret",
+                "Authorization: [REDACTED]",
+                "def-secret",
+            ),
+            (
+                r#"Authorization: Digest username="alice", response="secret-hash""#,
+                "Authorization: [REDACTED]",
+                "secret-hash",
+            ),
+            (
+                r#"Authorization: Digest username="alice", realm="api", nonce="n1", response="secret-hash", opaque="op1""#,
+                "Authorization: [REDACTED]",
+                "secret-hash",
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNz, Bearer second-secret",
+                "Authorization: [REDACTED]",
+                "second-secret",
+            ),
+            (
+                r#"Proxy-Authorization: Digest username="bob", response="proxy-secret""#,
+                "Proxy-Authorization: [REDACTED]",
+                "proxy-secret",
+            ),
+            (
+                "Cookie: sid=abc; secret_cookie=xyz",
+                "Cookie: [REDACTED]",
+                "secret_cookie",
+            ),
+            (
+                "Set-Cookie: sid=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly",
+                "Set-Cookie: [REDACTED]",
+                "sid=abc",
+            ),
+            (
+                r#"{Authorization: Digest username="alice", response="brace-secret"}"#,
+                "{Authorization: [REDACTED]}",
+                "brace-secret",
+            ),
+            (
+                "Authorization: [REDACTED], leaked-tail",
+                "Authorization: [REDACTED]",
+                "leaked-tail",
+            ),
+            (
+                "request failed: Bearer abc,def-secret returned 401",
+                "request failed: Bearer [REDACTED] returned 401",
+                "def-secret",
+            ),
+            (
+                "request failed: Bearer abc;def-secret returned 401",
+                "request failed: Bearer [REDACTED] returned 401",
+                "def-secret",
+            ),
+            (
+                r#"standalone Digest username="alice", response="bare-digest-secret""#,
+                "standalone Digest [REDACTED]",
+                "bare-digest-secret",
+            ),
+        ];
+
+        let sink = Arc::new(MemorySink::new());
+        let logger = Logger::with_shared_sink(sink.clone());
+
+        for (index, (input, expected, secret)) in direct_cases.iter().enumerate() {
+            let redacted = redact_sensitive(input);
+            assert_eq!(redacted, *expected, "direct mismatch for {input}");
+            assert!(!redacted.contains(secret), "{redacted}");
+            assert_eq!(
+                redact_sensitive(&redacted),
+                redacted,
+                "auth redaction must be idempotent for {input}"
+            );
+
+            logger
+                .emit(
+                    LogLevel::Warn,
+                    LogLayer::Proxy,
+                    "proxy.auth",
+                    &format!("corr-auth-{index}"),
+                    input,
+                )
+                .expect("emit auth");
+            let lines = sink.lines().expect("lines");
+            let line = lines.last().expect("last line");
+            assert!(!line.contains(secret), "logger leak: {line}");
+            let parsed: serde_json::Value = serde_json::from_str(line).expect("valid jsonl");
+            assert_eq!(parsed["msg"].as_str(), Some(*expected));
+        }
+
+        // Multiline headers preserve subsequent non-sensitive headers.
+        let multiline = concat!(
+            "Authorization: Digest username=\"alice\", response=\"secret-hash\"\r\n",
+            "X-Request-Id: req-123\r\n",
+            "Cookie: sid=abc; token=def"
+        );
+        assert_eq!(
+            redact_sensitive(multiline),
+            "Authorization: [REDACTED]\r\nX-Request-Id: req-123\r\nCookie: [REDACTED]"
+        );
+
+        // JSON and escaped JSON Digest headers preserve sibling fields cleanly.
+        let escaped_digest = r#"{"outer":"{\"Authorization\":\"Digest username=\\\"alice\\\", response=\\\"escaped-digest-secret\\\"\",\"ok\":1}"}"#;
+        let redacted_digest = redact_sensitive(escaped_digest);
+        assert!(
+            !redacted_digest.contains("escaped-digest-secret"),
+            "{redacted_digest}"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&redacted_digest).expect("valid outer json");
+        let inner: serde_json::Value =
+            serde_json::from_str(parsed["outer"].as_str().expect("outer str"))
+                .expect("valid inner json");
+        assert_eq!(inner["Authorization"].as_str(), Some("[REDACTED]"));
+        assert_eq!(inner["ok"].as_i64(), Some(1));
     }
 }
