@@ -24,7 +24,10 @@ interface CapabilityConfig {
 }
 
 function read(relativePath: string): string {
-  return readFileSync(resolve(DESKTOP_ROOT, relativePath), "utf8");
+  return readFileSync(resolve(DESKTOP_ROOT, relativePath), "utf8").replace(
+    /\r\n/g,
+    "\n",
+  );
 }
 
 describe("M1-01 desktop skeleton contract", () => {
