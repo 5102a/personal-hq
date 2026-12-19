@@ -4,9 +4,15 @@
 //! - M1-02 implements `logging`, `env`, and `proc` without modifying this file.
 //! - M1-03 implements `sf_client`, `stream_buffer`, and `sanitize` without modifying this file.
 //! - M1-04 implements `pa_client`, `ad_probe`, and `desktop_db` without modifying this file.
-//! - M1-04b serially registers IPC commands from those modules and tightens capabilities.
+//! - M1-04b serially registers the read-only IPC commands for those modules and
+//!   tightens the capability allow-list. The registered surface is limited to
+//!   PA `brief`/`history`/`projects`, the AD Hub descriptor probe, and a
+//!   read-only `desktop.sqlite` status read; no write/mutation command exists.
 
 use serde::Serialize;
+use serde_json::Value;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -115,6 +121,504 @@ fn desktop_app_quit(app: AppHandle, lifecycle: State<'_, AppLifecycle>) {
     dispatch_tray_quit(&app, &lifecycle);
 }
 
+// ---------------------------------------------------------------------------
+// M1-04b: read-only IPC surface (PA CLI, AD Hub probe, desktop.sqlite status)
+// ---------------------------------------------------------------------------
+
+/// Environment override for the PA CLI entry script (packaging/E2E isolation).
+pub const PA_CLI_SCRIPT_ENV: &str = "PERSONAL_HQ_PA_CLI_SCRIPT";
+/// Isolated PA home directory forwarded to the CLI when set.
+pub const PA_HOME_ENV: &str = "PA_HOME";
+/// Isolated desktop data directory override (`ARCHITECTURE.md` §3.4).
+pub const DESKTOP_HOME_ENV: &str = "DESKTOP_HOME";
+
+const PA_CLIENT_NODE_PROGRAM: &str = "node";
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(key)?;
+    if value.to_string_lossy().trim().is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+/// Resolves the PA CLI entry script without trusting the renderer.
+///
+/// Order: explicit override, then the repository dev layout relative to the
+/// built binary (`<repo>/apps/desktop/src-tauri/target/<profile>/exe` maps to
+/// `<repo>/apps/personal-agent/src/cli.ts`), then the repository-relative
+/// default. A missing file surfaces as `PA_CLI_SCRIPT_MISSING` when invoked.
+pub fn resolve_pa_cli_script(override_value: Option<&OsStr>, exe_path: Option<&Path>) -> PathBuf {
+    if let Some(value) = override_value {
+        if !value.to_string_lossy().trim().is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    if let Some(apps_dir) = exe_path
+        .and_then(Path::parent)
+        .and_then(|dir| dir.ancestors().nth(4))
+    {
+        let candidate = apps_dir.join("personal-agent").join("src").join("cli.ts");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("apps")
+        .join("personal-agent")
+        .join("src")
+        .join("cli.ts")
+}
+
+/// Host-resolved paths for the read-only IPC adapters.
+///
+/// Resolved once from the process environment and the Tauri app data directory;
+/// the renderer never supplies a program, script, or path. `Debug` is redacted
+/// because these paths are user-local.
+#[derive(Clone)]
+pub struct HostPaths {
+    node_program: PathBuf,
+    pa_cli_script: PathBuf,
+    pa_home: Option<PathBuf>,
+    ad_descriptor_path: PathBuf,
+    desktop_data_dir: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for HostPaths {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HostPaths")
+            .field("node_program", &"<redacted>")
+            .field("pa_cli_script", &"<redacted>")
+            .field("pa_home", &self.pa_home.as_ref().map(|_| "<redacted>"))
+            .field("ad_descriptor_path", &"<redacted>")
+            .field(
+                "desktop_data_dir",
+                &self.desktop_data_dir.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+impl HostPaths {
+    fn resolve<R: tauri::Runtime>(app: &AppHandle<R>) -> Self {
+        let node_program = env::discover_executable(PA_CLIENT_NODE_PROGRAM)
+            .unwrap_or_else(|| PathBuf::from(PA_CLIENT_NODE_PROGRAM));
+        let exe_path = std::env::current_exe().ok();
+        let pa_cli_script = resolve_pa_cli_script(
+            std::env::var_os(PA_CLI_SCRIPT_ENV).as_deref(),
+            exe_path.as_deref(),
+        );
+        let pa_home = non_empty_env_path(PA_HOME_ENV);
+        let ad_descriptor_path = ad_probe::descriptor_path_from_process_env();
+        let desktop_data_dir =
+            non_empty_env_path(DESKTOP_HOME_ENV).or_else(|| app.path().app_data_dir().ok());
+        Self {
+            node_program,
+            pa_cli_script,
+            pa_home,
+            ad_descriptor_path,
+            desktop_data_dir,
+        }
+    }
+
+    fn pa_client(&self) -> pa_client::PaClient {
+        let mut config = pa_client::PaClientConfig::new(&self.node_program, &self.pa_cli_script);
+        if let Some(home) = &self.pa_home {
+            config = config.pa_home(home);
+        }
+        pa_client::PaClient::new(config)
+    }
+}
+
+/// Renderer-safe IPC error: a stable static code plus optional non-sensitive
+/// detail (whitelisted PA CLI code, detected Node banner, or schema versions).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpcCommandError {
+    pub code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_code: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub found_version: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_version: Option<i64>,
+}
+
+impl IpcCommandError {
+    fn from_code(code: &'static str) -> Self {
+        Self {
+            code,
+            cli_code: None,
+            detected_node: None,
+            found_version: None,
+            supported_version: None,
+        }
+    }
+
+    fn from_pa(error: pa_client::PaError) -> Self {
+        let detected_node = match error {
+            pa_client::PaError::RuntimeIncompatible { detected } => Some(detected.to_string()),
+            _ => None,
+        };
+        Self {
+            code: error.code(),
+            cli_code: error.cli_code(),
+            detected_node,
+            found_version: None,
+            supported_version: None,
+        }
+    }
+
+    fn from_desktop_db(error: desktop_db::DesktopDbError) -> Self {
+        match error {
+            desktop_db::DesktopDbError::VersionTooNew { found, supported } => Self {
+                code: error.code(),
+                cli_code: None,
+                detected_node: None,
+                found_version: Some(found),
+                supported_version: Some(supported),
+            },
+            other => Self::from_code(other.code()),
+        }
+    }
+}
+
+/// Command argument guard restricting the read-only IPC surface to the `main`
+/// webview declared by the `default` capability.
+///
+/// Tauri v2 allows local-origin app commands without an application ACL
+/// manifest; this guard keeps the surface scoped to that single window.
+pub struct MainWindowGuard;
+
+impl<'de, R: tauri::Runtime> tauri::ipc::CommandArg<'de, R> for MainWindowGuard {
+    fn from_command(
+        command: tauri::ipc::CommandItem<'de, R>,
+    ) -> Result<Self, tauri::ipc::InvokeError> {
+        if command.message.webview_ref().label() == MAIN_WINDOW_LABEL {
+            Ok(Self)
+        } else {
+            Err(tauri::ipc::InvokeError::from(IpcCommandError::from_code(
+                "IPC_WINDOW_NOT_ALLOWED",
+            )))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaLeaseViewDto {
+    pub state: &'static str,
+    pub epoch: Option<u64>,
+    pub holder: Option<String>,
+    pub expires_at: Option<i64>,
+    pub truncated: bool,
+}
+
+impl From<pa_client::LeaseView> for PaLeaseViewDto {
+    fn from(view: pa_client::LeaseView) -> Self {
+        Self {
+            state: view.state.as_str(),
+            epoch: view.epoch,
+            holder: view.holder,
+            expires_at: view.expires_at,
+            truncated: view.truncated,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaGoalDto {
+    pub id: String,
+    pub title: String,
+    pub acceptance: String,
+    pub priority: i64,
+    pub status: Option<String>,
+}
+
+impl From<pa_client::PaGoal> for PaGoalDto {
+    fn from(goal: pa_client::PaGoal) -> Self {
+        Self {
+            id: goal.id,
+            title: goal.title,
+            acceptance: goal.acceptance,
+            priority: goal.priority,
+            status: goal.status,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaDecisionDto {
+    pub id: String,
+    pub goal_id: String,
+    pub source_ref: String,
+    pub summary: String,
+}
+
+impl From<pa_client::PaDecision> for PaDecisionDto {
+    fn from(decision: pa_client::PaDecision) -> Self {
+        Self {
+            id: decision.id,
+            goal_id: decision.goal_id,
+            source_ref: decision.source_ref,
+            summary: decision.summary,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaTaskDto {
+    pub id: String,
+    pub goal_id: String,
+    pub title: String,
+    pub owner: String,
+    pub depends_on: Vec<String>,
+    pub version: u64,
+    pub status: String,
+    pub delegation: Option<Value>,
+    pub evidence: Vec<Value>,
+    pub exception: Option<String>,
+    pub observed_at: Option<String>,
+    pub waiting_for: Vec<String>,
+    pub lease: PaLeaseViewDto,
+}
+
+impl From<pa_client::PaTask> for PaTaskDto {
+    fn from(task: pa_client::PaTask) -> Self {
+        Self {
+            id: task.id,
+            goal_id: task.goal_id,
+            title: task.title,
+            owner: task.owner,
+            depends_on: task.depends_on,
+            version: task.version,
+            status: task.status,
+            delegation: task.delegation,
+            evidence: task.evidence,
+            exception: task.exception,
+            observed_at: task.observed_at,
+            waiting_for: task.waiting_for,
+            lease: task.lease.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaBriefDto {
+    pub sequence: u64,
+    pub goals: Vec<PaGoalDto>,
+    pub decisions: Vec<PaDecisionDto>,
+    pub tasks: Vec<PaTaskDto>,
+}
+
+impl From<pa_client::PaBrief> for PaBriefDto {
+    fn from(brief: pa_client::PaBrief) -> Self {
+        Self {
+            sequence: brief.sequence,
+            goals: brief.goals.into_iter().map(PaGoalDto::from).collect(),
+            decisions: brief
+                .decisions
+                .into_iter()
+                .map(PaDecisionDto::from)
+                .collect(),
+            tasks: brief.tasks.into_iter().map(PaTaskDto::from).collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaHistoryEntryDto {
+    pub seq: u64,
+    pub kind: String,
+    pub id: String,
+    pub at: String,
+    pub action: String,
+    pub data: Value,
+}
+
+impl From<pa_client::PaHistoryEntry> for PaHistoryEntryDto {
+    fn from(entry: pa_client::PaHistoryEntry) -> Self {
+        Self {
+            seq: entry.seq,
+            kind: entry.kind,
+            id: entry.id,
+            at: entry.at,
+            action: entry.action,
+            data: entry.data,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaHistoryPageDto {
+    pub entries: Vec<PaHistoryEntryDto>,
+    pub page_limit_reached: bool,
+    pub next_after: Option<u64>,
+}
+
+impl From<pa_client::PaHistoryPage> for PaHistoryPageDto {
+    fn from(page: pa_client::PaHistoryPage) -> Self {
+        Self {
+            entries: page
+                .entries
+                .into_iter()
+                .map(PaHistoryEntryDto::from)
+                .collect(),
+            page_limit_reached: page.page_limit_reached,
+            next_after: page.next_after,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaProjectDto {
+    pub id: String,
+    pub factory_id: String,
+    pub risk_level: Option<String>,
+    pub base_sha: Option<String>,
+    pub checks: Vec<String>,
+}
+
+impl From<pa_client::PaProject> for PaProjectDto {
+    fn from(project: pa_client::PaProject) -> Self {
+        Self {
+            id: project.id,
+            factory_id: project.factory_id,
+            risk_level: project.risk_level,
+            base_sha: project.base_sha,
+            checks: project.checks,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaProjectsDto {
+    pub projects: Vec<PaProjectDto>,
+}
+
+impl From<pa_client::PaProjects> for PaProjectsDto {
+    fn from(projects: pa_client::PaProjects) -> Self {
+        Self {
+            projects: projects
+                .projects
+                .into_iter()
+                .map(PaProjectDto::from)
+                .collect(),
+        }
+    }
+}
+
+/// Renderer-safe AD Hub summary; never carries the descriptor token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdHubSummaryDto {
+    pub base_url: String,
+    pub endpoint_id: String,
+    pub schema_version: u64,
+    pub token_present: bool,
+}
+
+impl From<ad_probe::AdHubProbeSummary> for AdHubSummaryDto {
+    fn from(summary: ad_probe::AdHubProbeSummary) -> Self {
+        Self {
+            base_url: summary.base_url,
+            endpoint_id: summary.endpoint_id,
+            schema_version: summary.schema_version,
+            token_present: summary.token_present,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopDbStatus {
+    pub user_version: i64,
+    pub supported_schema_version: i64,
+}
+
+/// Opens `desktop.sqlite` read-only under `data_dir`. Never creates, never
+/// migrates; a newer `user_version` stays fail-closed.
+pub fn desktop_db_status_at(data_dir: &Path) -> Result<DesktopDbStatus, IpcCommandError> {
+    let path = desktop_db::default_db_path(data_dir);
+    let db = desktop_db::open_readonly(&path).map_err(IpcCommandError::from_desktop_db)?;
+    Ok(DesktopDbStatus {
+        user_version: db.user_version(),
+        supported_schema_version: desktop_db::DESKTOP_DB_SCHEMA_VERSION,
+    })
+}
+
+#[tauri::command]
+async fn pa_get_brief(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<PaBriefDto, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .brief()
+        .await
+        .map(PaBriefDto::from)
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
+async fn pa_get_history(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+    after: u64,
+) -> Result<PaHistoryPageDto, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .history(after)
+        .await
+        .map(PaHistoryPageDto::from)
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
+async fn pa_get_projects(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<PaProjectsDto, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .projects()
+        .await
+        .map(PaProjectsDto::from)
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
+fn ad_probe_hub(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<AdHubSummaryDto, IpcCommandError> {
+    ad_probe::probe_descriptor(&host.ad_descriptor_path)
+        .map(|descriptor| AdHubSummaryDto::from(descriptor.summary()))
+        .map_err(|error| IpcCommandError::from_code(error.code()))
+}
+
+#[tauri::command]
+fn desktop_get_db_status(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<DesktopDbStatus, IpcCommandError> {
+    let data_dir = host
+        .desktop_data_dir
+        .as_deref()
+        .ok_or_else(|| IpcCommandError::from_code("DESKTOP_DB_DATA_DIR_UNAVAILABLE"))?;
+    desktop_db_status_at(data_dir)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
@@ -202,6 +706,8 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
         .manage(AppLifecycle::default())
         .setup(|app| {
             setup_tray(app.handle())?;
+            let host_paths = HostPaths::resolve(app.handle());
+            app.manage(host_paths);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -219,10 +725,13 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
             desktop_get_status,
             desktop_window_hide,
             desktop_app_quit,
-            // M1-04b registration slot:
-            // - M1-02: logging / env / proc commands
-            // - M1-03: sf_client / stream_buffer / sanitize commands
-            // - M1-04: pa_client / ad_probe / desktop_db commands
+            // M1-04b read-only surface: PA brief/history/projects, AD Hub probe,
+            // desktop.sqlite status. No write/mutation command is registered.
+            pa_get_brief,
+            pa_get_history,
+            pa_get_projects,
+            ad_probe_hub,
+            desktop_get_db_status,
         ])
 }
 
@@ -627,5 +1136,418 @@ mod tests {
             .expect("app.security.csp must be a string");
         assert_eq!(csp, STRICT_CSP);
         assert_eq!(value["bundle"]["active"].as_bool(), Some(false));
+    }
+
+    fn host_paths_fixture(root: &Path) -> HostPaths {
+        HostPaths {
+            node_program: root.join("fake-node.cmd"),
+            pa_cli_script: root.join("cli.ts"),
+            pa_home: None,
+            ad_descriptor_path: root.join("agent-hub.json"),
+            desktop_data_dir: Some(root.to_path_buf()),
+        }
+    }
+
+    fn mock_readonly_app(host: HostPaths) -> tauri::App<tauri::test::MockRuntime> {
+        tauri::test::mock_builder()
+            .manage(host)
+            .invoke_handler(tauri::generate_handler![
+                pa_get_brief,
+                pa_get_history,
+                pa_get_projects,
+                ad_probe_hub,
+                desktop_get_db_status
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock app")
+    }
+
+    fn mock_window(
+        app: &tauri::App<tauri::test::MockRuntime>,
+        label: &str,
+    ) -> tauri::WebviewWindow<tauri::test::MockRuntime> {
+        tauri::WebviewWindowBuilder::new(app, label, Default::default())
+            .build()
+            .expect("build mock window")
+    }
+
+    fn invoke_ipc(
+        window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
+        command: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, serde_json::Value> {
+        let url = if cfg!(any(windows, target_os = "android")) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        let request = tauri::webview::InvokeRequest {
+            cmd: command.into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: url.parse().expect("invoke url"),
+            body: tauri::ipc::InvokeBody::Json(payload),
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        };
+        tauri::test::get_ipc_response(window, request).map(|body| {
+            body.deserialize::<serde_json::Value>()
+                .expect("deserialize")
+        })
+    }
+
+    #[test]
+    fn pa_cli_script_resolution_prefers_override_then_dev_layout() {
+        assert_eq!(
+            resolve_pa_cli_script(Some(OsStr::new("synthetic/cli.ts")), None),
+            PathBuf::from("synthetic/cli.ts")
+        );
+        assert_eq!(
+            resolve_pa_cli_script(Some(OsStr::new("   ")), None),
+            PathBuf::from("apps")
+                .join("personal-agent")
+                .join("src")
+                .join("cli.ts")
+        );
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let exe = directory
+            .path()
+            .join("apps")
+            .join("desktop")
+            .join("src-tauri")
+            .join("target")
+            .join("debug")
+            .join("personal-hq-desktop.exe");
+        let script = directory
+            .path()
+            .join("apps")
+            .join("personal-agent")
+            .join("src")
+            .join("cli.ts");
+        std::fs::create_dir_all(script.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&script, "// synthetic").expect("write script");
+
+        assert_eq!(resolve_pa_cli_script(None, Some(&exe)), script);
+    }
+
+    #[test]
+    fn host_paths_debug_redacts_user_paths() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let host = host_paths_fixture(directory.path());
+        let rendered = format!("{host:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains(&directory.path().to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn pa_dtos_use_camel_case_keep_unknown_leases_and_strip_evidence_secrets() {
+        use serde_json::json;
+
+        let brief = pa_client::parse_brief(&json!({
+            "sequence": 7,
+            "goals": [{"id": "g1", "title": "goal", "acceptance": "acc", "priority": 2}],
+            "decisions": [{"id": "d1", "goalId": "g1", "sourceRef": "ref", "summary": "sum"}],
+            "tasks": [{
+                "id": "t1",
+                "goalId": "g1",
+                "title": "task",
+                "owner": "hq",
+                "dependsOn": ["t0"],
+                "version": 1,
+                "status": "ready",
+                "evidence": [{"note": "kept", "token": "synthetic-secret-value"}],
+                "observedAt": "2026-01-01T00:00:00Z",
+                "waitingFor": []
+            }]
+        }))
+        .expect("parse brief");
+        let rendered = serde_json::to_string(&PaBriefDto::from(brief)).expect("serialize brief");
+        assert!(!rendered.contains("synthetic-secret-value"));
+        let value: serde_json::Value = serde_json::from_str(&rendered).expect("value");
+        assert_eq!(value["tasks"][0]["goalId"], "g1");
+        assert_eq!(value["tasks"][0]["dependsOn"], json!(["t0"]));
+        assert_eq!(value["tasks"][0]["observedAt"], "2026-01-01T00:00:00Z");
+        assert_eq!(value["tasks"][0]["lease"]["state"], "unknown");
+        assert_eq!(value["tasks"][0]["lease"]["truncated"], false);
+        assert!(value["tasks"][0]["lease"]["epoch"].is_null());
+
+        let history = pa_client::parse_history(&json!({
+            "entries": [{
+                "seq": 3,
+                "kind": "task",
+                "id": "t1",
+                "at": "2026-01-02T00:00:00Z",
+                "action": "transfer",
+                "data": {"token": "synthetic-history-secret"}
+            }]
+        }))
+        .expect("parse history");
+        let rendered =
+            serde_json::to_string(&PaHistoryPageDto::from(history)).expect("serialize history");
+        assert!(!rendered.contains("synthetic-history-secret"));
+        let value: serde_json::Value = serde_json::from_str(&rendered).expect("value");
+        assert_eq!(value["pageLimitReached"], false);
+        assert!(value["nextAfter"].is_null());
+
+        let projects = pa_client::parse_projects(&json!({
+            "projects": [{
+                "id": "p1",
+                "factoryId": "f1",
+                "riskLevel": "high",
+                "baseSha": "abc123",
+                "checks": ["lint"]
+            }]
+        }))
+        .expect("parse projects");
+        let value =
+            serde_json::to_value(PaProjectsDto::from(projects)).expect("serialize projects");
+        assert_eq!(value["projects"][0]["factoryId"], "f1");
+        assert_eq!(value["projects"][0]["riskLevel"], "high");
+    }
+
+    #[test]
+    fn ad_probe_ipc_returns_only_a_secret_free_summary_and_stays_fail_closed() {
+        use serde_json::json;
+
+        const TOKEN: &str = "synthetic-hub-token-value";
+        const ENDPOINT: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let host = host_paths_fixture(directory.path());
+        let descriptor_path = host.ad_descriptor_path.clone();
+        let app = mock_readonly_app(host);
+        let window = mock_window(&app, "main");
+
+        std::fs::write(
+            &descriptor_path,
+            format!(
+                "{{\"base_url\":\"http://127.0.0.1:41234\",\"auth_token\":\"{TOKEN}\",\"endpoint_id\":\"{ENDPOINT}\"}}"
+            ),
+        )
+        .expect("write descriptor");
+        let summary = invoke_ipc(&window, "ad_probe_hub", json!({})).expect("summary");
+        assert_eq!(
+            summary,
+            json!({
+                "baseUrl": "http://127.0.0.1:41234",
+                "endpointId": ENDPOINT,
+                "schemaVersion": 1,
+                "tokenPresent": true
+            })
+        );
+        assert!(!summary.to_string().contains(TOKEN));
+
+        std::fs::write(
+            &descriptor_path,
+            format!(
+                "{{\"base_url\":\"http://127.0.0.1:41234\",\"auth_token\":\"{TOKEN}\",\"endpoint_id\":\"{ENDPOINT}\",\"schema_version\":2}}"
+            ),
+        )
+        .expect("write unsupported descriptor");
+        assert_eq!(
+            invoke_ipc(&window, "ad_probe_hub", json!({})),
+            Err(json!({"code": "AD_HUB_SCHEMA_UNSUPPORTED"}))
+        );
+
+        std::fs::write(
+            &descriptor_path,
+            format!(
+                "{{\"base_url\":\"http://127.0.0.1:41234\",\"auth_token\":\"{TOKEN}\",\"endpoint_id\":\"{ENDPOINT}\",\"unexpected\":true}}"
+            ),
+        )
+        .expect("write unknown-field descriptor");
+        assert_eq!(
+            invoke_ipc(&window, "ad_probe_hub", json!({})),
+            Err(json!({"code": "AD_HUB_DESCRIPTOR_UNKNOWN_FIELD"}))
+        );
+    }
+
+    #[test]
+    fn desktop_db_ipc_is_read_only_and_rejects_newer_schemas() {
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let host = host_paths_fixture(directory.path());
+        let data_dir = host
+            .desktop_data_dir
+            .clone()
+            .expect("desktop data dir fixture");
+        let app = mock_readonly_app(host);
+        let window = mock_window(&app, "main");
+        let db_path = data_dir.join(desktop_db::DESKTOP_DB_FILE_NAME);
+
+        assert_eq!(
+            invoke_ipc(&window, "desktop_get_db_status", json!({})),
+            Err(json!({"code": "DESKTOP_DB_MISSING"}))
+        );
+        assert!(
+            !db_path.exists(),
+            "read-only open must never create the file"
+        );
+
+        let connection = rusqlite::Connection::open(&db_path).expect("seed db");
+        connection
+            .execute_batch(
+                "CREATE TABLE ui_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 PRAGMA user_version = 2;",
+            )
+            .expect("seed v2");
+        drop(connection);
+        assert_eq!(
+            invoke_ipc(&window, "desktop_get_db_status", json!({})),
+            Ok(json!({"userVersion": 2, "supportedSchemaVersion": 2}))
+        );
+
+        let connection = rusqlite::Connection::open(&db_path).expect("reopen db");
+        connection
+            .execute_batch("PRAGMA user_version = 3;")
+            .expect("seed newer version");
+        drop(connection);
+        let before = std::fs::read(&db_path).expect("read db bytes");
+        let error = invoke_ipc(&window, "desktop_get_db_status", json!({}))
+            .expect_err("newer schema must fail closed");
+        assert_eq!(
+            error,
+            json!({
+                "code": "DESKTOP_DB_VERSION_TOO_NEW",
+                "foundVersion": 3,
+                "supportedVersion": 2
+            })
+        );
+        assert_eq!(std::fs::read(&db_path).expect("read db bytes"), before);
+    }
+
+    #[test]
+    fn readonly_ipc_rejects_non_main_windows_and_unregistered_commands() {
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let host = host_paths_fixture(directory.path());
+        let app = mock_readonly_app(host);
+        let other = mock_window(&app, "other");
+        assert_eq!(
+            invoke_ipc(&other, "desktop_get_db_status", json!({})),
+            Err(json!({"code": "IPC_WINDOW_NOT_ALLOWED"}))
+        );
+
+        let main = mock_window(&app, "main");
+        for forbidden in [
+            "pa_submit",
+            "pa_sync",
+            "pa_cancel",
+            "pa_track_ad",
+            "desktop_db_migrate",
+            "desktop_db_write_preference",
+        ] {
+            let result = invoke_ipc(&main, forbidden, json!({}));
+            assert!(
+                result.is_err(),
+                "write/mutation command {forbidden} must not be registered"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    mod pa_ipc {
+        use super::*;
+        use serde_json::json;
+
+        /// Fake Node: `--version` prints `version.txt`, every other call records
+        /// stdin to `stdin.txt` and echoes `stdout.txt`.
+        const FAKE_NODE_SCRIPT: &str = "@echo off\r\n\
+setlocal enabledelayedexpansion\r\n\
+if \"%~1\"==\"--version\" (\r\n\
+  type \"%~dp0version.txt\"\r\n\
+  exit /b 0\r\n\
+)\r\n\
+more > \"%~dp0stdin.txt\"\r\n\
+if exist \"%~dp0exitcode.txt\" set /p PHQ_EXIT_CODE=<\"%~dp0exitcode.txt\"\r\n\
+if not defined PHQ_EXIT_CODE set PHQ_EXIT_CODE=0\r\n\
+if exist \"%~dp0stdout.txt\" type \"%~dp0stdout.txt\"\r\n\
+exit /b !PHQ_EXIT_CODE!\r\n";
+
+        const BRIEF_DOC: &str = r#"{
+          "sequence": 42,
+          "goals": [{"id":"g1","title":"goal","acceptance":"acc","priority":2,"status":"open"}],
+          "decisions": [{"id":"d1","goalId":"g1","sourceRef":"ref","summary":"sum"}],
+          "tasks": [{
+            "id":"t1","goalId":"g1","title":"task","owner":"hq","dependsOn":["t0"],
+            "version":3,"status":"ready","evidence":[{"note":"kept","token":"synthetic-secret"}],
+            "waitingFor":["t0"]
+          }]
+        }"#;
+
+        const HISTORY_DOC: &str = r#"{
+          "entries": [
+            {"seq":1,"kind":"task","id":"t1","at":"2026-01-01T00:00:00Z","action":"created","data":{"id":"t1"}},
+            {"seq":2,"kind":"task","id":"t1","at":"2026-01-02T00:00:00Z","action":"transfer",
+             "data":{"id":"t1","lease":{"epoch":4,"holder":"hq","expiresAt":1767225600000}}}
+          ]
+        }"#;
+
+        const PROJECTS_DOC: &str = r#"{"projects":[{"id":"p1","factoryId":"f1","riskLevel":"high","baseSha":"abc123","checks":["lint","test"]}]}"#;
+
+        fn fixture() -> (tempfile::TempDir, HostPaths) {
+            let directory = tempfile::tempdir().expect("tempdir");
+            let root = directory.path();
+            let host = host_paths_fixture(root);
+            std::fs::write(&host.node_program, FAKE_NODE_SCRIPT).expect("write fake node");
+            std::fs::write(&host.pa_cli_script, "// synthetic PA CLI").expect("write cli");
+            (directory, host)
+        }
+
+        #[test]
+        fn pa_ipc_commands_round_trip_only_brief_history_and_projects() {
+            let (directory, host) = fixture();
+            let root = directory.path();
+            let app = mock_readonly_app(host);
+            let window = mock_window(&app, "main");
+            std::fs::write(root.join("version.txt"), "v24.12.0\r\n").expect("version");
+
+            std::fs::write(root.join("stdout.txt"), BRIEF_DOC).expect("brief stdout");
+            let brief = invoke_ipc(&window, "pa_get_brief", json!({})).expect("brief");
+            assert_eq!(brief["sequence"], 42);
+            assert_eq!(brief["tasks"][0]["waitingFor"], json!(["t0"]));
+            assert_eq!(brief["tasks"][0]["lease"]["state"], "unknown");
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                pa_client::PaReadOnlyOp::Brief.to_request_json()
+            );
+            assert!(!brief.to_string().contains("synthetic-secret"));
+
+            std::fs::write(root.join("stdout.txt"), HISTORY_DOC).expect("history stdout");
+            let history =
+                invoke_ipc(&window, "pa_get_history", json!({"after": 0})).expect("history");
+            assert_eq!(history["entries"].as_array().map(Vec::len), Some(2));
+            assert_eq!(history["pageLimitReached"], false);
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                pa_client::PaReadOnlyOp::History { after: 0 }.to_request_json()
+            );
+
+            std::fs::write(root.join("stdout.txt"), PROJECTS_DOC).expect("projects stdout");
+            let projects = invoke_ipc(&window, "pa_get_projects", json!({})).expect("projects");
+            assert_eq!(projects["projects"][0]["factoryId"], "f1");
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                pa_client::PaReadOnlyOp::Projects.to_request_json()
+            );
+
+            std::fs::write(root.join("version.txt"), "v24.11.0\r\n").expect("old version");
+            assert_eq!(
+                invoke_ipc(&window, "pa_get_brief", json!({})),
+                Err(json!({
+                    "code": "PA_RUNTIME_INCOMPATIBLE",
+                    "detectedNode": "v24.11.0"
+                }))
+            );
+        }
     }
 }
