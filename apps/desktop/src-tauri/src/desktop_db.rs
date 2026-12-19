@@ -350,6 +350,29 @@ mod tests {
     }
 
     #[test]
+    fn wal_mode_is_detected_from_the_header_without_opening_sqlite() {
+        let mut legacy = [0u8; SQLITE_HEADER_PREFIX_LEN];
+        legacy[..SQLITE_MAGIC.len()].copy_from_slice(SQLITE_MAGIC);
+        legacy[18] = 1;
+        legacy[19] = 1;
+        assert!(!header_marks_wal_mode(&legacy));
+
+        let mut wal = legacy;
+        wal[18] = SQLITE_WAL_FORMAT_VERSION;
+        wal[19] = SQLITE_WAL_FORMAT_VERSION;
+        assert!(header_marks_wal_mode(&wal));
+
+        let mut read_only_wal = legacy;
+        read_only_wal[19] = SQLITE_WAL_FORMAT_VERSION;
+        assert!(header_marks_wal_mode(&read_only_wal));
+
+        assert!(!header_marks_wal_mode(
+            b"this is definitely not a sqlite database"
+        ));
+        assert!(!header_marks_wal_mode(&[]));
+    }
+
+    #[test]
     fn version_too_new_display_names_both_versions_without_paths() {
         let rendered = DesktopDbError::VersionTooNew {
             found: 7,
