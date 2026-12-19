@@ -10,6 +10,13 @@ Exit codes:
 - 1: configuration drift detected
 - 2: usage error or invalid/unreadable configuration
 
+When PyYAML is unavailable (for example on CI runners without it), a
+conservative fallback parser handles the repository's YAML subset. Flow-style
+mappings/sequences are parsed when they stay within that strict subset; any
+malformed or unsupported structure, including anchors, aliases, and tags,
+raises `invalid-yaml` (exit 2) instead of being treated as a plain scalar, so
+checks never silently pass drift.
+
 This script never reads the network, user home directories, credential files,
 or writes into the checked repository.
 """
@@ -42,6 +49,8 @@ GIT_ENV_BLOCKLIST = {
 }
 CODEOWNER_TOKEN = re.compile(r"(^|\s)@[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9][A-Za-z0-9_-]*)?($|\s)")
 _UNSAFE_KEY_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
+# Plain scalars/keys cannot start with these YAML indicators; the fallback parser rejects them.
+_UNSUPPORTED_PREFIX_CHARS = "&*!|>%@`]},"
 
 
 class DriftError(ValueError):
@@ -104,23 +113,169 @@ def _indent_of(line):
     return len(line) - len(line.lstrip(" "))
 
 
-def _parse_scalar(value):
+def _skip_flow_space(text, index):
+    while index < len(text) and text[index] in " \t":
+        index += 1
+    return index
+
+
+def _parse_flow_quoted(text, index, label):
+    quote = text[index]
+    if quote == "'":
+        chars = []
+        index += 1
+        while index < len(text):
+            char = text[index]
+            if char == "'":
+                if text[index + 1:index + 2] == "'":
+                    chars.append("'")
+                    index += 2
+                    continue
+                return "".join(chars), index + 1
+            chars.append(char)
+            index += 1
+        raise DriftError(f"invalid-yaml:{label}")
+    start = index
+    index += 1
+    escaped = False
+    while index < len(text):
+        char = text[index]
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == '"':
+            try:
+                return json.loads(text[start:index + 1]), index + 1
+            except ValueError:
+                raise DriftError(f"invalid-yaml:{label}") from None
+        index += 1
+    raise DriftError(f"invalid-yaml:{label}")
+
+
+def _parse_flow_node(text, index, label):
+    index = _skip_flow_space(text, index)
+    if index >= len(text):
+        raise DriftError(f"invalid-yaml:{label}")
+    char = text[index]
+    if char == "{":
+        return _parse_flow_mapping(text, index, label)
+    if char == "[":
+        return _parse_flow_sequence(text, index, label)
+    if char in ("'", '"'):
+        return _parse_flow_quoted(text, index, label)
+    if char in _UNSUPPORTED_PREFIX_CHARS:
+        raise DriftError(f"invalid-yaml:{label}")
+    start = index
+    while index < len(text) and text[index] not in ",[]{}":
+        index += 1
+    token = text[start:index].strip()
+    if not token or ": " in token or token.endswith(":"):
+        raise DriftError(f"invalid-yaml:{label}")
+    return _parse_scalar(token, label), index
+
+
+def _parse_flow_mapping(text, index, label):
+    mapping = {}
+    index = _skip_flow_space(text, index + 1)
+    if index < len(text) and text[index] == "}":
+        return mapping, index + 1
+    while True:
+        index = _skip_flow_space(text, index)
+        if index >= len(text):
+            raise DriftError(f"invalid-yaml:{label}")
+        char = text[index]
+        if char in ("'", '"'):
+            key, index = _parse_flow_quoted(text, index, label)
+        elif char in "[{":
+            raise DriftError(f"invalid-yaml:{label}")
+        else:
+            if char in _UNSUPPORTED_PREFIX_CHARS:
+                raise DriftError(f"invalid-yaml:{label}")
+            start = index
+            while index < len(text) and text[index] not in ":,[]{}":
+                index += 1
+            token = text[start:index].strip()
+            if not token or ": " in token:
+                raise DriftError(f"invalid-yaml:{label}")
+            key = _parse_scalar(token, label)
+        index = _skip_flow_space(text, index)
+        if index >= len(text) or text[index] != ":":
+            raise DriftError(f"invalid-yaml:{label}")
+        index = _skip_flow_space(text, index + 1)
+        if index >= len(text):
+            raise DriftError(f"invalid-yaml:{label}")
+        if text[index] in ",}":
+            value = None
+        else:
+            value, index = _parse_flow_node(text, index, label)
+        mapping[key] = value
+        index = _skip_flow_space(text, index)
+        if index >= len(text):
+            raise DriftError(f"invalid-yaml:{label}")
+        if text[index] == ",":
+            index = _skip_flow_space(text, index + 1)
+            if index < len(text) and text[index] == "}":
+                return mapping, index + 1
+            continue
+        if text[index] == "}":
+            return mapping, index + 1
+        raise DriftError(f"invalid-yaml:{label}")
+
+
+def _parse_flow_sequence(text, index, label):
+    items = []
+    index = _skip_flow_space(text, index + 1)
+    if index < len(text) and text[index] == "]":
+        return items, index + 1
+    while True:
+        index = _skip_flow_space(text, index)
+        if index >= len(text):
+            raise DriftError(f"invalid-yaml:{label}")
+        item, index = _parse_flow_node(text, index, label)
+        items.append(item)
+        index = _skip_flow_space(text, index)
+        if index >= len(text):
+            raise DriftError(f"invalid-yaml:{label}")
+        if text[index] == ",":
+            index = _skip_flow_space(text, index + 1)
+            if index < len(text) and text[index] == "]":
+                return items, index + 1
+            continue
+        if text[index] == "]":
+            return items, index + 1
+        raise DriftError(f"invalid-yaml:{label}")
+
+
+def _parse_flow_value(text, label):
+    """Parse a YAML flow collection from the conservative subset or fail closed."""
+    index = _skip_flow_space(text, 0)
+    if index >= len(text) or text[index] not in "[{":
+        raise DriftError(f"invalid-yaml:{label}")
+    value, index = _parse_flow_node(text, index, label)
+    if _skip_flow_space(text, index) != len(text):
+        raise DriftError(f"invalid-yaml:{label}")
+    return value
+
+
+def _parse_scalar(value, label):
     value = value.strip()
     if value == "":
         return None
-    if value[0] in ("'", '"') and value[-1:] == value[0] and len(value) >= 2:
-        return value[1:-1]
+    if value[0] in ("'", '"'):
+        if len(value) >= 2 and value[-1] == value[0]:
+            return value[1:-1]
+        raise DriftError(f"invalid-yaml:{label}")
     if value in ("true", "True", "TRUE"):
         return True
     if value in ("false", "False", "FALSE"):
         return False
     if value in ("null", "Null", "NULL", "~"):
         return None
-    if value.startswith("[") or value.startswith("{"):
-        try:
-            return json.loads(value.replace("'", '"'))
-        except ValueError:
-            return value
+    if value[0] in _UNSUPPORTED_PREFIX_CHARS:
+        raise DriftError(f"invalid-yaml:{label}")
+    if value[0] in "[{":
+        return _parse_flow_value(value, label)
     if re.fullmatch(r"[+-]?\d+", value):
         return int(value)
     return value
@@ -147,11 +302,26 @@ def _split_key_value(text):
     return None, None
 
 
+def _parse_key(text, label):
+    text = text.strip()
+    if text[:1] in ("'", '"'):
+        if len(text) >= 2 and text[-1] == text[0]:
+            return text[1:-1]
+        raise DriftError(f"invalid-yaml:{label}")
+    if text[:1] in _UNSUPPORTED_PREFIX_CHARS:
+        raise DriftError(f"invalid-yaml:{label}")
+    return text
+
+
 def _parse_yaml_fallback(text, label):
     """Small conservative YAML subset parser used only when PyYAML is absent.
 
     It intentionally supports only the structures used by this repository's
     governance/config files and fails closed on ambiguous or unsupported syntax.
+    Flow-style mappings and sequences are parsed only when they stay within a
+    strict subset (nested `{}`/`[]`, quoted or simple plain scalars, optional
+    trailing comma); malformed or unsupported flow syntax raises `invalid-yaml`,
+    matching the PyYAML path instead of silently treating flow text as a scalar.
     """
     lines = []
     for raw in text.splitlines():
@@ -166,6 +336,9 @@ def _parse_yaml_fallback(text, label):
     def parse_block(index, indent):
         if index >= len(lines) or lines[index][0] < indent:
             return None, index
+        if lines[index][1][0] in "[{":
+            value = _parse_flow_value(lines[index][1], label)
+            return value, index + 1
         if lines[index][1].startswith("- "):
             items = []
             while index < len(lines) and lines[index][0] == indent and lines[index][1].startswith("- "):
@@ -176,17 +349,20 @@ def _parse_yaml_fallback(text, label):
                         value, index = parse_block(index, lines[index][0])
                     else:
                         value = None
+                elif rest[0] in "[{":
+                    value = _parse_flow_value(rest, label)
                 else:
                     key, val = _split_key_value(rest)
                     if key is None:
-                        value = _parse_scalar(rest)
+                        value = _parse_scalar(rest, label)
                     else:
+                        key = _parse_key(key, label)
                         if val in ("|", ">", "|-", ">-", "|+", ">+"):
                             parts = []
                             while index < len(lines) and lines[index][0] > indent:
                                 parts.append(lines[index][1])
                                 index += 1
-                            value = {"__block__": " ".join(parts), key: _parse_scalar(val)}
+                            value = {"__block__": " ".join(parts), key: val}
                         else:
                             item = {}
                             if val == "":
@@ -195,12 +371,13 @@ def _parse_yaml_fallback(text, label):
                                 else:
                                     item[key] = None
                             else:
-                                item[key] = _parse_scalar(val)
+                                item[key] = _parse_scalar(val, label)
                             while index < len(lines) and lines[index][0] > indent:
                                 child_indent, child_text = lines[index]
                                 child_key, child_val = _split_key_value(child_text)
                                 if child_key is None:
                                     raise DriftError(f"invalid-yaml:{label}")
+                                child_key = _parse_key(child_key, label)
                                 index += 1
                                 if child_val == "":
                                     if index < len(lines) and lines[index][0] > child_indent:
@@ -214,7 +391,7 @@ def _parse_yaml_fallback(text, label):
                                         index += 1
                                     child_value = " ".join(parts)
                                 else:
-                                    child_value = _parse_scalar(child_val)
+                                    child_value = _parse_scalar(child_val, label)
                                 item[child_key] = child_value
                             value = item
                 items.append(value)
@@ -222,9 +399,12 @@ def _parse_yaml_fallback(text, label):
 
         mapping = {}
         while index < len(lines) and lines[index][0] == indent:
+            if lines[index][1][0] in "[{":
+                raise DriftError(f"invalid-yaml:{label}")
             key, val = _split_key_value(lines[index][1])
             if key is None:
                 raise DriftError(f"invalid-yaml:{label}")
+            key = _parse_key(key, label)
             index += 1
             if val in ("|", ">", "|-", ">-", "|+", ">+"):
                 parts = []
@@ -238,7 +418,7 @@ def _parse_yaml_fallback(text, label):
                 else:
                     value = None
             else:
-                value = _parse_scalar(val)
+                value = _parse_scalar(val, label)
             mapping[key] = value
         return mapping, index
 

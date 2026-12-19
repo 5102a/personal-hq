@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -273,6 +273,184 @@ class ParserFallbackTests(FixtureCase):
             with self.assertRaises(drift.DriftError) as caught:
                 drift.check_repository(self.root)
             self.assertEqual(str(caught.exception), "invalid-yaml:.github/dependabot.yml")
+
+
+def _pyyaml_available():
+    try:
+        import yaml  # type: ignore  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+class FlowStyleTests(FixtureCase):
+    PARSER_MODES = ("pyyaml", "fallback")
+
+    def parser_context(self, mode):
+        if mode == "pyyaml":
+            if not _pyyaml_available():
+                self.skipTest("PyYAML is not importable; pyyaml mode explicitly skipped")
+            return nullcontext()
+        if mode == "fallback":
+            return patch.dict(sys.modules, {"yaml": None})
+        raise AssertionError(f"unknown parser mode: {mode}")
+
+    def reset_fixture(self):
+        for name in ("apps", ".github"):
+            path = self.root / name
+            if path.exists():
+                shutil.rmtree(path)
+        build_fixture(self.root)
+
+    def assert_cli(self, code_expected, errors=(), findings=()):
+        code, output = self.run_cli("--json")
+        self.assertEqual(code, code_expected)
+        self.assertEqual(
+            json.loads(output),
+            {"ok": code_expected == 0, "errors": list(errors), "findings": list(findings)},
+        )
+
+    def test_flow_mapping_api_key_matches_across_parsers(self):
+        cases = (
+            (f'provider: {{apiKey: "{PLAIN_VALUE}"}}\n', "provider.apiKey"),
+            (f'provider: {{"apiKey": "{PLAIN_VALUE}"}}\n', "provider.apiKey"),
+            (f'provider:\n  "apiKey": "{PLAIN_VALUE}"\n', "provider.apiKey"),
+            (f'agents:\n  - {{apiKey: "{PLAIN_VALUE}"}}\n', "agents[0].apiKey"),
+        )
+        for text, key_path in cases:
+            (self.root / "apps" / "beta" / "settings.yaml").write_text(text, encoding="utf-8")
+            for mode in self.PARSER_MODES:
+                with self.subTest(text=text, mode=mode):
+                    with self.parser_context(mode):
+                        findings = drift.check_repository(self.root)
+                        self.assertEqual(
+                            findings, [f"plaintext-apiKey:apps/beta/settings.yaml:{key_path}"])
+                        code, output = self.run_cli("--json")
+                        self.assertEqual(code, 1)
+                        self.assertNotIn(PLAIN_VALUE, output)
+
+    def test_flow_provider_mapping_detects_mixed_track(self):
+        (self.root / "apps" / "alpha" / "factory.yaml").write_text(
+            "kind: FactoryConfig\n"
+            "runtime: {transportMode: aether-hub}\n"
+            "providers: {p1: {kind: local-cli}, p2: {kind: aether-a2a}}\n",
+            encoding="utf-8",
+        )
+        expected = [
+            "single-track-mixed:apps/alpha/factory.yaml:"
+            "providers.p1.kind=local-cli with runtime.transportMode=aether-hub",
+            "single-track-mixed:apps/alpha/factory.yaml:"
+            "providers mixes local-cli with aether-a2a",
+        ]
+        for mode in self.PARSER_MODES:
+            with self.subTest(mode=mode):
+                with self.parser_context(mode):
+                    self.assertEqual(drift.check_repository(self.root), expected)
+                    self.assert_cli(1, findings=expected)
+
+    def test_malformed_flow_structure_fails_closed(self):
+        cases = (
+            ("apps/beta/settings.yaml", f'provider: {{apiKey: "{PLAIN_VALUE}"\n',
+             "invalid-yaml:apps/beta/settings.yaml"),
+            ("apps/beta/settings.yaml", 'provider: {apiKey: [1, 2\n',
+             "invalid-yaml:apps/beta/settings.yaml"),
+            (".github/dependabot.yml", "version: 2\nupdates: [\n",
+             "invalid-yaml:.github/dependabot.yml"),
+        )
+        for rel, text, expected in cases:
+            self.reset_fixture()
+            (self.root / rel).write_text(text, encoding="utf-8")
+            for mode in self.PARSER_MODES:
+                with self.subTest(rel=rel, text=text, mode=mode):
+                    with self.parser_context(mode):
+                        with self.assertRaises(drift.DriftError) as caught:
+                            drift.check_repository(self.root)
+                        self.assertEqual(str(caught.exception), expected)
+                        self.assert_cli(2, errors=(expected,))
+
+    def test_root_flow_documents_match_across_parsers(self):
+        cases = (
+            (".github/settings.yml", f'{{"provider": {{"apiKey": "{PLAIN_VALUE}"}}}}\n',
+             1, (), ("plaintext-apiKey:.github/settings.yml:provider.apiKey",)),
+            (".github/settings.yml", f'[{{"apiKey": "{PLAIN_VALUE}"}}]\n',
+             1, (), ("plaintext-apiKey:.github/settings.yml:$[0].apiKey",)),
+            (".github/settings.yml", f'[{{"foo": 1}}, {{"apiKey": "{PLAIN_VALUE}"}}]\n',
+             1, (), ("plaintext-apiKey:.github/settings.yml:$[1].apiKey",)),
+            (".github/settings.yml", "{}\n", 0, (), ()),
+            (".github/settings.yml", "[]\n", 0, (), ()),
+            ("apps/beta/settings.yaml", "[]\n",
+             2, ("invalid-structure:apps/beta/settings.yaml",), ()),
+            ("apps/alpha/factory.yaml",
+             '{"kind": "FactoryConfig", "runtime": {"transportMode": "aether-hub"}, '
+             '"providers": {"p1": {"kind": "local-cli"}}}\n',
+             1, (), ("single-track-mixed:apps/alpha/factory.yaml:"
+                     "providers.p1.kind=local-cli with runtime.transportMode=aether-hub",)),
+        )
+        for rel, text, code_expected, errors, findings in cases:
+            self.reset_fixture()
+            (self.root / rel).write_text(text, encoding="utf-8")
+            for mode in self.PARSER_MODES:
+                with self.subTest(rel=rel, text=text, mode=mode):
+                    with self.parser_context(mode):
+                        if errors:
+                            with self.assertRaises(drift.DriftError) as caught:
+                                drift.check_repository(self.root)
+                            self.assertEqual(str(caught.exception), errors[0])
+                        else:
+                            self.assertEqual(drift.check_repository(self.root), list(findings))
+                        self.assert_cli(code_expected, errors=errors, findings=findings)
+                        code, output = self.run_cli("--json")
+                        self.assertEqual(code, code_expected)
+                        self.assertNotIn(PLAIN_VALUE, output)
+
+    def test_block_anchor_tag_alias_fail_closed_or_detected(self):
+        path = "apps/beta/settings.yaml"
+        cases = (
+            (f'provider: &a {{apiKey: "{PLAIN_VALUE}"}}\n', {
+                "pyyaml": (1, (), (f"plaintext-apiKey:{path}:provider.apiKey",)),
+                "fallback": (2, (f"invalid-yaml:{path}",), ()),
+            }),
+            (f'provider: !!map {{apiKey: "{PLAIN_VALUE}"}}\n', {
+                "pyyaml": (1, (), (f"plaintext-apiKey:{path}:provider.apiKey",)),
+                "fallback": (2, (f"invalid-yaml:{path}",), ()),
+            }),
+            ("provider: *a\n", {
+                "pyyaml": (2, (f"invalid-yaml:{path}",), ()),
+                "fallback": (2, (f"invalid-yaml:{path}",), ()),
+            }),
+            (f'base: &a {{apiKey: "{PLAIN_VALUE}"}}\nprovider: *a\n', {
+                "pyyaml": (1, (), (
+                    f"plaintext-apiKey:{path}:base.apiKey",
+                    f"plaintext-apiKey:{path}:provider.apiKey",
+                )),
+                "fallback": (2, (f"invalid-yaml:{path}",), ()),
+            }),
+            (f'provider:\n  !!str apiKey: "{PLAIN_VALUE}"\n', {
+                "pyyaml": (1, (), (f"plaintext-apiKey:{path}:provider.apiKey",)),
+                "fallback": (2, (f"invalid-yaml:{path}",), ()),
+            }),
+            (f'provider: &a\n  apiKey: "{PLAIN_VALUE}"\n', {
+                "pyyaml": (1, (), (f"plaintext-apiKey:{path}:provider.apiKey",)),
+                "fallback": (2, (f"invalid-yaml:{path}",), ()),
+            }),
+        )
+        for text, expected_by_mode in cases:
+            self.reset_fixture()
+            (self.root / path).write_text(text, encoding="utf-8")
+            for mode in self.PARSER_MODES:
+                code_expected, errors, findings = expected_by_mode[mode]
+                with self.subTest(text=text, mode=mode):
+                    with self.parser_context(mode):
+                        if errors:
+                            with self.assertRaises(drift.DriftError) as caught:
+                                drift.check_repository(self.root)
+                            self.assertEqual(str(caught.exception), errors[0])
+                        else:
+                            self.assertEqual(drift.check_repository(self.root), list(findings))
+                        self.assert_cli(code_expected, errors=errors, findings=findings)
+                        code, output = self.run_cli("--json")
+                        self.assertEqual(code, code_expected)
+                        self.assertNotIn(PLAIN_VALUE, output)
 
 
 @unittest.skipUnless(shutil.which("git"), "git required")
