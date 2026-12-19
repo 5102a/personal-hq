@@ -344,15 +344,30 @@ test("mentioning the input marker in ordinary output does not stop a build", asy
 
 test("the total execution budget interrupts an in-flight CLI without a second dispatch", async t => {
   const { options, journal } = fixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+  let budgetController: AbortController | undefined;
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    if (ms <= 2400) {
+      budgetController = new AbortController();
+      return budgetController.signal;
+    }
+    return originalTimeout(ms);
+  });
   const config = JSON.parse(fs.readFileSync(options.configPath, "utf8"));
   config.providers.first = {
     kind: "local-cli", preset: "custom", command: process.execPath, timeoutSec: 12,
-    args: ["-e", "setTimeout(()=>console.log('slow'), 7500)"],
+    args: ["-e", "console.log('started');setTimeout(()=>console.log('slow'), 7500)"],
   };
   config.roles.planner.fallback = ["second"];
   config.defaults = { maxTotalMinutes: 0.04 };
   fs.writeFileSync(options.configPath, JSON.stringify(config));
-  const receipt = await runWorkOrder(options);
+  const receipt = await runWorkOrder({ ...options, onEvent(type, payload) {
+    if (type === "agent.output" && payload.stream === "stdout") {
+      t.mock.timers.tick(2400);
+      budgetController?.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+    }
+  } });
   const events = journal(receipt.runId);
   assert.equal(receipt.status, "failed_error");
   assert.match(receipt.nextAction, /maxTotalMinutes/);
