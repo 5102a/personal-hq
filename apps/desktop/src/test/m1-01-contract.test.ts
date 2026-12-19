@@ -146,4 +146,44 @@ describe("M1-01 desktop skeleton contract", () => {
       ),
     ).toBe(true);
   });
+
+  it("keeps status semantics evidence-based and documents the runtime tray smoke runner", () => {
+    const libSource = read("src-tauri/src/lib.rs");
+    const ipcSource = read("src/ipc/skeleton.ts");
+    const appSource = read("src/App.tsx");
+    const packageJson = JSON.parse(read("package.json")) as {
+      scripts?: Record<string, string>;
+    };
+    const runner = read("scripts/m1-01-tray-smoke.py");
+
+    expect(libSource).toContain("tray_configured");
+    expect(libSource).toContain("csp_configured");
+    expect(ipcSource).toContain("trayConfigured");
+    expect(ipcSource).toContain("cspConfigured");
+    for (const source of [ipcSource, appSource]) {
+      expect(source).toContain("trayConfigured");
+      expect(source).toContain("cspConfigured");
+    }
+    for (const retired of [
+      "tray_enabled",
+      "csp_enforced",
+      "trayEnabled",
+      "cspEnforced",
+      "strict-self-only",
+    ]) {
+      expect(libSource + ipcSource + appSource).not.toContain(retired);
+    }
+
+    expect(libSource).toContain("app.tray_by_id(TRAY_ID).is_some()");
+    expect(libSource).toContain("csp_matches_strict(");
+    expect(libSource).toContain("pub fn dispatch_tray_action");
+    expect(libSource).toContain("RunEvent::Ready");
+    expect(libSource).toContain("RunEvent::Exit");
+    expect(libSource).toContain("PERSONAL_HQ_M1_01_TRAY_SMOKE_REPORT");
+    expect(packageJson.scripts?.["test:tray"]).toBe("python -I -B scripts/m1-01-tray-smoke.py");
+    expect(runner).toContain("CREATE_NO_WINDOW");
+    expect(runner).toContain("PostMessageW");
+    expect(runner).toContain("tray_icon_app");
+    expect(runner).not.toMatch(/C:[\\/]Users[\\/]/i);
+  });
 });

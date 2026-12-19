@@ -112,7 +112,7 @@ export default function App() {
             type="button"
             className="hq-btn"
             onClick={() => void hideToTray()}
-            disabled={!status.trayEnabled}
+            disabled={!status.trayConfigured}
           >
             隐藏到托盘
           </button>
@@ -167,10 +167,14 @@ export default function App() {
           <div className="hq-card">
             <h3>安全与隔离边界</h3>
             <ul className="hq-checklist">
-              <li>CSP 策略：{status.cspEnforced ? "strict-self-only" : "unknown"}</li>
+              <li data-testid="csp-status">
+                CSP 策略：{status.cspConfigured ? "已配置（运行时未验证）" : "unknown"}
+              </li>
               <li>渲染层凭据：无（零 token / 零 meta 注入）</li>
               <li>回环直连：已禁止（ESLint 阻断 fetch/WebSocket/EventSource）</li>
-              <li>托盘托管：{status.trayEnabled ? "enabled" : "unavailable"}</li>
+              <li data-testid="tray-status">
+                托盘托管：{status.trayConfigured ? "已注册（运行时未验证）" : "unknown"}
+              </li>
             </ul>
           </div>
         </section>

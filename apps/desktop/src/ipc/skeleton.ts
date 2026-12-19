@@ -9,8 +9,8 @@ export interface DesktopSkeletonStatus {
   paStatus: string;
   adHubStatus: string;
   routingObserverStatus: string;
-  trayEnabled: boolean;
-  cspEnforced: boolean;
+  trayConfigured: boolean;
+  cspConfigured: boolean;
 }
 
 export const OFFLINE_SKELETON_STATUS: DesktopSkeletonStatus = {
@@ -22,8 +22,8 @@ export const OFFLINE_SKELETON_STATUS: DesktopSkeletonStatus = {
   paStatus: "unavailable",
   adHubStatus: "unavailable",
   routingObserverStatus: "unavailable",
-  trayEnabled: false,
-  cspEnforced: true,
+  trayConfigured: false,
+  cspConfigured: false,
 };
 
 function hasTauriRuntime(): boolean {
