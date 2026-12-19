@@ -297,6 +297,15 @@ def _split_key_value(text):
     return None, None
 
 
+def _parse_key(text, label):
+    text = text.strip()
+    if text[:1] in ("'", '"'):
+        if len(text) >= 2 and text[-1] == text[0]:
+            return text[1:-1]
+        raise DriftError(f"invalid-yaml:{label}")
+    return text
+
+
 def _parse_yaml_fallback(text, label):
     """Small conservative YAML subset parser used only when PyYAML is absent.
 
@@ -340,6 +349,7 @@ def _parse_yaml_fallback(text, label):
                     if key is None:
                         value = _parse_scalar(rest, label)
                     else:
+                        key = _parse_key(key, label)
                         if val in ("|", ">", "|-", ">-", "|+", ">+"):
                             parts = []
                             while index < len(lines) and lines[index][0] > indent:
@@ -360,6 +370,7 @@ def _parse_yaml_fallback(text, label):
                                 child_key, child_val = _split_key_value(child_text)
                                 if child_key is None:
                                     raise DriftError(f"invalid-yaml:{label}")
+                                child_key = _parse_key(child_key, label)
                                 index += 1
                                 if child_val == "":
                                     if index < len(lines) and lines[index][0] > child_indent:
@@ -386,6 +397,7 @@ def _parse_yaml_fallback(text, label):
             key, val = _split_key_value(lines[index][1])
             if key is None:
                 raise DriftError(f"invalid-yaml:{label}")
+            key = _parse_key(key, label)
             index += 1
             if val in ("|", ">", "|-", ">-", "|+", ">+"):
                 parts = []

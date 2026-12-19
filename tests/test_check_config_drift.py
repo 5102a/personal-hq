@@ -282,15 +282,22 @@ class FlowStyleTests(FixtureCase):
     )
 
     def test_flow_mapping_api_key_matches_across_parsers(self):
-        (self.root / "apps" / "beta" / "settings.yaml").write_text(
-            f'provider: {{apiKey: "{PLAIN_VALUE}"}}\n', encoding="utf-8")
-        for mode, context in self.MODES:
-            with self.subTest(mode=mode), context():
-                findings = drift.check_repository(self.root)
-                self.assertEqual(findings, ["plaintext-apiKey:apps/beta/settings.yaml:provider.apiKey"])
-                code, output = self.run_cli("--json")
-                self.assertEqual(code, 1)
-                self.assertNotIn(PLAIN_VALUE, output)
+        cases = (
+            (f'provider: {{apiKey: "{PLAIN_VALUE}"}}\n', "provider.apiKey"),
+            (f'provider: {{"apiKey": "{PLAIN_VALUE}"}}\n', "provider.apiKey"),
+            (f'provider:\n  "apiKey": "{PLAIN_VALUE}"\n', "provider.apiKey"),
+            (f'agents:\n  - {{apiKey: "{PLAIN_VALUE}"}}\n', "agents[0].apiKey"),
+        )
+        for text, key_path in cases:
+            (self.root / "apps" / "beta" / "settings.yaml").write_text(text, encoding="utf-8")
+            for mode, context in self.MODES:
+                with self.subTest(text=text, mode=mode), context():
+                    findings = drift.check_repository(self.root)
+                    self.assertEqual(
+                        findings, [f"plaintext-apiKey:apps/beta/settings.yaml:{key_path}"])
+                    code, output = self.run_cli("--json")
+                    self.assertEqual(code, 1)
+                    self.assertNotIn(PLAIN_VALUE, output)
 
     def test_flow_provider_mapping_detects_mixed_track(self):
         (self.root / "apps" / "alpha" / "factory.yaml").write_text(
