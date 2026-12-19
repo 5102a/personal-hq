@@ -147,10 +147,11 @@ describe("M1-01 desktop skeleton contract", () => {
     ).toBe(true);
   });
 
-  it("keeps status semantics evidence-based and documents the runtime tray smoke runner", () => {
+  it("keeps status semantics evidence-based and gates the tray smoke runner", () => {
     const libSource = read("src-tauri/src/lib.rs");
     const ipcSource = read("src/ipc/skeleton.ts");
     const appSource = read("src/App.tsx");
+    const cargoSource = read("src-tauri/Cargo.toml");
     const packageJson = JSON.parse(read("package.json")) as {
       scripts?: Record<string, string>;
     };
@@ -177,13 +178,35 @@ describe("M1-01 desktop skeleton contract", () => {
     expect(libSource).toContain("app.tray_by_id(TRAY_ID).is_some()");
     expect(libSource).toContain("csp_matches_strict(");
     expect(libSource).toContain("pub fn dispatch_tray_action");
+    expect(cargoSource).toMatch(/\[features\][\s\S]*^tray-smoke = \[\]$/m);
+
+    const gatedWindows = '#[cfg(all(target_os = "windows", feature = "tray-smoke"))]';
+    expect(libSource).toContain(`${gatedWindows}\nconst TRAY_SMOKE_ENV`);
+    expect(libSource).toContain(`${gatedWindows}\nfn run_tray_smoke`);
+    expect(libSource).toContain(`${gatedWindows}\nuse tauri::RunEvent`);
+    expect(libSource).toContain(`${gatedWindows}\n    if let Ok(report_path) = std::env::var(TRAY_SMOKE_ENV)`);
+    expect(libSource).not.toContain('#[cfg(target_os = "windows")]\nfn run_tray_smoke');
     expect(libSource).toContain("RunEvent::Ready");
     expect(libSource).toContain("RunEvent::Exit");
     expect(libSource).toContain("PERSONAL_HQ_M1_01_TRAY_SMOKE_REPORT");
     expect(packageJson.scripts?.["test:tray"]).toBe("python -I -B scripts/m1-01-tray-smoke.py");
+    expect(packageJson.scripts?.["test:release-security"]).toBe(
+      "python -I -B scripts/m1-01-release-security-check.py",
+    );
+    expect(runner).toContain('FEATURE = "tray-smoke"');
+    expect(runner).toContain('TARGET_DIR_NAME = "target-tray-smoke"');
+    expect(runner).toContain('"--features"');
+    expect(runner).toContain('"--target-dir"');
     expect(runner).toContain("CREATE_NO_WINDOW");
     expect(runner).toContain("PostMessageW");
     expect(runner).toContain("tray_icon_app");
     expect(runner).not.toMatch(/C:[\\/]Users[\\/]/i);
+
+    const releaseSecurity = read("scripts/m1-01-release-security-check.py");
+    expect(releaseSecurity).toContain("PERSONAL_HQ_M1_01_TRAY_SMOKE_REPORT");
+    expect(releaseSecurity).toContain("foundForbiddenMarkers");
+    expect(releaseSecurity).toContain("CREATE_NO_WINDOW");
+    expect(releaseSecurity).toContain("subsystem");
+    expect(releaseSecurity).not.toMatch(/C:[\\/]Users[\\/]/i);
   });
 });

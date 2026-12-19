@@ -18,6 +18,7 @@
     "test:contract": "vitest run src/test/m1-01-contract.test.ts",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml",
     "test:tray": "python -I -B scripts/m1-01-tray-smoke.py",
+    "test:release-security": "python -I -B scripts/m1-01-release-security-check.py",
     "tauri": "tauri"
   },
   "dependencies": {

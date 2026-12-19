@@ -4,11 +4,11 @@
 - 日期：2026-12-19
 - 基线提交：`e1e7de46fcb2c0aaaf225ffb319f9cb6a6f71e9d`
 - 本地分支：`feat/desktop-m1-skeleton`（保留原 worktree 与提交历史，本地重命名，未 push）
-- 对应复核：`REVIEW-M1-01.md`（Conditional Pass，无 P0）
+- 对应复核：`REVIEW-M1-01.md`（Conditional Pass，无 P0）与 `REVIEW-M1-01-R2.md`（Conditional Pass，P1-R2）
 
 ## 1. 模型回执核对
 
-`orca orchestration worker-show --dispatch ctx_821e3969c8bf --json` 回执：
+`orca orchestration worker-show --dispatch ctx_4e947ac2b3b5 --json` 回执：
 
 - 派单与协调者标签为 `codex`；
 - `settings.configured`：`model=deepseek-v4.1-flash`，`effort=high`；
@@ -20,9 +20,14 @@
 
 ### 2.1 P1-1：真实运行时托盘冒烟证据
 
-新增 `scripts/m1-01-tray-smoke.py` 与 `package.json` 的 `test:tray` 脚本，并增加仅由环境变量 `PERSONAL_HQ_M1_01_TRAY_SMOKE_REPORT` 显式启用的 Windows 运行时烟测路径。该路径仍启动真实 Tauri/Wry 应用事件循环，使用与托盘菜单和 IPC 命令相同的 `dispatch_tray_action`、`CloseRequested` 拦截和退出标记，不持有状态锁调用可重入的窗口操作。
+新增 `scripts/m1-01-tray-smoke.py` 与 `package.json` 的 `test:tray` 脚本，并增加仅由 Cargo 专用 feature `tray-smoke` 编译的 Windows 运行时烟测路径。该路径在独立目标目录 `apps/desktop/target-tray-smoke/` 中构建 GUI 二进制，不覆盖默认 release；默认 release 二进制中不编译 `run_tray_smoke`、`TRAY_SMOKE_ENV`、环境变量分支或任意路径报告写入代码。烟测路径启动真实 Tauri/Wry 应用事件循环，使用与托盘菜单和 IPC 命令相同的 `dispatch_tray_action`、`CloseRequested` 拦截和退出标记，不持有状态锁调用可重入的窗口操作。
 
-烟测运行真实 release GUI 可执行文件，使用 `CREATE_NO_WINDOW` 启动；等待应用通过共享 Hide 动作隐藏主窗口后，向本进程的 `tray_icon_app` 窗口投递 Shell 托盘左键回调消息触发恢复路径；随后请求关闭窗口验证 `CloseRequested` 拦截并隐藏，最后走共享 Quit 动作退出。脚本只操作自己启动的 PID，并在临时目录写入隔离报告，失败时回收该进程。
+烟测由 Python runner 在 `CREATE_NO_WINDOW` 下依次执行：
+
+1. `node apps/desktop/node_modules/vite/bin/vite.js build`
+2. `cargo build --locked --release --features tray-smoke --target-dir apps/desktop/target-tray-smoke`
+
+随后启动 `apps/desktop/target-tray-smoke/release/personal-hq-desktop.exe`，等待应用通过共享 Hide 动作隐藏主窗口后，向本进程的 `tray_icon_app` 窗口投递 Shell 托盘左键回调消息触发恢复路径；随后请求关闭窗口验证 `CloseRequested` 拦截并隐藏，最后走共享 Quit 动作退出。脚本只操作自己启动的 PID，并在临时目录写入隔离报告，失败时回收该进程。
 
 通过命令及结果：
 
@@ -31,7 +36,7 @@ pnpm --dir apps/desktop run test:tray
 exit 0
 ```
 
-最终运行观测字段：
+最终运行观测字段（`pnpm --dir apps/desktop run test:tray`，exit 0，`feature=tray-smoke`，首次隔离目录完整构建约 110 秒，增量构建约 5 秒）：
 
 - `processReturnCode=0`
 - `trayWindowFound=true`
@@ -61,9 +66,18 @@ exit 0
 - 原分支 `5102a/hq-m1-01-desktop-skeleton` 已在同一 worktree 本地重命名为 `feat/desktop-m1-skeleton`，满足 `scripts/check_pr.py` 的 `path-style` 短分支规则，原提交 `e1e7de4` 与本轮修复提交均保留。未创建新 worktree，未 push、未开 PR。
 - 复核已通过的 frozen install、typecheck、lint、前端测试、契约测试、Rust 测试、cargo fmt、release build、PE GUI subsystem、卫生扫描和 diff check 均继续执行并通过。
 
-## 3. 依赖与锁文件
+### 2.4 P1-R2：烟测驱动与报告写入从默认 release 完全剔除
 
-- 唯一依赖声明变化：`src-tauri/Cargo.toml` 的 `[dev-dependencies]` 增加 `tauri = { version = "2", features = ["test", "tray-icon"] }`，用于对真实运行时配置/托盘资源查询的测试；未引入新 crate 版本、私有包、付费包或全局安装。
+- `src-tauri/Cargo.toml` 新增 `[features] default = []` 与 `tray-smoke = []`，无默认 feature 把烟测代码带入生产构建。
+- `src-tauri/src/lib.rs` 中 `TRAY_SMOKE_ENV`、`run_tray_smoke`、`RunEvent` import 以及 `run()` 内环境变量分支全部加上 `#[cfg(all(target_os = "windows", feature = "tray-smoke"))]`；默认 `run()` 仅保留正常 `build_app().run(...)` 路径。
+- `scripts/m1-01-tray-smoke.py` 通过独立 `target-tray-smoke` 目录与显式 `--features tray-smoke` 构建并运行验证二进制；默认 `target/release` 不会被覆盖或注入烟测入口。
+- 新增 `scripts/m1-01-release-security-check.py`（`test:release-security`）对默认 release 做 PE 头、禁用字符串扫描和行为检查：设置 `PERSONAL_HQ_M1_01_TRAY_SMOKE_REPORT` 后启动默认 release，3 秒内进程保持运行且不创建 report/ready marker，同时静态扫描确认不含烟测环境变量、driver/plugin/report 字符串。显式 feature 二进制中可检出上述标记，证明检查可区分两类产物。
+- 零弹窗检查：Python runner 及其拉起的 Vite/Cargo 子进程均使用 `CREATE_NO_WINDOW`；默认 release 与冒烟二进制均为 PE `Subsystem=2` GUI 子系统。未观测到控制台窗口。
+- 未新增 npm/Cargo crate 版本；`pnpm-lock.yaml` 与 `Cargo.lock` 保持锁定公开 registry 来源。
+
+## 3. 依赖、feature 与锁文件
+
+- `src-tauri/Cargo.toml` 的 `[dev-dependencies]` 增加 `tauri = { version = "2", features = ["test", "tray-icon"] }`，用于对真实运行时配置/托盘资源查询的测试；R2 追加 `[features] default = []` 与 `tray-smoke = []`，用于隔离烟测构建。未引入新 crate 版本、私有包、付费包或全局安装。
 - `apps/desktop/pnpm-lock.yaml` 与 `apps/desktop/src-tauri/Cargo.lock` 均未改动，继续锁定公开 registry 来源。
 - 变更路径全部位于 `apps/desktop/**`；保留并扩展了上一尝试留下的 `apps/desktop/` 骨架，没有删除重置已有实现。
 
@@ -71,7 +85,7 @@ exit 0
 
 | 命令 | 退出码 | 结果摘要 |
 | --- | --- | --- |
-| `pnpm --dir apps/desktop install --frozen-lockfile --prefer-offline` | 0 | 已是最新，冻结安装通过（549ms） |
+| `pnpm --dir apps/desktop install --frozen-lockfile --prefer-offline` | 0 | 已是最新，冻结安装通过（335ms） |
 | `pnpm --dir apps/desktop run typecheck` | 0 | `tsc --noEmit` 通过 |
 | `pnpm --dir apps/desktop run lint` | 0 | ESLint 通过 |
 | `pnpm --dir apps/desktop run test` | 0 | 2 个测试文件，11 个用例通过 |
@@ -79,14 +93,15 @@ exit 0
 | `pnpm --dir apps/desktop run test:rust` | 0 | 6 个 Rust 单测通过，另 doc/main 0 |
 | `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml -q` | 0 | 锁文件约束下 6 个单测通过 |
 | `cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check` | 0 | Rust 格式通过 |
-| `pnpm --dir apps/desktop run build` | 0 | Vite 与 Tauri release 构建通过，`vite v6.4.6` 产物成功，release 编译 25.34s |
-| `pnpm --dir apps/desktop run test:tray` | 0 | 真实 release 托盘隐藏/恢复/关闭拦截/退出冒烟通过，详见 §2.1 |
+| `pnpm --dir apps/desktop run build` | 0 | Vite 与 Tauri release 构建通过，`vite v6.4.6` 产物成功，release 编译 21.22s |
+| `pnpm --dir apps/desktop run test:tray`（显式 `tray-smoke` feature，隔离 `target-tray-smoke`） | 0 | 独立 feature 构建 + 真实托盘隐藏/恢复/关闭拦截/退出冒烟通过，详见 §2.1 |
+| `pnpm --dir apps/desktop run test:release-security` | 0 | PE GUI 检查通过；默认 release 无烟测环境变量/driver/report 字符串；环境变量触发行为检查通过；显式 feature 二进制可检出标记 |
 | PE 头只读解析（Node 读取 release EXE） | 0 | 详情与真实输出见下方说明 |
 | `git diff --check` | 0 | 无空白错误 |
-| `python -I -B scripts/check_pr.py` | 提交后复跑 | 结果见最终回报或提交前门禁复核 |
-| `python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance` | 0 | 详见提交前卫生扫描；规则版本使用工作树脚本 |
+| `python -I -B scripts/check_pr.py` | 1（提交前验证） | 返回 `rejected dirty`（未提交工作区）；提交后须在该 worktree 复跑并记录最终 exit 0 |
+| `python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance` | 0（提交前验证） | `status=pass`，`scanned_files=426`，`finding_count=0`；提交后复跑记录最终 exit 0 |
 
-PE 检查：release 产物位于 `apps/desktop/src-tauri/target/release/personal-hq-desktop.exe`，PE Optional Header `Magic=523`（PE32+）、`Machine=34404`（AMD64）、`Subsystem=2`（Windows GUI）、`DllCharacteristics=0x8160`。该检查仅证明可执行文件链接为 GUI 子系统，不等于整条业务子进程链已完成零弹窗现场观测。
+PE 与安全扫描：默认 release 产物位于 `apps/desktop/src-tauri/target/release/personal-hq-desktop.exe`，大小 8,802,304 bytes；PE Optional Header `Magic=523`（PE32+）、`Machine=34404`（AMD64）、`Subsystem=2`（Windows GUI）、`DllCharacteristics=0x8160`。禁用字符串扫描 `foundForbiddenMarkers=[]`；设置烟测环境变量启动默认 release 后 `aliveAfter3s=true`、`reportCreated=false`、`readyMarkerCreated=false`。显式 feature 产物位于 `apps/desktop/target-tray-smoke/release/personal-hq-desktop.exe`（9,485,824 bytes），`smokeBinaryHasExplicitFeature=true`。该检查仅证明可执行文件链接为 GUI 子系统且默认 release 未暴露烟测面，不等于整条业务子进程链已完成零弹窗现场观测。
 
 ### 4.1 已知失败尝试留痕
 

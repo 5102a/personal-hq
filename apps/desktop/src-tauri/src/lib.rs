@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::utils::config::Csp;
-use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
+#[cfg(all(target_os = "windows", feature = "tray-smoke"))]
+use tauri::RunEvent;
+use tauri::{AppHandle, Manager, State, WindowEvent};
 
 // M1-02 module stubs (do not modify lib.rs in parallel tasks)
 pub mod env;
@@ -195,8 +197,6 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-const TRAY_SMOKE_ENV: &str = "PERSONAL_HQ_M1_01_TRAY_SMOKE_REPORT";
-
 fn build_app() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .manage(AppLifecycle::default())
@@ -226,12 +226,18 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
         ])
 }
 
+/// Environment-variable entry point for the explicit `tray-smoke` feature.
+/// It is compiled only on Windows with that feature enabled; default release
+/// builds contain neither this constant nor the driver below.
+#[cfg(all(target_os = "windows", feature = "tray-smoke"))]
+const TRAY_SMOKE_ENV: &str = "PERSONAL_HQ_M1_01_TRAY_SMOKE_REPORT";
+
 /// Explicitly enabled runtime smoke path for Windows tray evidence.
 ///
-/// Production (environment variable unset) continues to use `Builder::run`.
 /// This path starts the real Tauri event loop and exercises the same tray
 /// action dispatcher, `CloseRequested` guard, hidden state, restore, and exit code.
-#[cfg(target_os = "windows")]
+/// It is absent from the default release binary.
+#[cfg(all(target_os = "windows", feature = "tray-smoke"))]
 fn run_tray_smoke(report_path: &str) -> i32 {
     use std::fs;
     use std::sync::{Arc, Mutex};
@@ -515,7 +521,7 @@ fn run_tray_smoke(report_path: &str) -> i32 {
 }
 
 pub fn run() {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", feature = "tray-smoke"))]
     if let Ok(report_path) = std::env::var(TRAY_SMOKE_ENV) {
         std::process::exit(run_tray_smoke(&report_path));
     }

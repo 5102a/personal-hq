@@ -6,6 +6,7 @@ dist/
 
 # Rust / Tauri build outputs
 src-tauri/target/
+target-tray-smoke/
 src-tauri/gen/schemas/
 
 # Keep app icons tracked (root .gitignore ignores *.png globally)
