@@ -1,0 +1,12 @@
+# Desktop app local artifacts & caches
+node_modules/
+dist/
+*.tsbuildinfo
+*.log
+
+# Rust / Tauri build outputs
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Keep app icons tracked (root .gitignore ignores *.png globally)
+!src-tauri/icons/*.png

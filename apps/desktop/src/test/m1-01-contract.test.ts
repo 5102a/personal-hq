@@ -1,0 +1,149 @@
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+const DESKTOP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const STRICT_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; frame-src 'none'; object-src 'none'";
+
+interface TauriConfig {
+  productName?: string;
+  bundle?: { active?: boolean; targets?: string[] };
+  app?: {
+    security?: {
+      csp?: string;
+      capabilities?: string[];
+    };
+  };
+}
+
+interface CapabilityConfig {
+  windows?: string[];
+  permissions?: string[];
+}
+
+function read(relativePath: string): string {
+  return readFileSync(resolve(DESKTOP_ROOT, relativePath), "utf8");
+}
+
+describe("M1-01 desktop skeleton contract", () => {
+  it("keeps the strict CSP and disables installer bundling in Tauri config", () => {
+    const config = JSON.parse(read("src-tauri/tauri.conf.json")) as TauriConfig;
+
+    expect(config.productName).toBe("Personal HQ");
+    expect(config.app?.security?.csp).toBe(STRICT_CSP);
+    expect(config.app?.security?.capabilities).toEqual(["default"]);
+    expect(config.bundle?.active).toBe(false);
+    expect(config.bundle?.targets).toEqual([]);
+  });
+
+  it("keeps the M1-01 capability allow-list minimal", () => {
+    const capability = JSON.parse(
+      read("src-tauri/capabilities/default.json"),
+    ) as CapabilityConfig;
+    const permissions = capability.permissions ?? [];
+
+    expect(capability.windows).toEqual(["main"]);
+    expect(permissions).toContain("core:window:allow-hide");
+    expect(permissions).toContain("core:window:allow-show");
+    expect(permissions.every((permission) => permission.startsWith("core:"))).toBe(true);
+    expect(permissions.some((permission) => permission.includes("shell:"))).toBe(false);
+    expect(permissions.some((permission) => permission.includes("fs:"))).toBe(false);
+  });
+
+  it("pre-locks the M1-02..M1-04 Rust modules and uses the Windows GUI subsystem", () => {
+    const modules = [
+      "env",
+      "logging",
+      "proc",
+      "sanitize",
+      "sf_client",
+      "stream_buffer",
+      "ad_probe",
+      "desktop_db",
+      "pa_client",
+    ];
+    const libSource = read("src-tauri/src/lib.rs");
+    const mainSource = read("src-tauri/src/main.rs");
+    const cargoSource = read("src-tauri/Cargo.toml");
+
+    for (const moduleName of modules) {
+      expect(libSource).toContain(`pub mod ${moduleName};`);
+      expect(read(`src-tauri/src/${moduleName}.rs`)).toContain("//!");
+    }
+
+    expect(mainSource).toContain(
+      '#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]',
+    );
+    expect(libSource).toContain("TrayIconBuilder::with_id");
+    expect(libSource).toContain("CloseRequested");
+    expect(libSource).toContain("api.prevent_close()");
+    expect(libSource).toContain("desktop_get_status");
+    expect(libSource).toContain("desktop_window_hide");
+    expect(libSource).toContain("desktop_app_quit");
+
+    for (const crateName of [
+      "tauri",
+      "serde",
+      "serde_json",
+      "thiserror",
+      "regex",
+      "chrono",
+      "uuid",
+      "tokio",
+      "reqwest",
+      "tokio-tungstenite",
+      "futures-util",
+      "url",
+      "bytes",
+      "http",
+      "rusqlite",
+      "sha2",
+      "windows-sys",
+      "tempfile",
+    ]) {
+      expect(cargoSource).toContain(`${crateName} =`);
+    }
+  });
+
+  it("keeps the renderer free of raw HTML injection and direct loopback transports", () => {
+    const rendererFiles = [
+      "src/App.tsx",
+      "src/main.tsx",
+      "src/ipc/skeleton.ts",
+      "src/vite-env.d.ts",
+    ];
+
+    for (const file of rendererFiles) {
+      const source = read(file);
+      expect(source).not.toContain("dangerouslySetInnerHTML");
+      expect(source).not.toMatch(/\bfetch\s*\(/);
+      expect(source).not.toMatch(/\bnew\s+WebSocket\s*\(/);
+      expect(source).not.toMatch(/\bnew\s+EventSource\s*\(/);
+    }
+
+    const indexHtml = read("index.html");
+    expect(indexHtml).not.toMatch(/https?:\/\//i);
+    expect(read("vite.config.ts")).toMatch(/sourcemap:\s*false/);
+  });
+
+  it("keeps npm and Cargo lockfiles on public registries", () => {
+    const pnpmLock = read("pnpm-lock.yaml");
+    const cargoLock = read("src-tauri/Cargo.lock");
+    const cargoSources = cargoLock
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("source = "));
+
+    expect(pnpmLock).toContain("lockfileVersion: '9.0'");
+    expect(pnpmLock).not.toMatch(/tarball:\s*https?:\/\//i);
+    expect(pnpmLock).not.toMatch(/\b(?:git|github|gitlab|bitbucket|file|link):/i);
+
+    expect(cargoSources.length).toBeGreaterThan(0);
+    expect(
+      cargoSources.every(
+        (line) => line === 'source = "registry+https://github.com/rust-lang/crates.io-index"',
+      ),
+    ).toBe(true);
+  });
+});
