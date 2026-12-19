@@ -36,6 +36,10 @@ jobs:
           python3 -I -B tests/test_offline.py
           python3 -I -B tests/test_check_pr.py
           python3 -I -B tests/test_watchdog_shadow.py
+          python3 -I -B tests/test_check_config_drift.py
+
+      - name: Run configuration drift gate
+        run: python3 -I -B scripts/check_config_drift.py
 
       - name: Run OSS hygiene and governance file scan
         run: |
