@@ -45,13 +45,38 @@ jobs:
           python3 -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance
 
   software-factory:
-    name: Software Factory (${{ matrix.os }})
+    name: Software Factory (${{ matrix.os }}${{ matrix.shard_label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            shard_label: ""
+            test_shard_index: ""
+            test_shard_total: ""
+            packaging: true
+          - os: windows-latest
+            shard_label: ", shard 1/4"
+            test_shard_index: 1
+            test_shard_total: 4
+            packaging: false
+          - os: windows-latest
+            shard_label: ", shard 2/4"
+            test_shard_index: 2
+            test_shard_total: 4
+            packaging: false
+          - os: windows-latest
+            shard_label: ", shard 3/4"
+            test_shard_index: 3
+            test_shard_total: 4
+            packaging: false
+          - os: windows-latest
+            shard_label: ", shard 4/4"
+            test_shard_index: 4
+            test_shard_total: 4
+            packaging: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,10 +103,23 @@ jobs:
       - name: Install dependencies (frozen lockfile)
         run: pnpm --dir apps/software-factory install --frozen-lockfile
 
-      - name: Typecheck, build, and run unit tests
-        run: pnpm --dir apps/software-factory run test:all
+      - name: Typecheck and build
+        run: pnpm --dir apps/software-factory run typecheck && pnpm --dir apps/software-factory run build
+
+      - name: Run unit tests
+        shell: bash
+        env:
+          TEST_SHARD_INDEX: ${{ matrix.test_shard_index }}
+          TEST_SHARD_TOTAL: ${{ matrix.test_shard_total }}
+        run: |
+          if [ -n "$TEST_SHARD_INDEX" ]; then
+            node apps/software-factory/scripts/run-test-shard.mjs "$TEST_SHARD_INDEX" "$TEST_SHARD_TOTAL"
+          else
+            pnpm --dir apps/software-factory run test
+          fi
 
       - name: Run PA soak smoke and read-only summary check
+        if: matrix.packaging == true
         shell: bash
         run: |
           node - <<'EOF'
@@ -129,6 +167,7 @@ jobs:
           EOF
 
       - name: Verify npm pack and clean consumer installation
+        if: matrix.packaging == true
         run: python -I -B .agents/skills/software-factory-ops/scripts/verify_package.py apps/software-factory
 
       - name: Audit production dependencies for high/critical advisories
