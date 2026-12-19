@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { acquireDaemonLock, type DaemonLockHandle } from "../daemon/lock.js";
 import {
@@ -154,6 +155,48 @@ function extractBearerToken(req: http.IncomingMessage): string | undefined {
   return undefined;
 }
 
+function extractWsCookieToken(req: http.IncomingMessage, cookieName: string): string | undefined {
+  const cookieHeader = req.headers.cookie;
+  if (typeof cookieHeader !== "string" || !cookieHeader) return undefined;
+  const matches: string[] = [];
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() !== cookieName) continue;
+    matches.push(part.slice(eq + 1).trim());
+  }
+  if (matches.length !== 1 || !matches[0]) return undefined;
+  try {
+    return decodeURIComponent(matches[0]);
+  } catch {
+    return undefined;
+  }
+}
+
+function extractWsAuthToken(req: http.IncomingMessage, cookieName: string): string | undefined {
+  const hasAuthHeader =
+    req.headers.authorization !== undefined || req.headers["x-sf-token"] !== undefined;
+  if (hasAuthHeader) {
+    if ((req.headersDistinct.authorization?.length ?? 0) > 1) return undefined;
+    if ((req.headersDistinct["x-sf-token"]?.length ?? 0) > 1) return undefined;
+    return extractBearerToken(req);
+  }
+  return extractWsCookieToken(req, cookieName);
+}
+
+function rejectUpgrade(socket: Duplex, status: 401 | 403, error: string): void {
+  const body = JSON.stringify({ error });
+  const reason = status === 401 ? "Unauthorized" : "Forbidden";
+  socket.end(
+    `HTTP/1.1 ${status} ${reason}\r\n` +
+      `Content-Type: application/json; charset=utf-8\r\n` +
+      `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+      `Cache-Control: no-store\r\n` +
+      `Connection: close\r\n\r\n` +
+      body
+  );
+}
+
 function timingSafeEquals(a: string, b: string): boolean {
   const ab = Buffer.from(a);
   const bb = Buffer.from(b);
@@ -185,6 +228,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
 
   let actualPort = requestedPort;
   const startedAt = new Date().toISOString();
+  const wsCookieName = () => `sf-ws-token-${actualPort}`;
 
   const checkWriteAuth = (req: http.IncomingMessage, res: http.ServerResponse): boolean => {
     const origin = req.headers.origin;
@@ -263,8 +307,16 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
     }
     const origin = req.headers.origin;
     if (origin && !isAllowedLoopbackOrigin(origin, actualPort)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
+      rejectUpgrade(socket, 403, "Cross-origin WebSocket request rejected");
+      return;
+    }
+    const provided = extractWsAuthToken(req, wsCookieName());
+    if (!provided || !timingSafeEquals(provided, token)) {
+      rejectUpgrade(
+        socket,
+        401,
+        "Missing or invalid daemon token. Read ~/.software-factory/daemon.json."
+      );
       return;
     }
 
@@ -1904,7 +1956,11 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
       let html = fs.readFileSync(resolved, "utf8");
       const metaTag = `<meta name="sf-daemon-token" content="${token}">`;
       html = html.includes("</head>") ? html.replace("</head>", `  ${metaTag}\n</head>`) : `${metaTag}\n${html}`;
-      res.writeHead(200, { "Content-Type": mime, "Cache-Control": "no-store" });
+      res.writeHead(200, {
+        "Content-Type": mime,
+        "Cache-Control": "no-store",
+        "Set-Cookie": `${wsCookieName()}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/api/v1/ws`,
+      });
       res.end(html);
       return;
     }

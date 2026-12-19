@@ -287,7 +287,9 @@ export class RemoteFactoryClient {
     onError?: (err: Error) => void
   ): () => void {
     const wsUrl = this.baseUrl.replace(/^http/i, "ws") + "/api/v1/ws";
-    const ws = new WebSocket(wsUrl);
+    const ws = this.token
+      ? new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${this.token}` } })
+      : new WebSocket(wsUrl);
     ws.on("open", () => {
       ws.send(JSON.stringify({ type: "subscribe", ...filter }));
     });
