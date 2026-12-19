@@ -1,17 +1,10 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Minimal least-privilege capability for the Personal HQ main window (M1-01 skeleton; expanded only by M1-04b).",
+  "description": "Minimal least-privilege capability for the Personal HQ main window (M1-04b: read-only IPC surface).",
   "windows": ["main"],
   "permissions": [
-    "core:app:allow-version",
-    "core:event:allow-listen",
-    "core:event:allow-unlisten",
     "core:window:allow-hide",
-    "core:window:allow-show",
-    "core:window:allow-set-focus",
-    "core:window:allow-minimize",
-    "core:window:allow-toggle-maximize",
-    "core:window:allow-close"
+    "core:window:allow-show"
   ]
 }
