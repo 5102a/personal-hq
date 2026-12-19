@@ -9,6 +9,7 @@ import type {
   SilentExecMode,
   StageName,
   WorkOrder,
+  WorkItemExecution,
 } from "../types.js";
 
 /**
@@ -49,6 +50,13 @@ export interface AdapterRuntimeContext {
   silentExecMode: SilentExecMode;
   pythonwPath?: string;
   onOutput?: (chunk: AgentOutputChunk) => void;
+  /** Opaque, already hashed references only. Never forward a session handle. */
+  onNativeStatus?: (status: {
+    state: NonNullable<WorkItemExecution["nativeAttempt"]>["state"];
+    taskId?: string;
+    sessionDigest?: string;
+    bindingDigest?: string;
+  }) => void;
 }
 
 export interface PlanRequest {
@@ -89,7 +97,24 @@ export interface ReviewRequest {
   runtime: AdapterRuntimeContext;
 }
 
+export interface HarnessCapabilities {
+  submitGoal: boolean;
+  resume: boolean;
+  feedback: boolean;
+  cancel: boolean;
+  events: boolean;
+}
+
+export interface HarnessAdapter {
+  capabilities(): HarnessCapabilities;
+  /** One whole goal per call. The factory plan is a placeholder and must stay local. */
+  submitGoal(req: BuildRequest): Promise<BuildOutcome>;
+  /** Only on a bound live or restored session. Never resubmit the goal as feedback. */
+  feedback?(req: BuildRequest): Promise<BuildOutcome>;
+}
+
 export interface AgentAdapter {
+  readonly harness?: HarnessAdapter;
   readonly providerId: string;
   plan(req: PlanRequest): Promise<ExecutionPlan>;
   build(req: BuildRequest): Promise<BuildOutcome>;

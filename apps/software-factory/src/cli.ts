@@ -66,6 +66,7 @@ import type {
   PersistenceScope,
   ReasoningEffort,
   RiskLevel,
+  ExecutionMode,
   RunReceipt,
   SessionSummary,
   RunState,
@@ -195,7 +196,8 @@ Usage:
     sf artifact list [--factory <id>] [--run <run-id>] [--project <id>] [--role <role>] [--limit <n>]
 
   WorkOrder Dispatch & Execution (pass --factory <id> to target any factory):
-    sf init <spec-id> [--requirement <id>] [--factory <id>] [--project <project-id>] [--pipeline <pipeline-id>] [--effort auto|low|medium|high|xhigh|max] [--repo <path>] [--title <title>] [--goal <goal>] [--risk green|yellow|red] [--test <cmd>] [--holdout] [--visual-states <id,id>]
+    sf pa                       Read one delegated PA operation (JSON) from stdin
+    sf init <spec-id> [--execution native|managed|auto] [--requirement <id>] [--factory <id>] [--project <project-id>] [--pipeline <pipeline-id>] [--effort auto|low|medium|high|xhigh|max] [--repo <path>] [--title <title>] [--goal <goal>] [--risk green|yellow|red] [--test <cmd>] [--holdout] [--visual-states <id,id>]
     sf validate <spec-path-or-id> [--factory <id> | --config <factory.yaml>]
     sf agents [--factory <id> | --config <factory.yaml>]
     sf discover [--factory <id> | --config <factory.yaml>]
@@ -287,6 +289,7 @@ function cmdInit(
     ...(flags["visual-states"] !== undefined ? {
       visualAcceptance: { required: true, states: splitCsv(getStringFlag(flags, "visual-states")) ?? [] },
     } : {}),
+    execution: flags.execution === undefined ? undefined : { mode: flags.execution as ExecutionMode },
     requirementId: getStringFlag(flags, "requirement"),
     project: getStringFlag(flags, "project"),
     pipeline: getStringFlag(flags, "pipeline"),
@@ -1881,6 +1884,10 @@ async function runOnboarding(parsed: ParsedArgs) {
 }
 
 async function main(): Promise<void> {
+  if (process.argv[2] === "pa") {
+    if (process.argv.length !== 3) throw new Error("sf pa reads one operation from stdin");
+    return (await import("./pa/cli.js")).runPaCli();
+  }
   const parsed = parseCliArgs(process.argv.slice(2));
   const homeDir = getStringFlag(parsed.flags, "home");
 

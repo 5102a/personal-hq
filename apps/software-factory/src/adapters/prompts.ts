@@ -95,6 +95,13 @@ export function buildPlanPrompt(req: PlanRequest): string {
     "Return ONLY valid JSON matching this schema:",
     '{"summary":"string","steps":["string"],"plannedFiles":["relative/path"],"risks":["string"]}',
     "",
+    ...renderOrder(req),
+  ];
+  return sections.join("\n");
+}
+
+function renderOrder(req: PlanRequest): string[] {
+  const sections = [
     `WorkOrder ID: ${req.specView.id}`,
     `Title: ${req.specView.title}`,
     `RiskLevel: ${req.specView.riskLevel}`,
@@ -121,10 +128,26 @@ export function buildPlanPrompt(req: PlanRequest): string {
     }
   }
 
-  return sections.join("\n");
+  return sections;
 }
 
-export function buildBuildPrompt(req: BuildRequest, structuredPatchProtocol: boolean): string {
+export function buildGoalPrompt(req: BuildRequest, structuredPatchProtocol: boolean, writeOnly = false): string {
+  const sections = [
+    ...renderRoleSection(req.role),
+    "Complete the entire WorkOrder within your role. Change only allowed paths and never touch forbidden paths.",
+    "Plan, implement and test the solution internally using only permitted tools.",
+    "Leave independent verification to the factory.",
+    "",
+    ...renderOrder(req),
+  ];
+  appendFeedback(sections, req);
+  if (structuredPatchProtocol) {
+    sections.push("", "Do not edit files directly. Do not commit or push. Return a patch for the factory to apply.");
+  }
+  return finishImplementationPrompt(sections, structuredPatchProtocol, writeOnly);
+}
+
+export function buildBuildPrompt(req: BuildRequest, structuredPatchProtocol: boolean, writeOnly = false): string {
   const sections: string[] = [
     ...renderRoleSection(req.role),
     `You are the BUILDER in a declarative Software Factory (round ${req.round}).`,
@@ -136,6 +159,9 @@ export function buildBuildPrompt(req: BuildRequest, structuredPatchProtocol: boo
     `Goal: ${req.specView.intent.goal}`,
     "Requirements:",
     ...req.specView.intent.requirements.map((r) => `- ${r}`),
+    ...(writeOnly && req.specView.intent.nonGoals?.length
+      ? ["Non-Goals:", ...req.specView.intent.nonGoals.map((n) => `- ${n}`)]
+      : []),
     "",
     `Plan Summary: ${req.plan.summary}`,
     "Plan Steps:",
@@ -147,13 +173,7 @@ export function buildBuildPrompt(req: BuildRequest, structuredPatchProtocol: boo
     ...(req.specView.scope.forbiddenPaths ?? []).map((p) => `- ${p}`),
   ];
 
-  if (req.repairFeedback) {
-    sections.push(
-      "",
-      "PREVIOUS VERIFICATION FAILED. Fix the root cause based on these symptoms:",
-      req.repairFeedback
-    );
-  }
+  appendFeedback(sections, req);
 
   if (req.contextSnippets.length > 0) {
     sections.push("", "Context Files:");
@@ -162,7 +182,29 @@ export function buildBuildPrompt(req: BuildRequest, structuredPatchProtocol: boo
     }
   }
 
-  if (structuredPatchProtocol) {
+  return finishImplementationPrompt(sections, structuredPatchProtocol, writeOnly);
+}
+
+function appendFeedback(sections: string[], req: BuildRequest): void {
+  if (req.repairFeedback) {
+    sections.push(
+      "",
+      "PREVIOUS VERIFICATION FAILED. Fix the root cause based on these symptoms:",
+      req.repairFeedback
+    );
+  }
+}
+
+function finishImplementationPrompt(sections: string[], structuredPatchProtocol: boolean, writeOnly: boolean): string {
+  if (structuredPatchProtocol && writeOnly) {
+    sections.push(
+      "",
+      "Do not edit files directly, commit or push. The factory applies the patch.",
+      "Return ONLY valid JSON with a non-empty summary and one write per changed file.",
+      "Use relative paths with forward slashes and full file contents.",
+      '{"summary":"string","operations":[{"action":"write","path":"relative/path","content":"full file content"}]}'
+    );
+  } else if (structuredPatchProtocol) {
     sections.push(
       "",
       "Return ONLY valid JSON matching this schema:",

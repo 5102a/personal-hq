@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import type {
   ConcreteReasoningEffort,
   ExecutionTargetConfig,
@@ -94,11 +95,57 @@ function extractExtraConcreteDirs(dirs: string[], worktreePath: string): string[
   return Array.from(new Set(extras));
 }
 
-function writeStageSchema(stage: CompiledStage, artifactsDir: string, planSchema?: object): string | undefined {
-  if (stage === "build") return undefined;
+export const CODEX_PATCH_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["summary", "operations"],
+  properties: {
+    summary: { type: "string" },
+    operations: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["action", "path", "content"],
+        properties: {
+          action: { type: "string", enum: ["write"] },
+          path: { type: "string" },
+          content: { type: "string" },
+        },
+      },
+    },
+  },
+} as const;
+
+// Parse complete flags and their values. Unknown config overrides can change the sandbox.
+export function codexPatchConfigIssue(provider: {
+  kind?: unknown; preset?: unknown; codexBuildMode?: unknown; extraArgs?: unknown;
+}): string | undefined {
+  if (provider.codexBuildMode === undefined) return;
+  if (provider.kind !== "local-cli" || provider.preset !== "codex" || provider.codexBuildMode !== "patch") {
+    return "codexBuildMode";
+  }
+  const args = provider.extraArgs;
+  if (args === undefined) return;
+  if (!Array.isArray(args)) return "extraArgs";
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === "--ignore-user-config" || flag === "--json") continue;
+    const value = args[++i];
+    if (flag === "--disable" && (value === "shell_tool" || value === "multi_agent")) continue;
+    if (flag === "--enable" && value === "respect_system_proxy") continue;
+    if (flag === "-c" && value === 'windows.sandbox="elevated"') continue;
+    return "extraArgs";
+  }
+}
+
+function writeStageSchema(
+  stage: CompiledStage, artifactsDir: string, planSchema?: object, patch = false
+): string | undefined {
+  if (stage === "build" && !patch) return undefined;
   fs.mkdirSync(artifactsDir, { recursive: true });
   const schemaPath = path.join(artifactsDir, `${stage}-output.schema.json`);
-  const schema =
+  const schema = stage === "build" ? CODEX_PATCH_SCHEMA :
     stage === "plan"
       ? planSchema ?? {
           type: "object",
@@ -151,6 +198,9 @@ export function compileRoleForLocalCli(opts: {
   execution?: ExecutionTargetConfig;
 }): CompiledCliInvocation {
   const { provider, role, stage, worktreePath, artifactsDir, execution } = opts;
+  const issue = codexPatchConfigIssue(provider);
+  if (issue) throw new Error("Invalid Codex patch configuration: " + issue);
+  const patch = provider.codexBuildMode === "patch";
   const effectiveModel = execution?.model?.trim() || provider.model?.trim() || undefined;
   const effectiveEffort: ConcreteReasoningEffort | undefined =
     execution?.reasoningEffort ??
@@ -161,10 +211,10 @@ export function compileRoleForLocalCli(opts: {
   const generatedArtifacts: string[] = [];
   const appliedMappings: string[] = [];
   const isReadOnlyStage = stage === "plan" || stage === "review";
-  const schemaPath = writeStageSchema(stage, artifactsDir, opts.planSchema);
+  const schemaPath = writeStageSchema(stage, artifactsDir, opts.planSchema, patch);
   if (schemaPath) generatedArtifacts.push(schemaPath);
 
-  const extraDirs = extractExtraConcreteDirs(
+  const extraDirs = patch ? [] : extractExtraConcreteDirs(
     [...role.capabilities.readDirs, ...role.capabilities.writeDirs],
     worktreePath
   );
@@ -234,8 +284,10 @@ export function compileRoleForLocalCli(opts: {
 
   if (provider.preset === "codex") {
     const command = provider.command?.trim() || "codex";
-    const sandbox = isReadOnlyStage ? "read-only" : (provider.codexBuildSandbox ?? "workspace-write");
-    const outFile = path.join(artifactsDir, `codex-${stage}-last-message.txt`);
+    const sandbox = patch || isReadOnlyStage ? "read-only" : (provider.codexBuildSandbox ?? "workspace-write");
+    // Never replay the last message of a previous patch attempt.
+    const suffix = patch && stage === "build" ? `-${randomUUID()}` : "";
+    const outFile = path.join(artifactsDir, `codex-${stage}-last-message${suffix}.txt`);
     generatedArtifacts.push(outFile);
 
     const args: string[] = [

@@ -1,0 +1,17 @@
+[
+  {"id":"retry-receipt","category":"bug","task":"修复同一操作收到两次成功回执后重复入账的问题","check":"重放两次相同回执只记一笔，另一操作仍可入账"},
+  {"id":"page-end","category":"bug","task":"修复总数恰好为页容量整数倍时出现空尾页","check":"容量为 10，总数分别为 9、10、11 和 20，末页大小为 9、10、1 和 10"},
+  {"id":"zero-cost","category":"bug","task":"修复费用为零时被当作缺报的问题","check":"输入 0、缺报、2，已知均值为 1，缺报计数为 1"},
+  {"id":"status-filter","category":"feature","task":"为任务清单增加按状态过滤","check":"混合两种状态时只返回指定状态，清除过滤后原顺序恢复"},
+  {"id":"csv-export","category":"feature","task":"增加含中文和特殊字符的 CSV 导出","check":"引号、逗号、换行和中文经标准解析器回读后字段与原值一致"},
+  {"id":"cancel-queue","category":"feature","task":"允许取消未开始的排队任务","check":"取消两次均不产生执行记录，后续正常任务仍可运行"},
+  {"id":"optional-label","category":"crossModule","task":"为存储、接口与列表页增加可选标签","check":"旧记录仍可读，新标签写入后经接口回读并在列表显示"},
+  {"id":"error-contract","category":"crossModule","task":"统一校验器、接口和命令行的无效输入错误码","check":"相同非法输入三处返回相同错误码，命令行非零退出且无落盘"},
+  {"id":"indexed-lookup","category":"performance","task":"优化十万条合成记录中的一千次编号查询","check":"固定随机种子与设备，五轮预热后五轮中位耗时小于原版 80%，结果逐条相等"},
+  {"id":"stream-export","category":"performance","task":"降低百万行合成数据导出的内存峰值","check":"同机三次独立进程峰值 RSS 中位数小于原版 75%，输出摘要相同"},
+  {"id":"path-roundtrip","category":"crossDevice","task":"在两种操作系统上交换含空格与中文的相对路径清单","check":"两端往返后文件摘要一致，绝对路径与上级跳转均被拒绝"},
+  {"id":"offline-peer","category":"crossDevice","task":"模拟第二台设备离线后重新接收同一任务","check":"恢复连接后两端状态一致，只产生一个有效结果"},
+  {"id":"compat-matrix","category":"research","task":"根据两版离线接口说明列出不兼容改动","check":"逐项附文档定位，覆盖保留答案中的全部变更，未说明的行为标未知"},
+  {"id":"incident-timeline","category":"research","task":"根据带时区的合成日志还原故障时间线","check":"按 UTC 排序并引用日志编号，首个失败符合保留答案，推断与观测分开"},
+  {"id":"lost-ack","category":"recovery","task":"模拟本地账本写入后、回执前中断并恢复","check":"先核对账本再恢复，副作用只发生一次，最终回执可追溯"}
+]

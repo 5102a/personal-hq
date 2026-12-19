@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { completedRemoteTurn, inspectTurn, sealTurn } from "../engine/native-checkpoint.js";
 import { runSnapshot } from "../engine/snapshot.js";
 import {
   loadFactoryConfig,
@@ -65,6 +66,8 @@ export interface ReconcileRunOptions {
 export interface ReconcileRunResult {
   snapshotDigest?: string;
   proposedStatus?: RunStatus;
+  /** A verified checkpoint always requires explicit takeover, including at startup. */
+  continuation?: "verify" | "repair" | "patch";
   lastSeq?: number;
   mode?: FactoryConfig["runtime"]["recoveryMode"];
   holds: string[];
@@ -77,6 +80,7 @@ export interface ReconcileRunResult {
   newStatus: RunStatus;
   classification:
     | "safe_auto_resume"
+    | "native_resume_ready"
     | "needs_reconciliation"
     | "skipped_live"
     | "skipped_non_running";
@@ -96,6 +100,7 @@ export interface ReconcileStartupSummary {
   scannedFactories: string[];
   scannedRuns: number;
   safeAutoResume: ReconcileRunResult[];
+  nativeResumeReady: ReconcileRunResult[];
   needsReconciliation: ReconcileRunResult[];
   skippedLive: ReconcileRunResult[];
   errors: Array<{ factoryId: string; runId?: string; error: string }>;
@@ -199,17 +204,33 @@ async function inspectRecovery(opts: ReconcileRunOptions) {
   if (!opts.homeDir) holds.add("lease_scope_missing");
   if (mode === "inspect") holds.add("writes_disabled");
   const reasons: string[] = [];
+  const scope = { homeDir: opts.homeDir!, runDir: dir, state, config };
+  const remote = opts.homeDir && holds.size === 1 && holds.has("remote_task_unconfirmed")
+    ? await completedRemoteTurn(scope) : undefined;
+  if (remote) holds.delete("remote_task_unconfirmed");
+  const native = !!state.nativeCheckpoint || !!remote;
+  const verifyTurn = async () => {
+    if (!state.nativeCheckpoint) return;
+    if (!opts.homeDir) throw new Error("Missing native recovery home");
+    return inspectTurn({ homeDir: opts.homeDir, state, runDir: dir, config });
+  };
+  if (native) {
+    try {
+      const verified = await verifyTurn();
+      result.continuation = remote?.phase ?? verified?.phase;
+    } catch { holds.add("native_checkpoint_invalid"); }
+  }
   if (holds.has("remote_task_unconfirmed")) reasons.push("in-flight remote A2A task detected");
-  if (state.currentStage !== "plan" && state.currentStage !== "intake") reasons.push("interrupted after planning");
-  if (state.worktreeCreated || state.commitSha || state.repairRound || state.plan || initial.attempted ||
-      state.providersUsed?.length) reasons.push("prior execution cannot be replayed");
-  if (initial.effects) reasons.push("recorded " + initial.effects + " mutating side-effect(s)");
+  if (!native && state.currentStage !== "plan" && state.currentStage !== "intake") reasons.push("interrupted after planning");
+  if (!native && (state.worktreeCreated || state.commitSha || state.repairRound || state.plan || initial.attempted ||
+      state.providersUsed?.length)) reasons.push("prior execution cannot be replayed");
+  if (!native && initial.effects) reasons.push("recorded " + initial.effects + " mutating side-effect(s)");
   if (hasReconciliationMarker(dir, state)) holds.add("recovery_incomplete");
   if (fs.existsSync(path.join(dir, "receipt.json"))) {
     const prior: RunReceipt = JSON.parse(fs.readFileSync(path.join(dir, "receipt.json"), "utf8"));
     if (prior.runId !== runId || prior.factoryId !== state.factoryId || prior.projectId !== state.projectId ||
         !["paused_for_approval", "waiting_inputs"].includes(prior.status)) holds.add("receipt_conflict");
-    reasons.push("an earlier waiting receipt exists");
+    if (!native) reasons.push("an earlier waiting receipt exists");
   }
   let inputs: ReturnType<typeof readInputs> | undefined;
   try {
@@ -230,7 +251,7 @@ async function inspectRecovery(opts: ReconcileRunOptions) {
   try {
     ({ dirtyFiles, version: worktree } = await inspectWorktree(state, config));
     if (worktree) {
-      reasons.push(dirtyFiles.length ? "worktree has uncommitted changes" : "existing worktree requires inspection");
+      if (!native) reasons.push(dirtyFiles.length ? "worktree has uncommitted changes" : "existing worktree requires inspection");
     } else if (state.worktreeCreated) holds.add("worktree_missing");
   } catch { holds.add("worktree_unconfirmed"); }
 
@@ -262,12 +283,13 @@ async function inspectRecovery(opts: ReconcileRunOptions) {
   result.lastSeq = initial.lastSeq;
   result.mode = mode;
   result.canApply = !holds.size;
-  result.classification = reasons.length || holds.size ? "needs_reconciliation" : "safe_auto_resume";
-  const safe = result.classification === "safe_auto_resume";
+  const safe = !reasons.length && !holds.size;
+  result.classification = !safe ? "needs_reconciliation" : native ? "native_resume_ready" : "safe_auto_resume";
   result.proposedStatus = holds.size ? "running" : safe ? "waiting_inputs" : "failed_error";
-  result.reason = safe ? "Owner exited before dispatch. Recheck admission before resuming."
+  result.reason = safe ? native ? "Verified native checkpoint. Explicit resume continues the original turn without a new goal."
+    : "Owner exited before dispatch. Recheck admission before resuming."
     : [...reasons, ...result.holds].join(", ");
-  result.snapshotDigest = digest([factoryId, runId, initial.version, inputs?.version, base, worktree, result.proposedStatus, result.holds, settlement]);
+  result.snapshotDigest = digest([factoryId, runId, initial.version, inputs?.version, base, worktree, result.proposedStatus, result.holds, settlement, remote]);
   if (!safe) {
     result.report = { factoryId, runId, ...(settlement && { settlementRef: settlement.evidenceRef }), classification: "needs_reconciliation", reason: result.reason,
       lastStage: state.currentStage, dirtyFiles, sideEffectsCount: initial.effects,
@@ -275,20 +297,22 @@ async function inspectRecovery(opts: ReconcileRunOptions) {
       detectedAt: (opts.now?.() ?? new Date()).toISOString() };
   }
   const recheck = async () => {
+    await verifyTurn();
+    if (remote && digest(remote) !== digest(await completedRemoteTurn(scope) ?? null)) throw new Error("Stale recovery snapshot: Hub result changed");
     if ((await inspectWorktree(state, config)).version !== worktree ||
         await resolveBase(state.targetRepo, state.baseBranch, config.runtime) !== base) {
       throw new Error("Stale recovery snapshot: Git state changed");
     }
     verify();
   };
-  return { result, state, inputs, recheck };
+  return { result, state, inputs, recheck, remote, scope, dirtyFiles };
 }
 
 async function applyRecovery(opts: ReconcileRunOptions, expected: string, startup: boolean) {
   const dir = path.resolve(opts.runDir);
   const release = claimApproval(dir);
   try {
-    const { result, state, inputs, recheck } = await inspectRecovery(opts);
+    const { result, state, inputs, recheck, remote, scope, dirtyFiles } = await inspectRecovery(opts);
     if (expected !== result.snapshotDigest || !state || !recheck) throw new Error("Stale recovery snapshot");
     if (!result.canApply || !inputs || (startup && result.mode !== "startup")) throw new Error("Unconfirmed recovery. Keep the scheduling slot.");
     const now = (opts.now?.() ?? new Date()).toISOString();
@@ -303,7 +327,7 @@ async function applyRecovery(opts: ReconcileRunOptions, expected: string, startu
     if (oldReceipt) publishOnce(path.join(dir, "recovery", expected + ".receipt.json"), oldReceipt);
     if (!freezeLegacyBeforeMutation(dir)) throw new Error("Unable to preserve recovery history");
     const report = result.report;
-    state.approved = false;
+    if (report || (!state.nativeCheckpoint && !remote)) state.approved = false;
     for (const node of state.nodes ?? []) {
       if (node.status !== "running") continue;
       node.status = report ? "failed" : "pending";
@@ -316,15 +340,16 @@ async function applyRecovery(opts: ReconcileRunOptions, expected: string, startu
       state.error = "needs_reconciliation: " + result.reason;
     } else {
       state.status = "waiting_inputs";
-      state.currentStage = "plan";
+      if (!state.nativeCheckpoint && !remote) state.currentStage = "plan";
       state.error = null;
       state.wait = { reason: startup ? "resources" : "recovery", since: now,
         gaps: [{ owner: "host", inputs: [startup ? "startup_recovery" : "explicit_resume"] }] };
       state.inputDigest = inputs.snapshot;
       state.inputVersions = inputs.inputs.versions;
+      if (remote && scope) await sealTurn(scope, remote);
     }
     saveRunState(dir, state);
-    const receipt = writeRunReceipt(dir, state, inputs.spec, report?.dirtyFiles ?? [], []);
+    const receipt = writeRunReceipt(dir, state, inputs.spec, dirtyFiles ?? [], []);
     const spanId = state.wait ? waitSpanId(state.wait) : "recovery:" + expected.slice(0, 24);
     if (!appendTrace(dir, { source: "recovery", sourceEventId: "recovery:" + expected, spanId,
       parentSpanId: "run", occurredAt: now, inputDigest: expected, stage: state.currentStage,
@@ -363,6 +388,7 @@ export async function reconcileOnStartup(
     scannedFactories: factories.map((f) => f.id),
     scannedRuns: 0,
     safeAutoResume: [],
+    nativeResumeReady: [],
     needsReconciliation: [],
     skippedLive: [],
     errors: [],
@@ -408,11 +434,13 @@ export async function reconcileOnStartup(
           dryRun: true,
         };
         let res = await reconcileRun(request);
-        if (!opts?.dryRun && config.runtime.recoveryMode === "startup" && res.canApply && res.snapshotDigest) {
+        if (!state.nativeCheckpoint && !state.nativeAttempt?.taskRef && !opts?.dryRun && config.runtime.recoveryMode === "startup" && res.canApply && res.snapshotDigest) {
           res = await applyRecovery(request, res.snapshotDigest, true);
         }
 
-        if (res.classification === "safe_auto_resume") {
+        if (res.classification === "native_resume_ready") {
+          summary.nativeResumeReady.push(res);
+        } else if (res.classification === "safe_auto_resume") {
           summary.safeAutoResume.push(res);
         } else if (res.classification === "needs_reconciliation") {
           summary.needsReconciliation.push(res);

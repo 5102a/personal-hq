@@ -2,6 +2,46 @@
 
 Personal HQ 多应用架构下的独立开源应用：**零模型 API Key 配置**，通过声明式 YAML/JSON 契约编排本机与跨设备异构 Agent（`agy` / `codex` / `claude`），完成「接单 → 规划 → 隔离 Worktree 编码 → 三层独立质检 → 有限自愈 → 门禁回执」端到端软件交付。
 
+## 0.9 → 1.0 开发进度
+
+[路线与验收清单](docs/ROADMAP-v0.9-v1.0.md) · [能力成熟度](docs/MATURITY-v0.9.md) · [基线对照](docs/BASELINE-v0.9.md) · [PA 委托接口](docs/PA-CONTRACT-v0.11.md)
+
+[0.11.0](../../CHANGELOG.md) 已列出组合流水线、三个审批关口、UI 视觉验收、可配置看门狗和评审诊断。显式 Native 与 Codex 只读补丁仍属未发布试点。路线图先验收两种模式共用的审批、隔离、验证、回执与预览恢复（P0），再核实原生续接、反馈、远端取消、失联对账及第二种真实执行体（P1）。
+
+低风险、输入齐全且可自动验证的单仓需求可试用整单委托。在已有 WorkOrder 顶层加入以下字段即可选择 Native。省略时沿用分阶段执行，`auto` 目前也走 Managed。
+
+```yaml
+execution:
+  mode: native
+```
+
+CLI 创建工单可用 `sf init <id> --execution native --project <project-id>`。SDK 的 `factories.createSpec`、HTTP 创建工单与 MCP 的 `sf_workorder_create` 使用同名 `execution` 对象。创建工单与启动会话是分开的操作。先核对运行端支持新字段，旧引擎可能忽略它。
+
+本地 CLI 和 AetherDesk A2A 适配器支持单次目标提交。SF 仍负责隔离、范围检查、独立验证和配置要求的评审。Native 不生成独立规划产物，依赖计划的门禁应使用 Managed。验收失败时先查看回执和工作区，不自动另发整单。运行回执 `execution` 记录请求模式、选择结果和原因。适配器能力声明不等于真实服务已连通，不保证原生会话恢复、反馈或远端取消。
+
+原生生命周期试点有两条独立路径，沿用每个工厂只启用一种传输的规则。
+
+- **本地 Claude**。在已有 `kind: local-cli`、`preset: claude` 的提供方上显式设置 `claudeNativeSession: true`。该选项不接受额外 CLI 参数。Native 可以从原运行的已核验检查点跨进程接续，受 `maxRepairRounds` 和审批约束。每次修复后重新验收。若该项未开启，继续使用原有单次提交。`feedback` 表示现有执行体可接收反馈，`resume` 表示进程重启后可恢复，后者要求已完成的轮次、原会话文件与工作区均可校验。
+- **AetherDesk A2A**。中断时若已观察到任务标识，取消请求和查询各有独立的 1.5 秒时限。断流时只查询。`nativeAttempt.state` 记录最近观察，`cancel_confirmed` 仅表示 Hub 报告已取消，仍须核实工作进程与已有改动。`unconfirmed` 时对账原任务，不要重新投递。即使 Hub 已完成，丢失的补丁或验收证据仍须补齐。
+
+[试点进展和未验收项](docs/ROADMAP-v0.9-v1.0.md)按能力列出。以上配置不会自动开启，旧工单沿用原流程。
+
+P2 本地试点已接通 `sf pa` 和 SDK。受信宿主用 `startPaDelegation` 启动独立环回服务，PA 通过标准输入提交 JSON。登记后由宿主核对项目和验收项再派发。只支持本地工作树交付，保留独立评审和逐项证据。[接入示例](docs/PA-CONTRACT-v0.11.md) · [真实 PA 验收](docs/PA-ACCEPTANCE-20261218.md)
+
+### Codex 只读补丁模式（可选）
+
+当本地 Codex 能推理但不能直接编辑隔离目录时，可在已登记的 `local-cli` 提供方上显式指定 `codexBuildMode: patch`，适用于 Native 整单及 Managed 构建。不要在同一工厂混用两条传输轨道。
+
+```yaml
+kind: local-cli
+preset: codex
+codexBuildMode: patch
+```
+
+SF 将 Codex 构建限制为只读，要求输出符合 Schema 的完整文件写入列表。只读取本次调用独立的最终消息文件，空补丁、重复目标、非写入操作和越界路径均失败。SF 自己先检查整批目标及角色范围再写盘，仍需执行独立验收。顺序写盘不提供事务回滚，磁盘故障后应核对工作区再决定是否重试。补丁模式仅接收受限的额外参数，不能通过参数切换到可写沙箱。省略该字段时沿用现有构建行为。
+
+见[三组实测方法](docs/HARNESS-TRIAL.md)和[首批结果与取舍](docs/HARNESS-RESULTS-20261217.md)。
+
 ## 核心特性
 
 1. **官方开箱预设 + 本机独立托管目录（可自由修改与新增多工厂）**
@@ -515,7 +555,9 @@ sf session reconcile <runId> --factory <factoryId> --confirm <snapshotDigest>
 
 只有 `canApply` 为真且人工确认后才执行第二条。SDK 和 RemoteClient 使用 `recovery.reconcileRun(runId, factoryId, options)`，MCP 使用 `sf_reconcile_run`，HTTP 使用带鉴权的 `POST /api/v1/sessions/:id/reconcile`。这些入口默认只读。回写需同时传入 `dryRun: false` 和预检产生的 `expectedSnapshot`。锁内重新核对归属、状态、心跳、追踪、工作树、基线、输入与租约。现场变化须重新预检。
 
-- 从未派发且没有副作用的早期执行转为 `waiting_inputs`，等待显式 `sf resume` 再走准入及审批。已经执行过的任务不能重派，确认后以 `failed_error` 保存核对报告与工作树。原等待回执若存在则单独保留。
+- `native_resume_ready` 表示原任务具备接续条件。确认后仍停在 `waiting_inputs`，须执行 `sf resume <runId> --factory <factoryId>`。`continuation` 为 `verify` 时从独立验收继续，为 `repair` 时仅对原 Claude 会话反馈，为 `patch` 时只提取并应用原 AD 已完成的补丁。启动扫描不自动消费该票据。使用 SDK 时在启动、预检、确认和恢复时传入同一 `homeDir`。保留 SF 的 `native-turns/`、原工作树、Trace 和 Claude 原会话文件。不要将这些私有目录提交到版本库。
+- AD 仅在本机 Hub 描述文件目录可写且与工作区隔离时持久化加密任务引用。SDK `recoverAetherTask({runId, taskId, agentId, peer, hub})` 只读查询。`taskId` 使用 `nativeAttempt.taskRef` 摘要，其他参数须对应原提供方。需要取消时由有权宿主显式传 `action: "cancel"`，先查原任务，仅未终结时尝试一次取消，之后独立查询。取消响应丢失也不会重复发送。凭据或端点改变时保留待对账状态。[实测及边界](docs/NATIVE-RECOVERY-20261218.md)
+- 从未派发且没有副作用的早期执行转为 `waiting_inputs`，等待显式 `sf resume` 再走准入及审批。没有可核验接续点且已经执行过的任务不能重派，确认收尾后以 `failed_error` 保存核对报告与工作树。原等待回执若存在则单独保留。
 - 归属不清、未收尾的本地或远端动作、未释放租约以及写入中断都保留占位。`activeCount` 是活跃数量，`heldCount` 是待核对占位，`runningCount` 同时计算两者。只有可信 SDK 宿主可用 `recoveryHost.readSettlement` 独立回读本次快照下所有待核对动作的收尾凭据。证据不能替代归属核验、释放租约或触发重试。
 - `inspect` 禁止恢复写入。只有显式启用 `startup` 才允许启动时按同一套检查收尾，满足早期安全条件的运行才交给调度器重新准入。无法确认的执行始终保持原状。
 

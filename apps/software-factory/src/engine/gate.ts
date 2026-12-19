@@ -2,6 +2,7 @@ import { targetProof } from "../delivery/target.js";
 import { randomUUID } from "node:crypto";
 import { initialVisual } from "../delivery/visual.js";
 import fs from "node:fs";
+import { needsNativeReconciliation } from "./execution.js";
 import path from "node:path";
 import type { RunReceipt, RunState, WorkOrder } from "../types.js";
 
@@ -69,6 +70,15 @@ export function loadRunState(runDir: string): RunState {
 }
 
 export function computeNextAction(state: RunState, spec: WorkOrder): string {
+  if (state.status === "waiting_inputs" && state.nativeCheckpoint && state.wait?.reason === "recovery") {
+    return `Native checkpoint verified. Use sf resume ${state.runId} to continue the original task without resubmitting.`;
+  }
+  if (needsNativeReconciliation(state)) {
+    return "Native task outcome unconfirmed. Reconcile the original provider task and worktree before retrying. Do not redispatch.";
+  }
+  if (state.nativeAttempt?.state === "cancel_confirmed") {
+    return "The hub reports cancellation. Confirm worker exit and inspect the worktree before retrying.";
+  }
   switch (state.status) {
     case "passed":
       if (state.revision) return "Read-only verification passed at " + state.revision.headSha + ". Delivery and live status are unknown.";
@@ -98,6 +108,9 @@ export function computeNextAction(state: RunState, spec: WorkOrder): string {
       if (state.revision) return "Revision is outside the permitted scope. Review both commits before requesting another verification.";
       return `Blocked due to file scope violation outside allowedPaths or touching forbiddenPaths. Inspect receipt & worktree before retrying.`;
     case "failed_exhausted":
+      if (state.execution?.effective === "native") {
+        return "Native verification or review failed. Inspect the worktree and receipt before starting a new run.";
+      }
       return `Exhausted maxRepairRounds (${state.repairRound}). Inspect runs/${state.runId}/logs/ and escalate or refine WorkOrder.`;
     default:
       return `Run ended with error: ${state.error ?? "unknown error"}. Check runs/${state.runId}/state.json.`;
@@ -128,6 +141,8 @@ export function writeRunReceipt(
     workflowVersion: state.workflowVersion,
     dependencyRuns: state.dependencyRuns,
     resourceId: state.resourceId,
+    ...(state.execution ? { execution: state.execution } : {}),
+    ...(state.nativeAttempt ? { nativeAttempt: state.nativeAttempt } : {}),
     executionNodes: state.executionNodes,
     confirmations: state.confirmations,
     operatorActions: state.operatorActions,

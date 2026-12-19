@@ -16,7 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import { loadContextSnippets, toSanitizedSpecView } from "../adapters/prompts.js";
 import { createAdapter } from "../adapters/registry.js";
-import type { AdapterRuntimeContext, AgentOutputChunk } from "../adapters/types.js";
+import type { AdapterRuntimeContext, AgentOutputChunk, BuildRequest, HarnessAdapter } from "../adapters/types.js";
 import { adapterFailure } from "../adapters/trace.js";
 import { reviewChange, reviewWithEvidence, requireReviewProof } from "./review-evidence.js";
 import { InvalidReviewDecision, ReviewEvidenceError } from "../adapters/review.js";
@@ -30,6 +30,10 @@ import {
 import { executeDecisionGate } from "../decision/engine.js";
 import { digest } from "../state/actions.js";
 import { confirmExecutionNode, nodeDecisionSpanId, dependencyRuns, expiredBuildGrant, validBuildGrant, matchingResources, nodePolicyDigest, reserveResource } from "./execution-nodes.js";
+import { consumeTurn, inspectTurn, sealTurn } from "./native-checkpoint.js";
+import { AetherA2aAdapter } from "../adapters/aether-a2a-adapter.js";
+import { LocalCliAdapter } from "../adapters/local-cli-adapter.js";
+import { matchesExecution, nativeFeedback, needsNativeReconciliation, selectExecution } from "./execution.js";
 import { effectiveRoles, runSnapshot } from "./snapshot.js";
 import { resolveInputs } from "./inputs.js";
 import { recallAdrs } from "../state/adr-store.js";
@@ -560,6 +564,8 @@ async function executePipeline(
     verifierReady?: boolean;
     guard?: DevelopmentGuard;
     resumedFrom?: string;
+    restored?: Awaited<ReturnType<typeof inspectTurn>>;
+    recoveredLease?: ReturnType<typeof reserveResource>;
   }
 ): Promise<RunReceipt> {
   const effectiveHomeDir = inferHomeDir(configDir, runtimeMeta?.homeDir);
@@ -594,7 +600,7 @@ async function executePipeline(
     }
   };
   const resource = spec.executionNodes?.find(n => n.kind === "resource");
-  let lease: ReturnType<typeof reserveResource>;
+  let lease = runtimeMeta?.recoveredLease;
   const assertFresh = (inputDigest: string, versions: Record<string, string>) => {
     const freshConfig = loadFactoryConfig(state.configPath, { homeDir: runtimeMeta?.homeDir });
     const fresh = resolveEffectiveWorkOrder(state.specPath, freshConfig, {
@@ -673,6 +679,7 @@ async function executePipeline(
     checkExecution();
     state.status = gaps.length ? "waiting_inputs" : "paused_for_approval";
     state.approved = false;
+    if (reason === "dry_run_plan_only") delete state.previewPending;
     state.wait = { reason, nodeId, gaps, since: new Date().toISOString() };
     if (state.status === "paused_for_approval" &&
         (state.approvalProvenance === "strict" || state.executionNodes?.length || reason === "decision_gate_escalation" || state.approvalHistory?.length)) {
@@ -690,6 +697,9 @@ async function executePipeline(
     return receipt;
   };
 
+  const native = !revision && state.execution?.effective === "native";
+  const restored = runtimeMeta?.restored;
+  const nativeScope = { homeDir: effectiveHomeDir, runDir, state, config };
   const plannerRole = spec.pipeline?.roles?.planner ?? "planner";
   const builderRole = spec.pipeline?.roles?.builder ?? "builder";
   const reviewerRole = spec.pipeline?.roles?.reviewer ?? "reviewer";
@@ -698,12 +708,17 @@ async function executePipeline(
   let scopeViolations: string[] = [];
 
   try {
+    if (restored) {
+      assertFresh(state.inputDigest!, state.inputVersions!);
+      await restored.recheck();
+      checkExecution();
+    }
     if (!revision && !dryRunPlanOnly && spec.metadata.riskLevel !== "red" && spec.pipeline?.stages && !spec.pipeline.stages.includes("build")) {
       throw new Error("Pipeline excludes build. Use verify-revision with two pinned commits.");
     }
     const { plannerDef, builderDef, reviewerDef } = effectiveRoles(state, spec, config);
     const plannerTargets = plannerDef.targets;
-    const builderTargets = builderDef.targets;
+    let builderTargets = builderDef.targets;
     const reviewerTargets = reviewerDef.targets;
     const specView = toSanitizedSpecView(spec);
 
@@ -926,6 +941,22 @@ async function executePipeline(
       state.dependencyRuns = deps.runs;
     }
 
+    if (native) {
+      if (spec.executionNodes?.some(n => n.decisionGate && (n.kind === "approval" || n.kind === "work_order"))) {
+        throw new Error("Native execution cannot supply a plan to the configured decision gate. Use managed execution.");
+      }
+      builderTargets = builderTargets.filter(target =>
+        createAdapter(target.provider, config, configDir).harness?.capabilities().submitGoal === true);
+      if (!builderTargets.length) {
+        throw new Error("Native execution requires a builder with submitGoal capability.");
+      }
+      if (state.currentStage === "plan") {
+        state.warnings.push("Native execution delegates planning and implementation together. No separate plan is available.");
+        state.currentStage = "build";
+        if (dryRunPlanOnly) return pause("dry_run_plan_only");
+      }
+    }
+
     // Stage 2: PLAN
     if (state.currentStage === "plan" && subject) {
       // A deterministic verification plan avoids dispatching a planner in the mutable source repository.
@@ -1139,7 +1170,7 @@ async function executePipeline(
     if (spec.metadata.riskLevel === "yellow" && !state.approved && !state.checkpoint) return pause("yellow_gate_approval");
     if (resource) {
       const startedAt = new Date().toISOString();
-      lease = reserveResource(effectiveHomeDir, matchingResources(config, resource.capabilities));
+      lease ??= reserveResource(effectiveHomeDir, matchingResources(config, resource.capabilities));
       if (!lease) return resourceGap();
       state.resourceId = lease.id;
       (state.executionTimings ??= {})[resource.id] = { startedAt, finishedAt: new Date().toISOString() };
@@ -1157,7 +1188,7 @@ async function executePipeline(
       prerequisites.push("approval:initial");
     }
     checkExecution();
-    if (fs.existsSync(state.worktreePath)) throw new Error("Worktree path already exists");
+    if (!restored && fs.existsSync(state.worktreePath)) throw new Error("Worktree path already exists");
     if (await resolveBase(state.targetRepo, state.baseBranch, gitCtx) !== state.baseSha) {
       throw new Error("Git base changed before build. Replan as a new run.");
     }
@@ -1167,10 +1198,10 @@ async function executePipeline(
     const expiredBeforeBuild = renewExpiredGrant();
     if (expiredBeforeBuild) return expiredBeforeBuild;
     saveRunState(runDir, state);
-    const workspaceSpan = trace.startStage("workspace", revision ? "verify" : "build", prerequisites);
+    const workspaceSpan = trace.startStage(restored ? "workspace-resumed-" + restored.phase + "-" + state.repairRound : "workspace", revision ? "verify" : "build", prerequisites);
     if (subject) {
       checkout = await checkoutRevision(state.targetRepo, state.worktreePath, subject, executionSignal);
-    } else {
+    } else if (!restored) {
       await createWorktree(
         state.targetRepo, state.baseSha!, state.worktreeBranch, state.worktreePath, gitCtx
       );
@@ -1187,7 +1218,7 @@ async function executePipeline(
         baseBranch: state.baseBranch,
         worktreeBranch: state.worktreeBranch,
         worktreePath: state.worktreePath,
-        ownerRoles: [plannerRole, builderRole],
+        ownerRoles: native ? [builderRole] : [plannerRole, builderRole],
         status: "active",
       });
       recordSideEffect(configDir, runDir, {
@@ -1215,10 +1246,82 @@ async function executePipeline(
       onOutput: outputForwarder.push,
     };
 
+    // BuildRequest and ReviewRequest require a plan. Keep this compatibility
+    // value local to the adapters, never persist it as evidence for approval.
+    const adapterPlan: ExecutionPlan = native ? {
+      summary: "Planning delegated to the native harness", steps: [], plannedFiles: [], risks: [],
+      providerId: "native", createdAt: state.startedAt,
+    } : state.plan!;
+
     let repairFeedback: string | undefined;
+    let continuation: { target: ResolvedRoleTarget; harness: HarnessAdapter } | undefined;
     let repairRoute: Route | undefined;
     let activeBuilderTargets = builderTargets;
     let builderTargetsResolved = false;
+    let bindingDigest = restored?.phase === "patch" ? undefined : restored?.session.bindingDigest;
+    let pendingVerification = restored?.phase === "verify" ? restored.span : undefined;
+    if (restored?.phase === "patch") {
+      const provider = config.providers[restored.providerId];
+      if (!native || provider?.kind !== "aether-a2a" || !state.nativeAttempt ||
+          !builderTargets.some(t => t.provider === restored.providerId)) throw new Error("Original Hub unavailable");
+      assertFresh(state.inputDigest, versions);
+      checkExecution();
+      if (expiredBuildGrant(state, runDir) || (await getChangedFiles(state.worktreePath, gitCtx)).length ||
+          await resolveBase(state.worktreePath, "HEAD", gitCtx) !== state.baseSha) {
+        throw new Error("Native patch approval or workspace changed");
+      }
+      await restored.recheck();
+      assertFresh(state.inputDigest, versions);
+      checkExecution();
+      if (expiredBuildGrant(state, runDir)) throw new Error("Approval expired");
+      // Reuse the historical agent span. No dispatch, fallback, or model request.
+      const providerId = restored.providerId;
+      const adapter = new AetherA2aAdapter(providerId, provider, config.aetherHub);
+      const result = adapter.applyPatch({
+        providerId, specView, role: builderDef.roleContext, round: 1, plan: adapterPlan, contextSnippets: [],
+        runtime: { ...worktreeRuntime, traceSpanId: restored.span, traceNodeId: "build" },
+      }, restored.text, Date.now());
+      const evidenceRefs = ["result:" + restored.response];
+      emitEngine(runDir, { kind: "tool", type: "tool.completed", spanId: restored.tool,
+        parentSpanId: restored.span, status: "passed", evidenceRefs, reason: "hub_readback" });
+      emitEngine(runDir, { kind: "agent", type: "agent.passed", spanId: restored.span,
+        status: "passed", evidenceRefs, reason: "hub_readback" });
+      emitEngine(runDir, { kind: "stage", type: "stage.passed", spanId: "stage:build",
+        status: "passed", evidenceRefs: ["result:" + digest(result)], reason: "hub_readback" });
+      state.nativeAttempt.state = "completed";
+      state.providersUsed.push(providerId);
+      upsertNodeState(state, { nodeId: "build", stage: "build", kind: "agent", status: "passed", assignedProvider: providerId });
+      saveRunState(runDir, state);
+      pendingVerification = restored.span;
+    } else if (restored) {
+      const target = builderTargets.find(t => digest(t) === digest(restored.target));
+      const provider = target && config.providers[target.provider];
+      if (!native || !target || provider?.kind !== "local-cli" || !provider.claudeNativeSession) {
+        throw new Error("Original native provider is unavailable");
+      }
+      continuation = { target, harness: new LocalCliAdapter(target.provider, provider, restored.session).harness };
+      activeBuilderTargets = [target];
+      builderTargetsResolved = true;
+      if (restored.phase === "repair") {
+        repairFeedback = nativeFeedback(state.lastChecks, state.lastReview?.approved === false && state.lastChecks.every(c => c.passed));
+      }
+    }
+    const checkpoint = async (phase: "verify" | "repair", span: string) => {
+      if (!continuation || !bindingDigest || !runtimeMeta?.homeDir) return;
+      try {
+        await sealTurn(nativeScope, { phase, span, bindingDigest, target: continuation.target });
+      } catch {
+        // No durable transcript or unsupported workspace. In-process operation
+        // is still valid, but an interruption must go to reconciliation.
+        state.warnings.push("Native checkpoint unavailable. Interrupted work requires reconciliation.");
+        return;
+      }
+      saveRunState(runDir, state);
+      emit("native.checkpoint", { phase, round: state.nativeAttempt?.round });
+      checkExecution();
+      consumeTurn(nativeScope);
+      saveRunState(runDir, state);
+    };
 
     const failScope = () => {
       trace.gateStatus("blocked", "scope_violation");
@@ -1299,18 +1402,48 @@ async function executePipeline(
           stepTimeoutSec,
           signal: executionSignal,
         },
-        (target, execution, adapter, context) =>
-          adapter.build({
+        async (target, execution, adapter, context) => {
+          const request: BuildRequest = {
             providerId: target.provider,
             execution,
             role: builderDef.roleContext,
             specView,
-            plan: state.plan!,
+            plan: adapterPlan,
             round: roundNumber,
             contextSnippets,
             repairFeedback,
             runtime: { ...worktreeRuntime, ...context },
-          }),
+          };
+          if (!native) return adapter.build(request);
+          request.runtime.onNativeStatus = ({ state: status, taskId, sessionDigest, bindingDigest: owner }) => {
+            bindingDigest = owner;
+            state.nativeAttempt = {
+              providerId: target.provider, round: roundNumber, state: status,
+              ...(taskId && /^task:[a-f0-9]{64}$/.test(taskId) ? { taskRef: taskId } : {}),
+              ...(sessionDigest && /^[a-f0-9]{64}$/.test(sessionDigest) ? { sessionDigest } : {}),
+            };
+            saveRunState(runDir, state);
+          };
+          if (state.repairRound) {
+            if (!continuation?.harness.feedback || target !== continuation.target) {
+              throw new Error("Original native session unavailable. Do not redispatch.");
+            }
+            assertFresh(state.inputDigest!, versions);
+            if (restored && restored.phase !== "patch" && roundNumber === restored.session.nextRound) {
+              await restored.recheck();
+              assertFresh(state.inputDigest!, versions);
+              checkExecution();
+            }
+            if (expiredBuildGrant(state, runDir)) throw new Error("Approval expired");
+            return continuation.harness.feedback(request);
+          }
+          // A proven pre-dispatch failure may route to a different, one-shot provider.
+          delete state.nativeAttempt;
+          const harness = adapter.harness;
+          if (!harness?.capabilities().submitGoal) throw new Error("Native builder lost submitGoal capability");
+          continuation = harness.feedback && harness.capabilities().feedback ? { target, harness } : undefined;
+          return harness.submitGoal(request);
+        },
         trackInvocation(buildNodeId),
         (target, execution, text) =>
           outputForwarder.push({
@@ -1416,6 +1549,7 @@ async function executePipeline(
       }
       trace.finishStage("passed", undefined, ["result:" + digest(built.result)]);
       touchHeartbeat(state.currentStage, buildNodeId);
+      await checkpoint("verify", built.spanId);
       return built.spanId;
     };
 
@@ -1425,7 +1559,8 @@ async function executePipeline(
 
       if (state.repairRound) assertFresh(state.inputDigest, versions);
       const roundNumber = state.repairRound + 1;
-      const candidateSpan = revision ? workspaceSpan : await buildRound(roundNumber);
+      const candidateSpan = revision ? workspaceSpan : pendingVerification ?? await buildRound(roundNumber);
+      pendingVerification = undefined;
       if (typeof candidateSpan !== "string") return candidateSpan;
       checkExecution();
       state.currentStage = "verify";
@@ -1542,7 +1677,7 @@ async function executePipeline(
           (target, execution, adapter, context) =>
             reviewWithEvidence(state, factoryId, roundNumber, verifyNode.verificationRef, adapter, {
               providerId: target.provider, execution, role: reviewerDef.roleContext,
-              specView, plan: state.plan!, changedFiles, runtime: { ...worktreeRuntime, ...context },
+              specView, plan: adapterPlan, changedFiles, runtime: { ...worktreeRuntime, ...context },
             }, gitCtx),
           trackInvocation(reviewNodeId),
           (target, execution, text) =>
@@ -1772,7 +1907,8 @@ async function executePipeline(
 
       const rejection = verification.allPassed ? "review_rejected" : "checks_failed";
       trace.gateStatus("failed", rejection);
-      if (revision || state.repairRound >= maxRepairRounds) {
+      if (revision || (native && !continuation) || state.repairRound >= maxRepairRounds) {
+        if (native && !continuation) state.warnings.push("Native execution cannot accept repair feedback. Inspect the worktree before retrying.");
         state.status = revision ? "failed_error" : "failed_exhausted";
         state.currentStage = "gate";
         if (revision) state.error = "Read-only verification stopped: " + rejection + ". No repair dispatched.";
@@ -1780,6 +1916,20 @@ async function executePipeline(
         const receipt = finish(writeRunReceipt(runDir, state, spec, changedFiles, scopeViolations, ledgerPath));
         emit("session.failed", { status: state.status, reason: rejection, repairRound: state.repairRound });
         return receipt;
+      }
+      if (native && continuation) {
+        // Keep the original provider and session. Never fail over a repair to a new goal.
+        if (await resolveBase(state.worktreePath, "HEAD", gitCtx) !== state.baseSha ||
+            await resolveBase(state.targetRepo, state.baseBranch, gitCtx) !== state.baseSha) {
+          throw new Error("Git base changed before native feedback");
+        }
+        activeBuilderTargets = [continuation.target];
+        repairFeedback = nativeFeedback(verification.checks, !reviewApproved);
+        repairRoute = trace.route(candidateSpan, rejection, true, ["gate:r" + roundNumber]);
+        state.repairRound += 1;
+        await checkpoint("repair", candidateSpan);
+        saveRunState(runDir, state);
+        continue;
       }
       const previousRoute = state.builderRouteIndex;
       // Track same-cause failure escalation
@@ -1923,6 +2073,12 @@ async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionReques
         prior.specId !== spec.metadata.id || prior.requirementId !== (spec.metadata.requirementId ?? spec.metadata.id)) {
       throw new Error("Unknown previous run in this scope");
     }
+    if (prior.status === "running" && (prior.execution?.effective === "native" || prior.nativeAttempt)) {
+      throw new Error("The original native run is still running. Wait for verification and any repairs.");
+    }
+    if (prior.nativeCheckpoint || needsNativeReconciliation(prior)) {
+      throw new Error("Reconcile the original native task before retrying. Its outcome is unconfirmed.");
+    }
   }
   const targetRepo = resolveTargetRepo(spec, specDir);
   const workflowVersion = resolved.projectId
@@ -1939,7 +2095,10 @@ async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionReques
     : path.join(runDir, "worktree");
 
   const now = new Date().toISOString();
+  const execution = selectExecution(spec, !!revision);
   const state: RunState = {
+    execution,
+    ...(opts.dryRunPlanOnly ? { previewPending: true } : {}),
     apiVersion: "software-factory/v1",
     kind: "RunState",
     revision,
@@ -2001,9 +2160,14 @@ async function executeOrder(opts: RunWorkOrderOptions, revision?: RevisionReques
   try {
     emitEngine(runDir, { kind: "run", type: "run.created", spanId: "run", status: "running",
       occurredAt: now, relatedRunId: state.previousRunId, local: "pending" });
+    if (spec.execution) {
+      emitEngine(runDir, { kind: "decision", type: "execution.selected", spanId: "decision:execution",
+        parentSpanId: "run", status: "confirmed", reason: execution.reason });
+    }
     try {
       opts.onEvent?.("session.created", {
         runId,
+        execution: { ...execution },
         specId: spec.metadata.id,
         ...(resolved.projectId ? { projectId: resolved.projectId } : {}),
         ...(resolved.pipelineId ? { pipelineId: resolved.pipelineId } : {}),
@@ -2089,8 +2253,14 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
     if (state.wait?.reason === "builder_input") {
       throw new StillWaiting("Resolve the builder request and replan as a new run. The existing workspace cannot be replayed.");
     }
+    const recovering = !!state.nativeCheckpoint;
+    if (recovering && (state.wait?.reason !== "recovery" || state.status !== "waiting_inputs" ||
+        !opts.homeDir || opts.reasoningEffort || opts.approve || opts.continuePlan || !state.worktreeCreated)) {
+      throw new Error("Invalid native checkpoint resume");
+    }
+    if (state.worktreeCreated && !recovering) throw new Error("The existing workspace requires reconciliation");
     if (!state.wait || !state.inputDigest || !state.inputVersions || !state.baseSha ||
-        !Number.isFinite(Date.parse(state.wait.since)) || !(state.revision ? ["plan", "verify"] : ["plan", "build"]).includes(state.currentStage)) {
+        !Number.isFinite(Date.parse(state.wait.since)) || (!recovering && !(state.revision ? ["plan", "verify"] : ["plan", "build"]).includes(state.currentStage))) {
       throw new Error("Missing resume snapshot. Replan as a new run.");
     }
     if (state.wait.approvalId !== opts.approvalId) throw new Error("Missing or stale approval id");
@@ -2107,6 +2277,9 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
     const projectsDir = opts.projectsDir ?? path.join(configDir, "projects");
     const pipelinesDir = opts.pipelinesDir ?? path.join(configDir, "pipelines");
     const { spec, project, pipeline } = resolveEffectiveWorkOrder(state.specPath, config, { projectsDir, pipelinesDir });
+    if (!matchesExecution(state, spec)) {
+      throw new Error("Run execution mode changed. Replan as a new run.");
+    }
     if (state.revision && project && fs.realpathSync(path.resolve(configDir, project.target.repo)) !== fs.realpathSync(state.targetRepo)) {
       throw new Error("Revision repository changed. Replan as a new run.");
     }
@@ -2144,7 +2317,11 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
       state.confirmations![id] = { ...prior, status: "confirmed", source: "human" };
     }
     // Only a yellow-gate approval authorizes that transition. Intake review and previews have narrower scope.
-    state.approved = approved && state.wait.reason === "yellow_gate_approval";
+    if (!recovering) state.approved = approved && state.wait.reason === "yellow_gate_approval";
+    if (recovering && (expiredBuildGrant(state, runDir) || gaps.length ||
+        (spec.metadata.riskLevel === "yellow" && !state.approved && !state.checkpoint))) {
+      throw new Error("Native checkpoint approval or inputs expired");
+    }
     if (state.wait.reason === "resources" && !state.worktreeCreated) {
       const prior = state.approvalHistory?.findLast(row => row.reason === "yellow_gate_approval");
       if (prior?.authorization && validBuildGrant(state, runDir, prior)) state.approved = true;
@@ -2174,8 +2351,20 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
       if (opts.comparedRunId !== undefined && actions.relatedRunId !== opts.comparedRunId) throw new Error("Stale comparison");
       if (approved) recordApprovalDecision(state, "approve", { ...opts, expectedReceiptDigest }, runDir);
     }
+    const scope = { homeDir: opts.homeDir!, state, runDir, config };
+    const restored = recovering ? await inspectTurn(scope) : undefined;
+    if (restored && !await hasVerifierCapabilities(spec, path.join(configDir, "holdout"), config.runtime)) {
+      throw new StillWaiting("Verifier environment still unavailable");
+    }
     const releaseOwner = claimTraceOwner(runDir);
+    let recoveredLease: ReturnType<typeof reserveResource>;
     try {
+      if (restored && resource) {
+        const eligible = matchingResources(config, resource.capabilities).filter(id => id === state.resourceId);
+        recoveredLease = reserveResource(scope.homeDir, eligible);
+        if (!recoveredLease) throw new StillWaiting("Original resource unavailable");
+      }
+      if (restored) consumeTurn(scope);
       // Freeze the old waiting snapshot while resume.lock still protects it.
       // An unauthorized, stale or read-only request never reaches this point.
       freezeLegacyBeforeMutation(runDir);
@@ -2199,14 +2388,16 @@ export async function prepareResume(opts: ResumeRunOptions): Promise<() => Promi
         if (started) throw new Error("Resume already consumed");
         started = true;
         try {
-          return await executePipeline(state, spec, config, configDir, runDir, false, opts.onEvent, opts.signal, {
-            homeDir: opts.homeDir, projectsDir, pipelinesDir, project, pipeline, verifierReady, resumedFrom, guard: opts[checkpointGuard],
+          // Approval of intake does not authorize turning a preview into a real dispatch.
+          return await executePipeline(state, spec, config, configDir, runDir, state.previewPending, opts.onEvent, opts.signal, {
+            homeDir: opts.homeDir, projectsDir, pipelinesDir, project, pipeline, verifierReady: !!restored || verifierReady, resumedFrom, restored, recoveredLease, guard: opts[checkpointGuard],
           });
         } finally {
           releaseOwner();
         }
       };
     } catch (error) {
+      recoveredLease?.release();
       releaseOwner();
       throw error;
     }

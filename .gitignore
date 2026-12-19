@@ -1,4 +1,5 @@
 # Secrets & local overrides (never commit)
+.codex/
 .env
 .env.*
 *.secret
@@ -15,9 +16,15 @@ inbox/staging/**
 inbox/collect/**
 ledger/*.jsonl
 ledger/*.json
+ledger/*.log
 ledger/publishing-accounts.md
 ledger/resources-inventory.md
+playbooks/knowledge.md
 reviews/*.md
+
+# Machine-specific Wake-on-LAN helpers and logs (never commit)
+scripts/wake-truenas.ps1
+scripts/wake_truenas_hidden.pyw
 
 # Large binaries & generated media
 *.mp4

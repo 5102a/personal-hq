@@ -8,18 +8,23 @@ import {
   unwrapAgyEnvelopeText,
 } from "./agy-contract.js";
 import { parseReviewDecision, parseReviewObject } from "./review.js";
-import { tracedExec } from "./trace.js";
+import { oneShotHarness } from "./harness.js";
+import { claudeSessionHarness, readClaudeTurn, type ClaudeTurn, type RestoredClaudeTurn } from "./claude-session.js";
+import { tracedExec, tracedPatch } from "./trace.js";
+import { evaluateScope, matchesAnyGlob } from "../workspace/scope.js";
 import { compileRoleForLocalCli, type CompiledStage } from "../profiles/compiler.js";
 import type {
   BuildOutcome,
   ExecutionPlan,
   ExecutionTargetConfig,
+  FileOperation,
   LocalCliProviderConfig,
   ResolvedRoleContext,
   ReviewOutcome,
 } from "../types.js";
 import {
   buildBuildPrompt,
+  buildGoalPrompt,
   buildPlanPrompt,
   buildReviewPrompt,
   extractJsonObject,
@@ -27,10 +32,84 @@ import {
 import type {
   AdapterRuntimeContext,
   AgentAdapter,
+  HarnessAdapter,
   BuildRequest,
   PlanRequest,
   ReviewRequest,
 } from "./types.js";
+
+function validatePatchPath(root: string, file: string, targets: ReadonlySet<string>): void {
+  if (file.startsWith("..")) throw new Error("Unsafe Codex patch path");
+  let current = root;
+  const parts = file.split("/");
+  for (const [i, part] of parts.entries()) {
+    // Require canonical paths even on case-insensitive hosts (no ADS or device names).
+    if (!part.trim() || /[\\:<>|"?*\x00-\x1f]|[. ]$/.test(part) ||
+        /^(?:\.git|git~1)$/i.test(part) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part) ||
+        (process.platform === "win32" && /~\d/.test(part))) {
+      throw new Error("Unsafe Codex patch path");
+    }
+    if (i < parts.length - 1 && targets.has(parts.slice(0, i + 1).join("/").toLowerCase())) {
+      throw new Error("Conflicting file and directory in Codex patch");
+    }
+    current = path.join(current, part);
+    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+    if (!stat) continue;
+    const validType = i < parts.length - 1 ? stat.isDirectory() : stat.isFile() && stat.nlink === 1;
+    if (stat.isSymbolicLink() || !validType) {
+      throw new Error("Unsafe Codex patch target");
+    }
+  }
+}
+
+const waitingInputs = /^SF_WAITING_INPUTS(?:\r?\n|$)/;
+
+function applyCodexPatch(req: BuildRequest, text: string): Pick<BuildOutcome, "summary" | "operationsApplied" | "needsInput"> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error("Invalid Codex patch JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Object.keys(parsed).length !== 2 ||
+      !("summary" in parsed) || typeof parsed.summary !== "string" || !parsed.summary.trim() ||
+      !("operations" in parsed) || !Array.isArray(parsed.operations)) {
+    throw new Error("Invalid or empty Codex patch");
+  }
+
+  if (waitingInputs.test(parsed.summary.trim())) {
+    if (parsed.operations.length) throw new Error("Waiting Codex patch cannot include writes");
+    return { summary: parsed.summary, needsInput: true, operationsApplied: [] };
+  }
+  if (!parsed.operations.length) throw new Error("Empty Codex patch");
+
+  // Preflight the whole batch before handing it to the sequential patch applier.
+  const files = new Set<string>();
+  const operations: FileOperation[] = [];
+  for (const op of parsed.operations) {
+    if (op?.action !== "write" || typeof op.path !== "string" || typeof op.content !== "string" ||
+        Object.keys(op).length !== 3) {
+      throw new Error("Invalid Codex patch write");
+    }
+    const key = op.path.toLowerCase();
+    if (files.has(key)) throw new Error("Duplicate Codex patch target");
+    files.add(key);
+    operations.push({ action: "write", path: op.path, content: op.content });
+  }
+  const { allowedPaths, forbiddenPaths = [] } = req.specView.scope;
+  const cap = req.role?.capabilities;
+  const paths = operations.map(op => op.path);
+  const check = evaluateScope(paths, allowedPaths, forbiddenPaths, cap?.writeDirs, cap?.denyDirs);
+  const denied = [...forbiddenPaths, ...(cap?.denyDirs ?? [])].map(pattern => pattern.toLowerCase());
+  if (!check.ok || [...files].some(file => matchesAnyGlob(file, denied))) {
+    throw new Error("Codex patch scope violation");
+  }
+  for (const file of paths) validatePatchPath(req.runtime.worktreePath, file, files);
+  const operationsApplied = tracedPatch(req, {
+    worktreePath: req.runtime.worktreePath, operations, allowedPaths, forbiddenPaths, enforceScopePreWrite: true,
+  });
+  return { summary: parsed.summary, operationsApplied };
+}
 
 function fallbackRoleContext(roleName: string): ResolvedRoleContext {
   return {
@@ -86,8 +165,18 @@ export { AgyHeadlessPermissionError };
 export class LocalCliAdapter implements AgentAdapter {
   constructor(
     public readonly providerId: string,
-    private readonly config: LocalCliProviderConfig
-  ) {}
+    private readonly config: LocalCliProviderConfig,
+    restored?: RestoredClaudeTurn
+  ) {
+    if (config.claudeNativeSession && (config.preset !== "claude" || config.extraArgs?.length)) {
+      throw new Error("Native Claude sessions require the Claude preset without extraArgs");
+    }
+    this.harness = config.claudeNativeSession
+      ? claudeSessionHarness((req, turn) => this.runBuild(req, buildGoalPrompt, turn), restored)
+      : oneShotHarness(req => this.runBuild(req, buildGoalPrompt));
+  }
+
+  readonly harness: HarnessAdapter;
 
   private async invoke(
     stage: CompiledStage,
@@ -95,7 +184,8 @@ export class LocalCliAdapter implements AgentAdapter {
     role: ResolvedRoleContext,
     runtime: AdapterRuntimeContext,
     logName: string,
-    execution?: ExecutionTargetConfig
+    execution?: ExecutionTargetConfig,
+    turn?: ClaudeTurn
   ): Promise<{ text: string; durationMs: number; logFile: string; mappings: string[] }> {
     const artifactsDir = path.join(runtime.readOnlyScratch ?? runtime.runDir, "compiled-profiles");
     const compiled = compileRoleForLocalCli({
@@ -116,6 +206,7 @@ export class LocalCliAdapter implements AgentAdapter {
     const args = compiled.args.map((a) =>
       a.replace(/\{\{(prompt|worktree)\}\}/g, (_, key) => key === "prompt" ? prompt : runtime.worktreePath)
     );
+    if (turn) args.push("--output-format", "json", turn.resume ? "--resume" : "--session-id", turn.id);
     const stdin = compiled.stdinPrompt ? prompt : undefined;
 
     const outStage = stage === "review" ? "verify" : stage;
@@ -134,7 +225,7 @@ export class LocalCliAdapter implements AgentAdapter {
       mode: runtime.silentExecMode,
       pythonwPath: runtime.pythonwPath,
       onStdout: (chunk) => {
-        if (!chunk) return;
+        if (!chunk || turn) return;
         streamedAny = true;
         runtime.onOutput?.({
           stage: outStage,
@@ -147,7 +238,7 @@ export class LocalCliAdapter implements AgentAdapter {
         });
       },
       onStderr: (chunk) => {
-        if (!chunk) return;
+        if (!chunk || turn) return;
         streamedAny = true;
         runtime.onOutput?.({
           stage: outStage,
@@ -161,11 +252,18 @@ export class LocalCliAdapter implements AgentAdapter {
       },
     });
     try {
-      let extracted = result.stdout;
+      // A success envelope cannot override a non-zero process exit. Its raw JSON
+      // may contain the resumable session ID, including on failure.
+      if (turn && (result.stoppedBy || result.timedOut || result.exitCode !== 0)) {
+        const reason = result.stoppedBy ?? (result.timedOut ? "timeout" : "exit " + result.exitCode);
+        throw new Error("Native Claude invocation did not complete: " + reason);
+      }
+      const patch = stage === "build" && this.config.codexBuildMode === "patch";
+      let extracted = turn ? readClaudeTurn(result.stdout, turn.id) : patch ? "" : result.stdout;
       if (compiled.outputFilePath && result.exitCode === 0) {
         const output = fs.lstatSync(compiled.outputFilePath, { throwIfNoEntry: false });
         if (!output?.isFile() || output.nlink !== 1 || output.size > 16 * 1024 * 1024) {
-          throw new Error("Codex did not produce a valid last message");
+          throw new Error(patch ? "Missing or invalid Codex patch final message" : "Codex did not produce a valid last message");
         }
         extracted = fs.readFileSync(compiled.outputFilePath, "utf8").trim();
         if (!extracted) throw new Error("Codex returned an empty last message");
@@ -179,7 +277,8 @@ export class LocalCliAdapter implements AgentAdapter {
         [
           `preset: ${this.config.preset}`,
           `command: ${compiled.command}`,
-          runtime.reviewIsolation ? "args: isolated review" : `args: ${JSON.stringify(args)}`,
+          turn ? "args: bound native session" :
+            runtime.reviewIsolation ? "args: isolated review" : `args: ${JSON.stringify(args)}`,
           `mappings: ${compiled.appliedMappings.join(", ")}`,
           `exitCode: ${result.exitCode}`,
           `timedOut: ${result.timedOut}`,
@@ -188,13 +287,13 @@ export class LocalCliAdapter implements AgentAdapter {
           "--- EXTRACTED ---",
           extracted,
           "--- STDOUT ---",
-          result.stdout,
+          turn ? "[session envelope omitted]" : result.stdout,
           "--- STDERR ---",
-          result.stderr,
+          turn ? "[session diagnostics omitted]" : result.stderr,
         ].join("\n")
       );
 
-      const unwrapped = unwrapCliTextOutput(extracted, stage);
+      const unwrapped = patch || turn ? extracted : unwrapCliTextOutput(extracted, stage);
       if (!streamedAny && unwrapped.trim()) {
         runtime.onOutput?.({
           stage: outStage,
@@ -219,6 +318,7 @@ export class LocalCliAdapter implements AgentAdapter {
         const detail = stage === "review" ? diagnostic.slice(-400) : diagnostic.slice(0, 400);
         throw new Error(`Local CLI provider '${this.providerId}' (${this.config.preset}) exited ${result.exitCode}: ${detail}`);
       }
+      if (patch && !unwrapped) throw new Error("Missing or empty Codex patch final message");
       call.done(unwrapped);
       return {
         text: unwrapped,
@@ -276,8 +376,18 @@ export class LocalCliAdapter implements AgentAdapter {
   }
 
   async build(req: BuildRequest): Promise<BuildOutcome> {
-    const prompt = buildBuildPrompt(req, false) +
-      "\nIf a required input or approval is missing, stop before editing. Return SF_WAITING_INPUTS alone on the first line, then explain the missing decision. Otherwise omit this marker.";
+    return this.runBuild(req, buildBuildPrompt);
+  }
+
+  private async runBuild(req: BuildRequest, render: typeof buildBuildPrompt, turn?: ClaudeTurn): Promise<BuildOutcome> {
+    const patch = this.config.codexBuildMode === "patch";
+    const goal = turn?.resume
+      ? "Continue the same task under its original scope and permissions. Fix this verification failure only:\n" + req.repairFeedback
+      : render(req, patch, patch);
+    const prompt = goal +
+      (patch
+        ? "\nIf a required input or approval is missing, put SF_WAITING_INPUTS alone on the first line of summary, explain what is missing and return an empty operations array."
+        : "\nIf a required input or approval is missing, stop before editing. Return SF_WAITING_INPUTS alone on the first line, then explain the missing decision. Otherwise omit this marker.");
     const role = req.role ?? fallbackRoleContext("builder");
     const res = await this.invoke(
       "build",
@@ -285,18 +395,20 @@ export class LocalCliAdapter implements AgentAdapter {
       role,
       req.runtime,
       `local-cli-build-r${req.round}-${this.providerId}.log`,
-      req.execution
+      req.execution,
+      turn
     );
-    const needsInput = /^SF_WAITING_INPUTS(?:\r?\n|$)/.test(res.text.trim());
+    const needsInput = !patch && waitingInputs.test(res.text.trim());
     return {
       ...(needsInput ? { needsInput } : {}),
       providerId: this.providerId,
       ...(req.execution?.model ? { model: req.execution.model } : {}),
       ...(req.execution?.reasoningEffort ? { reasoningEffort: req.execution.reasoningEffort } : {}),
-      summary:
-        res.text.slice(0, 300) ||
-        `Local CLI '${this.providerId}' (${this.config.preset}) completed round ${req.round}`,
-      operationsApplied: needsInput ? [] : [`local-cli:${this.config.preset}`],
+      ...(patch ? applyCodexPatch(req, res.text) : {
+        summary: res.text.slice(0, 300) ||
+          `Local CLI '${this.providerId}' (${this.config.preset}) completed round ${req.round}`,
+        operationsApplied: needsInput ? [] : [`local-cli:${this.config.preset}`],
+      }),
       rawLogPath: res.logFile,
       durationMs: res.durationMs,
     };

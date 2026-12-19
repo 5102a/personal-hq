@@ -121,6 +121,26 @@
     },
     "apiVersion": { "const": "software-factory/v1" },
     "kind": { "const": "RunReceipt" },
+    "nativeAttempt": {
+      "type": "object", "additionalProperties": false,
+      "required": ["providerId", "round", "state"],
+      "properties": {
+        "providerId": { "type": "string", "minLength": 1 },
+        "round": { "type": "integer", "minimum": 1 },
+        "state": { "enum": ["submitted", "cancel_requested", "cancel_confirmed", "unconfirmed", "completed", "failed"] },
+        "taskRef": { "type": "string", "pattern": "^task:[a-f0-9]{64}$" },
+        "sessionDigest": { "$ref": "#/$defs/hash" }
+      }
+    },
+    "execution": {
+      "type": "object",
+      "required": ["requested", "effective", "reason"],
+      "properties": {
+        "requested": { "enum": ["managed", "native", "auto"] },
+        "effective": { "enum": ["managed", "native"] },
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    },
     "runId": { "type": "string" },
     "specId": { "type": "string" },
     "status": {

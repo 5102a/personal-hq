@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
+import { codexPatchConfigIssue } from "../profiles/compiler.js";
 import { importNativeAgentFile } from "../profiles/importer.js";
 import type {
   AetherHubConfig,
@@ -173,6 +174,22 @@ function validateProviderEntry(
     issues.push({
       path: `providers.${id}.reasoningEffort`,
       message: `Must be one of: ${VALID_REASONING_EFFORTS.join(", ")}`,
+    });
+  }
+  if (prov.claudeNativeSession !== undefined &&
+      (typeof prov.claudeNativeSession !== "boolean" || prov.kind !== "local-cli" || prov.preset !== "claude" ||
+        (prov.claudeNativeSession && prov.extraArgs !== undefined &&
+          (!Array.isArray(prov.extraArgs) || prov.extraArgs.length > 0)))) {
+    issues.push({ path: `providers.${id}.claudeNativeSession`,
+      message: "Expected a boolean for local-cli Claude; native sessions require factory-controlled flags (no extraArgs)" });
+  }
+  const patchIssue = codexPatchConfigIssue(prov);
+  if (patchIssue) {
+    issues.push({
+      path: `providers.${id}.${patchIssue}`,
+      message: patchIssue === "codexBuildMode"
+        ? "Only 'patch' is supported, with kind='local-cli' and preset='codex'"
+        : "Unsupported extraArgs for read-only Codex patch execution",
     });
   }
   if (prov.kind === "local-cli") {
@@ -1245,6 +1262,17 @@ export function validateWorkOrder(
   if (raw.visualAcceptance !== undefined && !validVisualOrder(raw.visualAcceptance)) {
     issues.push({ path: "visualAcceptance", message: "Expected required: true and optional unique state IDs. Decisions belong to the trusted host." });
   }
+  let execution: WorkOrder["execution"];
+  if (raw.execution !== undefined) {
+    const config = raw.execution;
+    if (!isRecord(config) || Object.keys(config).some(key => key !== "mode")) {
+      issues.push({ path: "execution", message: "Expected an object containing only mode" });
+    } else if (config.mode === "native" || config.mode === "managed" || config.mode === "auto") {
+      execution = { mode: config.mode };
+    } else {
+      issues.push({ path: "execution.mode", message: "Expected native, managed or auto" });
+    }
+  }
 
   // Optional Project reference
   let projectId: string | undefined;
@@ -1598,6 +1626,7 @@ export function validateWorkOrder(
     ...(validVisualOrder(raw.visualAcceptance) ? { visualAcceptance: raw.visualAcceptance } : {}),
     apiVersion: "software-factory/v1",
     kind: "WorkOrder",
+    ...(execution ? { execution } : {}),
     ...(executionNodes.length ? { executionNodes } : {}),
     metadata: {
       id: String(rawMeta.id),

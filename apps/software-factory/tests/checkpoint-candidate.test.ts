@@ -129,3 +129,20 @@ test("an untracked file with a leading byte order mark cannot disappear from the
   write(name, "added");
   assert.throws(() => candidateFiles(repo, [], base), { code: "INVALID_CANDIDATE" });
 });
+
+test("Windows retains a tracked executable from the index without hiding byte or staged mode changes",
+  { skip: process.platform !== "win32" }, t => {
+    const { repo, git, write } = fixture(t);
+    git("config", "core.filemode", "false");
+    git("update-index", "--chmod=+x", "old.txt");
+    git("commit", "-qm", "executable script");
+    const base = git("rev-parse", "HEAD");
+    write("dir/file.txt", "change");
+    assert.deepEqual(candidateFiles(repo, ["dir/file.txt"], base),
+      [{ path: "dir/file.txt", digest: hash("change"), executable: false }]);
+    write("old.txt", "changed script");
+    assert.throws(() => candidateFiles(repo, ["dir/file.txt"], base));
+    assert.equal(candidateFiles(repo, ["dir/file.txt", "old.txt"], base)[1]?.executable, true);
+    git("update-index", "--chmod=-x", "old.txt");
+    assert.throws(() => candidateFiles(repo, ["dir/file.txt", "old.txt"], base));
+  });
