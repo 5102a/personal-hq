@@ -7,7 +7,7 @@
 - 任务定义：P1-1「优化 Windows CI 耗时与审计 8 项平台跳过差异（定位最慢测试文件，评估 `--test-concurrency` 或分片；产出 skipped 清单与理由）」，验收为 Windows job p50 从 `426s` 降至 `<240s` 且跳过数可解释。
 - 历史基线取自 `docs/okr/O3-BASELINE-20261219.md` §2（最近 30 次 `ci.yml` 运行，23 次成功；Windows job 中位数 `426.0s`，测试步骤中位数 `370.0s`）。
 - 改动前现状取自 GitHub Actions run `50543124217`（#118，`main` 提交 `5b780d2`），job 时长按 `started_at` → `completed_at` 计算（不含排队）；测试耗时取自 node:test TAP `# duration_ms`。
-- 文件级耗时按 top-level 测试名称映射回 `apps/software-factory/tests/*.test.ts` 后求和，属于启发式归因：647 项测试中约 20s 无法唯一映射（< 2%），不影响结论。
+- 文件级耗时按 top-level 测试名称映射回 `apps/software-factory/tests/*.test.ts` 后求和，属于启发式归因：585 个 top-level 测试/套件条目中 13 个名称由模板动态生成（约 20s，占 1.7%），按特征手工归入对应文件；run #118 的 top-level 耗时合计约 1177s（并行执行，故大于 `# duration_ms` 墙钟 436s）。
 
 ## 1. 改动前基线
 
@@ -25,38 +25,64 @@ run #118 的 Windows job 步骤拆解：Checkout 6s、Set up pnpm 15s、Set up N
 
 ## 2. 最慢测试文件（run #118，Windows）
 
-| 测试文件 | Windows 耗时 | 占映射总和 |
+| 测试文件 | Windows 耗时 | 占 top-level 耗时 |
 | --- | ---: | ---: |
-| `tests/resume-and-evidence.test.ts` | 159.2s | 14.5% |
-| `tests/native-engine.test.ts` | 147.6s | 13.5% |
-| `tests/composition-session.test.ts` | 95.8s | 8.7% |
-| `tests/project-check.test.ts` | 75.5s | 6.9% |
-| `tests/trace-engine.test.ts` | 71.6s | 6.5% |
-| `tests/verify-revision.test.ts` | 66.4s | 6.1% |
-| `tests/approval-provenance.test.ts` | 52.2s | 4.8% |
-| `tests/visual-acceptance.test.ts` | 24.2s | 2.2% |
-| `tests/scheduler-watchdog-recovery-v07.test.ts` | 24.0s | 2.2% |
-| `tests/trace-verifier.test.ts` | 21.3s | 1.9% |
-| `tests/aether-recovery.test.ts` | 20.7s | 1.9% |
-| `tests/trace-journey.test.ts` | 20.4s | 1.9% |
+| `tests/resume-and-evidence.test.ts` | 163.7s | 13.9% |
+| `tests/native-engine.test.ts` | 158.8s | 13.5% |
+| `tests/composition-session.test.ts` | 95.8s | 8.1% |
+| `tests/project-check.test.ts` | 75.5s | 6.4% |
+| `tests/trace-engine.test.ts` | 71.6s | 6.1% |
+| `tests/verify-revision.test.ts` | 66.4s | 5.6% |
+| `tests/approval-provenance.test.ts` | 52.2s | 4.4% |
+| `tests/runtime-wiring-v07-m2.test.ts` | 32.2s | 2.7% |
+| `tests/v07-autonomous-trial.test.ts` | 31.0s | 2.6% |
+| `tests/pipeline-e2e.test.ts` | 27.5s | 2.3% |
+| `tests/aether-recovery.test.ts` | 24.5s | 2.1% |
+| `tests/visual-acceptance.test.ts` | 24.2s | 2.1% |
 
-前 7 个文件合计约 669s，占总映射耗时（约 1096s）的 61%。同一批 top-level 测试在 run #106 的 Ubuntu 上合计约 172s，Windows 约为其 6.4 倍；对耗时 0.3–1.0s 的 Ubuntu 用例，Windows 中位倍率约 10 倍（如 `trace-engine` 的「gate and repair both re-read proof…」Ubuntu 0.3s / Windows 8.8s，`native-engine` 的「restores the original Claude session… before verify」0.9s / 13.7s）。这些用例的共性是每个测试都会创建临时 Git 仓库/worktree 并 `execFileSync("git", …)` 或拉起 Node 子进程；瓶颈是 windows-latest runner 上进程创建与 Git 子进程启动开销，而不是 TypeScript 编译或测试逻辑本身。
+前 7 个文件合计约 684s，占 top-level 总耗时（约 1177s）的 58%。同一批 647 项测试在 run #106 的 Ubuntu 上 top-level 合计约 177s，Windows 合计约 1237s，约为 7.0 倍；对 230 项 Ubuntu ≥0.1s 且 Windows ≥0.5s 的用例，Windows/Ubuntu 中位倍率约 9.3 倍（P25–P75 为 5.2–14.0 倍），例如 `trace-engine` 的「gate and repair both re-read proof…」（run #118）Ubuntu 0.27s / Windows 6.9s，`native-engine` 的「restores the original Claude session… before verify」（run #106）Ubuntu 0.86s / Windows 12.5s。这些用例的共性是每个测试都会创建临时 Git 仓库/worktree 并 `execFileSync("git", …)` 或拉起 Node 子进程；瓶颈是 windows-latest runner 上进程创建与 Git 子进程启动开销，而不是 TypeScript 编译或测试逻辑本身。
 
 ## 3. 方案评估与实施
 
 ### `--test-concurrency`（未采用为唯一手段）
 
-GitHub `windows-latest` runner 为 4 vCPU，Node 的默认测试并发是 `availableParallelism() - 1 = 3`（run #118 实测有效并发约 1096 / 436 ≈ 2.5）。单 job 增大并发会把更多测试进程压到同一组 4 vCPU 上，而这些测试包含显式超时和本地端口/进程清理断言（本机以并发 31 跑全量时出现 7 项时序/端口类失败，见 §6 复现记录）。P1-1 的分片方案不改变单个 runner 的默认并发，因此不引入额外的时序竞争。
+GitHub `windows-latest` runner 为 4 vCPU，Node 的默认测试并发是 `availableParallelism() - 1 = 3`（run #118 实测有效并发约 1177 / 436 ≈ 2.7）。单 job 增大并发会把更多测试进程压到同一组 4 vCPU 上，而这些测试包含显式超时和本地端口/进程清理断言（本机以并发 31 跑全量时出现 7 项时序/端口类失败）。此外，Windows 上已存在多起与本改动无关的时序 flake 观察（未在本次复核，记录自协调消息）：PR #64 run `50545833584` job `155963676830` 的进程竞争测试失败、PR #62 run `50545149853` job `155961557033` 的 `spawnSync node.exe ETIMEDOUT`、main push run `50542595146` job `155953569066` 的 `roles-and-aether-a2a` 偶发 `failed_error`、P1-3 本地全量并发下 `v07-autonomous-trial` 20s 超时等。这些证据进一步说明不宜用提高 `--test-concurrency` 交换时长。P1-1 的分片方案不改变单个 runner 的默认并发，因此不引入额外的时序竞争。
 
 ### 分片（采用）
 
 - `software-factory` 矩阵：Ubuntu 保持单 job 全量执行；Windows 拆为 4 个分片 job（job 名 `Software Factory (windows-latest, shard N/4)`），分别运行在独立的 4 vCPU runner 上，每个 runner 仍使用 node:test 默认并发。
-- 分片脚本 `apps/software-factory/scripts/run-test-shard.mjs <index> <total>`：扫描编译后的 `dist/tests/*.test.js`，按文件字节大小降序贪心分配到当前累计最小的分片（同大小按文件名排序），保证确定性、互斥与并集全覆盖；参数非法、无测试文件或分片数大于文件数时以退出码 2 fail-closed。
-- `tests/ci-test-shard.test.ts` 覆盖分片划分（1–4 片全覆盖、无遗漏/重复）、确定性与均衡性，以及非法参数/分片数拒绝。
-- 每个分片 job 先执行 `typecheck` + `build`，再运行自身分片；`Run PA soak smoke…` 与 `Verify npm pack…` 只在 `packaging: true` 的 Ubuntu 与 Windows shard 1/4 上执行，其余 Windows 分片只跑编译与各自测试。
+- 分片脚本 `apps/software-factory/scripts/run-test-shard.mjs <index> <total>`：扫描编译后的 `dist/tests/*.test.js`，按权重降序贪心分配到当前累计最小的分片（同权重按文件名排序），保证确定性、互斥与并集全覆盖；参数非法、无测试文件或分片数大于文件数时以退出码 2 fail-closed。
+- 权重来自 `apps/software-factory/scripts/test-shard-weights.json`（基线 run #118 的 top-level node:test `duration_ms` 按文件汇总）；未登记的测试文件回退为 `字节数/1024 × 0.85s`（约等于该次基线整体 0.845s/KB 的均值），因此新增测试文件不需要先改权重表也能被分配。
+- 首次仅按字节大小均衡的实测（run `50545832234`，提交 `d5e5537`）分片 job 为 313 / 121 / 244 / 163s：`resume-and-evidence`、`project-check`、`approval-provenance` 被聚到同一片，最慢 313s 未达 `<240s`。改为耗时权重后 4 片基线权重均为 294.4s，重文件被分散到不同分片，同时把打包验证从重分片挪到 shard 4/4。
+- `tests/ci-test-shard.test.ts` 覆盖分片划分（1–4 片全覆盖、无遗漏/重复）、确定性与均衡性、权重表校验与回退、非法参数/分片数/非法权重拒绝。
+- 每个分片 job 先执行 `typecheck` + `build`，再运行自身分片；`Run PA soak smoke…` 与 `Verify npm pack…` 只在 `packaging: true` 的 Ubuntu 与 Windows shard 4/4 上执行，其余 Windows 分片只跑编译与各自测试。
 - `ci-complete` 的 `needs: [repo-governance, software-factory, personal-agent]` 保持不变，覆盖全部矩阵子 job；`main` 必需检查仍只有 `CI Complete`。
 
-<!-- POST_CHANGE -->
+## 4. 改动后测量
+
+实测取自 GitHub Actions run `50547238803`（PR #63，提交 `263f325`；`pull_request` 合并基线已包含 `dec73e3` 合并的 P1-3 测试，共 91 个测试文件 / 678 项测试；新增文件走权重表回退规则）。所有 job 成功，`CI Complete` 通过。
+
+| 指标 | 改动前（历史 p50 / run #118） | 改动后（run `50547238803`） |
+| --- | ---: | ---: |
+| Software Factory Windows job 时长 | 426.0s p50 / 492s（#118） | 148s、210s、150s、190s（4 个分片） |
+| Windows job p50（分片样本） | 426.0s | **170s**（4 片中间两值 150s、190s 的均值） |
+| Windows 最慢分片 job | 492s（#118 单 job） | **210s** |
+| Windows 测试步骤（单 job 最长分片） | 370.0s p50 / 439s（#118） | 166s（shard 2/4） |
+| Windows node:test 总耗时（各分片合计） | 435.8s | 513.0s（4 个 runner 并行，单分片 111.6 / 165.0 / 114.0 / 122.3s） |
+| Windows 测试计数 | 647：637 pass / 10 skipped | 678：668 pass / 0 fail / 10 skipped（6 + 1 + 0 + 3） |
+| Ubuntu job / 测试计数 | 97s；647：645 pass / 2 skipped | 114s；678：676 pass / 0 fail / 2 skipped |
+| `CI Complete` | 3s | 2s |
+
+各分片明细：
+
+| Job | 总时长 | Typecheck+build | Run unit tests | 打包/soak | 测试数（pass / skip） |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `Software Factory (windows-latest, shard 1/4)` | 148s | 3s | 112s | 未运行 | 157（151 / 6） |
+| `Software Factory (windows-latest, shard 2/4)` | 210s | 3s | 166s | 未运行 | 159（158 / 1） |
+| `Software Factory (windows-latest, shard 3/4)` | 150s | 3s | 115s | 未运行 | 173（173 / 0） |
+| `Software Factory (windows-latest, shard 4/4)` | 190s | 4s | 123s | soak 2s + pack 20s | 189（186 / 3） |
+
+最慢分片是包含 `native-engine.test.ts`（基线 158.8s，单文件内测试串行）的 shard 2/4：其 166s 测试步骤中约 159s 是该单文件下限，其余 22 个文件与之并行填满并发。4 个分片 job 均低于 240s；对历史 p50 426s，分片 p50 170s 下降 60.1%，最慢分片 210s 下降 50.7%。Windows 与 Ubuntu 测试总数均为 678，跳过数仍为 10 / 2，分片计数 6+1+0+3=10 与平台跳过清单一致。上述 p50 来自 4 个分片 job 的样本；后续运行继续观察。
 
 ## 5. 平台跳过审计（8 项差异）
 
@@ -80,10 +106,10 @@ P1-1 所说的 8 项差异对应 run #118 的计数差：Windows 跳过 10 项�
 ## 6. 复现命令
 
 ```sh
-# 本地低并发校验（apps/software-factory 已 build）
+# 本地校验（apps/software-factory 下）
+pnpm run typecheck && pnpm run build
 node --test --test-concurrency=1 dist/tests/ci-test-shard.test.js
-node --input-type=module -e "import {discoverTestFiles,assignShards} from './scripts/run-test-shard.mjs'; const f=discoverTestFiles('./dist/tests'); console.log(assignShards(f,4).map(s=>s.length))"
-node scripts/run-test-shard.mjs 88 88   # 单文件实跑，验证脚本入口与退出码
+node --input-type=module -e "import {discoverTestFiles,loadShardWeights,weightTestFiles,assignShards} from './scripts/run-test-shard.mjs'; const f=weightTestFiles(discoverTestFiles('./dist/tests'),loadShardWeights()); console.log(assignShards(f,4).map(s=>s.length))"
 node scripts/run-test-shard.mjs 0 4     # 预期退出码 2（fail-closed）
 ```
 
@@ -95,6 +121,8 @@ gh run view <run-id> --repo 5102a/personal-hq --log | grep -E "# tests|# pass|# 
 
 ## 7. 残余风险与未覆盖项
 
-- 分片按编译后文件大小贪心均衡；若未来新增超大单测文件或测试结构显著变化，个别分片可能偏重，需要按 CI 实测重新评估分片数或权重。
+- 分片按基线耗时权重贪心均衡（新文件按大小回退）；若未来新增超大单测文件或测试结构显著变化，个别分片可能偏重，需要按 CI 实测重新汇总权重并评估分片数。
 - 4 个 Windows 分片与 1 个 Ubuntu job 并行运行，仓库为公开仓库不产生私有分钟计费；若 runner 调度波动，单个分片时长可能上升，目标 `<240s` 以 p50 与最慢分片两项指标同时观察。
-- 本次未修改任何测试断言、未新增平台跳过，也未处理历史 flake（如 `roles-and-aether-a2a` 在 run #117 的偶发 `failed_error`）；该风险与分片无直接因果关系，留给 P0-1 口径跟踪。
+- 本次未修改任何测试断言、未新增平台跳过，也未处理既有 Windows flake/超时（如 `roles-and-aether-a2a` 在 run #117 的偶发 `failed_error`、PR #64/#62 的时序失败与 ETIMEDOUT、P1-3 本地并发超时）；P1-1 定义仅要求 Windows CI 耗时优化与 8 项平台跳过差异审计，这些 flake 属于平台稳定性问题，本次只记录不修复，另行跟踪。
+- 权重表是基线快照：若重型测试再增长，需要按 §6 的 `gh run view` 命令从最新成功运行重新汇总并更新 `scripts/test-shard-weights.json`；未更新的文件仍按大小回退，不会漏跑或重复。
+- 最慢分片受 `resume-and-evidence.test.ts` / `native-engine.test.ts` 单文件串行下限约束（约 160s），若再压缩到 150s 以下需拆分这两个文件的测试或降低 Windows 子进程开销，超出本次范围。
