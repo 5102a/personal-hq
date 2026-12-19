@@ -1,1 +1,1311 @@
-//! M1-04 stub: Read-only PA stdin/stdout CLI adapter (`brief`, `history`, `projects`).
+//! Read-only Personal Agent (PA) CLI adapter (M1-04).
+//!
+//! Contract (`apps/personal-agent/src/cli.ts`):
+//! - `node <cli.ts>` reads **one** UTF-8 JSON object from stdin (`<= 1 MiB`)
+//!   and writes **one** JSON object to stdout; failures write
+//!   `{"error":"<code>"}` to stderr and exit non-zero.
+//! - Only `brief`, `history` and `projects` are read-only. Every other op
+//!   mutates PA state, so this adapter cannot construct one.
+//! - Lease data is **not** part of `brief`. It only appears on `history`
+//!   `transfer` entries (`data.lease = { epoch, holder, expiresAt }`) and the
+//!   `history` query is capped at 100 entries per page, so a truncated page can
+//!   never prove a lease. Missing or truncated evidence is reported as
+//!   [`LeaseState::Unknown`]; no default is ever invented.
+//!
+//! Safety properties:
+//! - every child process is launched through the M1-02 [`SilentProcessManager`]
+//!   (`CREATE_NO_WINDOW`, Job Object tree cleanup, bounded capture, timeout);
+//! - the Node runtime gate returns `PA_RUNTIME_INCOMPATIBLE` for `node < 24.12`
+//!   instead of degrading silently or panicking;
+//! - the child environment is an explicit allowlist and never carries
+//!   `PA_LEASE_*`, so the CLI can never be talked into a leased write op;
+//! - errors and logs carry static codes only: no payload, no stdout, no
+//!   filesystem path, and no credential ever reaches `Debug`, `Display`, or
+//!   the redacted M1-02 logger.
+
+use crate::env::discover_executable;
+use crate::logging::{LogLayer, LogLevel, LogRecord, Logger};
+use crate::proc::{CancellationToken, ProcError, ProcessSpec, SilentProcessManager, Termination};
+use crate::sanitize::sanitize_json;
+use serde_json::{json, Map, Value};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Minimum Node major version required by PA (`engines.node = ">=24.12"`).
+pub const PA_MIN_NODE_MAJOR: u32 = 24;
+/// Minimum Node minor version required by PA.
+pub const PA_MIN_NODE_MINOR: u32 = 12;
+/// Maximum stdin payload accepted by the PA CLI (`1 MiB`).
+pub const PA_MAX_REQUEST_BYTES: usize = 1024 * 1024;
+/// Default per-call timeout (architecture: strictly `<= 30s`).
+pub const PA_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default bounded stdout/stderr capture per call.
+pub const PA_DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Server-side `history` page cap (`LIMIT 100` in `store.ts`).
+pub const PA_HISTORY_PAGE_LIMIT: usize = 100;
+/// The complete set of ops this adapter may send. Anything else is a write.
+pub const PA_READ_ONLY_OPS: [&str; 3] = ["brief", "history", "projects"];
+
+/// `cli.ts` error codes that may be passed through to the UI.
+///
+/// The list mirrors the `known` array in `apps/personal-agent/src/cli.ts`.
+/// Any other stderr code (including the CLI's own `invalid_or_unavailable`
+/// fallback) collapses into [`PaError::CliFailed`].
+pub const PA_CLI_ERROR_WHITELIST: [&str; 27] = [
+    "invalid_project",
+    "unknown_project",
+    "invalid_criteria",
+    "project_conflict",
+    "plan_unavailable",
+    "plan_mismatch",
+    "missing_evidence",
+    "lease_invalid",
+    "lease_expired",
+    "lease_required",
+    "connection_unavailable",
+    "absolute_home_required",
+    "unsupported_database",
+    "unknown_task",
+    "unknown_goal",
+    "invalid_dependency",
+    "observation_superseded",
+    "dependency_pending",
+    "already_bound",
+    "invalid_target",
+    "read_only",
+    "not_delegated",
+    "scope_mismatch",
+    "id_conflict",
+    "intent_conflict",
+    "local_only",
+    "missing_capability",
+];
+
+/// Parent environment keys forwarded to the PA CLI child.
+///
+/// The child never inherits the whole environment: only these keys, the
+/// caller-supplied extras, and `PA_HOME` when configured.
+const PA_ENV_ALLOWLIST: [&str; 20] = [
+    "PATH",
+    "SystemRoot",
+    "windir",
+    "ComSpec",
+    "PATHEXT",
+    "SystemDrive",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "USERPROFILE",
+    "HOME",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+    "LANG",
+    "TZ",
+];
+
+/// Environment keys that must never reach the child.
+///
+/// `cli.ts` switches to lease-scoped mode when any `PA_LEASE_*` variable is
+/// present, which is exactly the write path this adapter must not enable.
+const PA_ENV_DENYLIST: [&str; 3] = ["PA_LEASE_TASK", "PA_LEASE_EPOCH", "PA_LEASE_TOKEN"];
+
+/// A whitelisted `cli.ts` error code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaCliCode(&'static str);
+
+impl PaCliCode {
+    /// Returns the code when `raw` is one of the whitelisted `cli.ts` codes.
+    pub fn from_whitelisted(raw: &str) -> Option<Self> {
+        PA_CLI_ERROR_WHITELIST
+            .iter()
+            .find(|known| **known == raw)
+            .map(|known| Self(known))
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        self.0
+    }
+}
+
+impl fmt::Display for PaCliCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+/// Parsed `node --version` output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NodeVersion {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+    /// True for `v24.12.0-rc.1` style builds, which sort *below* the release.
+    pub prerelease: bool,
+}
+
+impl NodeVersion {
+    /// Parses `v<major>.<minor>.<patch>` with an optional `-prerelease` or
+    /// `+build` suffix. Anything else is rejected so an unreadable banner can
+    /// never be mistaken for a compatible runtime.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let rest = trimmed.strip_prefix('v')?;
+        let (core, suffix) = match rest.find(['-', '+']) {
+            Some(index) => (&rest[..index], Some(&rest[index..])),
+            None => (rest, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts.next()?.parse::<u32>().ok()?;
+        let patch = parts.next()?.parse::<u32>().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            prerelease: suffix.is_some_and(|value| value.starts_with('-')),
+        })
+    }
+
+    /// True when this runtime satisfies PA's `>=24.12` requirement.
+    pub fn satisfies_pa(&self) -> bool {
+        !self.prerelease && (self.major, self.minor) >= (PA_MIN_NODE_MAJOR, PA_MIN_NODE_MINOR)
+    }
+}
+
+impl fmt::Display for NodeVersion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "v{}.{}.{}{}",
+            self.major,
+            self.minor,
+            self.patch,
+            if self.prerelease { "-prerelease" } else { "" }
+        )
+    }
+}
+
+/// Sanitized adapter failures. No payload, path, or CLI output is retained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaError {
+    /// The Node executable could not be discovered or spawned.
+    NodeNotFound,
+    /// `node --version` produced no parsable version banner.
+    RuntimeVersionUnknown,
+    /// Detected Node runtime is older than PA's `>=24.12` requirement.
+    RuntimeIncompatible { detected: NodeVersion },
+    /// The configured CLI entry script does not exist.
+    CliScriptMissing,
+    /// The serialized request exceeds the CLI stdin limit.
+    RequestTooLarge,
+    /// The child process could not be spawned.
+    SpawnFailed,
+    /// The process manager failed for a reason other than spawn/timeout.
+    ProcessFailed,
+    /// The call exceeded the configured timeout and the tree was torn down.
+    Timeout,
+    /// The call was cancelled and the tree was torn down.
+    Cancelled,
+    /// Bounded capture truncated stdout, so the JSON document is incomplete.
+    OutputTruncated,
+    /// The CLI exited zero but wrote no stdout.
+    OutputEmpty,
+    /// stdout was not a single JSON object with the expected shape.
+    OutputMalformed,
+    /// The CLI rejected the request with a whitelisted code.
+    CliRejected { code: PaCliCode },
+    /// The CLI failed with a non-whitelisted or unreadable error.
+    CliFailed,
+}
+
+impl PaError {
+    /// Stable error code surfaced to the UI (`ARCHITECTURE.md` §3.8).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NodeNotFound => "PA_NODE_NOT_FOUND",
+            Self::RuntimeVersionUnknown => "PA_RUNTIME_VERSION_UNKNOWN",
+            Self::RuntimeIncompatible { .. } => "PA_RUNTIME_INCOMPATIBLE",
+            Self::CliScriptMissing => "PA_CLI_SCRIPT_MISSING",
+            Self::RequestTooLarge => "PA_REQUEST_TOO_LARGE",
+            Self::SpawnFailed => "PA_CLI_SPAWN_FAILED",
+            Self::ProcessFailed => "PA_CLI_PROCESS_FAILED",
+            Self::Timeout => "PA_CLI_TIMEOUT",
+            Self::Cancelled => "PA_CLI_CANCELLED",
+            Self::OutputTruncated => "PA_OUTPUT_TRUNCATED",
+            Self::OutputEmpty => "PA_OUTPUT_EMPTY",
+            Self::OutputMalformed => "PA_OUTPUT_MALFORMED",
+            Self::CliRejected { .. } => "PA_CLI_REJECTED",
+            Self::CliFailed => "PA_CLI_FAILED",
+        }
+    }
+
+    /// Whitelisted `cli.ts` code when the CLI rejected the request.
+    pub fn cli_code(&self) -> Option<&'static str> {
+        match self {
+            Self::CliRejected { code } => Some(code.as_str()),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PaError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RuntimeIncompatible { detected } => write!(
+                formatter,
+                "{}: required node >= {}.{}, detected {}",
+                self.code(),
+                PA_MIN_NODE_MAJOR,
+                PA_MIN_NODE_MINOR,
+                detected
+            ),
+            Self::CliRejected { code } => write!(formatter, "{}: {}", self.code(), code),
+            other => formatter.write_str(other.code()),
+        }
+    }
+}
+
+impl std::error::Error for PaError {}
+
+/// The only requests this adapter can build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaReadOnlyOp {
+    /// `{"op":"brief"}` — goals, decisions and tasks with `waitingFor`.
+    Brief,
+    /// `{"op":"history","after":<seq>}` — at most 100 entries per page.
+    History { after: u64 },
+    /// `{"op":"projects"}` — the project catalog summary.
+    Projects,
+}
+
+impl PaReadOnlyOp {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Brief => "brief",
+            Self::History { .. } => "history",
+            Self::Projects => "projects",
+        }
+    }
+
+    /// Serializes the exact stdin document accepted by `cli.ts`.
+    pub fn to_request_json(&self) -> String {
+        match self {
+            Self::Brief => json!({ "op": "brief" }).to_string(),
+            Self::History { after } => json!({ "op": "history", "after": after }).to_string(),
+            Self::Projects => json!({ "op": "projects" }).to_string(),
+        }
+    }
+}
+
+/// Whether lease evidence was actually observed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseState {
+    Known,
+    /// No evidence, or the evidence page was truncated. Never a default value.
+    Unknown,
+}
+
+impl LeaseState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Known => "known",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Desensitized lease projection for one task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseView {
+    pub state: LeaseState,
+    pub epoch: Option<u64>,
+    pub holder: Option<String>,
+    pub expires_at: Option<i64>,
+    /// True when the source page hit the 100-entry cap.
+    pub truncated: bool,
+}
+
+impl LeaseView {
+    /// The only representation used when evidence is missing or truncated.
+    pub fn unknown(truncated: bool) -> Self {
+        Self {
+            state: LeaseState::Unknown,
+            epoch: None,
+            holder: None,
+            expires_at: None,
+            truncated,
+        }
+    }
+
+    pub fn is_known(&self) -> bool {
+        self.state == LeaseState::Known
+    }
+}
+
+/// One task's lease evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskLease {
+    pub task_id: String,
+    pub view: LeaseView,
+}
+
+/// Lease evidence projected from one `history` page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseProjection {
+    /// False when the page hit the cap, so no lease in it can be trusted.
+    pub complete: bool,
+    pub leases: Vec<TaskLease>,
+}
+
+impl LeaseProjection {
+    /// Projects `transfer` events into desensitized lease views.
+    ///
+    /// A truncated page yields `unknown` for every task: the newest transfer
+    /// may simply not be on this page.
+    pub fn from_history(page: &PaHistoryPage) -> Self {
+        let truncated = page.page_limit_reached;
+        let mut leases: Vec<TaskLease> = Vec::new();
+        for entry in &page.entries {
+            if entry.action != "transfer" {
+                continue;
+            }
+            let Some(lease) = entry.data.get("lease").and_then(Value::as_object) else {
+                continue;
+            };
+            let Some(epoch) = lease.get("epoch").and_then(Value::as_u64) else {
+                continue;
+            };
+            let view = if truncated {
+                LeaseView::unknown(true)
+            } else {
+                LeaseView {
+                    state: LeaseState::Known,
+                    epoch: Some(epoch),
+                    holder: lease
+                        .get("holder")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    expires_at: lease.get("expiresAt").and_then(Value::as_i64),
+                    truncated: false,
+                }
+            };
+            match leases.iter_mut().find(|item| item.task_id == entry.id) {
+                Some(existing) => existing.view = view,
+                None => leases.push(TaskLease {
+                    task_id: entry.id.clone(),
+                    view,
+                }),
+            }
+        }
+        leases.sort_by(|left, right| left.task_id.cmp(&right.task_id));
+        Self {
+            complete: !truncated,
+            leases,
+        }
+    }
+
+    /// Lease view for `task_id`; `unknown` when there is no evidence.
+    pub fn lease_for(&self, task_id: &str) -> LeaseView {
+        self.leases
+            .iter()
+            .find(|item| item.task_id == task_id)
+            .map(|item| item.view.clone())
+            .unwrap_or_else(|| LeaseView::unknown(!self.complete))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaGoal {
+    pub id: String,
+    pub title: String,
+    pub acceptance: String,
+    pub priority: i64,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaDecision {
+    pub id: String,
+    pub goal_id: String,
+    pub source_ref: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaTask {
+    pub id: String,
+    pub goal_id: String,
+    pub title: String,
+    pub owner: String,
+    pub depends_on: Vec<String>,
+    pub version: u64,
+    pub status: String,
+    pub delegation: Option<Value>,
+    pub evidence: Vec<Value>,
+    pub exception: Option<String>,
+    pub observed_at: Option<String>,
+    pub waiting_for: Vec<String>,
+    /// `brief` never carries lease data, so this is always `unknown`.
+    pub lease: LeaseView,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaBrief {
+    pub sequence: u64,
+    pub goals: Vec<PaGoal>,
+    pub decisions: Vec<PaDecision>,
+    pub tasks: Vec<PaTask>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaHistoryEntry {
+    pub seq: u64,
+    pub kind: String,
+    pub id: String,
+    pub at: String,
+    pub action: String,
+    /// Sanitized free-form payload (`sanitize_json`).
+    pub data: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaHistoryPage {
+    pub entries: Vec<PaHistoryEntry>,
+    /// True when the page returned the full 100-entry cap.
+    pub page_limit_reached: bool,
+    /// Cursor for the next page; `None` when this page was not full.
+    pub next_after: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaProject {
+    pub id: String,
+    pub factory_id: String,
+    pub risk_level: Option<String>,
+    pub base_sha: Option<String>,
+    pub checks: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaProjects {
+    pub projects: Vec<PaProject>,
+}
+
+fn malformed() -> PaError {
+    PaError::OutputMalformed
+}
+
+fn as_object(value: &Value) -> Result<&Map<String, Value>, PaError> {
+    value.as_object().ok_or_else(malformed)
+}
+
+fn required<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Value, PaError> {
+    map.get(key).ok_or_else(malformed)
+}
+
+fn required_str(map: &Map<String, Value>, key: &str) -> Result<String, PaError> {
+    required(map, key)?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(malformed)
+}
+
+fn required_u64(map: &Map<String, Value>, key: &str) -> Result<u64, PaError> {
+    required(map, key)?.as_u64().ok_or_else(malformed)
+}
+
+fn required_i64(map: &Map<String, Value>, key: &str) -> Result<i64, PaError> {
+    required(map, key)?.as_i64().ok_or_else(malformed)
+}
+
+fn required_array<'a>(map: &'a Map<String, Value>, key: &str) -> Result<&'a Vec<Value>, PaError> {
+    required(map, key)?.as_array().ok_or_else(malformed)
+}
+
+fn optional_str(map: &Map<String, Value>, key: &str) -> Result<Option<String>, PaError> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|text| Some(text.to_owned()))
+            .ok_or_else(malformed),
+    }
+}
+
+fn string_array(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, PaError> {
+    required_array(map, key)?
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned).ok_or_else(malformed))
+        .collect()
+}
+
+fn parse_goal(value: &Value) -> Result<PaGoal, PaError> {
+    let map = as_object(value)?;
+    Ok(PaGoal {
+        id: required_str(map, "id")?,
+        title: required_str(map, "title")?,
+        acceptance: required_str(map, "acceptance")?,
+        priority: required_i64(map, "priority")?,
+        status: optional_str(map, "status")?,
+    })
+}
+
+fn parse_decision(value: &Value) -> Result<PaDecision, PaError> {
+    let map = as_object(value)?;
+    Ok(PaDecision {
+        id: required_str(map, "id")?,
+        goal_id: required_str(map, "goalId")?,
+        source_ref: required_str(map, "sourceRef")?,
+        summary: required_str(map, "summary")?,
+    })
+}
+
+fn parse_task(value: &Value) -> Result<PaTask, PaError> {
+    let map = as_object(value)?;
+    Ok(PaTask {
+        id: required_str(map, "id")?,
+        goal_id: required_str(map, "goalId")?,
+        title: required_str(map, "title")?,
+        owner: required_str(map, "owner")?,
+        depends_on: string_array(map, "dependsOn")?,
+        version: required_u64(map, "version")?,
+        status: required_str(map, "status")?,
+        delegation: map.get("delegation").map(sanitize_json),
+        evidence: required_array(map, "evidence")?
+            .iter()
+            .map(sanitize_json)
+            .collect(),
+        exception: optional_str(map, "exception")?,
+        observed_at: optional_str(map, "observedAt")?,
+        waiting_for: string_array(map, "waitingFor")?,
+        // `store.brief()` projects no lease column; see ARCHITECTURE.md §7.2.
+        lease: LeaseView::unknown(false),
+    })
+}
+
+fn parse_history_entry(value: &Value) -> Result<PaHistoryEntry, PaError> {
+    let map = as_object(value)?;
+    Ok(PaHistoryEntry {
+        seq: required_u64(map, "seq")?,
+        kind: required_str(map, "kind")?,
+        id: required_str(map, "id")?,
+        at: required_str(map, "at")?,
+        action: required_str(map, "action")?,
+        data: sanitize_json(required(map, "data")?),
+    })
+}
+
+fn parse_project(value: &Value) -> Result<PaProject, PaError> {
+    let map = as_object(value)?;
+    Ok(PaProject {
+        id: required_str(map, "id")?,
+        factory_id: required_str(map, "factoryId")?,
+        risk_level: optional_str(map, "riskLevel")?,
+        base_sha: optional_str(map, "baseSha")?,
+        checks: string_array(map, "checks")?,
+    })
+}
+
+/// Parses a `brief` response document.
+pub fn parse_brief(value: &Value) -> Result<PaBrief, PaError> {
+    let map = as_object(value)?;
+    Ok(PaBrief {
+        sequence: required_u64(map, "sequence")?,
+        goals: required_array(map, "goals")?
+            .iter()
+            .map(parse_goal)
+            .collect::<Result<Vec<_>, _>>()?,
+        decisions: required_array(map, "decisions")?
+            .iter()
+            .map(parse_decision)
+            .collect::<Result<Vec<_>, _>>()?,
+        tasks: required_array(map, "tasks")?
+            .iter()
+            .map(parse_task)
+            .collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+/// Parses a `history` response document.
+pub fn parse_history(value: &Value) -> Result<PaHistoryPage, PaError> {
+    let map = as_object(value)?;
+    let entries = required_array(map, "entries")?
+        .iter()
+        .map(parse_history_entry)
+        .collect::<Result<Vec<_>, _>>()?;
+    let page_limit_reached = entries.len() >= PA_HISTORY_PAGE_LIMIT;
+    let next_after = if page_limit_reached {
+        entries.last().map(|entry| entry.seq)
+    } else {
+        None
+    };
+    Ok(PaHistoryPage {
+        entries,
+        page_limit_reached,
+        next_after,
+    })
+}
+
+/// Parses a `projects` response document.
+pub fn parse_projects(value: &Value) -> Result<PaProjects, PaError> {
+    let map = as_object(value)?;
+    Ok(PaProjects {
+        projects: required_array(map, "projects")?
+            .iter()
+            .map(parse_project)
+            .collect::<Result<Vec<_>, _>>()?,
+    })
+}
+
+/// How the adapter reaches the PA CLI.
+#[derive(Debug, Clone)]
+pub struct PaClientConfig {
+    node_program: PathBuf,
+    cli_script: PathBuf,
+    pa_home: Option<PathBuf>,
+    extra_env: Vec<(String, String)>,
+    timeout: Duration,
+    max_output_bytes: usize,
+}
+
+impl PaClientConfig {
+    pub fn new(node_program: impl Into<PathBuf>, cli_script: impl Into<PathBuf>) -> Self {
+        Self {
+            node_program: node_program.into(),
+            cli_script: cli_script.into(),
+            pa_home: None,
+            extra_env: Vec::new(),
+            timeout: PA_DEFAULT_TIMEOUT,
+            max_output_bytes: PA_DEFAULT_MAX_OUTPUT_BYTES,
+        }
+    }
+
+    /// Overrides `PA_HOME` for the child (used for isolated fixtures).
+    pub fn pa_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.pa_home = Some(home.into());
+        self
+    }
+
+    /// Adds one explicit child environment pair. `PA_LEASE_*` is dropped.
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_env.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    pub fn max_output_bytes(mut self, limit: usize) -> Self {
+        self.max_output_bytes = limit;
+        self
+    }
+
+    pub fn cli_script(&self) -> &Path {
+        &self.cli_script
+    }
+}
+
+fn env_key_matches(key: &str, candidate: &str) -> bool {
+    if cfg!(windows) {
+        key.eq_ignore_ascii_case(candidate)
+    } else {
+        key == candidate
+    }
+}
+
+fn is_denied_env_key(key: &str) -> bool {
+    PA_ENV_DENYLIST
+        .iter()
+        .any(|denied| env_key_matches(key, denied))
+        || key.to_ascii_uppercase().starts_with("PA_LEASE_")
+}
+
+/// Read-only PA CLI adapter.
+pub struct PaClient {
+    config: PaClientConfig,
+    logger: Option<Arc<Logger>>,
+}
+
+impl PaClient {
+    pub fn new(config: PaClientConfig) -> Self {
+        Self {
+            config,
+            logger: None,
+        }
+    }
+
+    /// Attaches the M1-02 redacted logger. Only static codes are emitted.
+    pub fn with_logger(config: PaClientConfig, logger: Arc<Logger>) -> Self {
+        Self {
+            config,
+            logger: Some(logger),
+        }
+    }
+
+    /// Child environment: allowlisted parent keys plus explicit extras.
+    ///
+    /// `PA_LEASE_*` is always removed so the CLI cannot enter lease-scoped
+    /// (write) mode.
+    pub fn child_env(&self) -> Vec<(String, String)> {
+        let mut vars: Vec<(String, String)> = Vec::new();
+        for (key, value) in std::env::vars() {
+            if is_denied_env_key(&key) {
+                continue;
+            }
+            if PA_ENV_ALLOWLIST
+                .iter()
+                .any(|allowed| env_key_matches(&key, allowed))
+            {
+                vars.push((key, value));
+            }
+        }
+        for (key, value) in &self.config.extra_env {
+            if is_denied_env_key(key) {
+                continue;
+            }
+            vars.retain(|(existing, _)| !env_key_matches(existing, key));
+            vars.push((key.clone(), value.clone()));
+        }
+        if let Some(home) = &self.config.pa_home {
+            vars.retain(|(existing, _)| !env_key_matches(existing, "PA_HOME"));
+            vars.push(("PA_HOME".to_owned(), home.to_string_lossy().into_owned()));
+        }
+        vars
+    }
+
+    fn resolve_node(&self) -> Result<PathBuf, PaError> {
+        let raw = self.config.node_program.to_string_lossy();
+        if raw.contains('/') || raw.contains('\\') {
+            return Ok(self.config.node_program.clone());
+        }
+        discover_executable(&raw).ok_or(PaError::NodeNotFound)
+    }
+
+    fn log(&self, level: LogLevel, op: &str, correlation_id: &str, code: Option<&str>, ms: u64) {
+        let Some(logger) = self.logger.as_ref() else {
+            return;
+        };
+        let message = if code.is_some() {
+            "pa cli read-only call failed"
+        } else {
+            "pa cli read-only call completed"
+        };
+        let mut record = LogRecord::new(level, LogLayer::Proxy, op, correlation_id, message)
+            .with_duration_ms(ms);
+        if let Some(code) = code {
+            record = record.with_code(code);
+        }
+        let _ = logger.write(&record);
+    }
+
+    async fn run_node(
+        &self,
+        node: &Path,
+        args: &[&str],
+        stdin: Option<Vec<u8>>,
+    ) -> Result<crate::proc::ProcessOutcome, PaError> {
+        let mut spec = ProcessSpec::new(node)
+            .args(args.iter().copied())
+            .envs(self.child_env())
+            .timeout(self.config.timeout)
+            .max_output_bytes(self.config.max_output_bytes);
+        if let Some(payload) = stdin {
+            spec = spec.stdin_bytes(payload);
+        }
+        SilentProcessManager::new()
+            .run(spec, None::<&CancellationToken>)
+            .await
+            .map_err(|error| match error {
+                ProcError::SpawnFailed | ProcError::EmptyProgram => PaError::SpawnFailed,
+                ProcError::Cancelled => PaError::Cancelled,
+                _ => PaError::ProcessFailed,
+            })
+    }
+
+    /// Reads `node --version` through the silent process manager.
+    pub async fn detect_node_version(&self) -> Result<NodeVersion, PaError> {
+        let node = self.resolve_node()?;
+        let outcome = self.run_node(&node, &["--version"], None).await?;
+        if outcome.termination == Termination::TimedOut {
+            return Err(PaError::Timeout);
+        }
+        if outcome.termination == Termination::Cancelled {
+            return Err(PaError::Cancelled);
+        }
+        if outcome.exit_code != Some(0) {
+            return Err(PaError::RuntimeVersionUnknown);
+        }
+        let banner = String::from_utf8_lossy(&outcome.stdout);
+        let first_line = banner.lines().next().unwrap_or_default();
+        NodeVersion::parse(first_line).ok_or(PaError::RuntimeVersionUnknown)
+    }
+
+    /// Enforces the `node >= 24.12` gate before any CLI call.
+    pub async fn ensure_runtime(&self) -> Result<NodeVersion, PaError> {
+        let detected = self.detect_node_version().await?;
+        if detected.satisfies_pa() {
+            Ok(detected)
+        } else {
+            Err(PaError::RuntimeIncompatible { detected })
+        }
+    }
+
+    async fn run_readonly(&self, op: PaReadOnlyOp) -> Result<Value, PaError> {
+        let correlation_id = uuid::Uuid::new_v4().to_string();
+        let started = Instant::now();
+        let result = self.run_readonly_inner(op).await;
+        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match &result {
+            Ok(_) => self.log(LogLevel::Info, op.as_str(), &correlation_id, None, elapsed),
+            Err(error) => self.log(
+                LogLevel::Error,
+                op.as_str(),
+                &correlation_id,
+                Some(error.code()),
+                elapsed,
+            ),
+        }
+        result
+    }
+
+    async fn run_readonly_inner(&self, op: PaReadOnlyOp) -> Result<Value, PaError> {
+        debug_assert!(PA_READ_ONLY_OPS.contains(&op.as_str()));
+        self.ensure_runtime().await?;
+        if !self.config.cli_script.is_file() {
+            return Err(PaError::CliScriptMissing);
+        }
+        let request = op.to_request_json();
+        if request.len() > PA_MAX_REQUEST_BYTES {
+            return Err(PaError::RequestTooLarge);
+        }
+        let node = self.resolve_node()?;
+        let script = self.config.cli_script.to_string_lossy().into_owned();
+        let outcome = self
+            .run_node(&node, &[script.as_str()], Some(request.into_bytes()))
+            .await?;
+        match outcome.termination {
+            Termination::TimedOut => return Err(PaError::Timeout),
+            Termination::Cancelled => return Err(PaError::Cancelled),
+            Termination::Exited => {}
+        }
+        if outcome.exit_code != Some(0) {
+            return Err(parse_cli_error(&outcome.stderr));
+        }
+        if outcome.stdout_truncated {
+            return Err(PaError::OutputTruncated);
+        }
+        if outcome.stdout.iter().all(u8::is_ascii_whitespace) {
+            return Err(PaError::OutputEmpty);
+        }
+        let text = std::str::from_utf8(&outcome.stdout).map_err(|_| malformed())?;
+        let value: Value = serde_json::from_str(text.trim()).map_err(|_| malformed())?;
+        if !value.is_object() {
+            return Err(malformed());
+        }
+        Ok(value)
+    }
+
+    /// Read-only `brief`.
+    pub async fn brief(&self) -> Result<PaBrief, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::Brief).await?;
+        parse_brief(&value)
+    }
+
+    /// Read-only `history` page starting after `after`.
+    pub async fn history(&self, after: u64) -> Result<PaHistoryPage, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::History { after }).await?;
+        parse_history(&value)
+    }
+
+    /// Read-only `projects`.
+    pub async fn projects(&self) -> Result<PaProjects, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::Projects).await?;
+        parse_projects(&value)
+    }
+}
+
+fn parse_cli_error(stderr: &[u8]) -> PaError {
+    let text = String::from_utf8_lossy(stderr);
+    let trimmed = text.trim();
+    let parsed = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
+        trimmed
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+    });
+    let code = parsed
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|map| map.get("error"))
+        .and_then(Value::as_str);
+    match code.and_then(PaCliCode::from_whitelisted) {
+        Some(code) => PaError::CliRejected { code },
+        None => PaError::CliFailed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_version_gate_accepts_and_rejects_the_documented_boundary() {
+        assert!(NodeVersion::parse("v24.12.0")
+            .expect("parse")
+            .satisfies_pa());
+        assert!(NodeVersion::parse("v24.19.0")
+            .expect("parse")
+            .satisfies_pa());
+        assert!(NodeVersion::parse("v25.0.0").expect("parse").satisfies_pa());
+        assert!(!NodeVersion::parse("v24.11.9")
+            .expect("parse")
+            .satisfies_pa());
+        assert!(!NodeVersion::parse("v24.0.0").expect("parse").satisfies_pa());
+        assert!(!NodeVersion::parse("v23.11.1")
+            .expect("parse")
+            .satisfies_pa());
+        assert!(!NodeVersion::parse("v22.20.0")
+            .expect("parse")
+            .satisfies_pa());
+    }
+
+    #[test]
+    fn node_version_parse_rejects_unreadable_banners() {
+        for raw in [
+            "",
+            "24.12.0",
+            "v24.12",
+            "v24.12.0.1",
+            "vX.Y.Z",
+            "node v24.12.0",
+            "v24.12.0 ",
+        ] {
+            if raw == "v24.12.0 " {
+                // Trailing whitespace is trimmed before parsing.
+                assert!(NodeVersion::parse(raw).is_some());
+                continue;
+            }
+            assert!(NodeVersion::parse(raw).is_none(), "must reject {raw:?}");
+        }
+    }
+
+    #[test]
+    fn prerelease_runtime_is_not_accepted_as_compatible() {
+        let version = NodeVersion::parse("v24.12.0-rc.1").expect("parse");
+        assert!(version.prerelease);
+        assert!(!version.satisfies_pa());
+    }
+
+    #[test]
+    fn read_only_requests_only_ever_contain_whitelisted_ops() {
+        let requests = [
+            PaReadOnlyOp::Brief.to_request_json(),
+            PaReadOnlyOp::History { after: 7 }.to_request_json(),
+            PaReadOnlyOp::Projects.to_request_json(),
+        ];
+        for request in requests {
+            let value: Value = serde_json::from_str(&request).expect("json");
+            let map = value.as_object().expect("object");
+            let op = map.get("op").and_then(Value::as_str).expect("op");
+            assert!(PA_READ_ONLY_OPS.contains(&op));
+            for key in map.keys() {
+                assert!(
+                    matches!(key.as_str(), "op" | "after"),
+                    "unexpected request field {key}"
+                );
+            }
+        }
+        assert_eq!(
+            PaReadOnlyOp::History { after: 7 }.to_request_json(),
+            "{\"after\":7,\"op\":\"history\"}"
+        );
+    }
+
+    #[test]
+    fn error_codes_are_stable() {
+        assert_eq!(PaError::NodeNotFound.code(), "PA_NODE_NOT_FOUND");
+        assert_eq!(
+            PaError::RuntimeVersionUnknown.code(),
+            "PA_RUNTIME_VERSION_UNKNOWN"
+        );
+        assert_eq!(
+            PaError::RuntimeIncompatible {
+                detected: NodeVersion::parse("v22.20.0").expect("parse")
+            }
+            .code(),
+            "PA_RUNTIME_INCOMPATIBLE"
+        );
+        assert_eq!(PaError::CliScriptMissing.code(), "PA_CLI_SCRIPT_MISSING");
+        assert_eq!(PaError::RequestTooLarge.code(), "PA_REQUEST_TOO_LARGE");
+        assert_eq!(PaError::SpawnFailed.code(), "PA_CLI_SPAWN_FAILED");
+        assert_eq!(PaError::ProcessFailed.code(), "PA_CLI_PROCESS_FAILED");
+        assert_eq!(PaError::Timeout.code(), "PA_CLI_TIMEOUT");
+        assert_eq!(PaError::Cancelled.code(), "PA_CLI_CANCELLED");
+        assert_eq!(PaError::OutputTruncated.code(), "PA_OUTPUT_TRUNCATED");
+        assert_eq!(PaError::OutputEmpty.code(), "PA_OUTPUT_EMPTY");
+        assert_eq!(PaError::OutputMalformed.code(), "PA_OUTPUT_MALFORMED");
+        assert_eq!(PaError::CliFailed.code(), "PA_CLI_FAILED");
+        let rejected = PaError::CliRejected {
+            code: PaCliCode::from_whitelisted("read_only").expect("whitelisted"),
+        };
+        assert_eq!(rejected.code(), "PA_CLI_REJECTED");
+        assert_eq!(rejected.cli_code(), Some("read_only"));
+        assert_eq!(PaError::CliFailed.cli_code(), None);
+    }
+
+    #[test]
+    fn incompatible_runtime_display_names_required_and_detected_versions() {
+        let error = PaError::RuntimeIncompatible {
+            detected: NodeVersion::parse("v22.20.0").expect("parse"),
+        };
+        let rendered = error.to_string();
+        assert!(rendered.contains("PA_RUNTIME_INCOMPATIBLE"));
+        assert!(rendered.contains("24.12"));
+        assert!(rendered.contains("v22.20.0"));
+    }
+
+    #[test]
+    fn only_whitelisted_cli_codes_pass_through() {
+        assert_eq!(
+            PaCliCode::from_whitelisted("unsupported_database").map(|code| code.as_str()),
+            Some("unsupported_database")
+        );
+        assert!(PaCliCode::from_whitelisted("invalid_or_unavailable").is_none());
+        assert!(PaCliCode::from_whitelisted("").is_none());
+        assert!(PaCliCode::from_whitelisted("rm -rf").is_none());
+    }
+
+    #[test]
+    fn cli_error_parsing_maps_whitelisted_and_unknown_codes() {
+        assert_eq!(
+            parse_cli_error(b"{\"error\":\"read_only\"}\n"),
+            PaError::CliRejected {
+                code: PaCliCode::from_whitelisted("read_only").expect("whitelisted")
+            }
+        );
+        assert_eq!(
+            parse_cli_error(b"{\"error\":\"invalid_or_unavailable\"}\n"),
+            PaError::CliFailed
+        );
+        assert_eq!(parse_cli_error(b"not json at all"), PaError::CliFailed);
+        assert_eq!(parse_cli_error(b""), PaError::CliFailed);
+        assert_eq!(
+            parse_cli_error(b"warning line\n{\"error\":\"unknown_task\"}\n"),
+            PaError::CliRejected {
+                code: PaCliCode::from_whitelisted("unknown_task").expect("whitelisted")
+            }
+        );
+    }
+
+    #[test]
+    fn lease_env_keys_are_denied_case_insensitively() {
+        assert!(is_denied_env_key("PA_LEASE_TOKEN"));
+        assert!(is_denied_env_key("pa_lease_token"));
+        assert!(is_denied_env_key("PA_LEASE_TASK"));
+        assert!(is_denied_env_key("PA_LEASE_EPOCH"));
+        assert!(is_denied_env_key("PA_LEASE_ANYTHING"));
+        assert!(!is_denied_env_key("PA_HOME"));
+        assert!(!is_denied_env_key("PATH"));
+    }
+
+    #[test]
+    fn child_env_drops_lease_variables_and_keeps_allowlisted_keys() {
+        let config = PaClientConfig::new("node", "cli.ts")
+            .env("PA_LEASE_TOKEN", "synthetic-lease-token")
+            .env("PA_LEASE_TASK", "task_1")
+            .env("PA_PROJECTS_FILE", "synthetic-projects.json");
+        let client = PaClient::new(config);
+        let vars = client.child_env();
+        assert!(vars
+            .iter()
+            .all(|(key, _)| !key.to_ascii_uppercase().starts_with("PA_LEASE_")));
+        assert!(vars
+            .iter()
+            .any(|(key, value)| key == "PA_PROJECTS_FILE" && value == "synthetic-projects.json"));
+    }
+
+    #[test]
+    fn brief_parsing_requires_every_documented_field() {
+        let document = json!({
+            "sequence": 12,
+            "goals": [{ "id": "g1", "title": "t", "acceptance": "a", "priority": 3, "status": "open" }],
+            "decisions": [{ "id": "d1", "goalId": "g1", "sourceRef": "s", "summary": "m" }],
+            "tasks": [{
+                "id": "t1", "goalId": "g1", "title": "tt", "owner": "hq",
+                "dependsOn": ["t0"], "version": 2, "status": "ready",
+                "evidence": [], "waitingFor": ["t0"]
+            }]
+        });
+        let brief = parse_brief(&document).expect("parse");
+        assert_eq!(brief.sequence, 12);
+        assert_eq!(brief.goals.len(), 1);
+        assert_eq!(brief.goals[0].status.as_deref(), Some("open"));
+        assert_eq!(brief.decisions[0].goal_id, "g1");
+        assert_eq!(brief.tasks[0].waiting_for, vec!["t0".to_owned()]);
+        assert_eq!(brief.tasks[0].lease.state, LeaseState::Unknown);
+        assert!(!brief.tasks[0].lease.is_known());
+
+        for missing in ["sequence", "goals", "decisions", "tasks"] {
+            let mut broken = document.clone();
+            broken.as_object_mut().expect("object").remove(missing);
+            assert_eq!(parse_brief(&broken), Err(PaError::OutputMalformed));
+        }
+    }
+
+    #[test]
+    fn brief_parsing_rejects_wrong_types_and_non_objects() {
+        assert_eq!(parse_brief(&json!([])), Err(PaError::OutputMalformed));
+        assert_eq!(parse_brief(&json!("brief")), Err(PaError::OutputMalformed));
+        assert_eq!(
+            parse_brief(&json!({ "sequence": "12", "goals": [], "decisions": [], "tasks": [] })),
+            Err(PaError::OutputMalformed)
+        );
+        assert_eq!(
+            parse_brief(&json!({ "sequence": 1, "goals": {}, "decisions": [], "tasks": [] })),
+            Err(PaError::OutputMalformed)
+        );
+    }
+
+    #[test]
+    fn history_page_marks_the_hundred_entry_cap() {
+        let entries: Vec<Value> = (1..=PA_HISTORY_PAGE_LIMIT as u64)
+            .map(|seq| {
+                json!({ "seq": seq, "kind": "task", "id": "t1", "at": "2026-01-01T00:00:00Z", "action": "created", "data": {} })
+            })
+            .collect();
+        let page = parse_history(&json!({ "entries": entries })).expect("parse");
+        assert_eq!(page.entries.len(), PA_HISTORY_PAGE_LIMIT);
+        assert!(page.page_limit_reached);
+        assert_eq!(page.next_after, Some(100));
+
+        let short = parse_history(&json!({ "entries": [] })).expect("parse");
+        assert!(!short.page_limit_reached);
+        assert_eq!(short.next_after, None);
+    }
+
+    #[test]
+    fn history_parsing_rejects_missing_entry_fields() {
+        assert_eq!(
+            parse_history(&json!({ "entries": [{ "seq": 1 }] })),
+            Err(PaError::OutputMalformed)
+        );
+        assert_eq!(parse_history(&json!({})), Err(PaError::OutputMalformed));
+    }
+
+    #[test]
+    fn lease_projection_is_unknown_without_transfer_evidence() {
+        let page = parse_history(&json!({
+            "entries": [
+                { "seq": 1, "kind": "task", "id": "t1", "at": "2026-01-01T00:00:00Z", "action": "created", "data": {} }
+            ]
+        }))
+        .expect("parse");
+        let projection = LeaseProjection::from_history(&page);
+        assert!(projection.complete);
+        assert!(projection.leases.is_empty());
+        let view = projection.lease_for("t1");
+        assert_eq!(view.state, LeaseState::Unknown);
+        assert_eq!(view.epoch, None);
+        assert!(!view.truncated);
+    }
+
+    #[test]
+    fn lease_projection_reads_transfer_events_without_tokens() {
+        let page = parse_history(&json!({
+            "entries": [
+                {
+                    "seq": 4, "kind": "task", "id": "t1", "at": "2026-01-01T00:00:00Z", "action": "transfer",
+                    "data": { "id": "t1", "lease": { "epoch": 3, "holder": "hq", "expiresAt": 1_767_225_600_000i64 } }
+                }
+            ]
+        }))
+        .expect("parse");
+        let projection = LeaseProjection::from_history(&page);
+        assert!(projection.complete);
+        let view = projection.lease_for("t1");
+        assert_eq!(view.state, LeaseState::Known);
+        assert_eq!(view.epoch, Some(3));
+        assert_eq!(view.holder.as_deref(), Some("hq"));
+        assert_eq!(view.expires_at, Some(1_767_225_600_000));
+        assert!(!view.truncated);
+    }
+
+    #[test]
+    fn lease_projection_is_unknown_when_the_page_is_truncated() {
+        let mut entries: Vec<Value> = (1..=PA_HISTORY_PAGE_LIMIT as u64)
+            .map(|seq| {
+                json!({ "seq": seq, "kind": "task", "id": "t1", "at": "2026-01-01T00:00:00Z", "action": "created", "data": {} })
+            })
+            .collect();
+        entries[0] = json!({
+            "seq": 1, "kind": "task", "id": "t1", "at": "2026-01-01T00:00:00Z", "action": "transfer",
+            "data": { "id": "t1", "lease": { "epoch": 9, "holder": "hq", "expiresAt": 1 } }
+        });
+        let page = parse_history(&json!({ "entries": entries })).expect("parse");
+        assert!(page.page_limit_reached);
+        let projection = LeaseProjection::from_history(&page);
+        assert!(!projection.complete);
+        let view = projection.lease_for("t1");
+        assert_eq!(view.state, LeaseState::Unknown);
+        assert_eq!(view.epoch, None);
+        assert!(view.truncated);
+    }
+
+    #[test]
+    fn transfer_entry_without_lease_payload_stays_unknown() {
+        let page = parse_history(&json!({
+            "entries": [
+                { "seq": 1, "kind": "task", "id": "t1", "at": "2026-01-01T00:00:00Z", "action": "transfer", "data": { "id": "t1" } }
+            ]
+        }))
+        .expect("parse");
+        let projection = LeaseProjection::from_history(&page);
+        assert!(projection.leases.is_empty());
+        assert_eq!(projection.lease_for("t1").state, LeaseState::Unknown);
+    }
+
+    #[test]
+    fn history_data_is_sanitized_before_it_leaves_the_adapter() {
+        let page = parse_history(&json!({
+            "entries": [{
+                "seq": 1, "kind": "task", "id": "t1", "at": "2026-01-01T00:00:00Z", "action": "created",
+                "data": { "auth_token": "synthetic-token-value", "note": "keep" }
+            }]
+        }))
+        .expect("parse");
+        let rendered = page.entries[0].data.to_string();
+        assert!(!rendered.contains("synthetic-token-value"));
+        assert!(rendered.contains("keep"));
+    }
+
+    #[test]
+    fn projects_parsing_keeps_optional_fields_absent() {
+        let projects = parse_projects(&json!({
+            "projects": [
+                { "id": "p1", "factoryId": "f1", "checks": ["lint"] },
+                { "id": "p2", "factoryId": "f2", "riskLevel": "high", "baseSha": "abc123", "checks": [] }
+            ]
+        }))
+        .expect("parse");
+        assert_eq!(projects.projects[0].risk_level, None);
+        assert_eq!(projects.projects[0].base_sha, None);
+        assert_eq!(projects.projects[1].risk_level.as_deref(), Some("high"));
+        assert_eq!(projects.projects[1].checks, Vec::<String>::new());
+        assert_eq!(
+            parse_projects(&json!({ "projects": [{ "id": "p1" }] })),
+            Err(PaError::OutputMalformed)
+        );
+    }
+}

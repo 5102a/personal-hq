@@ -3,6 +3,10 @@
 //! Safety properties:
 //! - Windows child processes are created with `CREATE_NO_WINDOW` and no
 //!   inherited standard input; stdout/stderr are captured in bounded memory.
+//! - A caller may opt into a bounded stdin payload ([`ProcessSpec::stdin_bytes`]).
+//!   Without one the child still receives `Stdio::null()`, so existing callers
+//!   keep their exact previous behaviour. The payload is written once, the pipe
+//!   is always closed, and its bytes never reach `Debug`, errors, or logs.
 //! - Each child is assigned to a dedicated Job Object with
 //!   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, so timeout, cancellation, normal exit,
 //!   or a dropped manager tears down the complete process tree.
@@ -18,7 +22,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -28,6 +32,8 @@ pub const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Maximum total bytes accepted by [`ProcessSpec::max_output_bytes`].
 const HARD_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum bytes accepted by [`ProcessSpec::stdin_bytes`].
+const HARD_MAX_STDIN_BYTES: usize = 16 * 1024 * 1024;
 
 /// Returns the creation flags applied to Windows child processes.
 pub fn windows_creation_flags() -> u32 {
@@ -121,6 +127,7 @@ pub struct ProcessSpec {
     env: Vec<(String, String)>,
     timeout: Option<Duration>,
     max_output_bytes: usize,
+    stdin: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for ProcessSpec {
@@ -133,6 +140,8 @@ impl fmt::Debug for ProcessSpec {
             .field("env_count", &self.env.len())
             .field("timeout", &self.timeout)
             .field("max_output_bytes", &self.max_output_bytes)
+            .field("stdin_configured", &self.stdin.is_some())
+            .field("stdin_bytes", &self.stdin.as_ref().map_or(0, Vec::len))
             .finish()
     }
 }
@@ -146,7 +155,18 @@ impl ProcessSpec {
             env: Vec::new(),
             timeout: None,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            stdin: None,
         }
+    }
+
+    /// Supply a bounded stdin payload for the child.
+    ///
+    /// The payload is written once and the pipe is closed afterwards. Payloads
+    /// larger than the hard limit are rejected by [`run_process`] before any
+    /// process is spawned, and the bytes are never rendered by `Debug`.
+    pub fn stdin_bytes(mut self, payload: impl Into<Vec<u8>>) -> Self {
+        self.stdin = Some(payload.into());
+        self
     }
 
     pub fn arg(mut self, argument: impl Into<OsString>) -> Self {
@@ -208,6 +228,11 @@ impl ProcessSpec {
     pub fn output_limit(&self) -> usize {
         self.max_output_bytes
     }
+
+    /// Configured stdin payload length, or `None` when the child gets no input.
+    pub fn stdin_len(&self) -> Option<usize> {
+        self.stdin.as_ref().map(Vec::len)
+    }
 }
 
 /// Result of a completed child process execution.
@@ -262,7 +287,7 @@ impl SilentProcessManager {
 
 /// Convenience function for running one process without instantiating a manager.
 pub async fn run_process(
-    spec: ProcessSpec,
+    mut spec: ProcessSpec,
     cancellation: Option<&CancellationToken>,
 ) -> Result<ProcessOutcome, ProcError> {
     if spec.program.as_os_str().is_empty() {
@@ -272,6 +297,13 @@ pub async fn run_process(
         return Err(ProcError::InvalidTimeout);
     }
     if spec.max_output_bytes > HARD_MAX_OUTPUT_BYTES {
+        return Err(ProcError::OutputReadFailed);
+    }
+    if spec
+        .stdin
+        .as_ref()
+        .is_some_and(|payload| payload.len() > HARD_MAX_STDIN_BYTES)
+    {
         return Err(ProcError::OutputReadFailed);
     }
 
@@ -293,7 +325,11 @@ pub async fn run_process(
                 .iter()
                 .map(|(key, value)| (key.as_str(), value.as_str())),
         )
-        .stdin(Stdio::null())
+        .stdin(if spec.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -332,6 +368,23 @@ pub async fn run_process(
     let mut tree = job_tree;
     #[cfg(not(windows))]
     let mut tree = PortableTree::new();
+
+    // The stdin payload is written by a detached task so a child that never
+    // drains its pipe can never deadlock the wait below. The task owns the only
+    // pipe handle, so dropping it closes the pipe after the payload is written;
+    // every write error (early exit, full pipe, killed tree) is ignored because
+    // the caller decides success from the exit code and captured output.
+    if let Some(payload) = spec.stdin.take() {
+        let mut stdin_pipe = child.stdin.take();
+        tokio::spawn(async move {
+            if let Some(pipe) = stdin_pipe.as_mut() {
+                let _ = pipe.write_all(&payload).await;
+                let _ = pipe.flush().await;
+                let _ = pipe.shutdown().await;
+            }
+            drop(stdin_pipe);
+        });
+    }
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -971,6 +1024,41 @@ mod tests {
         assert_eq!(spec.output_limit(), DEFAULT_MAX_OUTPUT_BYTES);
     }
 
+    #[test]
+    fn stdin_payload_never_appears_in_debug_and_reports_its_length() {
+        let payload = b"{\"op\":\"brief\",\"token\":\"stdin-secret-value\"}".to_vec();
+        let spec = ProcessSpec::new("runner").stdin_bytes(payload.clone());
+        assert_eq!(spec.stdin_len(), Some(payload.len()));
+        let rendered = format!("{spec:?}");
+        assert!(!rendered.contains("stdin-secret-value"));
+        assert!(!rendered.contains("brief"));
+        assert!(rendered.contains("stdin_configured: true"));
+        assert!(rendered.contains(&format!("stdin_bytes: {}", payload.len())));
+    }
+
+    #[test]
+    fn spec_without_stdin_keeps_the_null_stdin_default() {
+        let spec = ProcessSpec::new("runner");
+        assert_eq!(spec.stdin_len(), None);
+        let rendered = format!("{spec:?}");
+        assert!(rendered.contains("stdin_configured: false"));
+        assert!(rendered.contains("stdin_bytes: 0"));
+    }
+
+    #[test]
+    fn oversized_stdin_payload_is_rejected_before_spawning() {
+        let payload = vec![b'a'; HARD_MAX_STDIN_BYTES + 1];
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(run_process(
+                ProcessSpec::new("cmd.exe").stdin_bytes(payload),
+                None,
+            ));
+        assert_eq!(result.err(), Some(ProcError::OutputReadFailed));
+    }
+
     #[cfg(windows)]
     mod windows_tests {
         use super::*;
@@ -1133,6 +1221,143 @@ mod tests {
                 )
                 .env("PHQ_PROC_MODE", mode)
                 .envs(windows_system_env())
+        }
+
+        fn stdin_helper_spec(mode: &str) -> ProcessSpec {
+            ProcessSpec::new(std::env::current_exe().expect("current exe"))
+                .args([
+                    "--exact",
+                    "proc::tests::windows_tests::helper_stdin_probe",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("PHQ_PROC_STDIN_MODE", mode)
+                .envs(windows_system_env())
+        }
+
+        /// Child fixture for the stdin tests. It is a no-op unless the parent
+        /// sets `PHQ_PROC_STDIN_MODE`, so the normal test run is unaffected.
+        #[test]
+        fn helper_stdin_probe() {
+            let Some(mode) = std::env::var_os("PHQ_PROC_STDIN_MODE") else {
+                return;
+            };
+            let mode = mode.to_string_lossy().to_string();
+            if mode == "exit" {
+                std::process::exit(0);
+            }
+            if mode == "sleep" {
+                std::thread::sleep(Duration::from_secs(30));
+                return;
+            }
+            let mut input = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::stdin(), &mut input).expect("read stdin");
+            let mut out = std::io::stdout();
+            if mode == "echo" {
+                std::io::Write::write_all(&mut out, b"PHQ_STDIN_BEGIN\n").expect("begin marker");
+                std::io::Write::write_all(&mut out, &input).expect("payload");
+                std::io::Write::write_all(&mut out, b"\nPHQ_STDIN_END\n").expect("end marker");
+            } else {
+                std::io::Write::write_all(
+                    &mut out,
+                    format!("PHQ_STDIN_BYTES={}\n", input.len()).as_bytes(),
+                )
+                .expect("length line");
+            }
+            std::io::Write::flush(&mut out).expect("flush");
+        }
+
+        #[test]
+        fn stdin_payload_reaches_the_child() {
+            let runtime = test_runtime();
+            let payload = b"{\"op\":\"brief\"}".to_vec();
+            let outcome = runtime
+                .block_on(run_process(
+                    stdin_helper_spec("echo").stdin_bytes(payload.clone()),
+                    None,
+                ))
+                .expect("run stdin helper");
+            assert_eq!(outcome.termination, Termination::Exited);
+            assert_eq!(outcome.exit_code, Some(0));
+            assert!(outcome.tree_cleaned);
+            let stdout = String::from_utf8_lossy(&outcome.stdout);
+            let begin = stdout.find("PHQ_STDIN_BEGIN\n").expect("begin marker");
+            let end = stdout.find("\nPHQ_STDIN_END").expect("end marker");
+            let echoed = &stdout[begin + "PHQ_STDIN_BEGIN\n".len()..end];
+            assert_eq!(echoed.as_bytes(), payload.as_slice());
+        }
+
+        #[test]
+        fn large_stdin_payload_is_written_completely() {
+            let runtime = test_runtime();
+            let payload = vec![b'a'; 2 * 1024 * 1024];
+            let outcome = runtime
+                .block_on(run_process(
+                    stdin_helper_spec("length").stdin_bytes(payload.clone()),
+                    None,
+                ))
+                .expect("run stdin helper");
+            assert_eq!(outcome.termination, Termination::Exited);
+            assert_eq!(outcome.exit_code, Some(0));
+            assert!(!outcome.stdout_truncated);
+            let stdout = String::from_utf8_lossy(&outcome.stdout);
+            assert!(
+                stdout.contains(&format!("PHQ_STDIN_BYTES={}", payload.len())),
+                "unexpected stdout: {stdout}"
+            );
+        }
+
+        #[test]
+        fn child_that_exits_without_reading_stdin_still_completes() {
+            let runtime = test_runtime();
+            let outcome = runtime
+                .block_on(run_process(
+                    stdin_helper_spec("exit").stdin_bytes(vec![b'x'; 2 * 1024 * 1024]),
+                    None,
+                ))
+                .expect("run stdin helper");
+            assert_eq!(outcome.termination, Termination::Exited);
+            assert_eq!(outcome.exit_code, Some(0));
+            assert!(outcome.tree_cleaned);
+        }
+
+        #[test]
+        fn stdin_payload_does_not_block_timeout_termination() {
+            let runtime = test_runtime();
+            let started = Instant::now();
+            let outcome = runtime
+                .block_on(run_process(
+                    stdin_helper_spec("sleep")
+                        .stdin_bytes(vec![b'y'; 2 * 1024 * 1024])
+                        .timeout(Duration::from_millis(400)),
+                    None,
+                ))
+                .expect("run stdin helper");
+            assert_eq!(outcome.termination, Termination::TimedOut);
+            assert!(outcome.tree_cleaned);
+            assert!(started.elapsed() < Duration::from_secs(6));
+        }
+
+        #[test]
+        fn stdin_payload_does_not_block_cancellation() {
+            let runtime = test_runtime();
+            let token = CancellationToken::new();
+            let cancel_token = token.clone();
+            let canceler = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                cancel_token.cancel();
+            });
+            let outcome = runtime
+                .block_on(run_process(
+                    stdin_helper_spec("sleep")
+                        .stdin_bytes(vec![b'z'; 2 * 1024 * 1024])
+                        .timeout(Duration::from_secs(15)),
+                    Some(&token),
+                ))
+                .expect("run stdin helper");
+            canceler.join().expect("canceler");
+            assert_eq!(outcome.termination, Termination::Cancelled);
+            assert!(outcome.tree_cleaned);
         }
 
         #[test]
