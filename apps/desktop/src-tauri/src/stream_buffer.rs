@@ -257,7 +257,7 @@ impl BoundedStreamBuffer {
 
         let mut gap_from = sequence_jump;
         let mut gap_to = gap_from.map(|_| event.seq.saturating_sub(1));
-        let mut last_continuous_seq = sequence_jump.and_then(|_| previous_last).or(previous_last);
+        let mut last_continuous_seq = previous_last;
 
         let mut evicted_from = None;
         let mut evicted_to = None;
@@ -519,7 +519,12 @@ impl SseParser {
     }
 
     fn emit(&mut self, out: &mut Vec<SseEvent>) -> Result<(), SseParseError> {
-        if self.data.is_empty() && self.event.is_none() && self.id.is_none() {
+        if self.data.is_empty() {
+            // Per WHATWG SSE, blocks without any `data:` field do not dispatch
+            // an event; clear pending field state cleanly.
+            self.event = None;
+            self.id = None;
+            self.event_bytes = 0;
             return Ok(());
         }
         let mut data = Vec::with_capacity(self.data.len());
@@ -775,10 +780,27 @@ mod tests {
 
     #[test]
     fn decode_event_data_sanitizes_secrets() {
-        let value =
-            decode_event_data(r#"{"seq":1,"token":"secret-value","path":"C:\\Users\\alice\\x"}"#);
+        let value = decode_event_data(
+            r#"{"seq":1,"sessionId":"sess-7","token":"secret-value","path":"C:\\Users\\alice\\x"}"#,
+        );
         let text = value.to_string();
+        assert_eq!(value["sessionId"], "sess-7");
         assert!(!text.contains("secret-value"));
         assert!(!text.contains("alice"));
+    }
+
+    #[test]
+    fn sse_parser_ignores_metadata_only_blocks_without_data() {
+        let mut parser = SseParser::new();
+        let mut events = Vec::new();
+        parser
+            .feed_bytes(
+                b"id: 1\nevent: heartbeat\n\nid: 2\nevent: trace\ndata: {\"seq\":2}\n\n",
+                &mut events,
+            )
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id.as_deref(), Some("2"));
+        assert_eq!(events[0].event, "trace");
     }
 }

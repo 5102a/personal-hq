@@ -1,13 +1,14 @@
 use futures_util::{SinkExt, StreamExt};
 use personal_hq_desktop_lib::sf_client::{
-    CredentialSource, RotatingCredentialSource, SfClient, SfClientConfig, SfErrorCode,
-    SseStreamItem, WsReconnectPolicy,
+    CredentialSource, DaemonDescriptorCredentialSource, RotatingCredentialSource, SfClient,
+    SfClientConfig, SfErrorCode, SseStreamItem, WsReconnectPolicy,
 };
 use personal_hq_desktop_lib::stream_buffer::{BufferConfig, SseKind};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -59,7 +60,15 @@ impl ScriptedWsServer {
         F: Fn(tokio_tungstenite::WebSocketStream<TcpStream>) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on("127.0.0.1:0", plan, script).await
+    }
+
+    async fn start_on<F, Fut>(bind_addr: &str, plan: WsHandshakePlan, script: F) -> Self
+    where
+        F: Fn(tokio_tungstenite::WebSocketStream<TcpStream>) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let listener = TcpListener::bind(bind_addr).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = Arc::new(Mutex::new(Vec::new()));
         let seen_clone = seen.clone();
@@ -118,7 +127,10 @@ async fn spawn_single_ws() -> (ScriptedWsServer, tokio::sync::mpsc::Receiver<Val
                     .await;
                 let reply = json!({
                     "type": "ack",
+                    "sessionId": "sess-ws-42",
+                    "factoryId": "factory-1",
                     "token": "synthetic-ws-secret-1234567890abcdef1234567890abcdef",
+                    "accessToken": "plain-ws-access-token",
                     "path": "C:\\Users\\private-user\\project"
                 });
                 let _ = ws
@@ -145,6 +157,8 @@ async fn ws_uses_header_auth_loopback_origin_and_redacts_frames() {
         assert_eq!(source.reads(), 1);
         ws.send_json(&json!({
             "type": "subscribe",
+            "factoryId": "factory-1",
+            "sessionId": "sess-ws-42",
             "token": "client-synthetic-secret-abcdefabcdefabcdefabcdefabcdef",
             "path": "C:\\Users\\private-user\\work"
         }))
@@ -152,11 +166,16 @@ async fn ws_uses_header_auth_loopback_origin_and_redacts_frames() {
         .unwrap();
         let sent = received.recv().await.unwrap();
         assert_eq!(sent["type"], "subscribe");
+        assert_eq!(sent["factoryId"], "factory-1");
+        assert_eq!(sent["sessionId"], "sess-ws-42");
         assert_eq!(sent["token"], "REDACTED");
         assert_eq!(sent["path"], "C:\\Users\\<HOME>\\work");
         let reply = ws.recv_json(Duration::from_secs(2)).await.unwrap();
         assert_eq!(reply["type"], "ack");
+        assert_eq!(reply["sessionId"], "sess-ws-42");
+        assert_eq!(reply["factoryId"], "factory-1");
         assert_eq!(reply["token"], "REDACTED");
+        assert_eq!(reply["accessToken"], "REDACTED");
         assert_eq!(reply["path"], "C:\\Users\\<HOME>\\project");
         ws.close().await;
     })
@@ -194,10 +213,12 @@ async fn ws_401_reloads_once_and_second_401_is_marked() {
         .unwrap();
     assert!(ws.retried_after_refresh());
     assert_eq!(source.reads(), 2);
-    let seen = server.seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0].header("authorization"), Some("Bearer ws-old"));
-    assert_eq!(seen[1].header("authorization"), Some("Bearer ws-new"));
+    {
+        let seen = server.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].header("authorization"), Some("Bearer ws-old"));
+        assert_eq!(seen[1].header("authorization"), Some("Bearer ws-new"));
+    }
     drop(ws);
     server.task.abort();
 
@@ -318,10 +339,7 @@ impl ScriptedSseServer {
                 };
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 2048];
-                loop {
-                    let Ok(n) = stream.read(&mut chunk).await else {
-                        break;
-                    };
+                while let Ok(n) = stream.read(&mut chunk).await {
                     if n == 0 {
                         break;
                     }
@@ -379,7 +397,7 @@ async fn trace_sse_sends_after_seq_and_last_event_id_and_dedups_replay() {
     let body = concat!(
         ": heartbeat\n",
         "id: 5\nevent: trace\ndata: {\"type\":\"old\",\"seq\":5}\n\n",
-        "id: 6\nevent: trace\ndata: {\"type\":\"one\",\"seq\":6,\"token\":\"synthetic-secret-1234567890abcdef1234567890abcdef\"}\n\n",
+        "id: 6\nevent: trace\ndata: {\"type\":\"one\",\"seq\":6,\"sessionId\":\"sess-trace-1\",\"runId\":\"run-one\",\"token\":\"synthetic-secret-1234567890abcdef1234567890abcdef\"}\n\n",
         "id: 6\nevent: trace\ndata: {\"type\":\"duplicate\",\"seq\":6}\n\n",
         "id: 7\nevent: coverage\ndata: {\"coveredThroughSeq\":7}\n\n",
     )
@@ -399,6 +417,8 @@ async fn trace_sse_sends_after_seq_and_last_event_id_and_dedups_replay() {
         let data: Value = serde_json::from_str(&data).unwrap();
         assert_eq!(data["type"], "one");
         assert_eq!(data["seq"], 6);
+        assert_eq!(data["sessionId"], "sess-trace-1");
+        assert_eq!(data["runId"], "run-one");
         assert_eq!(data["token"], "REDACTED");
         let (event, _) = event_item(session.next_item(Duration::from_secs(2)).await.unwrap());
         assert_eq!(event, "coverage");
@@ -658,4 +678,379 @@ fn sse_config(addr: SocketAddr, source: Arc<dyn CredentialSource>) -> SfClientCo
     let mut config = ws_config(addr, source);
     config.buffer = BufferConfig::new(2, 4096);
     config
+}
+
+#[tokio::test]
+async fn sse_long_lived_stream_survives_beyond_config_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = stream.read(&mut buf).await;
+        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+        stream.write_all(header.as_bytes()).await.unwrap();
+        for seq in 1..=4u64 {
+            let frame = format!(
+                "id: {seq}\nevent: trace\ndata: {{\"seq\":{seq},\"sessionId\":\"sess-long\"}}\n\n"
+            );
+            stream.write_all(frame.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            if seq < 4 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+        }
+    });
+
+    // Total stream duration (~360ms) intentionally exceeds config.timeout (200ms).
+    let mut config = sse_config(
+        addr,
+        Arc::new(RotatingCredentialSource::new(["long-sse-token"])),
+    );
+    config.timeout = Duration::from_millis(200);
+    config.buffer = BufferConfig::new(10, 8192);
+    let client = SfClient::new(config);
+
+    tokio::time::timeout(Duration::from_secs(4), async {
+        let mut session = client
+            .open_trace_stream_scoped("factory-one", "run-one", Some("proj-1"), 0)
+            .await
+            .unwrap();
+        for expected_seq in 1..=4u64 {
+            let (ev, data) = event_item(session.next_item(Duration::from_secs(2)).await.unwrap());
+            assert_eq!(ev, "trace");
+            let parsed: Value = serde_json::from_str(&data).unwrap();
+            assert_eq!(parsed["seq"], expected_seq);
+            assert_eq!(parsed["sessionId"], "sess-long");
+        }
+        assert_eq!(
+            session.next_item(Duration::from_secs(2)).await.unwrap(),
+            SseStreamItem::Closed(SseKind::Trace)
+        );
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_reconnect_retries_only_retryable_errors_and_exits_early_on_non_retryable() {
+    // 1. Retryable 503 succeeds on attempt 2 and delivers the subscription frame intact.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let server = ScriptedWsServer::start(
+        WsHandshakePlan::RejectThenAccept(vec![503]),
+        move |mut ws| {
+            let tx = tx.clone();
+            async move {
+                if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) =
+                    ws.next().await
+                {
+                    let _ = tx
+                        .send(serde_json::from_str::<Value>(text.as_str()).unwrap())
+                        .await;
+                }
+                let _ = ws.close(None).await;
+            }
+        },
+    )
+    .await;
+    let client = SfClient::new(ws_config(
+        server.addr,
+        Arc::new(RotatingCredentialSource::new(["retry-ws-token"])),
+    ));
+    let sub = json!({"type": "subscribe", "sessionId": "sess-reconnected"});
+    let ws = client
+        .connect_ws_with_reconnect(
+            WsReconnectPolicy {
+                max_attempts: 3,
+                backoff: Duration::from_millis(10),
+            },
+            Some(&sub),
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.seen.lock().unwrap().len(), 2);
+    let sent = rx.recv().await.unwrap();
+    assert_eq!(sent["sessionId"], "sess-reconnected");
+    ws.close().await;
+    server.task.abort();
+
+    // 2. Persistent 401: connect_ws does 1 internal refresh (2 handshakes); outer reconnect must NOT retry.
+    let server_401 = ScriptedWsServer::start(
+        WsHandshakePlan::RejectThenAccept(vec![401, 401, 401, 401]),
+        |_ws| async {},
+    )
+    .await;
+    let source = Arc::new(RotatingCredentialSource::new(["t1", "t2", "t3", "t4"]));
+    let client = SfClient::new(ws_config(server_401.addr, source.clone()));
+    let err = client
+        .connect_ws_with_reconnect(
+            WsReconnectPolicy {
+                max_attempts: 3,
+                backoff: Duration::from_millis(5),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, SfErrorCode::Unauthorized);
+    assert!(err.retried_after_refresh);
+    assert_eq!(source.reads(), 2);
+    assert_eq!(server_401.seen.lock().unwrap().len(), 2);
+    server_401.task.abort();
+
+    // 3. Non-retryable 302 RedirectBlocked exits immediately on first attempt (1 handshake).
+    let server_302 = ScriptedWsServer::start(
+        WsHandshakePlan::RejectThenAccept(vec![302, 302, 302]),
+        |_ws| async {},
+    )
+    .await;
+    let client = SfClient::new(ws_config(
+        server_302.addr,
+        Arc::new(RotatingCredentialSource::new(["tok"])),
+    ));
+    let err = client
+        .connect_ws_with_reconnect(
+            WsReconnectPolicy {
+                max_attempts: 3,
+                backoff: Duration::from_millis(5),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, SfErrorCode::RedirectBlocked);
+    assert_eq!(server_302.seen.lock().unwrap().len(), 1);
+    server_302.task.abort();
+
+    // 4. Non-retryable LoopbackRequired exits immediately without sleeping/retrying.
+    let lan = ["192", "168", "1", "20"].join(".");
+    let bad_client = SfClient::new(SfClientConfig::with_static_base(
+        format!("http://{lan}:18920"),
+        "tok",
+    ));
+    let err = bad_client
+        .connect_ws_with_reconnect(
+            WsReconnectPolicy {
+                max_attempts: 3,
+                backoff: Duration::from_secs(5),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, SfErrorCode::LoopbackRequired);
+}
+
+#[tokio::test]
+async fn ipv6_loopback_ws_and_sse_work_end_to_end() {
+    // 1. IPv6 WebSocket
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let ws_server =
+        ScriptedWsServer::start_on("[::1]:0", WsHandshakePlan::AcceptAll, move |mut ws| {
+            let tx = tx.clone();
+            async move {
+                if let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) =
+                    ws.next().await
+                {
+                    let _ = tx
+                        .send(serde_json::from_str::<Value>(text.as_str()).unwrap())
+                        .await;
+                    let _ = ws
+                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                            json!({"type": "ack", "sessionId": "sess-v6"})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                }
+                let _ = ws.close(None).await;
+            }
+        })
+        .await;
+
+    let ws_client = SfClient::new(ws_config(
+        ws_server.addr,
+        Arc::new(RotatingCredentialSource::new(["v6-ws-token"])),
+    ));
+    let mut ws = ws_client.connect_ws().await.unwrap();
+    {
+        let seen = ws_server.seen.lock().unwrap();
+        let port = ws_server.addr.port();
+        assert_eq!(
+            seen[0].header("host"),
+            Some(format!("[::1]:{port}").as_str())
+        );
+        assert_eq!(
+            seen[0].header("origin"),
+            Some(format!("http://[::1]:{port}").as_str())
+        );
+    }
+    ws.send_json(&json!({"type": "subscribe", "sessionId": "sess-v6"}))
+        .await
+        .unwrap();
+    assert_eq!(rx.recv().await.unwrap()["sessionId"], "sess-v6");
+    let reply = ws.recv_json(Duration::from_secs(2)).await.unwrap();
+    assert_eq!(reply["sessionId"], "sess-v6");
+    ws.close().await;
+    ws_server.task.abort();
+
+    // 2. IPv6 SSE (also verifies scoped projectId query parameter)
+    let listener = TcpListener::bind("[::1]:0").await.unwrap();
+    let sse_addr = listener.local_addr().unwrap();
+    let observed_req = Arc::new(Mutex::new(String::new()));
+    let observed_req_clone = observed_req.clone();
+    let sse_server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = stream.read(&mut buf).await.unwrap();
+        *observed_req_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
+        let response = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/event-stream\r\n",
+            "Cache-Control: no-cache\r\n\r\n",
+            "id: 1\nevent: trace\ndata: {\"seq\":1,\"sessionId\":\"sess-v6-sse\"}\n\n"
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    });
+
+    let sse_client = SfClient::new(sse_config(
+        sse_addr,
+        Arc::new(RotatingCredentialSource::new(["v6-sse-token"])),
+    ));
+    let mut session = sse_client
+        .open_trace_stream_scoped("f1", "r1", Some("proj-v6"), 0)
+        .await
+        .unwrap();
+    let (_, data) = event_item(session.next_item(Duration::from_secs(2)).await.unwrap());
+    let parsed: Value = serde_json::from_str(&data).unwrap();
+    assert_eq!(parsed["sessionId"], "sess-v6-sse");
+    sse_server.await.unwrap();
+    let first_line = observed_req
+        .lock()
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        first_line,
+        "GET /api/v1/factories/f1/traces/r1/stream?afterSeq=0&projectId=proj-v6 HTTP/1.1"
+    );
+}
+
+#[tokio::test]
+async fn dynamic_daemon_descriptor_ws_and_sse_refresh_port_on_401() {
+    let dir = tempdir().unwrap();
+
+    // --- WS dynamic port refresh on 401 ---
+    let ws_descriptor = dir.path().join("ws-daemon.json");
+    let ws_b = ScriptedWsServer::start(WsHandshakePlan::AcceptAll, |_ws| async {}).await;
+    let ws_b_addr = ws_b.addr;
+
+    let ws_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_a_addr = ws_a_listener.local_addr().unwrap();
+    std::fs::write(
+        &ws_descriptor,
+        serde_json::to_vec(&json!({
+            "url": format!("http://{ws_a_addr}"),
+            "token": "ws-old-port"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ws_descriptor_clone = ws_descriptor.clone();
+    let ws_a = tokio::spawn(async move {
+        if let Ok((stream, _)) = ws_a_listener.accept().await {
+            let _ = tokio_tungstenite::accept_hdr_async(
+                stream,
+                move |_req: &Request, _resp: Response| -> Result<Response, ErrorResponse> {
+                    std::fs::write(
+                        &ws_descriptor_clone,
+                        serde_json::to_vec(&json!({
+                            "url": format!("http://{ws_b_addr}"),
+                            "token": "ws-new-port"
+                        }))
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                        .status(StatusCode::UNAUTHORIZED)
+                        .body(Some("rotated".to_string()))
+                        .unwrap())
+                },
+            )
+            .await;
+        }
+    });
+
+    let ws_client = SfClient::new(SfClientConfig {
+        base_url: None,
+        credential_source: Arc::new(DaemonDescriptorCredentialSource::from_path(ws_descriptor)),
+        timeout: Duration::from_secs(2),
+        ws_idle_timeout: Duration::from_secs(2),
+        buffer: BufferConfig::new(4, 4096),
+    });
+    let ws = ws_client.connect_ws().await.unwrap();
+    assert!(ws.retried_after_refresh());
+    assert_eq!(
+        ws_b.seen.lock().unwrap()[0].header("authorization"),
+        Some("Bearer ws-new-port")
+    );
+    ws.close().await;
+    ws_a.abort();
+    ws_b.task.abort();
+
+    // --- SSE dynamic port refresh on 401 ---
+    let sse_descriptor = dir.path().join("sse-daemon.json");
+    let sse_b = ScriptedSseServer::start(vec![(
+        "200 OK",
+        "id: 1\nevent: trace\ndata: {\"seq\":1,\"sessionId\":\"sess-sse-b\"}\n\n".to_string(),
+    )])
+    .await;
+    let sse_b_addr = sse_b.addr;
+
+    let sse_a_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse_a_addr = sse_a_listener.local_addr().unwrap();
+    std::fs::write(
+        &sse_descriptor,
+        serde_json::to_vec(&json!({
+            "url": format!("http://{sse_a_addr}"),
+            "token": "sse-old-port"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let sse_descriptor_clone = sse_descriptor.clone();
+    let sse_a = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = sse_a_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            std::fs::write(
+                &sse_descriptor_clone,
+                serde_json::to_vec(&json!({
+                    "url": format!("http://{sse_b_addr}"),
+                    "token": "sse-new-port"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            write_http_response(&mut stream, "401 Unauthorized", "", r#"{"error":"old"}"#).await;
+        }
+    });
+
+    let sse_client = SfClient::new(SfClientConfig {
+        base_url: None,
+        credential_source: Arc::new(DaemonDescriptorCredentialSource::from_path(sse_descriptor)),
+        timeout: Duration::from_secs(2),
+        ws_idle_timeout: Duration::from_secs(2),
+        buffer: BufferConfig::new(4, 4096),
+    });
+    let mut session = sse_client.open_trace_stream("f1", "r1", 0).await.unwrap();
+    assert!(session.retried_after_refresh());
+    let (_, data) = event_item(session.next_item(Duration::from_secs(2)).await.unwrap());
+    assert!(data.contains("\"sessionId\":\"sess-sse-b\""));
+    assert!(sse_b.requests.lock().unwrap()[0].contains("Bearer sse-new-port"));
+    sse_a.abort();
+    sse_b.task.abort();
 }

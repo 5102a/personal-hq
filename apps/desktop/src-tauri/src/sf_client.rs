@@ -42,6 +42,10 @@ const DEFAULT_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum error body retained for diagnostics after sanitization.
 const MAX_ERROR_BODY_BYTES: usize = 8 * 1024;
+/// Maximum REST JSON response body accepted in memory.
+const MAX_REST_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size accepted for `daemon.json`.
+const MAX_DAEMON_DESCRIPTOR_BYTES: u64 = 64 * 1024;
 
 /// Normalized, externally safe error code for SF operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,6 +167,12 @@ struct VerifiedTarget {
     resolved: Vec<SocketAddr>,
 }
 
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 fn ip_is_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4 == Ipv4Addr::LOCALHOST,
@@ -177,10 +187,7 @@ fn host_is_allowed_name(host: &str) -> Result<(), GuardError> {
     if normalized == "localhost" {
         return Ok(());
     }
-    let unbracketed = normalized
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-        .unwrap_or(&normalized);
+    let unbracketed = strip_ipv6_brackets(&normalized);
     if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         if ip_is_loopback(ip) {
             return Ok(());
@@ -220,9 +227,14 @@ fn validate_url_syntax(url: &Url) -> Result<(), GuardError> {
         return Err(GuardError::InvalidUrl("URL host is missing".to_string()));
     };
     host_is_allowed_name(host)?;
-    let _ = url
+    let port = url
         .port_or_known_default()
         .ok_or_else(|| GuardError::InvalidUrl("URL port is invalid".to_string()))?;
+    if port == 0 {
+        return Err(GuardError::InvalidUrl(
+            "URL port must be non-zero".to_string(),
+        ));
+    }
     Ok(())
 }
 
@@ -240,7 +252,8 @@ fn validate_base_url(value: &str) -> Result<Url, GuardError> {
 
 async fn resolve_loopback(host: &str, port: u16) -> Result<Vec<SocketAddr>, GuardError> {
     host_is_allowed_name(host)?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    let unbracketed = strip_ipv6_brackets(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
         if !ip_is_loopback(ip) {
             return Err(GuardError::LoopbackRequired(
                 "literal address is not loopback".to_string(),
@@ -255,7 +268,7 @@ async fn resolve_loopback(host: &str, port: u16) -> Result<Vec<SocketAddr>, Guar
         return validate_resolved_addrs(addrs.collect(), port);
     }
     // `host_is_allowed_name` already rejected non-loopback names before the
-    // localhost branch. This arm is defensive for bracketed/odd spellings.
+    // localhost branch. This arm is defensive for odd spellings.
     Err(GuardError::LoopbackRequired(
         "only 127.0.0.1, ::1 and localhost are allowed".to_string(),
     ))
@@ -333,9 +346,57 @@ fn is_loopback_http_origin(origin: &str, expected_port: u16) -> bool {
     url.port_or_known_default() == Some(expected_port)
 }
 
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn validate_percent_encoding(input: &str, for_path: bool) -> Result<(), GuardError> {
+    let bytes = input.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return Err(GuardError::InvalidPath(
+                    "incomplete percent-encoding in API path".to_string(),
+                ));
+            }
+            let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[idx + 1]),
+                decode_hex_nibble(bytes[idx + 2]),
+            ) else {
+                return Err(GuardError::InvalidPath(
+                    "malformed percent-encoding in API path".to_string(),
+                ));
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded < 0x20 || decoded == 0x7f {
+                return Err(GuardError::InvalidPath(
+                    "encoded control characters are not allowed".to_string(),
+                ));
+            }
+            if for_path && matches!(decoded, b'.' | b'/' | b'\\' | b'?' | b'#' | b'%') {
+                return Err(GuardError::InvalidPath(
+                    "encoded path traversal or delimiter segments are not allowed".to_string(),
+                ));
+            }
+            idx += 3;
+        } else {
+            idx += 1;
+        }
+    }
+    Ok(())
+}
+
 /// Validate an SF API path. Only `/api/v1/*` and `/api/v2/*` are allowed.
 /// Absolute URLs, path traversal, fragments/control characters/backslashes are
-/// rejected so the base origin can never be escaped.
+/// rejected so the base origin can never be escaped. Query strings permit
+/// standard ISO timestamps (`:`) and valid percent-encoding while blocking
+/// control characters (`%00`/`%0a`/`%0d`).
 pub fn validate_api_path(path: &str) -> Result<String, SfError> {
     fn inner(path: &str) -> Result<(), GuardError> {
         if path.is_empty() || !path.starts_with('/') || path.starts_with("//") {
@@ -357,20 +418,32 @@ pub fn validate_api_path(path: &str) -> Result<String, SfError> {
                 "path fragments are not allowed".to_string(),
             ));
         }
-        if path.contains("://") || path[1..].contains(':') {
+        let (path_part, query_part) = match path.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (path, None),
+        };
+        if path_part.contains("://") || path_part.contains("//") {
             return Err(GuardError::InvalidPath(
-                "absolute or scheme-like paths are not allowed".to_string(),
+                "absolute or double-slash paths are not allowed".to_string(),
             ));
         }
-        let path_part = path.split('?').next().unwrap_or(path);
-        if path.contains('%')
-            || path_part
-                .split('/')
-                .any(|segment| segment == ".." || segment == ".")
+        let first_segment = path_part[1..].split('/').next().unwrap_or("");
+        if first_segment.contains(':') {
+            return Err(GuardError::InvalidPath(
+                "scheme-like path prefix is not allowed".to_string(),
+            ));
+        }
+        if path_part
+            .split('/')
+            .any(|segment| segment == ".." || segment == ".")
         {
             return Err(GuardError::InvalidPath(
-                "path traversal or encoded segments are not allowed".to_string(),
+                "path traversal segments are not allowed".to_string(),
             ));
+        }
+        validate_percent_encoding(path_part, true)?;
+        if let Some(query) = query_part {
+            validate_percent_encoding(query, false)?;
         }
         if !(path_part.starts_with("/api/v1/") || path_part.starts_with("/api/v2/")) {
             return Err(GuardError::InvalidPath(
@@ -386,6 +459,19 @@ pub fn validate_api_path(path: &str) -> Result<String, SfError> {
 /// Credential source abstraction so tests can inject deterministic tokens.
 pub trait CredentialSource: Send + Sync {
     fn load(&self) -> Result<String, SfError>;
+
+    /// Optional dynamic base URL discovered alongside credentials (e.g. `daemon.json`).
+    fn load_base_url(&self) -> Result<Option<String>, SfError> {
+        Ok(None)
+    }
+
+    /// Load token and optional dynamic base URL atomically from a single read
+    /// when backed by a descriptor file.
+    fn load_descriptor(&self) -> Result<(String, Option<String>), SfError> {
+        let token = self.load()?;
+        let base_url = self.load_base_url()?;
+        Ok((token, base_url))
+    }
 
     /// Describe the storage location for diagnostics without returning secrets.
     fn location_hint(&self) -> String {
@@ -466,24 +552,338 @@ impl DaemonDescriptorCredentialSource {
 #[derive(Deserialize)]
 struct DaemonDescriptorFile {
     token: Option<String>,
+    url: Option<String>,
 }
 
-impl CredentialSource for DaemonDescriptorCredentialSource {
-    fn load(&self) -> Result<String, SfError> {
-        let raw = fs::read_to_string(&self.descriptor_path).map_err(|err| {
+fn is_symlink_or_reparse_link(path: &Path, meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || fs::read_link(path).is_ok()
+}
+
+#[cfg(windows)]
+fn verify_file_owned_by_current_user(file: &fs::File) -> Result<(), SfError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetKernelObjectSecurity, GetSecurityDescriptorOwner, GetTokenInformation,
+        TokenOwner, TokenUser, OWNER_SECURITY_INFORMATION, PSID, TOKEN_OWNER, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let raw_handle = file.as_raw_handle() as HANDLE;
+
+    let mut needed: u32 = 0;
+    unsafe {
+        GetKernelObjectSecurity(
+            raw_handle,
+            OWNER_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if needed == 0 {
+        return Err(SfError::new(
+            SfErrorCode::InvalidCredential,
+            "unable to query SF daemon descriptor owner",
+            false,
+        ));
+    }
+    let mut sd_buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetKernelObjectSecurity(
+            raw_handle,
+            OWNER_SECURITY_INFORMATION,
+            sd_buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(SfError::new(
+            SfErrorCode::InvalidCredential,
+            "unable to read SF daemon descriptor owner",
+            false,
+        ));
+    }
+    let mut file_owner_sid: PSID = std::ptr::null_mut();
+    let mut defaulted: i32 = 0;
+    let ok = unsafe {
+        GetSecurityDescriptorOwner(
+            sd_buf.as_mut_ptr().cast(),
+            &mut file_owner_sid,
+            &mut defaulted,
+        )
+    };
+    if ok == 0 || file_owner_sid.is_null() {
+        return Err(SfError::new(
+            SfErrorCode::InvalidCredential,
+            "SF daemon descriptor has no valid owner SID",
+            false,
+        ));
+    }
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+    if ok == 0 || token.is_null() {
+        return Err(SfError::new(
+            SfErrorCode::InvalidCredential,
+            "unable to inspect current process user token",
+            false,
+        ));
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+    let _token_guard = HandleGuard(token);
+
+    let query_token_buf = |info_class| -> Result<Vec<u8>, SfError> {
+        let mut len: u32 = 0;
+        let first =
+            unsafe { GetTokenInformation(token, info_class, std::ptr::null_mut(), 0, &mut len) };
+        if first != 0 || len == 0 {
+            let last_err = std::io::Error::last_os_error().raw_os_error();
+            if last_err != Some(ERROR_INSUFFICIENT_BUFFER as i32) || len == 0 {
+                return Err(SfError::new(
+                    SfErrorCode::InvalidCredential,
+                    "unable to size current process user token info",
+                    false,
+                ));
+            }
+        }
+        let mut buf = vec![0u8; len as usize];
+        let second = unsafe {
+            GetTokenInformation(token, info_class, buf.as_mut_ptr().cast(), len, &mut len)
+        };
+        if second == 0 {
+            return Err(SfError::new(
+                SfErrorCode::InvalidCredential,
+                "unable to read current process user token info",
+                false,
+            ));
+        }
+        Ok(buf)
+    };
+
+    let user_buf = query_token_buf(TokenUser)?;
+    let token_user = unsafe { &*(user_buf.as_ptr().cast::<TOKEN_USER>()) };
+    if !token_user.User.Sid.is_null()
+        && unsafe { EqualSid(file_owner_sid, token_user.User.Sid) != 0 }
+    {
+        return Ok(());
+    }
+
+    let owner_buf = query_token_buf(TokenOwner)?;
+    let token_owner = unsafe { &*(owner_buf.as_ptr().cast::<TOKEN_OWNER>()) };
+    if !token_owner.Owner.is_null() && unsafe { EqualSid(file_owner_sid, token_owner.Owner) != 0 } {
+        return Ok(());
+    }
+
+    Err(SfError::new(
+        SfErrorCode::InvalidCredential,
+        "SF daemon descriptor is not owned by the current user",
+        false,
+    ))
+}
+
+#[cfg(unix)]
+fn verify_file_owned_by_current_user(file: &fs::File) -> Result<(), SfError> {
+    use std::os::unix::fs::MetadataExt;
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    let meta = file.metadata().map_err(|err| {
+        SfError::new(
+            SfErrorCode::CredentialUnavailable,
+            format!("unable to stat SF daemon descriptor: {}", err.kind()),
+            true,
+        )
+    })?;
+    let current_uid = unsafe { geteuid() };
+    if meta.uid() != current_uid {
+        return Err(SfError::new(
+            SfErrorCode::InvalidCredential,
+            "SF daemon descriptor is not owned by the current user",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+fn verify_file_owned_by_current_user(_file: &fs::File) -> Result<(), SfError> {
+    Ok(())
+}
+
+fn read_daemon_descriptor_raw(path: &Path) -> Result<String, SfError> {
+    use std::io::Read;
+
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(SfError::new(
+            SfErrorCode::InvalidCredential,
+            "SF daemon descriptor path must not contain parent traversal",
+            false,
+        ));
+    }
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let parent_meta = fs::symlink_metadata(parent).map_err(|err| {
+            SfError::new(
+                SfErrorCode::CredentialUnavailable,
+                format!("unable to inspect SF daemon directory: {}", err.kind()),
+                true,
+            )
+        })?;
+        if is_symlink_or_reparse_link(parent, &parent_meta) {
+            return Err(SfError::new(
+                SfErrorCode::InvalidCredential,
+                "SF daemon descriptor directory must not be a symlink",
+                false,
+            ));
+        }
+        if !parent_meta.is_dir() {
+            return Err(SfError::new(
+                SfErrorCode::InvalidCredential,
+                "SF daemon descriptor parent is not a directory",
+                false,
+            ));
+        }
+    }
+
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        SfError::new(
+            SfErrorCode::CredentialUnavailable,
+            format!("unable to read SF daemon descriptor: {}", err.kind()),
+            true,
+        )
+    })?;
+    if is_symlink_or_reparse_link(path, &meta) {
+        return Err(SfError::new(
+            SfErrorCode::InvalidCredential,
+            "SF daemon descriptor must not be a symlink",
+            false,
+        ));
+    }
+    if !meta.is_file() {
+        return Err(SfError::new(
+            SfErrorCode::InvalidCredential,
+            "SF daemon descriptor must be a regular file",
+            false,
+        ));
+    }
+    if meta.len() > MAX_DAEMON_DESCRIPTOR_BYTES {
+        return Err(SfError::new(
+            SfErrorCode::CredentialFormat,
+            "SF daemon descriptor exceeds maximum allowed size",
+            false,
+        ));
+    }
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let canon_parent = fs::canonicalize(parent).map_err(|err| {
+            SfError::new(
+                SfErrorCode::CredentialUnavailable,
+                format!("unable to resolve SF daemon directory: {}", err.kind()),
+                true,
+            )
+        })?;
+        let canon_file = fs::canonicalize(path).map_err(|err| {
+            SfError::new(
+                SfErrorCode::CredentialUnavailable,
+                format!("unable to resolve SF daemon descriptor: {}", err.kind()),
+                true,
+            )
+        })?;
+        if canon_file.parent() != Some(canon_parent.as_path()) {
+            return Err(SfError::new(
+                SfErrorCode::InvalidCredential,
+                "SF daemon descriptor escaped its parent directory",
+                false,
+            ));
+        }
+    }
+
+    let file = fs::File::open(path).map_err(|err| {
+        SfError::new(
+            SfErrorCode::CredentialUnavailable,
+            format!("unable to read SF daemon descriptor: {}", err.kind()),
+            true,
+        )
+    })?;
+    let open_meta = file.metadata().map_err(|err| {
+        SfError::new(
+            SfErrorCode::CredentialUnavailable,
+            format!("unable to inspect SF daemon descriptor: {}", err.kind()),
+            true,
+        )
+    })?;
+    if !open_meta.is_file() {
+        return Err(SfError::new(
+            SfErrorCode::InvalidCredential,
+            "SF daemon descriptor must be a regular file",
+            false,
+        ));
+    }
+    if open_meta.len() > MAX_DAEMON_DESCRIPTOR_BYTES {
+        return Err(SfError::new(
+            SfErrorCode::CredentialFormat,
+            "SF daemon descriptor exceeds maximum allowed size",
+            false,
+        ));
+    }
+    verify_file_owned_by_current_user(&file)?;
+
+    let mut raw = Vec::new();
+    file.take(MAX_DAEMON_DESCRIPTOR_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|err| {
             SfError::new(
                 SfErrorCode::CredentialUnavailable,
                 format!("unable to read SF daemon descriptor: {}", err.kind()),
                 true,
             )
         })?;
-        let descriptor: DaemonDescriptorFile = serde_json::from_str(&raw).map_err(|_| {
+    if raw.len() as u64 > MAX_DAEMON_DESCRIPTOR_BYTES {
+        return Err(SfError::new(
+            SfErrorCode::CredentialFormat,
+            "SF daemon descriptor exceeds maximum allowed size",
+            false,
+        ));
+    }
+    String::from_utf8(raw).map_err(|_| {
+        SfError::new(
+            SfErrorCode::CredentialFormat,
+            "SF daemon descriptor is not valid UTF-8",
+            false,
+        )
+    })
+}
+
+impl DaemonDescriptorCredentialSource {
+    fn read_descriptor(&self) -> Result<DaemonDescriptorFile, SfError> {
+        let raw = read_daemon_descriptor_raw(&self.descriptor_path)?;
+        serde_json::from_str(&raw).map_err(|_| {
             SfError::new(
                 SfErrorCode::CredentialFormat,
                 "SF daemon descriptor has invalid JSON shape",
                 false,
             )
-        })?;
+        })
+    }
+}
+
+impl CredentialSource for DaemonDescriptorCredentialSource {
+    fn load(&self) -> Result<String, SfError> {
+        let descriptor = self.read_descriptor()?;
         let token = descriptor.token.unwrap_or_default().trim().to_string();
         if token.is_empty() {
             return Err(SfError::new(
@@ -493,6 +893,48 @@ impl CredentialSource for DaemonDescriptorCredentialSource {
             ));
         }
         Ok(token)
+    }
+
+    fn load_base_url(&self) -> Result<Option<String>, SfError> {
+        let descriptor = self.read_descriptor()?;
+        let url = descriptor
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                SfError::new(
+                    SfErrorCode::CredentialFormat,
+                    "SF daemon descriptor has no url",
+                    false,
+                )
+            })?;
+        Ok(Some(url.to_string()))
+    }
+
+    fn load_descriptor(&self) -> Result<(String, Option<String>), SfError> {
+        let descriptor = self.read_descriptor()?;
+        let token = descriptor.token.unwrap_or_default().trim().to_string();
+        if token.is_empty() {
+            return Err(SfError::new(
+                SfErrorCode::InvalidCredential,
+                "SF daemon descriptor does not contain a usable token",
+                false,
+            ));
+        }
+        let url = descriptor
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                SfError::new(
+                    SfErrorCode::CredentialFormat,
+                    "SF daemon descriptor has no url",
+                    false,
+                )
+            })?;
+        Ok((token, Some(url.to_string())))
     }
 
     fn location_hint(&self) -> String {
@@ -668,61 +1110,72 @@ impl SfClient {
         &self.config
     }
 
-    async fn base_target(&self) -> Result<VerifiedTarget, SfError> {
-        let candidate = match &self.config.base_url {
-            Some(url) => url.clone(),
-            None => {
-                let source = DaemonDescriptorCredentialSource::discover();
-                let raw = fs::read_to_string(source.descriptor_path()).map_err(|err| {
-                    SfError::new(
-                        SfErrorCode::CredentialUnavailable,
-                        format!("unable to read SF daemon descriptor: {}", err.kind()),
-                        true,
-                    )
-                })?;
-                let value: Value = serde_json::from_str(&raw).map_err(|_| {
-                    SfError::new(
-                        SfErrorCode::CredentialFormat,
-                        "SF daemon descriptor has invalid JSON",
-                        false,
-                    )
-                })?;
-                value
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        SfError::new(
-                            SfErrorCode::CredentialFormat,
-                            "SF daemon descriptor has no url",
-                            false,
-                        )
-                    })?
-                    .to_string()
+    fn resolve_dynamic_base_url(&self) -> Result<String, SfError> {
+        if let Some(url) = self.config.credential_source.load_base_url()? {
+            return Ok(url);
+        }
+        DaemonDescriptorCredentialSource::discover()
+            .load_base_url()?
+            .ok_or_else(|| {
+                SfError::new(
+                    SfErrorCode::CredentialFormat,
+                    "SF daemon descriptor has no url",
+                    false,
+                )
+            })
+    }
+
+    async fn resolve_target_and_token(
+        &self,
+        auth_mode: AuthMode,
+    ) -> Result<(VerifiedTarget, Option<String>), SfError> {
+        let (candidate_url, token) = match (&self.config.base_url, auth_mode) {
+            (Some(url), AuthMode::None) => (url.clone(), None),
+            (Some(url), AuthMode::BearerIfAvailable) => (url.clone(), self.load_token().ok()),
+            (Some(url), AuthMode::RequiredBearer) => (url.clone(), Some(self.load_token()?)),
+            (None, AuthMode::None) => (self.resolve_dynamic_base_url()?, None),
+            (None, AuthMode::BearerIfAvailable) => {
+                match self.config.credential_source.load_descriptor() {
+                    Ok((raw_token, Some(url))) => (url, sanitize_loaded_token(&raw_token).ok()),
+                    Ok((raw_token, None)) => (
+                        self.resolve_dynamic_base_url()?,
+                        sanitize_loaded_token(&raw_token).ok(),
+                    ),
+                    Err(_) => (self.resolve_dynamic_base_url()?, None),
+                }
+            }
+            (None, AuthMode::RequiredBearer) => {
+                let (raw_token, maybe_url) = self.config.credential_source.load_descriptor()?;
+                let token = sanitize_loaded_token(&raw_token)?;
+                let url = match maybe_url {
+                    Some(url) => url,
+                    None => self.resolve_dynamic_base_url()?,
+                };
+                (url, Some(token))
             }
         };
-        let url = validate_base_url(&candidate)?;
-        Ok(verify_target(&url).await?)
+        let url = validate_base_url(&candidate_url)?;
+        let target = verify_target(&url).await?;
+        Ok((target, token))
     }
 
     fn load_token(&self) -> Result<String, SfError> {
         let token = self.config.credential_source.load()?;
-        let token = token.trim().to_string();
-        if token.is_empty() || token.chars().any(|ch| ch.is_control()) {
-            return Err(SfError::new(
-                SfErrorCode::InvalidCredential,
-                "credential source returned an empty or invalid token",
-                false,
-            ));
-        }
-        Ok(token)
+        sanitize_loaded_token(&token)
     }
 
-    fn build_http_client(&self, target: &VerifiedTarget) -> Result<ReqwestClient, SfError> {
+    fn build_http_client_inner(
+        &self,
+        target: &VerifiedTarget,
+        total_timeout: Option<Duration>,
+    ) -> Result<ReqwestClient, SfError> {
         let mut builder = ReqwestClient::builder()
             .redirect(Policy::none())
             .no_proxy()
-            .timeout(self.config.timeout)
             .connect_timeout(self.config.timeout.min(Duration::from_secs(5)));
+        if let Some(timeout_duration) = total_timeout {
+            builder = builder.timeout(timeout_duration);
+        }
         // Pin the connection to the already-verified loopback result. This
         // prevents DNS rebinding between validation and connect. The Host
         // header still carries the original hostname/port.
@@ -736,6 +1189,17 @@ impl SfClient {
                 true,
             )
         })
+    }
+
+    fn build_http_client(&self, target: &VerifiedTarget) -> Result<ReqwestClient, SfError> {
+        self.build_http_client_inner(target, Some(self.config.timeout))
+    }
+
+    fn build_sse_http_client(&self, target: &VerifiedTarget) -> Result<ReqwestClient, SfError> {
+        // SSE streams are long-lived; do not attach a global total-request
+        // timeout. Handshake timeout is enforced around `.send()` and read
+        // idle timeout is enforced per chunk in `SseSession::next_item`.
+        self.build_http_client_inner(target, None)
     }
 
     fn request_url(target: &VerifiedTarget, path: &str) -> Result<Url, SfError> {
@@ -808,20 +1272,14 @@ impl SfClient {
             auth_mode
         };
 
-        let target = self.base_target().await?;
-        let url = Self::request_url(&target, path)?;
-        let client = self.build_http_client(&target)?;
-
         let mut attempt = 0u8;
         let mut refreshed = false;
         loop {
-            let token = match effective_auth {
-                AuthMode::None => None,
-                AuthMode::BearerIfAvailable => self.load_token().ok(),
-                AuthMode::RequiredBearer => Some(self.load_token()?),
-            };
+            let (target, token) = self.resolve_target_and_token(effective_auth).await?;
+            let url = Self::request_url(&target, path)?;
+            let client = self.build_http_client(&target)?;
 
-            let mut builder = client.request(method.clone(), url.clone());
+            let mut builder = client.request(method.clone(), url);
             if let Some(token) = token.as_deref() {
                 builder = builder.header(AUTHORIZATION, Self::bearer_header(token)?);
             }
@@ -862,9 +1320,16 @@ impl SfClient {
 
             let status = response.status();
             if !status.is_success() {
-                let sanitized_body = match timeout(self.config.timeout, response.bytes()).await {
-                    Ok(Ok(bytes)) => sanitize_body_prefix(&bytes),
-                    _ => String::new(),
+                let sanitized_body = match read_bounded_body(
+                    response,
+                    MAX_ERROR_BODY_BYTES,
+                    self.config.timeout,
+                    true,
+                )
+                .await
+                {
+                    Ok(bytes) => sanitize_body_prefix(&bytes),
+                    Err(_) => String::new(),
                 };
                 let mut err = map_status(status);
                 if !sanitized_body.is_empty() && effective_auth != AuthMode::None {
@@ -875,17 +1340,9 @@ impl SfClient {
                 }
                 return Err(err);
             }
-            let bytes = match timeout(self.config.timeout, response.bytes()).await {
-                Ok(Ok(bytes)) => bytes,
-                Ok(Err(err)) => return Err(classify_reqwest_error(&err)),
-                Err(_) => {
-                    return Err(SfError::new(
-                        SfErrorCode::Timeout,
-                        "SF response body timed out",
-                        true,
-                    ))
-                }
-            };
+            let bytes =
+                read_bounded_body(response, MAX_REST_BODY_BYTES, self.config.timeout, false)
+                    .await?;
 
             let body = if bytes.is_empty() {
                 Value::Null
@@ -943,38 +1400,99 @@ impl SfClient {
     /// connection metadata (without token).
     pub fn discover_descriptor() -> Result<DaemonSummary, SfError> {
         let source = DaemonDescriptorCredentialSource::discover();
-        let raw = fs::read_to_string(source.descriptor_path()).map_err(|err| {
-            SfError::new(
-                SfErrorCode::CredentialUnavailable,
-                format!("unable to read SF daemon descriptor: {}", err.kind()),
-                true,
-            )
-        })?;
-        let value: Value = serde_json::from_str(&raw).map_err(|_| {
-            SfError::new(
-                SfErrorCode::CredentialFormat,
-                "SF daemon descriptor has invalid JSON",
-                false,
-            )
-        })?;
-        let url = value.get("url").and_then(Value::as_str).ok_or_else(|| {
-            SfError::new(
-                SfErrorCode::CredentialFormat,
-                "SF daemon descriptor has no url",
-                false,
-            )
-        })?;
+        Self::discover_descriptor_from(&source)
+    }
+
+    /// Discover sanitized daemon connection metadata from an explicit
+    /// descriptor source using the same symlink/owner/size validation rules.
+    pub fn discover_descriptor_from(
+        source: &DaemonDescriptorCredentialSource,
+    ) -> Result<DaemonSummary, SfError> {
+        let descriptor = source.read_descriptor()?;
+        let url = descriptor
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                SfError::new(
+                    SfErrorCode::CredentialFormat,
+                    "SF daemon descriptor has no url",
+                    false,
+                )
+            })?;
         let validated = validate_base_url(url)?;
         Ok(DaemonSummary {
             url: sanitized_url(&validated),
-            host: validated.host_str().unwrap_or_default().to_string(),
+            host: strip_ipv6_brackets(validated.host_str().unwrap_or_default()).to_string(),
             port: validated.port_or_known_default().unwrap_or_default(),
-            has_token: value
-                .get("token")
-                .and_then(Value::as_str)
+            has_token: descriptor
+                .token
+                .as_deref()
                 .is_some_and(|token| !token.trim().is_empty()),
         })
     }
+}
+
+fn sanitize_loaded_token(raw: &str) -> Result<String, SfError> {
+    let token = raw.trim().to_string();
+    if token.is_empty() || token.chars().any(|ch| ch.is_control()) {
+        return Err(SfError::new(
+            SfErrorCode::InvalidCredential,
+            "credential source returned an empty or invalid token",
+            false,
+        ));
+    }
+    Ok(token)
+}
+
+async fn read_bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    total_timeout: Duration,
+    truncate_on_limit: bool,
+) -> Result<Vec<u8>, SfError> {
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let mut out = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(SfError::new(
+                SfErrorCode::Timeout,
+                "SF response body timed out",
+                true,
+            ));
+        }
+        let chunk = match timeout(remaining, response.chunk()).await {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(err)) => return Err(classify_reqwest_error(&err)),
+            Err(_) => {
+                return Err(SfError::new(
+                    SfErrorCode::Timeout,
+                    "SF response body timed out",
+                    true,
+                ))
+            }
+        };
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            if truncate_on_limit {
+                let take = max_bytes.saturating_sub(out.len());
+                out.extend_from_slice(&chunk[..take]);
+                break;
+            }
+            return Err(SfError::new(
+                SfErrorCode::BufferRejected,
+                "SF response body exceeded maximum allowed size",
+                false,
+            ));
+        }
+        out.extend_from_slice(&chunk);
+        if truncate_on_limit && out.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Safe daemon summary for diagnostics (no token or user path).
@@ -1000,8 +1518,8 @@ fn sanitize_body_prefix(bytes: &[u8]) -> String {
 }
 
 fn last_event_id_header(seq: u64) -> Result<HeaderValue, SfError> {
-    Ok(HeaderValue::from_str(&seq.to_string())
-        .map_err(|_| SfError::new(SfErrorCode::Protocol, "invalid Last-Event-ID cursor", false))?)
+    HeaderValue::from_str(&seq.to_string())
+        .map_err(|_| SfError::new(SfErrorCode::Protocol, "invalid Last-Event-ID cursor", false))
 }
 
 fn map_status(status: StatusCode) -> SfError {
@@ -1122,8 +1640,14 @@ impl SfClient {
         ws.set_path("/api/v1/ws");
         ws.set_query(None);
         let wire_host = match ws.host_str() {
-            Some(host) if host.contains(':') => format!("[{host}]:{}", target.port),
-            Some(host) => format!("{host}:{}", target.port),
+            Some(host) => {
+                let unbracketed = strip_ipv6_brackets(host);
+                if unbracketed.contains(':') {
+                    format!("[{unbracketed}]:{}", target.port)
+                } else {
+                    format!("{unbracketed}:{}", target.port)
+                }
+            }
             None => {
                 return Err(SfError::new(
                     SfErrorCode::InvalidUrl,
@@ -1202,7 +1726,14 @@ impl SfClient {
                             map_status(response.status())
                         }
                     }
-                    _ => SfError::new(SfErrorCode::Protocol, "WebSocket handshake failed", true),
+                    tokio_tungstenite::tungstenite::Error::Io(_)
+                    | tokio_tungstenite::tungstenite::Error::ConnectionClosed
+                    | tokio_tungstenite::tungstenite::Error::AlreadyClosed => SfError::new(
+                        SfErrorCode::ConnectionClosed,
+                        "WebSocket handshake connection closed",
+                        true,
+                    ),
+                    _ => SfError::new(SfErrorCode::Protocol, "WebSocket handshake failed", false),
                 })?;
         let status = response.status().as_u16();
         Ok((stream, status))
@@ -1211,23 +1742,31 @@ impl SfClient {
     /// Connect to `/api/v1/ws` with an Authorization header.
     ///
     /// A 401 rejects the connection and triggers exactly one credential reload
-    /// and reconnect attempt (WS subscriptions are read-only). Tokens are never
-    /// appended to the URL or logged.
+    /// (including dynamic target URL/port refresh) and reconnect attempt (WS
+    /// subscriptions are read-only). Tokens are never appended to the URL or
+    /// logged.
     pub async fn connect_ws(&self) -> Result<SfWsConnection, SfError> {
-        let target = self.base_target().await?;
-        let (ws_url, wire_authority) = Self::websocket_target(&target)?;
-        if target.resolved.is_empty() {
-            return Err(SfError::new(
-                SfErrorCode::NonLoopbackResolved,
-                "no loopback address available for WebSocket",
-                false,
-            ));
-        }
-
         let mut attempt = 0u8;
         let mut refreshed = false;
         loop {
-            let token = self.load_token()?;
+            let (target, token) = self
+                .resolve_target_and_token(AuthMode::RequiredBearer)
+                .await?;
+            let token = token.ok_or_else(|| {
+                SfError::new(
+                    SfErrorCode::InvalidCredential,
+                    "credential source returned no token",
+                    false,
+                )
+            })?;
+            let (ws_url, wire_authority) = Self::websocket_target(&target)?;
+            if target.resolved.is_empty() {
+                return Err(SfError::new(
+                    SfErrorCode::NonLoopbackResolved,
+                    "no loopback address available for WebSocket",
+                    false,
+                ));
+            }
             let mut outcome = None;
             for pinned in &target.resolved {
                 match Self::connect_ws_once(
@@ -1392,6 +1931,9 @@ impl SfClient {
                 Ok(mut ws) => {
                     if let Some(subscription) = subscription {
                         if let Err(err) = ws.send_json(subscription).await {
+                            if !err.retryable {
+                                return Err(err);
+                            }
                             last_error = Some(err);
                         } else {
                             return Ok(ws);
@@ -1400,7 +1942,12 @@ impl SfClient {
                         return Ok(ws);
                     }
                 }
-                Err(err) => last_error = Some(err),
+                Err(err) => {
+                    if !err.retryable {
+                        return Err(err);
+                    }
+                    last_error = Some(err);
+                }
             }
             if attempt + 1 < attempts {
                 tokio::time::sleep(policy.backoff).await;
@@ -1549,8 +2096,16 @@ impl SseSession {
 
     fn enqueue_parsed(&mut self, events: Vec<SseEvent>) {
         for raw_event in events {
-            let event = sanitize_sse_event(raw_event);
-            let parsed_data = decode_event_data(&event.data);
+            let parsed_data = decode_event_data(&raw_event.data);
+            let event = SseEvent {
+                id: raw_event.id.map(|id| sanitize_text(&id)),
+                event: sanitize_text(&raw_event.event),
+                data: if parsed_data.is_string() {
+                    parsed_data.as_str().unwrap_or_default().to_string()
+                } else {
+                    parsed_data.to_string()
+                },
+            };
             let maybe_seq = parse_sequence(event.id.as_deref(), &parsed_data);
             if let Some(seq) = maybe_seq {
                 if !self.cursor.accept(seq) {
@@ -1579,15 +2134,22 @@ impl SfClient {
     fn trace_stream_path(
         factory_id: &str,
         run_id: &str,
+        project_id: Option<&str>,
         after_seq: u64,
     ) -> Result<String, SfError> {
         validate_identifier("factoryId", factory_id)?;
         validate_identifier("runId", run_id)?;
         let pairs = resume_query_pairs(SseKind::Trace, after_seq);
-        Ok(format!(
+        let mut path = format!(
             "/api/v1/factories/{factory_id}/traces/{run_id}/stream?{}={}",
             pairs[0].0, pairs[0].1
-        ))
+        );
+        if let Some(project_id) = project_id {
+            validate_identifier("projectId", project_id)?;
+            path.push_str("&projectId=");
+            path.push_str(project_id);
+        }
+        Ok(path)
     }
 
     fn session_stream_path(session_id: &str, after_seq: u64) -> Result<String, SfError> {
@@ -1607,7 +2169,19 @@ impl SfClient {
         run_id: &str,
         after_seq: u64,
     ) -> Result<SseSession, SfError> {
-        let path = Self::trace_stream_path(factory_id, run_id, after_seq)?;
+        self.open_trace_stream_scoped(factory_id, run_id, None, after_seq)
+            .await
+    }
+
+    /// Open a Trace SSE stream scoped to an optional `projectId`.
+    pub async fn open_trace_stream_scoped(
+        &self,
+        factory_id: &str,
+        run_id: &str,
+        project_id: Option<&str>,
+        after_seq: u64,
+    ) -> Result<SseSession, SfError> {
+        let path = Self::trace_stream_path(factory_id, run_id, project_id, after_seq)?;
         self.open_stream(SseKind::Trace, &path, Some(after_seq), after_seq)
             .await
     }
@@ -1633,15 +2207,24 @@ impl SfClient {
         initial_after_seq: u64,
     ) -> Result<SseSession, SfError> {
         validate_api_path(path)?;
-        let target = self.base_target().await?;
-        let url = Self::request_url(&target, path)?;
-        let client = self.build_http_client(&target)?;
 
         let mut attempt = 0u8;
         let mut refreshed = false;
         let response = loop {
-            let token = self.load_token()?;
-            let mut builder = client.get(url.clone());
+            let (target, token) = self
+                .resolve_target_and_token(AuthMode::RequiredBearer)
+                .await?;
+            let token = token.ok_or_else(|| {
+                SfError::new(
+                    SfErrorCode::InvalidCredential,
+                    "credential source returned no token",
+                    false,
+                )
+            })?;
+            let url = Self::request_url(&target, path)?;
+            let client = self.build_sse_http_client(&target)?;
+
+            let mut builder = client.get(url);
             builder = builder.header(AUTHORIZATION, Self::bearer_header(&token)?);
             if let Some(last_id) = last_event_id {
                 builder = builder.header("last-event-id", last_event_id_header(last_id)?);
@@ -1705,19 +2288,6 @@ impl SfClient {
     }
 }
 
-fn sanitize_sse_event(event: SseEvent) -> SseEvent {
-    let data = decode_event_data(&event.data);
-    SseEvent {
-        id: event.id.map(|id| sanitize_text(&id)),
-        event: sanitize_text(&event.event),
-        data: if data.is_string() {
-            data.as_str().unwrap_or_default().to_string()
-        } else {
-            data.to_string()
-        },
-    }
-}
-
 fn validate_identifier(name: &str, value: &str) -> Result<(), SfError> {
     if value.is_empty()
         || value == "."
@@ -1769,6 +2339,8 @@ mod tests {
             "ftp://127.0.0.1:18920".to_string(),
             "file:///etc/passwd".to_string(),
             "http://user:pass@127.0.0.1:18920".to_string(),
+            "http://127.0.0.1:0".to_string(),
+            "http://[::1]:0".to_string(),
         ];
         for rejected in rejected {
             assert!(
@@ -1812,12 +2384,43 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn ipv6_loopback_resolves_and_formats_ws_authority_without_double_brackets() {
+        let resolved_bracketed = resolve_loopback("[::1]", 18920)
+            .await
+            .expect("[::1] must resolve");
+        assert_eq!(
+            resolved_bracketed,
+            vec!["[::1]:18920".parse::<SocketAddr>().unwrap()]
+        );
+        let resolved_plain = resolve_loopback("::1", 18920)
+            .await
+            .expect("::1 must resolve");
+        assert_eq!(resolved_plain, resolved_bracketed);
+
+        let validated = validate_loopback_base_url_async("http://[::1]:18920")
+            .await
+            .expect("http://[::1]:18920 must pass async validation");
+        assert_eq!(validated, "http://[::1]:18920/");
+
+        let target = verify_target(&Url::parse("http://[::1]:18920").unwrap())
+            .await
+            .expect("verify_target must accept IPv6 loopback");
+        let (ws_url, wire_authority) = SfClient::websocket_target(&target).unwrap();
+        assert_eq!(ws_url.as_str(), "ws://[::1]:18920/api/v1/ws");
+        assert_eq!(wire_authority, "[::1]:18920");
+    }
+
     #[test]
     fn api_path_validation_rejects_escape_and_non_api_paths() {
         for allowed in [
             "/api/v1/health",
             "/api/v1/factories?discover=1",
             "/api/v2/factories/f/projects/p/flows",
+            "/api/v1/factories/f1/traces?from=2026-12-19T00:00:00Z&to=2026-12-19T23:59:59Z",
+            "/api/v1/factories/f1/traces?from=2026-12-19T00%3A00%3A00Z&q=foo%20bar",
+            "/api/v1/pool/breakers/openai%3Agpt-4/reset",
+            "/api/v1/pool/breakers/openai:gpt-4/reset",
         ] {
             assert!(validate_api_path(allowed).is_ok(), "should allow {allowed}");
         }
@@ -1826,11 +2429,21 @@ mod tests {
             "api/v1/health",
             "//evil.invalid/api/v1/health",
             "http://127.0.0.1/api/v1/health",
+            "/http:/api/v1/health",
             "/api/v1/../secret",
             "/api/v1/%2e%2e/secret",
+            "/api/v1/%2fsecret",
+            "/api/v1/%5csecret",
+            "/api/v1/%252e%252e/secret",
+            "/api/v1//secret",
             "/health",
             "/api/v1/health#frag",
             "/api/v1/health\r\nX: y",
+            "/api/v1/health?x=1%00",
+            "/api/v1/health?x=1%0aX-Bad:1",
+            "/api/v1/health?x=1%0d",
+            "/api/v1/health?x=1%2",
+            "/api/v1/health?x=1%ZZ",
         ] {
             assert!(
                 validate_api_path(rejected).is_err(),

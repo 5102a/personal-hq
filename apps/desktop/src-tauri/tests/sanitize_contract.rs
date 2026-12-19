@@ -131,3 +131,88 @@ fn sanitizes_nested_json_keys_and_values_and_json_strings() {
     assert!(!plain.contains("raw-secret-999"));
     assert_eq!(sanitize_str("token=abc123"), "token=REDACTED");
 }
+
+#[test]
+fn preserves_sf_business_ids_and_redacts_camel_case_credential_keys() {
+    let input = json!({
+        "sessionId": "sess-9001",
+        "factoryId": "factory-main",
+        "projectId": "proj-desktop",
+        "runId": "run-42",
+        "authToken": "plain-auth-secret",
+        "accessToken": "plain-access-secret",
+        "refreshToken": "plain-refresh-secret",
+        "idToken": "plain-id-secret",
+        "sfToken": "plain-sf-secret",
+        "daemonToken": "plain-daemon-secret",
+        "paLeaseToken": "plain-lease-secret",
+        "clientSecret": "plain-client-secret",
+        "apiSecret": "plain-api-secret",
+        "providerApiKey": "plain-provider-key",
+        "userPassword": "plain-user-password",
+        "APIKey": "plain-acronym-key",
+        "xSfToken": "plain-xsf-secret",
+        "sessionToken": "plain-session-token",
+        "JSESSIONID": "plain-jsessionid",
+        "PHPSESSID": "plain-phpsessid"
+    });
+    let out = sanitize_json(&input);
+    assert_eq!(out["sessionId"], "sess-9001");
+    assert_eq!(out["factoryId"], "factory-main");
+    assert_eq!(out["projectId"], "proj-desktop");
+    assert_eq!(out["runId"], "run-42");
+
+    for key in [
+        "authToken",
+        "accessToken",
+        "refreshToken",
+        "idToken",
+        "sfToken",
+        "daemonToken",
+        "paLeaseToken",
+        "clientSecret",
+        "apiSecret",
+        "providerApiKey",
+        "userPassword",
+        "APIKey",
+        "xSfToken",
+        "sessionToken",
+        "JSESSIONID",
+        "PHPSESSID",
+    ] {
+        assert_eq!(
+            out[key], "REDACTED",
+            "credential key {key} must be redacted"
+        );
+    }
+}
+
+#[test]
+fn redacts_prefix_colliding_paths_non_greedy_windows_paths_and_emails() {
+    let win_collide = ["C:", "Users", "Users", "work"].join("\\");
+    let win_inline = ["C:", "Users", "alice"].join("\\");
+    let mac_collide = ["", "Users", "Users", "code"].join("/");
+    let input = format!(
+        "/home/home/project\n\
+         {mac_collide}\n\
+         {win_collide}\n\
+         failed reading {win_inline} while syncing @5102a/personal-hq-desktop\n\
+         contact dev.ops+alert@example.org; fallback=https://bob:pw@example.invalid/api"
+    );
+    let out = sanitize_text(&input);
+    assert!(out.contains("/home/<HOME>/project"), "out={out:?}");
+    let expected_mac = ["", "Users", "<HOME>", "code"].join("/");
+    assert!(out.contains(&expected_mac), "out={out:?}");
+    assert!(out.contains("C:\\Users\\<HOME>\\work"), "out={out:?}");
+    assert!(
+        out.contains("failed reading C:\\Users\\<HOME> while syncing @5102a/personal-hq-desktop"),
+        "out={out:?}"
+    );
+    assert!(!out.contains("dev.ops+alert@example.org"), "out={out:?}");
+    assert!(out.contains("contact REDACTED;"), "out={out:?}");
+    assert!(
+        out.contains("fallback=https://REDACTED@example.invalid/api"),
+        "out={out:?}"
+    );
+    assert_eq!(sanitize_text(&out), out);
+}
