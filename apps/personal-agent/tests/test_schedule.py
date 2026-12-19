@@ -37,7 +37,7 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(kw["creationflags"], 0x08000000)
         self.assertNotIn("private-value", repr(args))
         if args[0] == str(self.node):
-            self.assertEqual(kw["cwd"], self.config.parent)
+            self.assertEqual(kw["cwd"], self.config.parent.resolve())
             self.assertEqual(kw["timeout"], 150)
             return subprocess.CompletedProcess(args, 0, b'{"secret":"private-value"}')
         if Path(args[0]).name == "whoami.exe":
@@ -91,7 +91,7 @@ class ScheduleTests(unittest.TestCase):
     def test_tick(self):
         self.action("tick")
         self.assertEqual(self.child["PA_WATCH_CONFIG_SHA256"], hashlib.sha256(self.config.read_bytes()).hexdigest())
-        self.assertEqual(self.calls, [[str(self.node), str(ROOT/"src/watch.ts"), str(self.config)]])
+        self.assertEqual(self.calls, [[str(self.node), str(ROOT/"src/watch.ts"), str(self.config.resolve())]])
         line = Path(str(self.config)+".runs.jsonl").read_text()
         self.assertNotIn("private-value", line)
         self.assertEqual(json.loads(line)["exit"], 0)
