@@ -2240,13 +2240,27 @@ function switchMainTab(name, runId, projectId) {
   }
 }
 
-function connectWebSocket() {
+let wsReconnectAttempt = 0;
+let wsReconnectTimer = null;
+
+async function connectWebSocket() {
   const badge = document.getElementById("ws-badge");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/api/v1/ws`);
+  let ticketData;
+  try {
+    ticketData = await api("POST", "/api/v1/ws-ticket", {});
+  } catch {
+    scheduleWsReconnect();
+    return;
+  }
+  const ws = new WebSocket(`${proto}//${location.host}/api/v1/ws`, [
+    "sf-ws",
+    `sf-ws-ticket.${ticketData.ticket}`,
+  ]);
   state.ws = ws;
 
   ws.addEventListener("open", () => {
+    wsReconnectAttempt = 0;
     badge.textContent = "实时更新";
     badge.className = "pill pill-ok";
     ws.send(JSON.stringify({ type: "subscribe" }));
@@ -2300,8 +2314,18 @@ function connectWebSocket() {
   ws.addEventListener("close", () => {
     badge.textContent = "更新中断，重连中";
     badge.className = "pill pill-warn";
-    setTimeout(connectWebSocket, 2500);
+    scheduleWsReconnect();
   });
+}
+
+function scheduleWsReconnect() {
+  if (wsReconnectTimer) return;
+  const delay = Math.min(30000, 1000 * 2 ** Math.min(wsReconnectAttempt, 5));
+  wsReconnectAttempt += 1;
+  wsReconnectTimer = setTimeout(() => {
+    wsReconnectTimer = null;
+    void connectWebSocket();
+  }, delay);
 }
 
 function openCreateSpecModal(preselectProjectId = "", requirement) {
@@ -2784,7 +2808,7 @@ const globalConsole = createGlobalConsole({
 });
 
 initEventBindings();
-connectWebSocket();
+void connectWebSocket();
 void loadPresets();
 void refreshHealth();
 void loadFactories();
