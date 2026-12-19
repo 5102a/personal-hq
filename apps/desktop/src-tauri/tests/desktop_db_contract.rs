@@ -251,3 +251,103 @@ fn read_user_version_matches_the_opened_handle() {
         "read-only open must not migrate"
     );
 }
+fn create_wal_database(path: &Path) {
+    let conn = Connection::open(path).expect("open");
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .expect("enable wal");
+    assert_eq!(mode, "wal", "the fixture must really be a WAL database");
+    conn.execute_batch(
+        "CREATE TABLE ui_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE window_state (id INTEGER PRIMARY KEY CHECK (id = 1), x INTEGER, y INTEGER, width INTEGER, height INTEGER, maximized INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE read_cursors (scope TEXT PRIMARY KEY, cursor TEXT NOT NULL);
+         CREATE TABLE drafts (scope TEXT PRIMARY KEY, content TEXT NOT NULL, updated_at TEXT NOT NULL);
+         CREATE TABLE snapshot_cache_meta (scope TEXT PRIMARY KEY, digest TEXT NOT NULL, fetched_at TEXT NOT NULL);
+         INSERT INTO ui_preferences (key, value) VALUES ('theme', 'dark');
+         PRAGMA user_version = 2;",
+    )
+    .expect("seed wal v2");
+}
+
+/// Directory listing together with the exact bytes of every entry.
+fn directory_state(directory: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut entries: Vec<(String, Vec<u8>)> = fs::read_dir(directory)
+        .expect("read dir")
+        .map(|entry| {
+            let entry = entry.expect("entry");
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                fs::read(entry.path()).expect("read entry"),
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+/// A read-only SQLite connection cannot read a WAL database without side
+/// effects: it creates `-wal`/`-shm` in the store directory and writes read
+/// locks into the wal-index. The store must therefore fail closed before SQLite
+/// is asked to open it, leaving the user data directory byte-identical.
+#[test]
+fn read_only_open_of_a_wal_database_fails_closed_without_touching_the_directory() {
+    let directory: TempDir = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("desktop.sqlite");
+    create_wal_database(&path);
+    assert_eq!(
+        directory_entries(directory.path()),
+        vec!["desktop.sqlite".to_owned()],
+        "a cleanly closed WAL database starts without journal files"
+    );
+    let before = directory_state(directory.path());
+
+    let error = open_readonly(&path).expect_err("a WAL store must not be opened read-only");
+
+    assert_eq!(error, DesktopDbError::WalUnsupported);
+    assert_eq!(error.code(), "DESKTOP_DB_WAL_UNSUPPORTED");
+    assert_eq!(
+        directory_state(directory.path()),
+        before,
+        "read-only open must not create -wal/-shm or rewrite the store"
+    );
+    assert_eq!(
+        read_user_version(&path).expect_err("must fail"),
+        DesktopDbError::WalUnsupported
+    );
+    assert_eq!(directory_state(directory.path()), before);
+}
+
+/// The same guarantee while another connection keeps `-wal`/`-shm` alive: a
+/// read-only connection would otherwise write read locks into the wal-index.
+#[test]
+fn read_only_open_of_a_wal_database_with_a_live_writer_leaves_the_wal_index_untouched() {
+    let directory: TempDir = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("desktop.sqlite");
+    let writer = Connection::open(&path).expect("open");
+    let mode: String = writer
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .expect("enable wal");
+    assert_eq!(mode, "wal");
+    writer
+        .execute_batch(
+            "CREATE TABLE ui_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO ui_preferences (key, value) VALUES ('theme', 'dark');
+             PRAGMA user_version = 2;",
+        )
+        .expect("seed");
+    let before = directory_state(directory.path());
+    assert!(
+        before.iter().any(|(name, _)| name == "desktop.sqlite-shm"),
+        "the live writer must keep a wal-index on disk"
+    );
+
+    let error = open_readonly(&path).expect_err("a WAL store must not be opened read-only");
+
+    assert_eq!(error, DesktopDbError::WalUnsupported);
+    assert_eq!(
+        directory_state(directory.path()),
+        before,
+        "the wal-index and WAL file must stay byte-identical"
+    );
+    drop(writer);
+}
