@@ -609,7 +609,7 @@ impl Redactor {
             )?,
             file_uri: compile(r#"(?i)(file://)([^\s"'<>|,;)\]}]+)"#)?,
             url_credentials: compile(
-                r#"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^\s/?#"'<>\\,;){}]+)@"#,
+                r#"(?i)\b([a-z][a-z0-9+.-]{1,15}://)(?:[^\s/?#"'<>\\,;){}]+|[^\s/?#"'<>\\,;){}:]*:[^\s/?#"'<>\\{\[\]]+)@"#,
             )?,
             sensitive_field_exact: compile(&format!(r"(?i)^(?:{SENSITIVE_FIELDS})$"))?,
             cli_flag_name_exact: compile(&format!(r"(?i)^(?:{CLI_SENSITIVE_FLAGS})$"))?,
@@ -632,11 +632,32 @@ impl Redactor {
         if input.is_empty() {
             return String::new();
         }
+        // Bare escaped-JSON layer (e.g. `{\"Authorization\":\"...\"}` after
+        // unwrapping an outer JSON string): peel one escaping layer before
+        // Phase 1 so standalone Bearer/Digest rules cannot consume backslashes
+        // from closing escaped quotes.
+        if depth < MAX_REDACTION_DEPTH && looks_like_bare_escaped_layer(input) {
+            let decoded = decode_json_string_content(input, false);
+            if decoded != input {
+                let redacted = self.redact_at_depth(&decoded, depth + 1);
+                if redacted != decoded {
+                    let mut escaped = escape_json_string_content(&redacted, '"');
+                    if contains_raw_backslash_path(&escaped) {
+                        let raw_redacted = redact_absolute_and_tilde_paths(&escaped);
+                        if raw_redacted != escaped {
+                            escaped = raw_redacted;
+                        }
+                    }
+                    return escaped;
+                }
+            }
+        }
         // Phase 1: Quote-aware structured redaction (headers, sensitive
         // key-value assignments including Unicode-escaped keys, CLI flags, and
-        // Bearer tokens). Non-key quoted literals are skipped verbatim here so
+        // Bearer tokens). Non-key quoted literals (including unclosed truncated
+        // ones while recursion depth remains) are skipped verbatim here so
         // escaped JSON inside them is never corrupted before decoding.
-        let after_structured = self.redact_structured_constructs(input);
+        let after_structured = self.redact_structured_constructs(input, depth);
 
         // Phase 2: Segment into quoted string literals vs plain-text gaps.
         // Quoted literals are recursively decoded/redacted/re-escaped up to
@@ -660,7 +681,7 @@ impl Redactor {
         SensitiveKeyKind::None
     }
 
-    fn redact_structured_constructs(&self, input: &str) -> String {
+    fn redact_structured_constructs(&self, input: &str, depth: usize) -> String {
         let characters: Vec<char> = input.chars().collect();
         let mut output = String::with_capacity(input.len());
         let mut index = 0;
@@ -696,6 +717,11 @@ impl Redactor {
                     output.extend(characters[index..=closing].iter());
                     index = closing + 1;
                     continue;
+                } else if depth < MAX_REDACTION_DEPTH {
+                    // Unclosed quote (e.g. truncated escaped JSON): hand the
+                    // tail verbatim to Phase 2 so escape decoding runs cleanly.
+                    output.extend(characters[index..].iter());
+                    break;
                 }
             }
 
@@ -906,6 +932,19 @@ impl Redactor {
             return value_start;
         }
 
+        if let Some((_, total_len)) = self.match_digest_auth(characters, value_start) {
+            output.push_str("[REDACTED]");
+            return value_start + total_len;
+        }
+        if let Some(token_start) = match_auth_scheme_prefix(characters, value_start) {
+            let mut discarded = String::new();
+            let end = redact_bearer_value_into(characters, token_start, &mut discarded);
+            if end > token_start {
+                output.push_str("[REDACTED]");
+                return end;
+            }
+        }
+
         let end = scan_unquoted_field_end(characters, value_start);
         if end == value_start {
             return value_start;
@@ -937,6 +976,16 @@ impl Redactor {
                     plain_start = index;
                     continue;
                 }
+                if plain_start < index {
+                    let plain: String = characters[plain_start..index].iter().collect();
+                    output.push_str(&self.redact_plain_segment(&plain, depth));
+                }
+                let raw_inner: String = characters[index + 1..].iter().collect();
+                let rendered = self.redact_quoted_literal(&raw_inner, quote, depth);
+                output.push(quote);
+                output.push_str(&rendered);
+                plain_start = characters.len();
+                break;
             }
             index += 1;
         }
@@ -958,26 +1007,38 @@ impl Redactor {
         }
 
         let has_backslash = raw_inner.contains('\\');
+        let has_raw_path = has_backslash && contains_raw_backslash_path(raw_inner);
+        let has_escaped_quote = has_backslash
+            && (contains_escaped_quote(raw_inner, '"')
+                || (quote == '\'' && contains_escaped_quote(raw_inner, '\'')));
+        let has_unicode = has_backslash && contains_unicode_escape(raw_inner);
+        let has_escaped_url_slashes = has_backslash && raw_inner.contains(":\\/\\/");
         let should_decode_escapes = if !has_backslash {
             false
         } else if quote == '"' {
-            is_valid_json_string_content(raw_inner)
-                || contains_escaped_quote(raw_inner, '"')
-                || contains_unicode_escape(raw_inner)
+            has_escaped_quote
+                || has_unicode
+                || has_escaped_url_slashes
+                || (!has_raw_path && is_valid_json_string_content(raw_inner))
         } else {
-            contains_escaped_quote(raw_inner, '"')
-                || contains_escaped_quote(raw_inner, '\'')
-                || contains_unicode_escape(raw_inner)
-                || raw_inner.contains("\\\\")
+            has_escaped_quote || has_unicode || has_escaped_url_slashes
         };
 
         if should_decode_escapes {
             let decoded = decode_json_string_content(raw_inner, quote == '\'');
             let redacted = self.redact_at_depth(&decoded, depth + 1);
-            if redacted == decoded {
-                return raw_inner.to_string();
+            let mut result = if redacted == decoded {
+                raw_inner.to_string()
+            } else {
+                escape_json_string_content(&redacted, quote)
+            };
+            if contains_raw_backslash_path(&result) {
+                let raw_redacted = redact_absolute_and_tilde_paths(&result);
+                if raw_redacted != result {
+                    result = raw_redacted;
+                }
             }
-            return escape_json_string_content(&redacted, quote);
+            return result;
         }
 
         let redacted = self.redact_at_depth(raw_inner, depth + 1);
@@ -1186,7 +1247,7 @@ fn is_inside_url_userinfo(characters: &[char], key_start: usize, value_start: us
         if character.is_whitespace()
             || matches!(
                 character,
-                '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '\\' | ',' | ';' | ')' | '{' | '}'
+                '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '\\' | '{' | '[' | ']'
             )
         {
             return false;
@@ -1219,6 +1280,43 @@ fn match_bearer_prefix(characters: &[char], start: usize) -> Option<usize> {
     Some(cursor)
 }
 
+fn match_auth_scheme_prefix(characters: &[char], start: usize) -> Option<usize> {
+    const SCHEMES: [&[char]; 2] = [&['b', 'e', 'a', 'r', 'e', 'r'], &['b', 'a', 's', 'i', 'c']];
+    for scheme in SCHEMES {
+        if start + scheme.len() >= characters.len() {
+            continue;
+        }
+        if !scheme
+            .iter()
+            .enumerate()
+            .all(|(offset, expected)| characters[start + offset].to_ascii_lowercase() == *expected)
+        {
+            continue;
+        }
+        let mut cursor = start + scheme.len();
+        if cursor >= characters.len() || !(characters[cursor] == ' ' || characters[cursor] == '\t')
+        {
+            continue;
+        }
+        while cursor < characters.len() && (characters[cursor] == ' ' || characters[cursor] == '\t')
+        {
+            cursor += 1;
+        }
+        if cursor >= characters.len() || matches!(characters[cursor], '\r' | '\n') {
+            return None;
+        }
+        // Do not swallow a subsequent `--flag` if no credential followed the scheme word.
+        if cursor + 1 < characters.len()
+            && characters[cursor] == '-'
+            && characters[cursor + 1] == '-'
+        {
+            return None;
+        }
+        return Some(cursor);
+    }
+    None
+}
+
 fn redact_bearer_value_into(characters: &[char], value_start: usize, output: &mut String) -> usize {
     let first = characters[value_start];
     if first == '"' || first == '\'' {
@@ -1239,6 +1337,12 @@ fn redact_bearer_value_into(characters: &[char], value_start: usize, output: &mu
             && !characters[end].is_whitespace()
             && !matches!(characters[end], '"' | '\'' | '[' | ']' | '{' | '}')
         {
+            if characters[end] == '\\'
+                && end + 1 < characters.len()
+                && matches!(characters[end + 1], '"' | '\'')
+            {
+                break;
+            }
             end += 1;
         }
         output.push_str("[REDACTED]");
@@ -1249,6 +1353,12 @@ fn redact_bearer_value_into(characters: &[char], value_start: usize, output: &mu
         && !characters[end].is_whitespace()
         && !matches!(characters[end], '"' | '\'' | '[' | ']' | '{' | '}')
     {
+        if characters[end] == '\\'
+            && end + 1 < characters.len()
+            && matches!(characters[end + 1], '"' | '\'')
+        {
+            break;
+        }
         end += 1;
     }
     if end == value_start {
@@ -1565,6 +1675,85 @@ fn is_path_delimiter(character: char) -> bool {
     )
 }
 
+fn is_path_boundary_before(characters: &[char], index: usize) -> bool {
+    if index == 0 {
+        return true;
+    }
+    let previous = characters[index - 1];
+    if previous.is_whitespace()
+        || matches!(previous, '=' | ':' | '(' | '[' | '{' | '`' | '"' | '\'')
+    {
+        return true;
+    }
+    index >= 2
+        && characters[index - 2] == '\\'
+        && matches!(previous, 'n' | 'r' | 't')
+        && !is_escaped_at(characters, index - 2)
+}
+
+fn contains_raw_backslash_path(input: &str) -> bool {
+    let characters: Vec<char> = input.chars().collect();
+    let len = characters.len();
+    for index in 0..len {
+        if !is_path_boundary_before(&characters, index) {
+            continue;
+        }
+        // Raw Windows drive path: `C:\<non-backslash>` (unlike JSON-escaped `C:\\...`).
+        if index + 3 < len
+            && characters[index].is_ascii_alphabetic()
+            && characters[index + 1] == ':'
+            && characters[index + 2] == '\\'
+            && !matches!(
+                characters[index + 3],
+                '\\' | '"' | '\'' | ' ' | '\t' | '\r' | '\n'
+            )
+        {
+            return true;
+        }
+        // Raw tilde backslash path: `~\<non-backslash>` (unlike JSON-escaped `~\\...`).
+        if index + 2 < len
+            && characters[index] == '~'
+            && characters[index + 1] == '\\'
+            && !matches!(
+                characters[index + 2],
+                '\\' | '"' | '\'' | ' ' | '\t' | '\r' | '\n'
+            )
+        {
+            return true;
+        }
+        // Raw UNC path: `\\<host>\<share>` (exactly two leading backslashes and
+        // a single share separator, unlike JSON-escaped `\\\\host\\share` or `\\n`).
+        if index + 4 < len
+            && characters[index] == '\\'
+            && characters[index + 1] == '\\'
+            && (index == 0 || characters[index - 1] != '\\')
+            && !matches!(
+                characters[index + 2],
+                '\\' | '/' | '"' | '\'' | ' ' | '\t' | '\r' | '\n'
+            )
+        {
+            let mut cursor = index + 2;
+            while cursor < len
+                && !is_path_delimiter(characters[cursor])
+                && !characters[cursor].is_whitespace()
+                && !matches!(characters[cursor], '\\' | '/')
+            {
+                cursor += 1;
+            }
+            if cursor + 1 < len
+                && characters[cursor] == '\\'
+                && !matches!(
+                    characters[cursor + 1],
+                    '\\' | '/' | '"' | '\'' | ' ' | '\t' | '\r' | '\n'
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn redact_absolute_and_tilde_paths(input: &str) -> String {
     let characters: Vec<char> = input.chars().collect();
     let mut output = String::with_capacity(input.len());
@@ -1668,14 +1857,7 @@ fn redact_absolute_and_tilde_paths(input: &str) -> String {
         let starts_tilde = characters[index] == '~'
             && index + 1 < characters.len()
             && matches!(characters[index + 1], '/' | '\\');
-        let boundary_ok = index == 0
-            || characters
-                .get(index - 1)
-                .map(|previous| {
-                    previous.is_whitespace()
-                        || matches!(*previous, '=' | ':' | '(' | '[' | '{' | '`' | '"' | '\'')
-                })
-                .unwrap_or(true);
+        let boundary_ok = is_path_boundary_before(&characters, index);
         if !(starts_unc
             || starts_escaped_unc
             || starts_windows_absolute
@@ -2877,5 +3059,400 @@ mod tests {
                 .expect("valid inner json");
         assert_eq!(inner["Authorization"].as_str(), Some("[REDACTED]"));
         assert_eq!(inner["ok"].as_i64(), Some(1));
+    }
+
+    #[test]
+    fn quoted_raw_windows_unc_and_tilde_paths_are_redacted_in_direct_and_logger_calls() {
+        let direct_cases = [
+            (
+                r#"open '\\server\share\secret.txt'"#,
+                "open '<ABS_PATH>'",
+                &["server", "share", "secret.txt"][..],
+            ),
+            (
+                r#"open '\\server\share\.ssh\id_ed25519'"#,
+                "open '<SENSITIVE_PATH>'",
+                &["server", "share", "id_ed25519"][..],
+            ),
+            (
+                r#"open '\\nas\backup\readme.txt'"#,
+                "open '<ABS_PATH>'",
+                &["nas", "backup", "readme.txt"][..],
+            ),
+            (
+                r#"open "C:\temp\notes.txt""#,
+                r#"open "<ABS_PATH>""#,
+                &["temp", "notes.txt"][..],
+            ),
+            (
+                r#"open "D:\backup\readme.txt""#,
+                r#"open "<ABS_PATH>""#,
+                &["backup", "readme.txt"][..],
+            ),
+            (
+                r#"open "E:\foo\bar\notes.txt""#,
+                r#"open "<ABS_PATH>""#,
+                &["foo", "bar", "notes.txt"][..],
+            ),
+            (
+                r#"open "C:\notes\readme.txt""#,
+                r#"open "<ABS_PATH>""#,
+                &["notes", "readme.txt"][..],
+            ),
+            (
+                r#"open "C:\readme\temp.txt""#,
+                r#"open "<ABS_PATH>""#,
+                &["readme", "temp.txt"][..],
+            ),
+            (
+                r#"open "C:\u0041\notes.txt""#,
+                r#"open "<ABS_PATH>""#,
+                &["u0041", "notes.txt"][..],
+            ),
+            (
+                r#"msg="opened C:\temp\notes.txt with api_key=mysecret""#,
+                r#"msg="opened <ABS_PATH> with api_key=[REDACTED]""#,
+                &["temp", "notes.txt", "mysecret"][..],
+            ),
+            (
+                r#"msg='opened \\server\share\secret.txt with api_key=mysecret'"#,
+                "msg='opened <ABS_PATH> with api_key=[REDACTED]'",
+                &["server", "share", "secret.txt", "mysecret"][..],
+            ),
+            (
+                r#"open "~\notes.txt""#,
+                r#"open "<HOME>""#,
+                &["notes.txt"][..],
+            ),
+            (
+                r#"open "~\temp\readme.txt""#,
+                r#"open "<HOME>""#,
+                &["temp", "readme.txt"][..],
+            ),
+            (r#"open '~\notes.txt'"#, "open '<HOME>'", &["notes.txt"][..]),
+            (
+                r#"open "\\nas\backup\readme.txt""#,
+                r#"open "<ABS_PATH>""#,
+                &["nas", "backup", "readme.txt"][..],
+            ),
+            (
+                r#"open "\\files\team\notes.txt""#,
+                r#"open "<ABS_PATH>""#,
+                &["files", "team", "notes.txt"][..],
+            ),
+            (
+                r#"{"path":"C:\\temp\\notes.txt"}"#,
+                r#"{"path":"<ABS_PATH>"}"#,
+                &["temp", "notes.txt"][..],
+            ),
+            (
+                r#"{"path":"~\\notes.txt"}"#,
+                r#"{"path":"<HOME>"}"#,
+                &["notes.txt"][..],
+            ),
+            (
+                r#"{"path":"\\\\files\\team\\notes.txt"}"#,
+                r#"{"path":"<ABS_PATH>"}"#,
+                &["files", "team", "notes.txt"][..],
+            ),
+        ];
+
+        let sink = Arc::new(MemorySink::new());
+        let logger = Logger::with_shared_sink(sink.clone());
+
+        for (index, (input, expected, forbidden)) in direct_cases.iter().enumerate() {
+            let redacted = redact_sensitive(input);
+            assert_eq!(redacted, *expected, "direct mismatch for {input}");
+            for token in *forbidden {
+                assert!(
+                    !redacted.contains(token),
+                    "direct leak ({token}) in {redacted} for {input}"
+                );
+            }
+            assert_eq!(
+                redact_sensitive(&redacted),
+                redacted,
+                "quoted path redaction must be idempotent for {input}"
+            );
+
+            logger
+                .emit(
+                    LogLevel::Warn,
+                    LogLayer::Proc,
+                    "proc.quoted_path",
+                    &format!("corr-qpath-{index}"),
+                    input,
+                )
+                .expect("emit quoted path");
+            let lines = sink.lines().expect("lines");
+            let line = lines.last().expect("last line");
+            for token in *forbidden {
+                assert!(
+                    !line.contains(token),
+                    "logger leak ({token}) in {line} for {input}"
+                );
+            }
+            let parsed: serde_json::Value = serde_json::from_str(line).expect("valid jsonl");
+            assert_eq!(parsed["msg"].as_str(), Some(*expected));
+        }
+
+        // Direct sink write of JSON-serialized raw quoted paths must also redact.
+        let direct_sink = MemorySink::new();
+        direct_sink
+            .write_line(
+                r#"{"msg":"open \"C:\\temp\\notes.txt\" and '\\\\server\\share\\secret.txt'"}"#,
+            )
+            .expect("write direct sink");
+        let direct_lines = direct_sink.lines().expect("direct lines");
+        assert_eq!(direct_lines.len(), 1);
+        assert!(!direct_lines[0].contains("temp"), "{}", direct_lines[0]);
+        assert!(!direct_lines[0].contains("server"), "{}", direct_lines[0]);
+        let parsed_direct: serde_json::Value =
+            serde_json::from_str(&direct_lines[0]).expect("valid json");
+        assert_eq!(
+            parsed_direct["msg"].as_str(),
+            Some(r#"open "<ABS_PATH>" and '<ABS_PATH>'"#)
+        );
+
+        // System paths and ordinary JSON escapes remain preserved.
+        assert_eq!(
+            redact_sensitive(r#"exec "C:\Windows\System32\cmd.exe""#),
+            r#"exec "C:\Windows\System32\cmd.exe""#
+        );
+        assert_eq!(
+            redact_sensitive(r#"{"exe":"C:\\Windows\\System32\\cmd.exe"}"#),
+            r#"{"exe":"C:\\Windows\\System32\\cmd.exe"}"#
+        );
+        assert_eq!(
+            redact_sensitive(r#"{"msg":"line1\nline2\tcol"}"#),
+            r#"{"msg":"line1\nline2\tcol"}"#
+        );
+        assert_eq!(redact_sensitive(r#"{"sep":"\\n"}"#), r#"{"sep":"\\n"}"#);
+    }
+
+    #[test]
+    fn truncated_unclosed_escaped_json_secrets_and_paths_are_redacted() {
+        let cases = [
+            (
+                r#"{"outer":"{\"api_key\":\"truncated-secret"#,
+                "truncated-secret",
+                "[REDACTED]",
+            ),
+            (
+                r#"{"outer":"{\"api_key\":\"truncated-secret\""#,
+                "truncated-secret",
+                "[REDACTED]",
+            ),
+            (
+                r#"{"outer":"{\"api_key\":\"truncated-secret\"#,
+                "truncated-secret",
+                "[REDACTED]",
+            ),
+            (
+                r#"{"outer":"{\\\"api_key\\\":\\\"double-truncated-secret"#,
+                "double-truncated-secret",
+                "[REDACTED]",
+            ),
+            (
+                r#"{"outer":"{\\\"api_key\\\":\\\"double-truncated-secret\\\""#,
+                "double-truncated-secret",
+                "[REDACTED]",
+            ),
+            (
+                r#"{"outer":"{\"inner\":\"{\\\"api_key\\\":\\\"triple-truncated-secret"#,
+                "triple-truncated-secret",
+                "[REDACTED]",
+            ),
+            (
+                r#"{"outer":"{\"api\u005fkey\":\"unicode-truncated-secret"#,
+                "unicode-truncated-secret",
+                "[REDACTED]",
+            ),
+            (
+                r#"{"outer":"{\"Authorization\":\"Bearer truncated-bearer-secret"#,
+                "truncated-bearer-secret",
+                "[REDACTED]",
+            ),
+            (
+                r#"{"outer":"{\"Authorization\":\"Bearer truncated-bearer-secret\""#,
+                "truncated-bearer-secret",
+                "[REDACTED]",
+            ),
+            (
+                r#"{"outer":"{\"Authorization\":\"Digest username=\\\"alice\\\", response=\\\"truncated-digest"#,
+                "truncated-digest",
+                "[REDACTED]",
+            ),
+            (
+                r#"{"outer":"{\"path\":\"\\\\\\\\server\\\\share\\\\secret.tx"#,
+                "server",
+                "<ABS_PATH>",
+            ),
+            (
+                r#"{"path":"\\\\server\\share\\secret.tx"#,
+                "server",
+                "<ABS_PATH>",
+            ),
+            (
+                r#"{"ok":"yes","outer":"{\"safe\":\"visible\",\"api_key\":\"sibling-truncated-secret"#,
+                "sibling-truncated-secret",
+                "[REDACTED]",
+            ),
+            (
+                r#"payload='{\"api_key\":\"single-truncated-secret"#,
+                "single-truncated-secret",
+                "[REDACTED]",
+            ),
+            (
+                r#"open "C:\temp\truncated-notes.tx"#,
+                "truncated-notes",
+                "<ABS_PATH>",
+            ),
+            (
+                r#"open '\\server\share\truncated-secret.tx"#,
+                "truncated-secret",
+                "<ABS_PATH>",
+            ),
+        ];
+
+        let sink = Arc::new(MemorySink::new());
+        let logger = Logger::with_shared_sink(sink.clone());
+
+        for (index, (input, secret, expected_marker)) in cases.iter().enumerate() {
+            let redacted = redact_sensitive(input);
+            assert!(!redacted.contains(secret), "direct leak: {redacted}");
+            assert!(
+                redacted.contains(expected_marker),
+                "missing marker {expected_marker}: {redacted}"
+            );
+            assert_eq!(
+                redact_sensitive(&redacted),
+                redacted,
+                "truncated redaction must be idempotent: {redacted}"
+            );
+
+            logger
+                .emit(
+                    LogLevel::Warn,
+                    LogLayer::Proc,
+                    "proc.truncated",
+                    &format!("corr-trunc-{index}"),
+                    input,
+                )
+                .expect("emit truncated");
+            let lines = sink.lines().expect("lines");
+            let line = lines.last().expect("last line");
+            assert!(!line.contains(secret), "logger leak: {line}");
+            let parsed: serde_json::Value = serde_json::from_str(line).expect("valid jsonl");
+            assert!(
+                parsed["msg"]
+                    .as_str()
+                    .is_some_and(|msg| !msg.contains(secret) && msg.contains(expected_marker)),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn url_userinfo_subdelims_double_escaped_auth_and_cli_bearer_flags_are_redacted() {
+        // P2-1: URL userinfo passwords containing `,`, `;`, `}`, `)` (including key-named user).
+        let url_cases = [
+            (
+                "postgres://user:pass,secret@host/db",
+                "postgres://[REDACTED]@host/db",
+                "secret",
+            ),
+            (
+                "postgres://user:pass;secret@host/db",
+                "postgres://[REDACTED]@host/db",
+                "secret",
+            ),
+            (
+                "postgres://user:pass}secret@host/db",
+                "postgres://[REDACTED]@host/db",
+                "secret",
+            ),
+            (
+                "https://token:pass,secret@localhost/api?access_token=qs-secret",
+                "https://[REDACTED]@localhost/api?access_token=[REDACTED]",
+                "secret",
+            ),
+        ];
+        for (input, expected, secret) in url_cases {
+            let redacted = redact_sensitive(input);
+            assert_eq!(redacted, expected, "url mismatch for {input}");
+            assert!(!redacted.contains(secret), "{redacted}");
+            assert_eq!(redact_sensitive(&redacted), redacted);
+        }
+
+        // P2-2: Double-escaped JSON Authorization (Digest and Unicode-key Bearer) preserves valid JSON.
+        let double_digest = r#"{"outer":"{\\\"Authorization\\\":\\\"Digest username=\\\\\\\"alice\\\\\\\", response=\\\\\\\"double-digest-secret\\\\\\\"\\\",\\\"ok\\\":1}"}"#;
+        let redacted_digest = redact_sensitive(double_digest);
+        assert!(
+            !redacted_digest.contains("double-digest-secret"),
+            "{redacted_digest}"
+        );
+        assert_eq!(redact_sensitive(&redacted_digest), redacted_digest);
+        let outer_val: serde_json::Value =
+            serde_json::from_str(&redacted_digest).expect("valid outer json");
+        let layer1 = outer_val["outer"].as_str().expect("layer1 str");
+        let layer2 = decode_json_string_layers(layer1);
+        let inner_val: serde_json::Value =
+            serde_json::from_str(&layer2).expect("valid double-escaped inner json");
+        assert_eq!(inner_val["Authorization"].as_str(), Some("[REDACTED]"));
+        assert_eq!(inner_val["ok"].as_i64(), Some(1));
+
+        let double_unicode_bearer =
+            r#"{"outer":"{\\\"\\u0041uthorization\\\":\\\"Bearer uni-auth-double\\\"}"}"#;
+        let redacted_uni = redact_sensitive(double_unicode_bearer);
+        assert!(!redacted_uni.contains("uni-auth-double"), "{redacted_uni}");
+        assert_eq!(redact_sensitive(&redacted_uni), redacted_uni);
+        let outer_uni: serde_json::Value =
+            serde_json::from_str(&redacted_uni).expect("valid outer uni json");
+        let layer1_uni = outer_uni["outer"].as_str().expect("layer1 uni str");
+        let layer2_uni = decode_json_string_layers(layer1_uni);
+        let inner_uni: serde_json::Value =
+            serde_json::from_str(&layer2_uni).expect("valid inner uni json");
+        assert_eq!(inner_uni["Authorization"].as_str(), Some("[REDACTED]"));
+
+        // P2-3: CLI flags with space-separated auth scheme + credential.
+        let cli_cases = [
+            (
+                "mycli --authorization=Bearer cli-bearer-secret",
+                "mycli --authorization=[REDACTED]",
+                "cli-bearer-secret",
+            ),
+            (
+                "mycli --authorization=Bearer cli-bearer-secret --verbose",
+                "mycli --authorization=[REDACTED] --verbose",
+                "cli-bearer-secret",
+            ),
+            (
+                "mycli --authorization Bearer cli-bearer-secret --verbose",
+                "mycli --authorization [REDACTED] --verbose",
+                "cli-bearer-secret",
+            ),
+            (
+                "mycli --authorization=Basic dXNlcjpwYXNz --verbose",
+                "mycli --authorization=[REDACTED] --verbose",
+                "dXNlcjpwYXNz",
+            ),
+            (
+                r#"mycli --authorization=Digest username="alice", response="cli-digest-secret" --verbose"#,
+                "mycli --authorization=[REDACTED] --verbose",
+                "cli-digest-secret",
+            ),
+            (
+                "auth_token=Bearer inline-bearer-secret ok",
+                "auth_token=[REDACTED] ok",
+                "inline-bearer-secret",
+            ),
+        ];
+        for (input, expected, secret) in cli_cases {
+            let redacted = redact_sensitive(input);
+            assert_eq!(redacted, expected, "cli mismatch for {input}");
+            assert!(!redacted.contains(secret), "{redacted}");
+            assert_eq!(redact_sensitive(&redacted), redacted);
+        }
     }
 }
