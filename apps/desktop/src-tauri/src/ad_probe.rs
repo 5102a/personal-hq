@@ -14,16 +14,25 @@
 //!   `AD_HUB_DESCRIPTOR_MALFORMED`;
 //! - `schema_version` above [`AD_HUB_SUPPORTED_SCHEMA_VERSION`] →
 //!   `AD_HUB_SCHEMA_UNSUPPORTED`;
-//! - any field outside [`AD_HUB_KNOWN_FIELDS`] → `AD_HUB_DESCRIPTOR_UNKNOWN_FIELD`;
+//! - any field outside [`AD_HUB_REQUIRED_FIELDS`] and
+//!   [`AD_HUB_KNOWN_OPTIONAL_FIELDS`] → `AD_HUB_DESCRIPTOR_UNKNOWN_FIELD`;
 //! - `base_url` that is not IPv4 loopback, a token that is not printable ASCII,
 //!   or an `endpoint_id` that is not 64 hex characters → the matching
-//!   `AD_HUB_*_INVALID` code.
+//!   `AD_HUB_*_INVALID` code;
+//! - a known optional field with the wrong type → `AD_HUB_OPTIONAL_FIELD_INVALID`.
+//!
+//! The real AetherDesk descriptor (`apps/software-factory/src/aether/hub-client.ts`
+//! `AetherHubDescriptor`) carries `pid`, `bind_addr`, `device_name` and
+//! `app_version`; those are accepted as typed optional fields, while any field
+//! outside the required and optional sets still fails closed.
 //!
 //! Check order is fixed so the reported code is deterministic: JSON shape →
-//! schema version → unknown fields → `base_url` → `auth_token` → `endpoint_id`.
+//! schema version → unknown fields → `base_url` → `auth_token` → `endpoint_id`
+//! → known optional field types.
 
 use serde::Serialize;
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Descriptor file name used by AetherDesk.
@@ -32,9 +41,21 @@ pub const AD_HUB_DESCRIPTOR_FILE_NAME: &str = "agent-hub.json";
 pub const AD_HUB_SUPPORTED_SCHEMA_VERSION: u64 = 1;
 /// Maximum descriptor size accepted before the file is treated as malformed.
 pub const AD_HUB_MAX_DESCRIPTOR_BYTES: u64 = 64 * 1024;
-/// Every field this adapter accepts. Anything else fails closed.
-pub const AD_HUB_KNOWN_FIELDS: [&str; 4] =
-    ["base_url", "auth_token", "endpoint_id", "schema_version"];
+/// Fields every descriptor must carry and whose values this adapter consumes.
+pub const AD_HUB_REQUIRED_FIELDS: [&str; 3] = ["base_url", "auth_token", "endpoint_id"];
+/// Known optional fields accepted with a type check when present.
+///
+/// `pid`, `bind_addr`, `device_name` and `app_version` are what the real
+/// AetherDesk descriptor carries; `schema_version` is validated before the
+/// unknown-field check. Anything outside the required and optional sets fails
+/// closed.
+pub const AD_HUB_KNOWN_OPTIONAL_FIELDS: [&str; 5] = [
+    "schema_version",
+    "pid",
+    "bind_addr",
+    "device_name",
+    "app_version",
+];
 
 /// Platform variants used by [`resolve_descriptor_path`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +80,8 @@ pub enum AdProbeError {
     DescriptorMalformed,
     /// `schema_version` is not a positive integer, or is unsupported.
     SchemaUnsupported,
-    /// A field outside [`AD_HUB_KNOWN_FIELDS`] is present.
+    /// A field outside [`AD_HUB_REQUIRED_FIELDS`] and
+    /// [`AD_HUB_KNOWN_OPTIONAL_FIELDS`] is present.
     DescriptorUnknownField,
     /// `base_url` is not an IPv4 loopback origin.
     InvalidBaseUrl,
@@ -67,6 +89,8 @@ pub enum AdProbeError {
     InvalidToken,
     /// `endpoint_id` is not 64 hexadecimal characters.
     InvalidEndpointId,
+    /// A known optional field is present with the wrong type.
+    InvalidOptionalField,
 }
 
 impl AdProbeError {
@@ -83,6 +107,7 @@ impl AdProbeError {
             Self::InvalidBaseUrl => "AD_HUB_BASE_URL_INVALID",
             Self::InvalidToken => "AD_HUB_TOKEN_INVALID",
             Self::InvalidEndpointId => "AD_HUB_ENDPOINT_ID_INVALID",
+            Self::InvalidOptionalField => "AD_HUB_OPTIONAL_FIELD_INVALID",
         }
     }
 }
@@ -241,6 +266,29 @@ fn is_valid_endpoint_id(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+fn validate_optional_field(key: &str, value: &serde_json::Value) -> Result<(), AdProbeError> {
+    let valid = match key {
+        "pid" => value
+            .as_u64()
+            .is_some_and(|pid| (1..=u64::from(u32::MAX)).contains(&pid)),
+        "bind_addr" => value.as_str().is_some_and(|text| {
+            !text.is_empty() && text.bytes().all(|byte| (0x21..=0x7E).contains(&byte))
+        }),
+        "device_name" => value
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty() && !text.chars().any(char::is_control)),
+        "app_version" => value
+            .as_str()
+            .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control)),
+        _ => true,
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(AdProbeError::InvalidOptionalField)
+    }
+}
+
 /// Parses and validates descriptor content.
 pub fn parse_descriptor(raw: &str) -> Result<AdHubDescriptor, AdProbeError> {
     let value: serde_json::Value =
@@ -261,10 +309,10 @@ pub fn parse_descriptor(raw: &str) -> Result<AdHubDescriptor, AdProbeError> {
         return Err(AdProbeError::SchemaUnsupported);
     }
 
-    if map
-        .keys()
-        .any(|key| !AD_HUB_KNOWN_FIELDS.contains(&key.as_str()))
-    {
+    if map.keys().any(|key| {
+        !AD_HUB_REQUIRED_FIELDS.contains(&key.as_str())
+            && !AD_HUB_KNOWN_OPTIONAL_FIELDS.contains(&key.as_str())
+    }) {
         return Err(AdProbeError::DescriptorUnknownField);
     }
 
@@ -287,6 +335,15 @@ pub fn parse_descriptor(raw: &str) -> Result<AdHubDescriptor, AdProbeError> {
         .ok_or(AdProbeError::InvalidEndpointId)?
         .to_owned();
 
+    for key in AD_HUB_KNOWN_OPTIONAL_FIELDS {
+        if key == "schema_version" {
+            continue;
+        }
+        if let Some(value) = map.get(key) {
+            validate_optional_field(key, value)?;
+        }
+    }
+
     Ok(AdHubDescriptor {
         base_url,
         endpoint_id,
@@ -308,10 +365,23 @@ pub fn probe_descriptor(path: &Path) -> Result<AdHubDescriptor, AdProbeError> {
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(AdProbeError::DescriptorUnsafePath);
     }
-    if metadata.len() > AD_HUB_MAX_DESCRIPTOR_BYTES {
+    // Bounded read: never trust the metadata length, cap the byte stream at
+    // the limit plus one so growth between metadata and read cannot bypass it.
+    let file = std::fs::File::open(path).map_err(|_| AdProbeError::DescriptorUnreadable)?;
+    if !file
+        .metadata()
+        .map_err(|_| AdProbeError::DescriptorUnreadable)?
+        .is_file()
+    {
+        return Err(AdProbeError::DescriptorUnsafePath);
+    }
+    let mut bytes = Vec::new();
+    file.take(AD_HUB_MAX_DESCRIPTOR_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| AdProbeError::DescriptorUnreadable)?;
+    if bytes.len() as u64 > AD_HUB_MAX_DESCRIPTOR_BYTES {
         return Err(AdProbeError::DescriptorTooLarge);
     }
-    let bytes = std::fs::read(path).map_err(|_| AdProbeError::DescriptorUnreadable)?;
     let raw = std::str::from_utf8(&bytes).map_err(|_| AdProbeError::DescriptorMalformed)?;
     parse_descriptor(raw)
 }
@@ -376,10 +446,89 @@ mod tests {
         document
             .as_object_mut()
             .expect("object")
-            .insert("device_name".to_owned(), json!("synthetic-host"));
+            .insert("unexpected_field".to_owned(), json!("synthetic-host"));
         assert_eq!(
             parse_descriptor(&document.to_string()),
             Err(AdProbeError::DescriptorUnknownField)
+        );
+    }
+
+    #[test]
+    fn real_descriptor_shape_is_accepted_with_its_optional_fields() {
+        let document = json!({
+            "pid": 4242,
+            "bind_addr": "127.0.0.1:41234",
+            "base_url": "http://127.0.0.1:41234",
+            "auth_token": TOKEN,
+            "endpoint_id": ENDPOINT,
+            "device_name": "synthetic-host",
+            "app_version": "0.9.0"
+        });
+        let descriptor = parse_descriptor(&document.to_string()).expect("parse");
+        assert_eq!(descriptor.base_url(), "http://127.0.0.1:41234");
+        assert_eq!(descriptor.endpoint_id(), ENDPOINT);
+        assert_eq!(descriptor.schema_version(), 1);
+        assert_eq!(descriptor.auth_token(), TOKEN);
+        assert!(!format!("{descriptor:?}").contains(TOKEN));
+    }
+
+    #[test]
+    fn optional_fields_are_type_checked_when_present() {
+        for (field, value) in [
+            ("pid", json!(0)),
+            ("pid", json!(-1)),
+            ("pid", json!(1.5)),
+            ("pid", json!("4242")),
+            ("pid", json!(null)),
+            ("bind_addr", json!("")),
+            ("bind_addr", json!("127.0.0.1 41234")),
+            ("bind_addr", json!(41234)),
+            ("bind_addr", json!(null)),
+            ("device_name", json!("")),
+            ("device_name", json!("   ")),
+            ("device_name", json!(7)),
+            ("app_version", json!("")),
+            ("app_version", json!("1.0\n2")),
+            ("app_version", json!(1)),
+        ] {
+            let mut document = valid_document();
+            document
+                .as_object_mut()
+                .expect("object")
+                .insert(field.to_owned(), value.clone());
+            assert_eq!(
+                parse_descriptor(&document.to_string()),
+                Err(AdProbeError::InvalidOptionalField),
+                "must reject {field}={value}"
+            );
+        }
+
+        for (field, value) in [
+            ("pid", json!(1)),
+            ("bind_addr", json!("127.0.0.1:41234")),
+            ("device_name", json!("主机-01")),
+            ("app_version", json!("0.9.0-beta.1")),
+        ] {
+            let mut document = valid_document();
+            document
+                .as_object_mut()
+                .expect("object")
+                .insert(field.to_owned(), value);
+            parse_descriptor(&document.to_string()).expect("valid optional field");
+        }
+    }
+
+    #[test]
+    fn required_field_checks_still_win_over_optional_field_types() {
+        let mut document = valid_document();
+        document
+            .as_object_mut()
+            .expect("object")
+            .insert("pid".to_owned(), json!("not-a-pid"));
+        document.as_object_mut().expect("object").remove("base_url");
+        assert_eq!(
+            parse_descriptor(&document.to_string()),
+            Err(AdProbeError::InvalidBaseUrl)
         );
     }
 
@@ -531,6 +680,10 @@ mod tests {
         assert_eq!(
             AdProbeError::InvalidEndpointId.code(),
             "AD_HUB_ENDPOINT_ID_INVALID"
+        );
+        assert_eq!(
+            AdProbeError::InvalidOptionalField.code(),
+            "AD_HUB_OPTIONAL_FIELD_INVALID"
         );
     }
 
