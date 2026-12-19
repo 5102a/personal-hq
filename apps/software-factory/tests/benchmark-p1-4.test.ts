@@ -180,6 +180,77 @@ test("the three unrun scenarios reject their initial version and accept a refere
   }
 });
 
+test("run-live gates share the case's declared check flags and timeout with the offline check", async () => {
+  interface Gates {
+    deterministic: { name: string; command: string; timeoutSec: number };
+    holdout: { name: string; type: string; command: string; timeoutSec: number };
+  }
+  const { checkFlagsFor, checkTimeoutSecFor, externalCheckGates } = await import(
+    new URL("../../benchmarks/external-check.mjs", import.meta.url).href
+  ) as {
+    checkFlagsFor: (item: Case) => string[];
+    checkTimeoutSecFor: (item: Case) => number;
+    externalCheckGates: (item: Case, options: { smokePath: string }) => Gates;
+  };
+  const gaps = await loadCases("gaps");
+  const streamed = gaps.find(item => item.id === "stream-export")!;
+  assert.deepEqual(checkFlagsFor(streamed), ["--permission", "--allow-child-process"]);
+  assert.equal(checkTimeoutSecFor(streamed), 60);
+  const streamedGates = externalCheckGates(streamed, { smokePath: "C:/tmp/smoke.mjs" });
+  assert.equal(streamedGates.deterministic.command,
+    'node --permission --allow-child-process --allow-fs-read="C:/tmp/smoke.mjs" --allow-fs-read=src "C:/tmp/smoke.mjs" .');
+  assert.equal(streamedGates.deterministic.timeoutSec, 60);
+  assert.equal(streamedGates.holdout.command,
+    'node --permission --allow-child-process --allow-fs-read=verify.mjs --allow-fs-read="{{worktree}}/src" verify.mjs "{{worktree}}"');
+  assert.equal(streamedGates.holdout.timeoutSec, 60);
+
+  const plain = gaps.find(item => item.id === "error-contract")!;
+  assert.deepEqual(checkFlagsFor(plain), ["--permission"]);
+  assert.equal(checkTimeoutSecFor(plain), 10);
+  const plainGates = externalCheckGates(plain, { smokePath: "C:/tmp/smoke.mjs" });
+  assert.equal(plainGates.deterministic.command,
+    'node --permission --allow-fs-read="C:/tmp/smoke.mjs" --allow-fs-read=src "C:/tmp/smoke.mjs" .');
+  assert.equal(plainGates.deterministic.timeoutSec, 10);
+  assert.equal(plainGates.holdout.command,
+    'node --permission --allow-fs-read=verify.mjs --allow-fs-read="{{worktree}}/src" verify.mjs "{{worktree}}"');
+  assert.equal(plainGates.holdout.timeoutSec, 10);
+
+  // Guard: trial.mjs must keep building both gates through the shared module,
+  // never re-introducing a hardcoded `node --permission` gate or 10s gate timeout.
+  const trialSource = fs.readFileSync(fileURLToPath(new URL("../../benchmarks/trial.mjs", import.meta.url)), "utf8");
+  assert.match(trialSource, /from "\.\/external-check\.mjs"/);
+  assert.ok(!trialSource.includes("--permission"), "trial.mjs must not hardcode permission flags");
+  assert.ok(!/timeoutSec\s*:\s*10\b/.test(trialSource), "trial.mjs must not hardcode the 10s gate timeout");
+});
+
+test("the stream-export holdout gate fails without the declared permission flag and passes with it", async t => {
+  const { externalCheckGates } = await import(
+    new URL("../../benchmarks/external-check.mjs", import.meta.url).href
+  ) as { externalCheckGates: (item: Case, options: { smokePath: string }) => { holdout: { command: string; timeoutSec: number } } };
+  const streamed = (await loadCases("gaps")).find(item => item.id === "stream-export")!;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "sf-p14-gate-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const worktree = path.join(root, "repo");
+  const holdoutDir = path.join(root, "holdout", "stream-export");
+  fs.mkdirSync(path.join(worktree, "src"), { recursive: true });
+  fs.mkdirSync(holdoutDir, { recursive: true });
+  for (const [file, source] of Object.entries(references["stream-export"]!)) fs.writeFileSync(path.join(worktree, file), source);
+  fs.writeFileSync(path.join(holdoutDir, "verify.mjs"), streamed.holdout);
+  const withNode = (command: string) => command.replace(/^node /, `"${process.execPath}" `);
+  const gates = externalCheckGates(streamed, { smokePath: path.join(root, "smoke.mjs") });
+
+  const legacy = withNode(`node --permission --allow-fs-read=verify.mjs --allow-fs-read="{{worktree}}/src" verify.mjs "{{worktree}}"`)
+    .replaceAll("{{worktree}}", worktree);
+  const before = spawnSync(legacy, { cwd: holdoutDir, shell: true, encoding: "utf8", timeout: 30000, windowsHide: true });
+  assert.notEqual(before.status, 0, "the legacy gate must fail without --allow-child-process");
+  assert.match(before.stderr, /ERR_ACCESS_DENIED|ChildProcess/, "expected a child-process permission denial: " + before.stderr.slice(-300));
+
+  assert.equal(gates.holdout.timeoutSec, 60);
+  const after = spawnSync(withNode(gates.holdout.command).replaceAll("{{worktree}}", worktree),
+    { cwd: holdoutDir, shell: true, encoding: "utf8", timeout: gates.holdout.timeoutSec * 1000, windowsHide: true });
+  assert.equal(after.status, 0, "the declared gate must pass the reference fix: " + after.stderr.slice(-300));
+});
+
 test("the baseline CLI still reports complete pairing and the remaining gap list", () => {
   const cli = fileURLToPath(new URL("../src/benchmark/cli.js", import.meta.url));
   const results = fileURLToPath(new URL("../../benchmarks/results/codex-patch-20261217.json", import.meta.url));

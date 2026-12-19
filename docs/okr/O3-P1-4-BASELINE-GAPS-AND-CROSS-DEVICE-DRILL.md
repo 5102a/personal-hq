@@ -40,7 +40,8 @@
 
 - 三个新场景的外部检查与既有 12 个场景同构：初始版本必须在公开与隐藏检查上失败（`ERR_ASSERTION`），参考修复必须两项全过（见 §3 的实测）。
 - `path-roundtrip` 的离线检查只在**单机**验证可移植清单逻辑（两种分隔符、双向往返、摘要一致、拒绝绝对路径与上级跳转），**不等于**真实 Windows↔macOS 文件系统往返；后者随 §4 演练一并留待 Mac 上线。
-- `stream-export` 的隐藏检查需要独立子进程度量峰值 RSS，因此该场景在 `trial.mjs` 中声明 `checkFlags: ["--allow-child-process"]` 与 `checkTimeoutSec: 60`；其余场景保持默认的 10 秒与原权限集。
+- `stream-export` 的隐藏检查需要独立子进程度量峰值 RSS，因此该场景声明 `checkFlags: ["--allow-child-process"]` 与 `checkTimeoutSec: 60`；其余场景保持默认（无额外标志、10 秒）。离线 `check` 与 `run-live` 的 WorkOrder 门禁（`deterministic` smoke 与 `holdout` command）**统一由 `benchmarks/external-check.mjs` 从同一份场景声明生成命令与 `timeoutSec`**，不存在两套硬编码。
+- **取舍与适用范围（`--allow-child-process`）**：该标志使 `stream-export` 的外部检查进程及 `run-live` 对应的 smoke/holdout 门禁进程获得派生子进程的权限，**确实削弱了检查进程侧的沙箱隔离**——被测 `src/export.mjs` 在该进程内被导入执行，理论上可借此派生进程。基准夹具是受控合成代码、不是不可信输入，故接受该取舍；该标志只作用于外部检查/门禁进程，不授予编码代理（Codex 只读沙箱与 WorkOrder 的 `allowedPaths`/`forbiddenPaths` 约束不变），也**不得**被当作对不可信候选代码的安全边界。除 `stream-export` 外，其余 14 个场景的检查与全部门禁均为 `--permission` 且不含 `--allow-child-process`。
 - 15 个场景的 id 覆盖由 `tests/benchmark-p1-4.test.ts` 断言（6 个 case 模块与 `scenarios.json` 一一对应）。
 
 ---
@@ -62,11 +63,16 @@ node benchmarks/drill-check.mjs benchmarks/cross-device-drill.template.json --re
 | --- | --- | ---: |
 | `node benchmarks/trial.mjs check <新的绝对目录> all` | 15 个场景全部完成基线检查；`error-contract`、`stream-export`、`path-roundtrip` 三行均为 `true true`（初始版本在公开与隐藏检查上均以 `ERR_ASSERTION` 失败），`indexed-lookup` 为 `false true`（性能场景公开检查先通过） | 0 |
 | `node dist/src/benchmark/cli.js --trials benchmarks/results/codex-patch-20261217.json` | `real.matchedTrials = 12`、`real.unmatched = []`、`real.missingScenarios = ["error-contract","stream-export","path-roundtrip"]`；`synthetic.matchedTrials = 0`、`synthetic.missingScenarios` 长度 15 | 0 |
-| `node --test dist/tests/benchmark-p1-4.test.js` | 4 项通过（覆盖、初始失败/参考修复通过、CLI 配对与缺口、演练记录 fail-closed） | 0 |
+| `node --test dist/tests/benchmark-p1-4.test.js` | 6 项通过（覆盖、初始失败/参考修复通过、共享门禁声明回归、门禁权限前后对照、CLI 配对与缺口、演练记录 fail-closed） | 0 |
+| `node --test --test-concurrency=1 dist/tests/benchmark-v09.test.js dist/tests/benchmark-trial.test.js dist/tests/benchmark-holdout.test.js dist/tests/benchmark-p1-4.test.js` | 20 项通过 | 0 |
 | `node benchmarks/drill-check.mjs benchmarks/cross-device-drill.template.json` | `{"ok":true,"status":"not-executed","executed":false,"errors":[]}` | 0 |
 | 同上加 `--require-passed` | `{"ok":false,"status":"not-executed","errors":["passed real two-device evidence is required"]}` | 1 |
 
 补充（**一次性本地参考解复核，非基线结果**）：`stream-export` 参考流式实现的一次本地隐藏检查输出 `{"baseMedian":453940,"candMedian":100484,"ratio":0.221}`（单位 KB）。该数值只用于确认外部检查能区分整表与流式实现，**不得**作为基线配对数据或性能结论。
+
+**run-live 门禁与检查共用声明（P1 修复）**：`run-live` 的 WorkOrder 门禁不再硬编码 `--permission` 与 `timeoutSec: 10`，而是与离线 `check` 同样读取场景声明的 `checkFlags` / `checkTimeoutSec`（`benchmarks/external-check.mjs`）。等价门禁命令（在 `stream-export` 的 holdout 目录运行参考修复）的前后对照：修复前 `node --permission --allow-fs-read=verify.mjs --allow-fs-read="<worktree>/src" verify.mjs "<worktree>"` 以 `ERR_ACCESS_DENIED`（ChildProcess）失败，退出码 1；修复后生成的命令带 `--allow-child-process` 且 60 秒超时，退出码 0。该回归由 `tests/benchmark-p1-4.test.ts` 的共享声明与前后对照两条测试覆盖；**本轮未执行真实 `run-live`**（需授权的 Codex CLI 与额度），因此不产生任何新的真实配对数据。
+
+**分片权重登记**：`tests/benchmark-p1-4.test.ts` 已登记进 `apps/software-factory/scripts/test-shard-weights.json` 的 `benchmark-p1-4.test.js`（21.0s），不再走字节大小回退（此前回退值约 10.82s）；登记依据为 PR #65 Windows CI 中 4 项版本实测 15.8s 加上本次新增两条回归测试的本地耗时约 5.2s（完整文件隔离实测 `duration_ms = 18934`，Windows，2026-12-20）。若后续 CI 实测明显偏离，按 `apps/software-factory/docs/CI-BASELINE.md` §6 从最新成功运行重新汇总权重。本分支已合入当时最新 `origin/main`（含 PR #62/#63/#64），PR CI 基于分片后的 `ci.yml` 运行。
 
 ---
 
@@ -101,6 +107,7 @@ node benchmarks/drill-check.mjs benchmarks/cross-device-drill.template.json --re
 
 - 记录文件：`schema = "o3-cross-device-drill/v1"`，字段与模板一致：`drillId`、`executed`、`verdict`、`platforms`（必须恰好包含 `win32` 与 `darwin`）、`transport`（必须为 `aether-hub`）、`startedAt`/`completedAt`、`environment`、`scenarios`、`limitations`。
 - 校验器：`apps/software-factory/benchmarks/drill-check.mjs`（只读，不执行演练、不联网、不写文件）。
+- **限制（务必知悉）**：校验器**只校验结构、枚举、时间戳自洽与文字声明，无法验证证据真实性**——它不联网、不读取 `evidenceRef` 指向的记录，也不能证明确实在两台真实设备上执行过或结果确为 `passed`；记录中的 `executed: true`、`source: "real"`、`evidenceRef` 均为填写者自报。通过 `--require-passed`（退出码 0）只表示“记录在结构上自洽且声明全部真实通过”，**不等于演练已被验证**，必须由独立复核者核对脱敏证据后才能认定。未执行模板的 `not-executed` 状态本身也不是演练证据。
 
 ```sh
 node benchmarks/drill-check.mjs <record.json>                 # 结构与自洽性检查
@@ -127,7 +134,7 @@ Fail-closed 规则（任一命中即 `ok: false`、退出码 1）：
 
 ## 5. 未验证项与阻塞
 
-1. **真实三方配对未跑**：`error-contract`、`stream-export`、`path-roundtrip` 尚无 harness/native/managed 真实回执，`real.missingScenarios` 仍为该 3 项。补齐需要授权的 Codex CLI 与模型额度（`node benchmarks/trial.mjs run-live ...`）。
+1. **真实三方配对未跑**：`error-contract`、`stream-export`、`path-roundtrip` 尚无 harness/native/managed 真实回执，`real.missingScenarios` 仍为该 3 项。补齐需要授权的 Codex CLI 与模型额度（`node benchmarks/trial.mjs run-live ...`）。P1 修复只让 `run-live` 门禁与离线检查共用场景声明，**未执行 `run-live`**，不改变该缺口。
 2. **真实跨操作系统路径往返未验证**：`path-roundtrip` 离线检查只覆盖可移植清单逻辑，不等于真实双系统文件系统往返。
 3. **Windows↔Mac AD 跨设备恢复演练未执行**（Mac 离线 + 需用户显式授权）；本轮无任何跨设备实测证据。
 4. 现有同机恢复证据（`NATIVE-RECOVERY-20261218.md`）明确不含跨设备迁移、AD Hub 自身重启与凭据轮换，本方案不改变该边界。
