@@ -17,11 +17,17 @@ function fixture(t: TestContext, options: {
   rejectReview?: boolean;
   escapeScope?: boolean;
   invalidOutput?: boolean;
+  worktreeAlias?: boolean;
 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sf-native-engine-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
   const repo = path.join(dir, "repo");
   fs.mkdirSync(repo);
+  if (options.worktreeAlias) {
+    fs.mkdirSync(path.join(dir, "worktrees-real"));
+    fs.symlinkSync(path.join(dir, "worktrees-real"), path.join(dir, "worktrees-alias"),
+      process.platform === "win32" ? "junction" : "dir");
+  }
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, windowsHide: true, timeout: 10000 });
   git("init", "-b", "main");
   fs.writeFileSync(path.join(repo, "context.md"), "Fixture context");
@@ -51,7 +57,10 @@ function fixture(t: TestContext, options: {
   });
   const configPath = write("factory.yaml", {
     apiVersion: "software-factory/v1", kind: "FactoryConfig", metadata: { name: "native-fixture" },
-    runtime: { runsDir: "runs", silentExecMode: "pythonw", commitMode: "verify-only" },
+    runtime: {
+      runsDir: "runs", silentExecMode: "pythonw", commitMode: "verify-only",
+      ...(options.worktreeAlias ? { worktreesDir: "worktrees-alias" } : {}),
+    },
     decisionGates: { inspect: { downstream: "gate" } },
     providers: {
       planner: { kind: "mock" }, worker: worker("primary"), backup: worker("backup"),
@@ -273,11 +282,14 @@ it("restores a native preview after a confirmed pre-dispatch owner exit", async 
   assert.ok(!fs.existsSync(preview.workspace.worktreePath));
 });
 
-function sessionFixture(t: TestContext, mismatch = false, exitCode = 0) {
-  const setup = fixture(t);
+function sessionFixture(t: TestContext, mismatch = false, exitCode = 0,
+  options: { worktreeAlias?: boolean; transcriptMode?: "cwd" | "real" | "both" } = {}) {
+  const setup = fixture(t, { worktreeAlias: options.worktreeAlias });
   const dir = path.dirname(setup.opts.configPath);
   const script = path.join(dir, "session.cjs");
   const log = path.join(dir, "sessions.jsonl");
+  const transcriptRoots = options.transcriptMode === "real" ? ["real"] :
+    options.transcriptMode === "both" ? ["cwd", "real"] : ["cwd"];
   fs.writeFileSync(script, [
     "#!/usr/bin/env node",
     'const fs = require("node:fs"), args = process.argv.slice(2);',
@@ -285,9 +297,15 @@ function sessionFixture(t: TestContext, mismatch = false, exitCode = 0) {
     'const id = args[args.indexOf(resume ? "--resume" : "--session-id") + 1];',
     'const prompt = fs.readFileSync(0, "utf8");',
     'const path = require("node:path");',
-    'const folder = path.join(process.env.CLAUDE_CONFIG_DIR, "projects", process.cwd().replace(/[^a-zA-Z0-9]/g, "-"));',
-    'fs.mkdirSync(folder, { recursive: true });',
-    'fs.appendFileSync(path.join(folder, id + ".jsonl"), JSON.stringify({sessionId:id, cwd:process.cwd(), type:"assistant", message:{role:"assistant",content:[{type:"text",text:"finished"}]}})+"\\n");',
+    'const cwd = process.cwd();',
+    'const real = fs.realpathSync.native(cwd);',
+    `const roots = ${JSON.stringify(transcriptRoots)};`,
+    'const folders = [...new Set(roots.map(root => root === "cwd" ? cwd : real).map(root =>',
+    '  path.join(process.env.CLAUDE_CONFIG_DIR, "projects", root.replace(/[^a-zA-Z0-9]/g, "-"))))];',
+    'for (const folder of folders) {',
+    '  fs.mkdirSync(folder, { recursive: true });',
+    '  fs.appendFileSync(path.join(folder, id + ".jsonl"), JSON.stringify({sessionId:id, cwd, type:"assistant", message:{role:"assistant",content:[{type:"text",text:"finished"}]}})+"\\n");',
+    '}',
     'fs.appendFileSync(process.env.CALLS, JSON.stringify({id, resume, prompt, args}) + "\\n");',
     'fs.writeFileSync("result.txt", resume ? "done" : "broken");',
     'console.log(JSON.stringify({ type:"result", subtype:"success", is_error:false, result:"finished",',
@@ -412,8 +430,9 @@ it("safe fallback after a missing executable does not inherit a stale session st
   assert.doesNotMatch(receipt.nextAction, /unconfirmed/);
 });
 
-async function interruptedSession(t: TestContext, phase: "verify" | "repair") {
-  const setup = sessionFixture(t);
+async function interruptedSession(t: TestContext, phase: "verify" | "repair",
+  options: { worktreeAlias?: boolean; transcriptMode?: "cwd" | "real" | "both" } = {}) {
+  const setup = sessionFixture(t, false, 0, options);
   const engine = new URL("../src/engine/orchestrator.js", import.meta.url);
   execFileSync(process.execPath, ["--input-type=module", "-e",
     `import {runWorkOrder} from "${engine}";
@@ -477,5 +496,33 @@ it("rechecks transcript after claiming a resume and before dispatching feedback"
   fs.appendFileSync(transcript, "{}\n");
   const result = await start();
   assert.equal(result.status, "failed_error");
+  assert.equal(turns().length, 1);
+});
+
+it("restores a native Claude session recorded under a worktree path alias", async t => {
+  const { opts, apply, turns, runDir } = await interruptedSession(t, "verify",
+    { worktreeAlias: true, transcriptMode: "cwd" });
+  const state = loadRunState(runDir);
+  assert.notEqual(state.worktreePath, fs.realpathSync.native(state.worktreePath));
+  assert.equal((await apply()).applied, true);
+  const passed = await resumeRun(opts);
+  assert.equal(passed.status, "passed", passed.nextAction);
+  assert.equal(turns().length, 2);
+});
+
+it("rejects ambiguous Claude transcripts across worktree path aliases", async t => {
+  const { opts, turns, runDir } = await interruptedSession(t, "repair",
+    { worktreeAlias: true, transcriptMode: "cwd" });
+  const state = loadRunState(runDir);
+  const root = path.join(path.dirname(opts.configPath), "claude", "projects");
+  const aliasFolder = state.worktreePath.replace(/[^a-zA-Z0-9]/g, "-");
+  const canonicalFolder = fs.realpathSync.native(state.worktreePath).replace(/[^a-zA-Z0-9]/g, "-");
+  assert.notEqual(aliasFolder, canonicalFolder);
+  fs.mkdirSync(path.join(root, canonicalFolder), { recursive: true });
+  fs.copyFileSync(path.join(root, aliasFolder, turns()[0].id + ".jsonl"),
+    path.join(root, canonicalFolder, turns()[0].id + ".jsonl"));
+  const plan = await reconcileRun({ runDir, homeDir: opts.homeDir });
+  assert.equal(plan.canApply, false);
+  assert.ok(plan.holds.includes("native_checkpoint_invalid"));
   assert.equal(turns().length, 1);
 });

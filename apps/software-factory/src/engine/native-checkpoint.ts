@@ -36,6 +36,19 @@ function invalid(): never {
   throw new Error("Native checkpoint cannot prove the original session, inputs or workspace. Reconcile before retrying.");
 }
 
+function transcriptProjects(root: string, worktreePath: string, canonicalCwd: string): string[] {
+  const names = new Set<string>();
+  const candidates = new Set<string>();
+  for (const candidate of [worktreePath, path.resolve(worktreePath), canonicalCwd]) {
+    candidates.add(candidate);
+    if (candidate !== canonicalCwd) candidates.add(path.resolve(candidate));
+  }
+  for (const candidate of candidates) {
+    names.add(candidate.replace(/[^a-zA-Z0-9]/g, "-"));
+  }
+  return [...names].map(name => path.join(root, "projects", name));
+}
+
 function transcript({ state, config }: NativeScope) {
   const attempt = state.nativeAttempt;
   if (attempt?.state !== "completed" || !attempt.sessionDigest || !state.worktreeCreated ||
@@ -45,11 +58,27 @@ function transcript({ state, config }: NativeScope) {
   const root = provider.env?.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
   if (!path.isAbsolute(root)) invalid();
   const cwd = fs.realpathSync.native(state.worktreePath);
-  const project = path.join(root, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
-  if (!fs.lstatSync(project).isDirectory()) invalid();
-  const name = fs.readdirSync(project).find(n => /^[a-f0-9-]{36}\.jsonl$/.test(n) &&
-    sha256(n.slice(0, -6)) === attempt.sessionDigest);
-  if (!name) invalid();
+  const matches: Array<{ project: string; name: string }> = [];
+  for (const project of transcriptProjects(root, state.worktreePath, cwd)) {
+    let stat;
+    try {
+      stat = fs.lstatSync(project);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      invalid();
+    }
+    if (!stat.isDirectory()) invalid();
+    for (const name of fs.readdirSync(project)) {
+      if (/^[a-f0-9-]{36}\.jsonl$/.test(name) && sha256(name.slice(0, -6)) === attempt.sessionDigest) {
+        matches.push({ project, name });
+      }
+    }
+  }
+  // Claude may key the project directory by the path the CLI was given
+  // (including Windows 8.3 short paths) or by its canonical real path.
+  // Accept one matching transcript only; duplicate candidates are ambiguous.
+  if (matches.length !== 1) invalid();
+  const { project, name } = matches[0]!;
   const file = path.join(project, name);
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024 * 1024) invalid();
