@@ -40,6 +40,9 @@ jobs:
       - name: Run configuration drift gate
         run: python3 -I -B scripts/check_config_drift.py
 
+      - name: Run configuration drift gate regression tests
+        run: python3 -I -B tests/test_check_config_drift.py
+
       - name: Run OSS hygiene and governance file scan
         run: |
           python3 -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance
