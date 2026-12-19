@@ -13,13 +13,20 @@
 //!   rejected fail-closed (`DESKTOP_DB_VERSION_TOO_NEW`) with **zero writes**,
 //!   so an older desktop can never overwrite a newer database;
 //! - [`open_readonly`] never creates, never writes, and never leaves journal
-//!   files behind for a rollback-journal database.
+//!   files behind for a rollback-journal database;
+//! - a **WAL-mode** database is rejected fail-closed
+//!   (`DESKTOP_DB_WAL_UNSUPPORTED`) *before* SQLite is asked to open it. A
+//!   read-only SQLite connection cannot read a WAL database without side
+//!   effects: it creates `-wal`/`-shm` in the store directory and writes read
+//!   locks into the wal-index. The read-only guarantee is therefore scoped to
+//!   rollback-journal databases, which is what [`open_or_migrate`] creates.
 //!
 //! Errors carry static codes only: no path, no SQL text, and no SQLite message
 //! is retained.
 
 use rusqlite::{Connection, OpenFlags};
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Store file name.
@@ -28,6 +35,12 @@ pub const DESKTOP_DB_FILE_NAME: &str = "desktop.sqlite";
 pub const DESKTOP_DB_SCHEMA_VERSION: i64 = 2;
 /// Backup suffix prefix (`desktop.sqlite.bak.<version>`).
 pub const DESKTOP_DB_BACKUP_SUFFIX: &str = ".bak.";
+
+/// Leading bytes of the SQLite header that carry the magic string and the
+/// file format versions at offsets 18 and 19.
+const SQLITE_HEADER_PREFIX_LEN: usize = 20;
+const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const SQLITE_WAL_FORMAT_VERSION: u8 = 2;
 
 const MIGRATION_TO_1: &str = "
 CREATE TABLE ui_preferences (
@@ -73,6 +86,8 @@ pub enum DesktopDbError {
     OpenFailed,
     /// The stored `user_version` is newer than this build supports.
     VersionTooNew { found: i64, supported: i64 },
+    /// The file is a WAL-mode database, which cannot be read without side effects.
+    WalUnsupported,
     /// A table required by the requested read is absent.
     SchemaMissing,
     /// The pre-upgrade backup could not be written.
@@ -88,6 +103,7 @@ impl DesktopDbError {
             Self::Missing => "DESKTOP_DB_MISSING",
             Self::OpenFailed => "DESKTOP_DB_OPEN_FAILED",
             Self::VersionTooNew { .. } => "DESKTOP_DB_VERSION_TOO_NEW",
+            Self::WalUnsupported => "DESKTOP_DB_WAL_UNSUPPORTED",
             Self::SchemaMissing => "DESKTOP_DB_SCHEMA_MISSING",
             Self::BackupFailed => "DESKTOP_DB_BACKUP_FAILED",
             Self::MigrationFailed => "DESKTOP_DB_MIGRATION_FAILED",
@@ -188,10 +204,40 @@ impl fmt::Debug for DesktopDb {
     }
 }
 
+/// Reads the first bytes of the SQLite header without opening a connection.
+///
+/// Returns `true` only for a real SQLite file whose format versions mark WAL
+/// mode. Any other input (short file, foreign content, unreadable file) returns
+/// `false` and is left to SQLite, so corrupt files keep reporting
+/// [`DesktopDbError::OpenFailed`].
+fn file_marks_wal_mode(path: &Path) -> bool {
+    let mut header = [0u8; SQLITE_HEADER_PREFIX_LEN];
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    file.read_exact(&mut header).is_ok() && header_marks_wal_mode(&header)
+}
+
+/// True when `header` starts with the SQLite magic string and carries a WAL
+/// format version (offsets 18 and 19; `1` is the rollback journal).
+fn header_marks_wal_mode(header: &[u8]) -> bool {
+    header.len() >= SQLITE_HEADER_PREFIX_LEN
+        && header[..SQLITE_MAGIC.len()] == SQLITE_MAGIC[..]
+        && (header[18] == SQLITE_WAL_FORMAT_VERSION || header[19] == SQLITE_WAL_FORMAT_VERSION)
+}
+
 /// Opens the store read-only. Never creates, never writes.
+///
+/// A WAL-mode store fails closed with [`DesktopDbError::WalUnsupported`]: the
+/// WAL format cannot be read without creating `-wal`/`-shm` and writing read
+/// locks into the wal-index, so the file is inspected byte-wise first and
+/// SQLite is never asked to open it.
 pub fn open_readonly(path: &Path) -> Result<DesktopDb, DesktopDbError> {
     if !path.exists() {
         return Err(DesktopDbError::Missing);
+    }
+    if file_marks_wal_mode(path) {
+        return Err(DesktopDbError::WalUnsupported);
     }
     let conn = Connection::open_with_flags(
         path,
@@ -213,6 +259,9 @@ pub fn open_readonly(path: &Path) -> Result<DesktopDb, DesktopDbError> {
 }
 
 /// Reads `PRAGMA user_version` without modifying the file.
+///
+/// Fails closed with [`DesktopDbError::WalUnsupported`] for a WAL-mode store,
+/// exactly like [`open_readonly`].
 pub fn read_user_version(path: &Path) -> Result<i64, DesktopDbError> {
     Ok(open_readonly(path)?.user_version())
 }
@@ -283,6 +332,10 @@ mod tests {
             "DESKTOP_DB_VERSION_TOO_NEW"
         );
         assert_eq!(
+            DesktopDbError::WalUnsupported.code(),
+            "DESKTOP_DB_WAL_UNSUPPORTED"
+        );
+        assert_eq!(
             DesktopDbError::SchemaMissing.code(),
             "DESKTOP_DB_SCHEMA_MISSING"
         );
@@ -294,6 +347,29 @@ mod tests {
             DesktopDbError::MigrationFailed.code(),
             "DESKTOP_DB_MIGRATION_FAILED"
         );
+    }
+
+    #[test]
+    fn wal_mode_is_detected_from_the_header_without_opening_sqlite() {
+        let mut legacy = [0u8; SQLITE_HEADER_PREFIX_LEN];
+        legacy[..SQLITE_MAGIC.len()].copy_from_slice(SQLITE_MAGIC);
+        legacy[18] = 1;
+        legacy[19] = 1;
+        assert!(!header_marks_wal_mode(&legacy));
+
+        let mut wal = legacy;
+        wal[18] = SQLITE_WAL_FORMAT_VERSION;
+        wal[19] = SQLITE_WAL_FORMAT_VERSION;
+        assert!(header_marks_wal_mode(&wal));
+
+        let mut read_only_wal = legacy;
+        read_only_wal[19] = SQLITE_WAL_FORMAT_VERSION;
+        assert!(header_marks_wal_mode(&read_only_wal));
+
+        assert!(!header_marks_wal_mode(
+            b"this is definitely not a sqlite database"
+        ));
+        assert!(!header_marks_wal_mode(&[]));
     }
 
     #[test]
