@@ -1,0 +1,239 @@
+/* M1-05 shell workbench layout. Class names are prefixed `hq-wb-` so this file
+   can coexist with the M1-01 skeleton styles in `src/App.css`. */
+
+.hq-wb-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+}
+
+.hq-wb-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border, #263654);
+  background: var(--panel, #111c33);
+}
+
+.hq-wb-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hq-wb-brand-title {
+  font-weight: 600;
+}
+
+.hq-wb-badge {
+  padding: 1px 6px;
+  border: 1px solid var(--border, #263654);
+  border-radius: 999px;
+  font-size: 12px;
+}
+
+.hq-wb-badge-muted {
+  color: var(--text-muted, #94a3b8);
+}
+
+.hq-wb-topbar-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hq-wb-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--panel-alt, #16233d);
+  font-size: 12px;
+}
+
+.hq-wb-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--border, #263654);
+  border-radius: 4px;
+  background: var(--panel-alt, #16233d);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.hq-wb-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.hq-wb-btn-danger {
+  border-color: var(--danger, #f87171);
+}
+
+.hq-wb-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--warn-border, #78551a);
+  background: var(--warn-bg, #2a210f);
+  color: var(--warn-text, #fde68a);
+  font-size: 13px;
+}
+
+.hq-wb-banner-degraded {
+  display: block;
+}
+
+.hq-wb-banner-title {
+  margin: 0 0 4px;
+  font-weight: 600;
+}
+
+.hq-wb-banner-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.hq-wb-action-error {
+  margin: 0;
+  padding: 4px 14px;
+  color: var(--danger, #f87171);
+  font-size: 13px;
+}
+
+.hq-wb-columns {
+  display: grid;
+  grid-template-columns: minmax(200px, 1fr) minmax(320px, 3fr) minmax(260px, 1fr);
+  gap: 12px;
+  padding: 12px 14px;
+  overflow: hidden;
+  flex: 1;
+}
+
+.hq-wb-sidebar,
+.hq-wb-content,
+.hq-wb-inspector {
+  overflow-y: auto;
+  padding: 10px;
+  border: 1px solid var(--border, #263654);
+  border-radius: 6px;
+  background: var(--panel, #111c33);
+}
+
+.hq-wb-sidebar.is-collapsed,
+.hq-wb-inspector.is-collapsed {
+  padding: 6px;
+}
+
+.hq-wb-panel-title {
+  margin: 10px 0 6px;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted, #94a3b8);
+}
+
+.hq-wb-nav-list,
+.hq-wb-scope-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.hq-wb-nav-item,
+.hq-wb-scope-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.hq-wb-nav-item.is-active,
+.hq-wb-scope-item.is-active {
+  border-color: var(--accent, #38bdf8);
+  background: var(--panel-alt, #16233d);
+}
+
+.hq-wb-nav-stage,
+.hq-wb-scope-factory {
+  font-size: 11px;
+  color: var(--text-muted, #94a3b8);
+}
+
+.hq-wb-card {
+  margin-bottom: 10px;
+  padding: 10px;
+  border: 1px solid var(--border, #263654);
+  border-radius: 6px;
+  background: var(--panel-alt, #16233d);
+}
+
+.hq-wb-card-title {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.hq-wb-card h2,
+.hq-wb-card h3 {
+  margin: 0 0 6px;
+  font-size: 14px;
+}
+
+.hq-wb-muted {
+  color: var(--text-muted, #94a3b8);
+  font-size: 12px;
+}
+
+.hq-wb-kv {
+  margin: 0;
+  display: grid;
+  gap: 4px;
+}
+
+.hq-wb-kv > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hq-wb-kv dt {
+  color: var(--text-muted, #94a3b8);
+  font-size: 12px;
+}
+
+.hq-wb-kv dd {
+  margin: 0;
+  font-size: 12px;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.hq-wb-error-title {
+  margin: 0 0 2px;
+  font-size: 13px;
+}
+
+.hq-wb-error-code {
+  margin: 0 0 4px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  color: var(--warn-text, #fde68a);
+}
+
+.hq-wb-checklist {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+}
