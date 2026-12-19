@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -273,6 +273,63 @@ class ParserFallbackTests(FixtureCase):
             with self.assertRaises(drift.DriftError) as caught:
                 drift.check_repository(self.root)
             self.assertEqual(str(caught.exception), "invalid-yaml:.github/dependabot.yml")
+
+
+class FlowStyleTests(FixtureCase):
+    MODES = (
+        ("pyyaml", nullcontext),
+        ("fallback", lambda: patch.dict(sys.modules, {"yaml": None})),
+    )
+
+    def test_flow_mapping_api_key_matches_across_parsers(self):
+        (self.root / "apps" / "beta" / "settings.yaml").write_text(
+            f'provider: {{apiKey: "{PLAIN_VALUE}"}}\n', encoding="utf-8")
+        for mode, context in self.MODES:
+            with self.subTest(mode=mode), context():
+                findings = drift.check_repository(self.root)
+                self.assertEqual(findings, ["plaintext-apiKey:apps/beta/settings.yaml:provider.apiKey"])
+                code, output = self.run_cli("--json")
+                self.assertEqual(code, 1)
+                self.assertNotIn(PLAIN_VALUE, output)
+
+    def test_flow_provider_mapping_detects_mixed_track(self):
+        (self.root / "apps" / "alpha" / "factory.yaml").write_text(
+            "kind: FactoryConfig\n"
+            "runtime: {transportMode: aether-hub}\n"
+            "providers: {p1: {kind: local-cli}, p2: {kind: aether-a2a}}\n",
+            encoding="utf-8",
+        )
+        for mode, context in self.MODES:
+            with self.subTest(mode=mode), context():
+                self.assertEqual(
+                    drift.check_repository(self.root),
+                    [
+                        "single-track-mixed:apps/alpha/factory.yaml:"
+                        "providers.p1.kind=local-cli with runtime.transportMode=aether-hub",
+                        "single-track-mixed:apps/alpha/factory.yaml:"
+                        "providers mixes local-cli with aether-a2a",
+                    ],
+                )
+                self.assertEqual(self.run_cli()[0], 1)
+
+    def test_malformed_flow_structure_fails_closed(self):
+        cases = (
+            ("apps/beta/settings.yaml", f'provider: {{apiKey: "{PLAIN_VALUE}"\n',
+             "invalid-yaml:apps/beta/settings.yaml"),
+            ("apps/beta/settings.yaml", 'provider: {apiKey: [1, 2\n',
+             "invalid-yaml:apps/beta/settings.yaml"),
+            (".github/dependabot.yml", "version: 2\nupdates: [\n",
+             "invalid-yaml:.github/dependabot.yml"),
+        )
+        for rel, text, expected in cases:
+            build_fixture(self.root)
+            (self.root / rel).write_text(text, encoding="utf-8")
+            for mode, context in self.MODES:
+                with self.subTest(rel=rel, text=text, mode=mode), context():
+                    with self.assertRaises(drift.DriftError) as caught:
+                        drift.check_repository(self.root)
+                    self.assertEqual(str(caught.exception), expected)
+                    self.assertEqual(self.run_cli()[0], 2)
 
 
 @unittest.skipUnless(shutil.which("git"), "git required")
