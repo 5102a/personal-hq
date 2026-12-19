@@ -445,11 +445,18 @@ describe("v0.7 End-to-End Autonomous Trial Suite", () => {
       const invalid = await seedKernel.recovery.reconcileRun(id, factory.id);
       assert(invalid.holds.includes("owner_invalid"));
       assert.equal(loadRunState(dir).status, "running");
+      fs.unlinkSync(path.join(dir, "trace-owner.json"));
       const traceRuntime = new URL("../src/trace/runtime.js", import.meta.url);
-      const deadPid = Number(spawnSync(process.execPath, ["--input-type=module", "-e",
-        `import {claimTraceOwner} from "${traceRuntime}"; claimTraceOwner(process.argv[1]); console.log(process.pid)`, dir],
-      { windowsHide: true, encoding: "utf8" }).stdout.trim());
+      const runDirEnv = { ...process.env, SF_TRACE_RUN_DIR: dir };
+      const deadInstance = spawnSync(process.execPath, ["--input-type=module", "-e",
+        `import {claimTraceOwner} from "${traceRuntime}"; console.log(process.pid); claimTraceOwner(process.env.SF_TRACE_RUN_DIR);`],
+      { windowsHide: true, encoding: "utf8", env: runDirEnv });
+      assert.equal(deadInstance.status, 0, deadInstance.stderr);
+      const deadPid = Number(deadInstance.stdout.trim());
       assert.ok(deadPid > 0 && !isPidAlive(deadPid), "crash simulation must use a genuinely exited process");
+      const deadOwner = JSON.parse(fs.readFileSync(path.join(dir, "trace-owner.json"), "utf8"));
+      assert.equal(deadOwner.pid, deadPid);
+      if (process.platform === "win32") assert.ok(deadOwner.instanceId, "Windows crash owner must carry an instance token");
       recordTrace(dir, { kind: "run", type: "run.created", spanId: "run", status: "running", source: "engine" });
       const preflight = await seedKernel.recovery.reconcileRun(id, factory.id);
       assert.equal(preflight.mode, "startup");
