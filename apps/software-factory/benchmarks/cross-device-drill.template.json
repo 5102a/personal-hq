@@ -1,0 +1,57 @@
+{
+  "schema": "o3-cross-device-drill/v1",
+  "drillId": "win-mac-ad-001",
+  "executed": false,
+  "verdict": "not-executed",
+  "platforms": ["win32", "darwin"],
+  "transport": "aether-hub",
+  "startedAt": null,
+  "completedAt": null,
+  "environment": {
+    "hubVersion": "",
+    "sfVersion": "",
+    "network": "",
+    "modelsUsed": false
+  },
+  "scenarios": [
+    {
+      "id": "handoff-single-writer",
+      "status": "not-run",
+      "source": "not-run",
+      "evidenceRef": "",
+      "observations": "同一 run 交接时只有一端持有有效租约并写入，另一端被 fence 拒绝。"
+    },
+    {
+      "id": "partition-claim-recovery",
+      "status": "not-run",
+      "source": "not-run",
+      "evidenceRef": "",
+      "observations": "领取后断网/离线，恢复后按原 runId 对账，不重复执行也不重复产生副作用。"
+    },
+    {
+      "id": "late-receipt-reconcile",
+      "status": "not-run",
+      "source": "not-run",
+      "evidenceRef": "",
+      "observations": "回执丢失或迟到后按证据对账，结果只入账一次，可追溯到原任务。"
+    },
+    {
+      "id": "cancel-across-device",
+      "status": "not-run",
+      "source": "not-run",
+      "evidenceRef": "",
+      "observations": "一端发起取消，另一端收到确认并释放，保留 cancel_requested，禁止重派与二次取消。"
+    },
+    {
+      "id": "lease-expiry-clock-skew",
+      "status": "not-run",
+      "source": "not-run",
+      "evidenceRef": "",
+      "observations": "两端时钟偏差下租约到期与接管判定正确，未误接管也未提前重放。"
+    }
+  ],
+  "limitations": [
+    "本模板未执行任何真实跨设备演练，状态为 not-executed；不得据此宣称 Windows↔Mac AD 恢复验收通过。",
+    "真实演练需 Mac 端上线、双端 AetherDesk Hub 可互通，并由用户显式授权后在本机外操作；仅记录脱敏证据编号，不写入账号、令牌、主机路径或原始日志。"
+  ]
+}

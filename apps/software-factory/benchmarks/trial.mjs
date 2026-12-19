@@ -14,7 +14,8 @@ import { cases as reliability } from "./cases/reliability.mjs";
 
 import { cases as research } from "./cases/research.mjs";
 import { cases as performanceCases } from "./cases/performance.mjs";
-const cases = [...core, ...features, ...reliability, ...research, ...performanceCases];
+import { cases as gaps } from "./cases/gaps.mjs";
+const cases = [...core, ...features, ...reliability, ...research, ...performanceCases, ...gaps];
 const sha = value => crypto.createHash("sha256").update(value).digest("hex");
 const save = (file, data) => {
   fs.mkdirSync(path.dirname(file), {recursive: true});
@@ -41,14 +42,17 @@ const timeoutSec = 120;
 const extraArgs = ["--ignore-user-config","--disable","shell_tool","--disable","multi_agent","--json",
   "--enable","respect_system_proxy","-c",'windows.sandbox="elevated"'];
 const guard = "This is an isolated JS exercise. Do not use tools, run commands, directly edit files or delegate. For implementation output only JSON with complete write operations (action, path, content) for changed files. Planner and reviewer follow their own requested output format. All source files are in the context. The evaluator runs tests separately. Keep the change minimal.";
-async function check(cwd, file, repo) {
-  const result = await execSilent({ command: process.execPath, cwd, args: ["--permission", "--allow-fs-read="+file,
-    "--allow-fs-read="+path.join(repo,"src"),file,repo], mode:"pythonw", timeoutSec:10 });
+// A case may need extra permission flags (for example isolated child processes) and a longer timeout.
+async function check(cwd, file, repo, flags = [], timeoutSec = 10) {
+  const result = await execSilent({ command: process.execPath, cwd, args: ["--permission", ...flags,
+    "--allow-fs-read="+file, "--allow-fs-read="+path.join(repo,"src"),file,repo], mode:"pythonw", timeoutSec });
   return { ok:result.exitCode===0, assertion:result.stderr.includes("ERR_ASSERTION"), digest:sha(result.stderr.replaceAll(cwd,".")) };
 }
 async function verify(root,item,repo) {
-  const smoke = await check(root,path.join(root,"smoke.mjs"),repo);
-  const holdout = await check(root,path.join(root,"holdout",item.id,"verify.mjs"),repo);
+  const flags = item.checkFlags ?? [];
+  const timeoutSec = item.checkTimeoutSec ?? 10;
+  const smoke = await check(root,path.join(root,"smoke.mjs"),repo,flags,timeoutSec);
+  const holdout = await check(root,path.join(root,"holdout",item.id,"verify.mjs"),repo,flags,timeoutSec);
   return {smoke,holdout};
 }
 function usage(trace) {
