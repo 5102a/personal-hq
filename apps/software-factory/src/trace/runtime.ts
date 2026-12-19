@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  currentProcessInstanceId,
+  isProcessInstanceAlive,
+  isProcessInstanceToken,
+} from "../runtime/process-instance.js";
 import { digest } from "../state/actions.js";
 import type { RunReceipt, RunWait } from "../types.js";
 import type { TraceInput, TraceStatus } from "./model.js";
@@ -12,7 +17,8 @@ import { appendTrace } from "./store.js";
 export function claimTraceOwner(runDir: string) {
   const file = path.join(runDir, "trace-owner.json");
   const nonce = randomUUID();
-  const owner = JSON.stringify({ pid: process.pid, nonce });
+  const instanceId = currentProcessInstanceId();
+  const owner = JSON.stringify({ pid: process.pid, nonce, ...(instanceId ? { instanceId } : {}) });
   const prior = fs.lstatSync(file, { throwIfNoEntry: false });
   if (prior) {
     if (!prior.isFile() || prior.nlink !== 1) throw new Error("Invalid execution owner");
@@ -21,9 +27,16 @@ export function claimTraceOwner(runDir: string) {
     if (!Number.isSafeInteger(existing.pid) || existing.pid <= 0 || !existing.nonce) {
       throw new Error("Invalid execution owner");
     }
+    if (existing.instanceId !== undefined && !isProcessInstanceToken(existing.instanceId)) {
+      throw new Error("Invalid execution owner");
+    }
     try {
       process.kill(existing.pid, 0);
-      throw new Error("Run is still held by an active execution");
+      // On Windows a PID can be reused immediately after the original process
+      // exits. Its process-instance pipe proves whether that instance survives.
+      if (!existing.instanceId || isProcessInstanceAlive(existing.instanceId) !== false) {
+        throw new Error("Run is still held by an active execution");
+      }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }

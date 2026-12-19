@@ -4,11 +4,11 @@ import path from "node:path";
 import { advanceFlow } from "../compositions/api.js";
 import { sessionIdFor } from "../compositions/session.js";
 import { FlowStore } from "../compositions/store.js";
-import { isPidAlive } from "../daemon/lock.js";
 import { writeJsonAtomic } from "../engine/gate.js";
 import type { SoftwareFactoryKernel } from "../kernel/kernel.js";
 import { getReadyTasks, type DagTaskStatus } from "../parallel/dag.js";
 import { claim } from "../state/actions.js";
+import { isProcessInstanceAlive, parseLockOwner } from "./process-instance.js";
 import type { SignalResult } from "../state/signals.js";
 import type { FactoryEvent, FactoryEventType, FactorySummary, RunWait, SessionSummary } from "../types.js";
 import { isActiveSession } from "./watchdog.js";
@@ -157,9 +157,16 @@ export function readSchedulerLockHolder(lockPath: string): number | null {
   try {
     const raw = fs.readFileSync(lockPath, "utf8").trim();
     if (!raw) return null;
-    const pid = Number(raw.split("-")[0]);
-    if (!Number.isSafeInteger(pid) || pid <= 0) return null;
-    return isPidAlive(pid) ? pid : null;
+    const parsed = parseLockOwner(raw);
+    if (!parsed) return null;
+    if (parsed.instanceId && isProcessInstanceAlive(parsed.instanceId) === false) return null;
+    try {
+      process.kill(parsed.pid, 0);
+      return parsed.pid;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      return code === "EPERM" ? parsed.pid : null;
+    }
   } catch {
     return null;
   }

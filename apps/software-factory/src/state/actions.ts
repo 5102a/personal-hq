@@ -2,6 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { writeJsonAtomic } from "../engine/gate.js";
+import {
+  currentProcessInstanceId,
+  instanceTokenSuffix,
+  isProcessInstanceAlive,
+  parseLockOwner,
+} from "../runtime/process-instance.js";
 
 export function digest(value: unknown): string {
   return crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -10,17 +16,21 @@ export function digest(value: unknown): string {
 // Local filesystem only. A dead process loses ownership, never the pending write record.
 export function claim(file: string, reclaimDead = true): () => void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const owner = `${process.pid}-${crypto.randomUUID()}`;
+  const owner = `${process.pid}-${crypto.randomUUID()}${instanceTokenSuffix(currentProcessInstanceId())}`;
   const temp = `${file}.${owner}`;
   fs.writeFileSync(temp, owner, { flag: "wx" });
   try {
     if (reclaimDead && fs.existsSync(file)) {
       const previous = fs.readFileSync(file, "utf8");
-      const pid = Number(previous.split("-")[0]);
-      if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Invalid lock owner");
+      const parsed = parseLockOwner(previous);
+      if (!parsed) throw new Error("Invalid lock owner");
+      // A process-instance token is authoritative for Windows PID reuse. Old
+      // locks without one keep the conservative PID liveness behavior.
+      const instanceAlive = parsed.instanceId ? isProcessInstanceAlive(parsed.instanceId) : undefined;
+      if (instanceAlive === true) throw new Error("Target already in use");
       try {
-        process.kill(pid, 0);
-        throw new Error("Target already in use");
+        process.kill(parsed.pid, 0);
+        if (instanceAlive !== false) throw new Error("Target already in use");
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
       }

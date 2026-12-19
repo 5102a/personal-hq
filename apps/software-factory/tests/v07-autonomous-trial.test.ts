@@ -46,20 +46,6 @@ async function initGitRepo(repoDir: string): Promise<{ headSha: string }> {
   return { headSha };
 }
 
-function getDeadPid(): number {
-  const res = spawnSync(process.execPath, ["-e", "process.exit(0)"], {
-    windowsHide: true,
-    stdio: "ignore",
-  });
-  if (typeof res.pid === "number" && res.pid > 0 && !isPidAlive(res.pid)) {
-    return res.pid;
-  }
-  for (const candidate of [999_991, 888_881, 777_771]) {
-    if (!isPidAlive(candidate)) return candidate;
-  }
-  throw new Error("Unable to locate a non-alive PID for crash simulation");
-}
-
 async function waitFor<T>(
   probe: () => Promise<T | undefined | null | false> | T | undefined | null | false,
   timeoutMs: number,
@@ -339,7 +325,6 @@ describe("v0.7 End-to-End Autonomous Trial Suite", () => {
     const homeDir = path.join(tmp, "sf-home");
     const repoDir = path.join(tmp, "repo");
     const { headSha } = await initGitRepo(repoDir);
-    const deadPid = getDeadPid();
 
     // Seed factory and crashed sessions prior to server boot
     const seedKernel = createFactoryKernel({ homeDir, autoSeedDefaultFactory: false });
@@ -420,7 +405,7 @@ describe("v0.7 End-to-End Autonomous Trial Suite", () => {
       error: null,
     };
     saveRunState(runDirA, baseRunState);
-    fs.writeFileSync(path.join(runDirA, "trace-owner.json"), JSON.stringify({ pid: deadPid, nonce: "dead-a" }), "utf8");
+    fs.writeFileSync(path.join(runDirA, "trace-owner.json"), JSON.stringify({ pid: 1, nonce: "dead-a" }), "utf8");
 
     // Run B: crashed in mutating build stage with dirty worktree and recorded side effect
     const runIdB = "run-crash-build-b";
@@ -446,7 +431,7 @@ describe("v0.7 End-to-End Autonomous Trial Suite", () => {
       worktreePath: dirtyWorktree,
       worktreeCreated: true,
     });
-    fs.writeFileSync(path.join(runDirB, "trace-owner.json"), JSON.stringify({ pid: deadPid, nonce: "dead-b" }), "utf8");
+    fs.writeFileSync(path.join(runDirB, "trace-owner.json"), JSON.stringify({ pid: 1, nonce: "dead-b" }), "utf8");
     recordSideEffect(factory.rootDir, runDirB, {
       factoryId: factory.id,
       runId: runIdB,
@@ -460,7 +445,11 @@ describe("v0.7 End-to-End Autonomous Trial Suite", () => {
       const invalid = await seedKernel.recovery.reconcileRun(id, factory.id);
       assert(invalid.holds.includes("owner_invalid"));
       assert.equal(loadRunState(dir).status, "running");
-      fs.writeFileSync(path.join(dir, "trace-owner.json"), JSON.stringify({ pid: deadPid, nonce: randomUUID() }));
+      const traceRuntime = new URL("../src/trace/runtime.js", import.meta.url);
+      const deadPid = Number(spawnSync(process.execPath, ["--input-type=module", "-e",
+        `import {claimTraceOwner} from "${traceRuntime}"; claimTraceOwner(process.argv[1]); console.log(process.pid)`, dir],
+      { windowsHide: true, encoding: "utf8" }).stdout.trim());
+      assert.ok(deadPid > 0 && !isPidAlive(deadPid), "crash simulation must use a genuinely exited process");
       recordTrace(dir, { kind: "run", type: "run.created", spanId: "run", status: "running", source: "engine" });
       const preflight = await seedKernel.recovery.reconcileRun(id, factory.id);
       assert.equal(preflight.mode, "startup");
