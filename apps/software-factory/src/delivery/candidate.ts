@@ -70,7 +70,7 @@ function entries(raw: string, format: RegExp) {
 }
 
 // Compare real bytes to Git blob identifiers. Git status/diff could invoke checkout-specific clean filters.
-function inspect(root: string, name: string, algorithm: string, buffer: Buffer, expected: boolean) {
+function inspect(root: string, name: string, algorithm: string, buffer: Buffer, expected: boolean, trackedExecutable: boolean) {
   let file = root;
   const parts = name.split("/");
   for (const dir of parts.slice(0, -1)) {
@@ -100,14 +100,27 @@ function inspect(root: string, name: string, algorithm: string, buffer: Buffer, 
     const after = fs.lstatSync(file);
     if (size !== stat.size || after.ino !== stat.ino || after.dev !== stat.dev ||
         after.ctimeMs !== stat.ctimeMs || after.mtimeMs !== stat.mtimeMs) invalid();
-    const executable = (stat.mode & 0o100) !== 0;
+    // Windows stat does not expose Git's executable bit. Only inherit an unchanged
+    // tracked mode. Bytes still come from the open file, never from the index.
+    const executable = trackedExecutable || (stat.mode & 0o100) !== 0;
     return { oid: (executable ? "100755 " : "100644 ") + blob.digest("hex"), executable, digest: hash?.digest("hex") };
   } finally {
     fs.closeSync(fd);
   }
 }
 
-export function candidateFiles(worktree: string, expectedFiles: string[], baseSha: string): CandidateFile[] {
+// A reviewed read-only input may have been checked out as CRLF from an LF blob.
+// Require both exact object IDs. No filters, mixed endings, staged edits or mode changes.
+function reviewedCheckout(text: string, algorithm: string, current: string, base: string) {
+  const lf = text.replaceAll("\r\n", "\n");
+  if (lf === text || lf.includes("\r") || lf.includes("\0") || lf.replaceAll("\n", "\r\n") !== text) return false;
+  const blob = (value: string) => createHash(algorithm)
+    .update("blob " + Buffer.byteLength(value) + "\0").update(value).digest("hex");
+  return current === "100644 " + blob(text) && base === "100644 " + blob(lf);
+}
+
+export function candidateFiles(worktree: string, expectedFiles: string[], baseSha: string,
+  reviewedInputs?: ReadonlyMap<string, string>): CandidateFile[] {
   try {
     if (typeof baseSha !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(baseSha) ||
         !Array.isArray(expectedFiles) || !fs.lstatSync(worktree).isDirectory()) invalid();
@@ -132,10 +145,16 @@ export function candidateFiles(worktree: string, expectedFiles: string[], baseSh
     const buffer = Buffer.allocUnsafe(64 * 1024);
     for (const name of names) {
       const staged = index.get(name);
-      const current = inspect(root, name, baseSha.length === 40 ? "sha1" : "sha256", buffer, expected.has(name));
+      const base = head.get(name);
+      if (process.platform === "win32" && staged && staged.slice(0, 6) !== (base?.slice(0, 6) ?? "100644")) invalid();
+      const trackedExecutable = process.platform === "win32" && staged?.startsWith("100755 ") === true;
+      const current = inspect(root, name, baseSha.length === 40 ? "sha1" : "sha256", buffer, expected.has(name), trackedExecutable);
       if (!current && !head.has(name) && !staged) invalid();
       if (head.get(name) !== staged && staged !== current?.oid) invalid();
       if (head.get(name) === current?.oid) continue;
+      const input = reviewedInputs?.get(name);
+      if (input !== undefined && !expected.has(name) && current && staged && staged === head.get(name) &&
+          reviewedCheckout(input, baseSha.length === 40 ? "sha1" : "sha256", current.oid, staged)) continue;
       if (!expected.delete(name)) invalid();
       files.push({ path: name, digest: current?.digest ?? null, executable: current?.executable ?? false });
     }

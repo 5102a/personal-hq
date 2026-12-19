@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { withTimeout } from "../exec/deadline.js";
 import fs from "node:fs";
 import os from "node:os";
@@ -87,9 +88,52 @@ export interface A2aTask {
   metadata?: Record<string, unknown>;
 }
 
+export type A2aTaskControl = (method: "tasks/get" | "tasks/cancel", id: string) =>
+  Promise<A2aTask["status"]["state"] | undefined>;
+
+// Bind follow-up calls to the exact Hub and peer used for this dispatch.
+// Each call has its own deadline, independent of the aborted submit signal.
+export function taskControl(url: string, headers: Record<string, string>, onRead?: (task: A2aTask) => void): A2aTaskControl {
+  return async (method, id) => {
+    const rpcId = "sf-" + crypto.randomUUID();
+    try {
+      const response = await fetch(url, {
+        method: "POST", redirect: "error", signal: AbortSignal.timeout(1500),
+        headers: { ...headers, Accept: "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: rpcId, method, params: { id } }),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return undefined;
+      }
+      const rpc = await response.json() as A2aJsonRpcResponse;
+      const task = rpc.result as A2aTask | undefined;
+      if (rpc.jsonrpc === "2.0" && rpc.id === rpcId && !rpc.error && task?.id === id) {
+        if (method === "tasks/get") onRead?.(task);
+        return task.status?.state;
+      }
+    } catch {
+      // A lost or malformed control receipt never authorizes resubmission.
+    }
+    return undefined;
+  };
+}
+
+export function descriptorBinding(descriptor: AetherHubDescriptor): string {
+  return createHash("sha256").update(JSON.stringify([
+    descriptor.endpoint_id, descriptor.base_url, descriptor.auth_token,
+  ])).digest("hex");
+}
+
+export function agentRpcPath(agentId: string, peer?: string): string {
+  return !peer || peer === "local"
+    ? `/a2a/local/${encodeURIComponent(agentId)}/rpc`
+    : `/a2a/peers/${encodeURIComponent(peer)}/${encodeURIComponent(agentId)}/rpc`;
+}
+
 interface A2aObservations {
   signal?: AbortSignal;
-  onDispatch?: (method: "stream" | "send") => void;
+  onDispatch?: (method: "stream" | "send", control: A2aTaskControl, binding: string) => void;
   onTask?: (taskId?: string, state?: A2aTask["status"]["state"], timestamp?: string) => void;
 }
 
@@ -215,9 +259,10 @@ export class AetherHubClient {
       timeoutSec?: number;
       signal?: AbortSignal;
       headers?: Record<string, string>;
+      descriptor?: AetherHubDescriptor;
     } = {}
   ): Promise<T> {
-    const desc = this.requireDescriptor();
+    const desc = opts.descriptor ?? this.requireDescriptor();
     const url = `${desc.base_url.replace(/\/+$/, "")}${endpointPath}`;
     const headers: Record<string, string> = {
       ...(opts.headers ?? {}),
@@ -307,10 +352,7 @@ export class AetherHubClient {
     onDelta?: (delta: { text: string; state?: string; isFinal: boolean }) => void;
   }): Promise<A2aTask> {
     const desc = this.requireDescriptor();
-    const rpcPath =
-      !opts.peer || opts.peer === "local"
-        ? `/a2a/local/${encodeURIComponent(opts.agentId)}/rpc`
-        : `/a2a/peers/${encodeURIComponent(opts.peer)}/${encodeURIComponent(opts.agentId)}/rpc`;
+    const rpcPath = agentRpcPath(opts.agentId, opts.peer);
     const url = `${desc.base_url.replace(/\/+$/, "")}${rpcPath}`;
 
     const rpcBody = {
@@ -336,7 +378,8 @@ export class AetherHubClient {
       headers["X-Aether-Trace-Id"] = opts.traceId;
     }
 
-    opts.onDispatch?.("stream");
+    opts.signal?.throwIfAborted();
+    opts.onDispatch?.("stream", taskControl(url, headers), descriptorBinding(desc));
     const resp = await fetch(url, {
       method: "POST",
       headers,
@@ -534,10 +577,7 @@ export class AetherHubClient {
     traceId?: string;
     timeoutSec?: number;
   }): Promise<A2aTask> {
-    const rpcPath =
-      !opts.peer || opts.peer === "local"
-        ? `/a2a/local/${encodeURIComponent(opts.agentId)}/rpc`
-        : `/a2a/peers/${encodeURIComponent(opts.peer)}/${encodeURIComponent(opts.agentId)}/rpc`;
+    const rpcPath = agentRpcPath(opts.agentId, opts.peer);
 
     const rpcBody = {
       jsonrpc: "2.0",
@@ -559,8 +599,14 @@ export class AetherHubClient {
       headers["X-Aether-Trace-Id"] = opts.traceId;
     }
 
-    opts.onDispatch?.("send");
+    opts.signal?.throwIfAborted();
+    const descriptor = this.requireDescriptor();
+    const url = descriptor.base_url.replace(/\/+$/, "") + rpcPath;
+    opts.onDispatch?.("send", taskControl(url, {
+      ...headers, Authorization: "Bearer " + descriptor.auth_token, "Content-Type": "application/json",
+    }), descriptorBinding(descriptor));
     const resp = await this.requestJson<A2aJsonRpcResponse>(rpcPath, {
+      descriptor,
       method: "POST",
       body: rpcBody,
       timeoutSec: opts.timeoutSec ?? 600,

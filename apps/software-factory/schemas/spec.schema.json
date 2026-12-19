@@ -7,6 +7,14 @@
   "properties": {
     "apiVersion": { "const": "software-factory/v1" },
     "kind": { "const": "WorkOrder" },
+    "execution": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": { "type": "string", "enum": ["managed", "native", "auto"] }
+      }
+    },
     "metadata": {
       "type": "object",
       "required": ["id", "title", "riskLevel"],

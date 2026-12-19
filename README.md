@@ -11,6 +11,12 @@
 1. **根控制面（纯文本治理骨架）**：提供可迁移、零框架绑定的 `AGENTS.md`、`GOALS.md`、`REGISTRY.md`、`BRIEFING_TEMPLATE.md`、离线契约校验（`scripts/verify_offline.py`、`scripts/check_pr.py`）与项目级 Agent Skills（`.agents/skills/`）。个人真实账本、每日决策单、私有账号映射与本地配置通过 `.gitignore` 严格排除在版本库之外。
 2. **独立应用工作区（`apps/`）**：承载可独立构建、测试与发版的应用包。当前核心应用为 **`apps/software-factory`（`@5102a/software-factory`）**——面向 AI 时代的声明式智能体软件工厂。
 
+## Personal Agent 本地控制面
+
+[使用手册](apps/personal-agent/README.md) · [PA 迭代路线图](apps/personal-agent/docs/ROADMAP.md)
+
+PA 把目标、任务依赖、决策来源、原委托和证据保存在本地 SQLite 中，供获授权的新会话接手。当前支持 SF 本地委托、ACP 隔离母带作业、AAP 本地页面核验和 AD 已知任务查询。[ACP 与 AAP 验收记录](apps/personal-agent/docs/DELEGATION-20261218.md)包含失联、重放及取消边界。
+
 ## 核心应用：`@5102a/software-factory`
 
 - **官方开箱预设 + 本机独立托管目录**：全局安装后首次运行自动在 `~/.software-factory/factories/software-dev/` 物化一份完全可编辑的官方软件研发工厂预设（含 `feature-dev` / `bugfix` / `release` 三条标准流水线），并支持随时新增自定义工厂与 `--factory <id>` 指定派单。
@@ -70,6 +76,7 @@ personal-hq/
 │   ├── workorder-authoring/          # 声明式 WorkOrder 与 Holdout 盲测编排
 │   └── oss-hygiene-check/            # 开源合规与敏感信息离线预检
 ├── apps/
+│   ├── personal-agent/               # 个人目标与委托账本、跨会话接手 CLI
 │   └── software-factory/             # 声明式智能体软件工厂（SDK / CLI / MCP / Server / Web UI）
 ├── ledger/                           # Append-Only 账本规范（真实数据文件由 .gitignore 忽略）
 ├── playbooks/                        # 可复用跨项目 SOP 与离线巡检对照

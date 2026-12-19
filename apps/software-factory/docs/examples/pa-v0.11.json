@@ -1,0 +1,443 @@
+{
+  "capabilities": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "c1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"capabilities"}
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "c1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "capabilities",
+        "operations": ["capabilities","submit","get","list","revise","cancel","exceptions","relayDecision","events"]
+      }
+    }
+  },
+  "submit": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "s1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "submit",
+        "requirementId": "report-1",
+        "idempotencyKey": "key-1",
+        "expectedRevision": 0,
+        "intent": {
+          "goal": "导出月报",
+          "constraints": ["保留原始数据"],
+          "acceptance": [{"criterionId":"csv","text":"可下载 CSV 文件"},{"criterionId":"header","text":"表头包含月份"}],
+          "deliveryTarget": {"target":"report-store","version":"build-1","environment":"demo","level":"live"},
+          "externalRef": "monthly-reports"
+        }
+      }
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "s1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"submit","requirementId":"report-1","revision":1,"outcome":"accepted"}
+    }
+  },
+  "retry": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "s2",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "submit",
+        "requirementId": "report-1",
+        "idempotencyKey": "key-1",
+        "expectedRevision": 0,
+        "intent": {
+          "goal": "导出月报",
+          "constraints": ["保留原始数据"],
+          "acceptance": [{"criterionId":"csv","text":"可下载 CSV 文件"},{"criterionId":"header","text":"表头包含月份"}],
+          "deliveryTarget": {"target":"report-store","version":"build-1","environment":"demo","level":"live"},
+          "externalRef": "monthly-reports"
+        }
+      }
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "s2",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"submit","requirementId":"report-1","revision":1,"outcome":"accepted"}
+    }
+  },
+  "conflict": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "s3",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "submit",
+        "requirementId": "report-1",
+        "idempotencyKey": "key-1",
+        "expectedRevision": 0,
+        "intent": {
+          "goal": "导出月报",
+          "constraints": ["保留原始数据"],
+          "acceptance": [{"criterionId":"csv","text":"可下载 CSV 文件"},{"criterionId":"header","text":"表头包含月份"}],
+          "deliveryTarget": {"target":"report-store","version":"build-2","environment":"demo","level":"live"},
+          "externalRef": "monthly-reports"
+        }
+      }
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAError",
+      "requestId": "s3",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"submit","code":"idempotency_conflict"}
+    }
+  },
+  "exceptions": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "x1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"exceptions","requirementId":"report-1","revision":1}
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "x1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "exceptions",
+        "requirementId": "report-1",
+        "revision": 1,
+        "items": [
+          {
+            "id": "exception-1",
+            "category": "approval_required",
+            "severity": "warning",
+            "summary": "请维护者复核节点",
+            "approval": {
+              "runId": "run-1",
+              "approvalId": "wait-1",
+              "receiptDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "reason": "node_review",
+              "scope": "confirm-node:review",
+              "nodeId": "review"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "relay": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "a1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "relayDecision",
+        "requirementId": "report-1",
+        "expectedRevision": 1,
+        "idempotencyKey": "key-2",
+        "exceptionId": "exception-1",
+        "approval": {
+          "runId": "run-1",
+          "approvalId": "wait-1",
+          "receiptDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "reason": "node_review",
+          "scope": "confirm-node:review",
+          "nodeId": "review"
+        },
+        "decisionRef": "review-record-1"
+      }
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "a1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "relayDecision",
+        "requirementId": "report-1",
+        "revision": 1,
+        "outcome": "forwarded",
+        "exceptionId": "exception-1"
+      }
+    }
+  },
+  "revise": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "r1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "revise",
+        "requirementId": "report-1",
+        "expectedRevision": 1,
+        "idempotencyKey": "key-3",
+        "intent": {
+          "goal": "导出月报",
+          "constraints": ["保留原始数据"],
+          "acceptance": [{"criterionId":"csv","text":"可下载 CSV 文件"},{"criterionId":"header","text":"表头包含月份"}],
+          "deliveryTarget": {"target":"report-store","version":"build-2","environment":"demo","level":"live"},
+          "externalRef": "monthly-reports"
+        }
+      }
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "r1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"revise","requirementId":"report-1","revision":2,"outcome":"accepted"}
+    }
+  },
+  "pending": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "g1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"get","requirementId":"report-1"}
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "g1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "get",
+        "requirementId": "report-1",
+        "revision": 2,
+        "intent": {
+          "goal": "导出月报",
+          "constraints": ["保留原始数据"],
+          "acceptance": [{"criterionId":"csv","text":"可下载 CSV 文件"},{"criterionId":"header","text":"表头包含月份"}],
+          "deliveryTarget": {"target":"report-store","version":"build-2","environment":"demo","level":"live"},
+          "externalRef": "monthly-reports"
+        },
+        "cursor": {"seq":6,"token":"page-6"},
+        "status": "blocked",
+        "criteria": [
+          {
+            "criterionId": "csv",
+            "runId": "run-2",
+            "receiptDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "local": {"status":"passed","evidenceRef":"check-csv"},
+            "delivery": {"status":"confirmed","evidenceRef":"delivery-csv"},
+            "live": {"status":"unknown"}
+          },
+          {
+            "criterionId": "header",
+            "runId": "run-2",
+            "receiptDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "local": {"status":"passed","evidenceRef":"check-header"},
+            "delivery": {"status":"confirmed","evidenceRef":"delivery-header"},
+            "live": {"status":"unknown"}
+          }
+        ],
+        "nextAction": "check_exceptions"
+      }
+    }
+  },
+  "events": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "e1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"events","requirementId":"report-1","after":{"seq":6,"token":"page-6"},"limit":10}
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "e1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "events",
+        "requirementId": "report-1",
+        "revision": 2,
+        "events": [
+          {"eventId":"ev-7","seq":7,"revision":2,"type":"evidence_changed"},
+          {"eventId":"ev-8","seq":8,"revision":2,"type":"status_changed"}
+        ],
+        "next": {"seq":8,"token":"page-8"}
+      }
+    }
+  },
+  "completed": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "g2",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"get","requirementId":"report-1"}
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "g2",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "get",
+        "requirementId": "report-1",
+        "revision": 2,
+        "intent": {
+          "goal": "导出月报",
+          "constraints": ["保留原始数据"],
+          "acceptance": [{"criterionId":"csv","text":"可下载 CSV 文件"},{"criterionId":"header","text":"表头包含月份"}],
+          "deliveryTarget": {"target":"report-store","version":"build-2","environment":"demo","level":"live"},
+          "externalRef": "monthly-reports"
+        },
+        "cursor": {"seq":8,"token":"page-8"},
+        "status": "completed",
+        "criteria": [
+          {
+            "criterionId": "csv",
+            "runId": "run-2",
+            "receiptDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "local": {"status":"passed","evidenceRef":"check-csv"},
+            "delivery": {"status":"confirmed","evidenceRef":"delivery-csv"},
+            "live": {"status":"confirmed","evidenceRef":"live-csv"}
+          },
+          {
+            "criterionId": "header",
+            "runId": "run-2",
+            "receiptDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "local": {"status":"passed","evidenceRef":"check-header"},
+            "delivery": {"status":"confirmed","evidenceRef":"delivery-header"},
+            "live": {"status":"confirmed","evidenceRef":"live-header"}
+          }
+        ],
+        "nextAction": "none"
+      }
+    }
+  },
+  "reopened": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "g3",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"get","requirementId":"report-1"}
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "g3",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "get",
+        "requirementId": "report-1",
+        "revision": 2,
+        "intent": {
+          "goal": "导出月报",
+          "constraints": ["保留原始数据"],
+          "acceptance": [{"criterionId":"csv","text":"可下载 CSV 文件"},{"criterionId":"header","text":"表头包含月份"}],
+          "deliveryTarget": {"target":"report-store","version":"build-2","environment":"demo","level":"live"},
+          "externalRef": "monthly-reports"
+        },
+        "cursor": {"seq":9,"token":"page-9"},
+        "status": "reopened",
+        "criteria": [
+          {
+            "criterionId": "csv",
+            "runId": "run-2",
+            "receiptDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "local": {"status":"passed","evidenceRef":"check-csv"},
+            "delivery": {"status":"confirmed","evidenceRef":"delivery-csv"},
+            "live": {"status":"rolled_back","evidenceRef":"rollback-1"}
+          },
+          {
+            "criterionId": "header",
+            "runId": "run-2",
+            "receiptDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "local": {"status":"passed","evidenceRef":"check-header"},
+            "delivery": {"status":"confirmed","evidenceRef":"delivery-header"},
+            "live": {"status":"rolled_back","evidenceRef":"rollback-1"}
+          }
+        ],
+        "nextAction": "reconcile"
+      }
+    }
+  },
+  "stale": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "k1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"cancel","requirementId":"report-1","idempotencyKey":"key-4","expectedRevision":1}
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAError",
+      "requestId": "k1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"cancel","code":"revision_conflict"}
+    }
+  },
+  "cancel": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "k2",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"cancel","requirementId":"report-1","idempotencyKey":"key-5","expectedRevision":2}
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "k2",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"cancel","requirementId":"report-1","revision":2,"outcome":"cancel_requested"}
+    }
+  },
+  "list": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "l1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"list","externalRef":"monthly-reports","limit":1}
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "l1",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {
+        "op": "list",
+        "items": [{"requirementId":"report-1","revision":1,"status":"accepted"}],
+        "next": "reports-page-2"
+      }
+    }
+  },
+  "listNext": {
+    "request": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PARequest",
+      "requestId": "l2",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"list","externalRef":"monthly-reports","limit":1,"after":"reports-page-2"}
+    },
+    "response": {
+      "apiVersion": "software-factory/pa-v0.11",
+      "kind": "PAResult",
+      "requestId": "l2",
+      "scope": {"factoryId":"sample","projectId":"demo","callerId":"pa-demo"},
+      "body": {"op":"list","items":[{"requirementId":"report-2","revision":3,"status":"running"}]}
+    }
+  }
+}

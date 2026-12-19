@@ -459,7 +459,11 @@ export interface LocalCliProviderConfig {
   reasoningEffort?: ReasoningEffort;
   /** Optional build mode for agy preset: accept-edits | auto */
   agyBuildMode?: "accept-edits" | "auto";
-  /** Optional sandbox mode for codex preset on build: workspace-write | danger-full-access */
+  /** Opt in to read-only Codex output and factory-applied file writes. */
+  codexBuildMode?: "patch";
+  /** Opt in to bounded, same-run repair via a verified Claude session. */
+  claudeNativeSession?: boolean;
+  /** Sandbox for direct Codex builds only. */
   codexBuildSandbox?: "workspace-write" | "danger-full-access";
   timeoutSec?: number;
   env?: Record<string, string>;
@@ -807,8 +811,18 @@ export interface WorkOrderPipelineInline {
   roleOverrides?: Record<string, RoleOverride>;
 }
 
+export type ExecutionMode = "managed" | "native" | "auto";
+
+export interface ExecutionSelection {
+  requested: ExecutionMode;
+  effective: Exclude<ExecutionMode, "auto">;
+  reason: string;
+}
+
 export interface WorkOrder {
   visualAcceptance?: import("./delivery/visual.js").VisualOrder;
+  /** Omission preserves the pre-v0.10 managed pipeline. */
+  execution?: { mode: ExecutionMode };
   executionNodes?: ExecutionNode[];
   apiVersion: "software-factory/v1";
   kind: "WorkOrder";
@@ -964,6 +978,15 @@ export interface WorkItemExecution {
   /** When present the run can only verify this pair of commits. */
   revision?: RevisionRequest & { changeDigest?: string };
   checkpoint?: { cycleId: string; requestId: string; subjectDigest: string; candidateDigest?: string };
+  execution?: ExecutionSelection;
+  /** Latest observed native turn, separate from local run and delivery status. */
+  nativeAttempt?: {
+    providerId: string;
+    round: number;
+    state: "submitted" | "cancel_requested" | "cancel_confirmed" | "unconfirmed" | "completed" | "failed";
+    taskRef?: string;
+    sessionDigest?: string;
+  };
   dependencyRuns?: Record<string, string>;
   resourceId?: string;
   executionNodes?: ExecutionNode[];
@@ -987,7 +1010,11 @@ export interface NodeInstance {
 }
 
 export interface RunState extends WorkItemExecution {
+  /** Only a digest. The resume ticket stays outside the run and worktree. */
+  nativeCheckpoint?: string;
   visualPolicy?: { required: boolean; states: string[] };
+  /** A prior intake pause must not consume a requested preview. */
+  previewPending?: boolean;
   previousRunId?: string;
   workflowVersion?: string;
   approvalProvenance?: "audit" | "strict";
@@ -1196,6 +1223,7 @@ export interface SpecSummary {
 export type FactoryEventType =
   | "flow.updated"
   | "session.created"
+  | "native.checkpoint"
   | "stage.changed"
   | "provider.invoked"
   | "agent.output"

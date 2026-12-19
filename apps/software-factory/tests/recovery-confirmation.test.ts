@@ -302,3 +302,15 @@ test("a new base during confirmation or malformed local evidence blocks recovery
   recordTrace(dir, { kind: "run", type: "run.passed", spanId: "run", source: "engine", status: "passed" });
   assert((await inspect("busy")).holds.includes("trace_unconfirmed"));
 });
+
+test("persisted native attempts prevent replay even before the dispatch trace is flushed", async t => {
+  const { seed, inspect } = fixture(t);
+  for (const state of ["submitted", "cancel_requested", "unconfirmed"]) {
+    seed(state, { nativeAttempt: { providerId: "worker", round: 1, state, taskRef: "task:" + "a".repeat(64) } });
+    const result = await inspect(state);
+    assert.equal(result.canApply, false);
+    assert.ok(result.holds.includes("remote_task_unconfirmed"));
+  }
+  seed("local", { nativeAttempt: { providerId: "worker", round: 1, state: "unconfirmed", sessionDigest: "b".repeat(64) } });
+  assert.ok((await inspect("local")).holds.includes("child_unconfirmed"));
+});

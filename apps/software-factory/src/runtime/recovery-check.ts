@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { needsNativeReconciliation } from "../engine/execution.js";
 import { resourceLockPath } from "../engine/execution-nodes.js";
 import { digest } from "../state/actions.js";
 import { readTrace, traceStamp } from "../trace/store.js";
@@ -45,7 +46,13 @@ export function recoveryCheck(dir: string, state: RunState, factoryId: string, h
       !["run.created", "run.resumed"].includes(latest.type)) holds.add("trace_unconfirmed");
   const sent = new Set<string>();
   const remote = (provider?: string) => provider && config?.providers[provider]?.kind === "aether-a2a";
-  let attempted = false;
+  // Durable adapter observations survive a crash between the provider reply
+  // and trace finalization. A quiet journal cannot disprove a prior dispatch.
+  let attempted = !!state.nativeAttempt;
+  if (state.nativeAttempt && needsNativeReconciliation(state)) {
+    if (state.nativeAttempt.taskRef || remote(state.nativeAttempt.providerId)) holds.add("remote_task_unconfirmed");
+    else holds.add(state.nativeAttempt.sessionDigest ? "child_unconfirmed" : "dispatch_unconfirmed");
+  }
   for (const ev of journal.events) {
     if (ev.kind === "dispatch" && ev.type === "dispatch.sent") {
       sent.add(ev.spanId);

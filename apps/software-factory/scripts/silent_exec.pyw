@@ -102,6 +102,8 @@ def main() -> int:
     stderr_str = ""
     exit_code = -1
     spawn_error = None
+    proc = None
+    spawn_failed = False
 
     try:
         proc = subprocess.Popen(
@@ -130,6 +132,9 @@ def main() -> int:
                 pass
             exit_code = 124
     except Exception as exc:
+        # Only a missing executable before process creation proves non-dispatch.
+        # An exit code of 127 or a communication error does not permit replay.
+        spawn_failed = proc is None and isinstance(exc, FileNotFoundError) and not shell
         spawn_error = str(exc)
         exit_code = 127
 
@@ -141,6 +146,7 @@ def main() -> int:
         "timedOut": timed_out,
         "durationMs": duration_ms,
         "error": spawn_error,
+        "spawnFailed": spawn_failed,
     }
     out_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     return 0

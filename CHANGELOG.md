@@ -8,8 +8,21 @@ for publishable packages such as `@5102a/software-factory`.
 
 ## [Unreleased]
 
+### Added
+
+- Software Factory P0–P5 roadmap, offline paired benchmark and PA delegation contract with synthetic fixtures.
+- Restricted PA delegation for isolated ACP audio mastering and AAP loopback browser checks, with durable operation identity, cancellation and evidence recovery.
+- Local Personal Agent CLI with SQLite-backed goals, dependency checks, handoff history, scoped SF delegation and read-only AD task observations.
+- SF host crash recovery tests and a bounded synthetic PA soak probe.
+- Opt-in local PA delegation through a scoped HTTP listener, SDK and `sf pa`. The host admits each revision separately and verifies retained worktrees, independent reviews and per-criterion evidence.
+- Opt-in Claude checkpoints resume verified turns across processes. Native A2A can recover a completed patch from the original task, confirm cancellation and suppress duplicate requests. Explicit takeover preserves the original scope and independent verification.
+- Optional read-only Codex patch delivery, reproducible CLI trials and receipt checks for timing, token coverage and external acceptance.
+- Opt-in Native WorkOrder execution for local CLI and AetherDesk A2A, with mode selection recorded in run receipts. Legacy orders and auto selection retain the managed pipeline.
+
 ### Fixed
 
+- Preserve preview-only runs across intake approval and startup recovery so confirmation cannot accidentally start a build.
+- Record pinned revision checks as factory-managed verification and reject changed execution selections during recovery.
 - A local CLI builder can report missing input with `SF_WAITING_INPUTS` on the first line. A clean build stops before verification. Resolve the request and start a new run. Partial edits remain available for inspection.
 - Streaming verifier output refreshes the watchdog heartbeat without copying check or holdout text into the trace.
 

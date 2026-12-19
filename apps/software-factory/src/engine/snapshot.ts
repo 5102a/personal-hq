@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { loadContextSnippets } from "../adapters/prompts.js";
 import { resolveRoleDefinition } from "../config/loader.js";
+import { matchesExecution } from "./execution.js";
 import { digest } from "../state/actions.js";
 import type { FactoryConfig, PipelineConfig, RunState, WorkOrder } from "../types.js";
 
@@ -46,6 +47,9 @@ export function runSnapshot(state: RunState, spec: WorkOrder, config: FactoryCon
     spec, config: { ...config, runtime }, pipeline, workflowVersion: state.workflowVersion, runId: state.runId, factory: state.factoryId, specPath: state.specPath,
     repo: fs.realpathSync(state.targetRepo), baseBranch: state.baseBranch, baseSha: state.baseSha,
     revision: state.revision, branch: state.worktreeBranch, path: state.worktreePath, plan: state.plan,
+    // Spec and revision already determine the selection. Keep valid historical digests stable.
+    executionMismatch: matchesExecution(state, spec) ? undefined : state.execution ?? null,
+    previewPending: state.previewPending,
     roles: effectiveRoles(state, spec, config),
     privateChecks: state.revision && spec.gates.holdout?.some(h => h.type === "command")
       ? holdoutDigest(path.dirname(state.configPath), spec.metadata.id) : undefined,

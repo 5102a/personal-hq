@@ -214,6 +214,7 @@ export interface UpsertProjectInput {
 
 export interface CreateWorkOrderInput {
   visualAcceptance?: WorkOrder["visualAcceptance"];
+  execution?: WorkOrder["execution"];
   executionNodes?: WorkOrder["executionNodes"];
   requirementId?: string;
   id: string;
@@ -928,6 +929,7 @@ export class SoftwareFactoryKernel {
         apiVersion: "software-factory/v1",
         kind: "WorkOrder",
         ...(input.visualAcceptance !== undefined ? { visualAcceptance: input.visualAcceptance } : {}),
+        ...(input.execution !== undefined ? { execution: input.execution } : {}),
         ...(input.executionNodes !== undefined ? { executionNodes: input.executionNodes } : {}),
         metadata: {
           id,

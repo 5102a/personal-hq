@@ -54,8 +54,13 @@
   },
   "files": [
     "dist/src/**/*",
+    "dist/schemas/pa-v0.11.schema.json",
     "scripts/claude-review.mjs",
     "scripts/silent_exec.pyw",
+    "docs/PA-CONTRACT-v0.11.md",
+    "docs/PA-ACCEPTANCE-20261218.md",
+    "docs/examples/pa-v0.11.json",
+    "schemas/pa-v0.11.schema.json",
     "docs/visual-acceptance.md",
     "docs/visual-order.yaml",
     "schemas/receipt.schema.json",

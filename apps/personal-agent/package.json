@@ -1,0 +1,14 @@
+{
+  "name": "@5102a/personal-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.12"
+  },
+  "scripts": {
+    "pa": "node src/cli.ts",
+    "test": "node --test tests/*.test.ts",
+    "typecheck": "pnpm --dir ../software-factory exec tsc -p ../personal-agent/tsconfig.json --noEmit"
+  }
+}

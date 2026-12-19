@@ -1,4 +1,8 @@
 export * from "../types.js";
+export { startPaDelegation, type PaDelegationOptions, type PaPlan } from "../pa/delegation.js";
+export { createPaClient, type PaReply } from "../pa/client.js";
+export type { PaGrant } from "../pa/http.js";
+export type { PaMessage, PaScope } from "../pa/protocol.js";
 export { visualCaptureDigest } from "../delivery/visual.js";
 export type { VisualAcceptance, VisualCapture, VisualDecision, VisualEvidence, VisualHost, VisualOrder } from "../delivery/visual.js";
 export type { CheckpointHost, CheckpointMaterial, CheckpointProgress, CheckpointTarget, CheckpointView } from "../delivery/checkpoints.js";
@@ -15,6 +19,8 @@ export type { FlowExplanation, FlowDiagnostic, FlowTraceEntry } from "../composi
 export type { FlowRecommendationRequest, FlowRecommendation } from "../compositions/recommend.js";
 export type { FlowSessionHost, FlowSessionBinding } from "../compositions/session.js";
 export type { StartFlow } from "../compositions/api.js";
+export { recoverAetherTask, type AetherTaskRecoveryRequest, type AetherTaskRecoveryResult } from "../aether/task-recovery.js";
+export type { HarnessAdapter, HarnessCapabilities, BuildRequest } from "../adapters/types.js";
 export type { TraceInput, TraceEvent, TraceStatus, TraceKind, TraceCoverage, TraceJournal } from "../trace/model.js";
 export { projectTrace, type TraceProjection, type TraceSpan } from "../trace/project.js";
 export {

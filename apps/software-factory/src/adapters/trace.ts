@@ -208,12 +208,13 @@ export async function tracedExec(
   }
 }
 
-export function tracedPatch(req: BuildRequest, options: ApplyOperationsOptions): string[] {
+export function tracedPatch(req: BuildRequest, options: ApplyOperationsOptions, preflight?: () => void): string[] {
   if (!options.operations.length) return applyFileOperations(options);
   const call = new ToolCall({
     runtime: req.runtime, providerId: req.providerId, stage: "build", role: req.role?.roleName,
   }, "workspace.patch", JSON.stringify(options.operations));
   try {
+    preflight?.();
     const applied = applyFileOperations(options);
     call.done(JSON.stringify(applied));
     return applied;

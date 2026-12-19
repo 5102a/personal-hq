@@ -52,6 +52,7 @@ import type {
   DeterministicCheck,
   FactoryEvent,
   ExecutionNode,
+  WorkOrder,
   PersistenceScope,
   ReasoningEffort,
   RiskLevel,
@@ -1117,6 +1118,7 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             const created = kernel.factories.createSpec(factoryId, {
               id: String(body.id ?? ""),
               title: typeof body.title === "string" ? body.title : undefined,
+              execution: body.execution as WorkOrder["execution"],
               executionNodes: body.executionNodes as ExecutionNode[] | undefined,
               visualAcceptance: body.visualAcceptance as import("../delivery/visual.js").VisualOrder | undefined,
               requirementId: typeof body.requirementId === "string" ? body.requirementId : undefined,
