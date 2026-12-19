@@ -290,6 +290,7 @@ function sessionFixture(t: TestContext, mismatch = false, exitCode = 0,
   const log = path.join(dir, "sessions.jsonl");
   const transcriptRoots = options.transcriptMode === "real" ? ["real"] :
     options.transcriptMode === "both" ? ["cwd", "real"] : ["cwd"];
+  const worktreeAlias = options.worktreeAlias ? path.join(dir, "worktrees-alias", "fixture-run") : "";
   fs.writeFileSync(script, [
     "#!/usr/bin/env node",
     'const fs = require("node:fs"), args = process.argv.slice(2);',
@@ -297,7 +298,7 @@ function sessionFixture(t: TestContext, mismatch = false, exitCode = 0,
     'const id = args[args.indexOf(resume ? "--resume" : "--session-id") + 1];',
     'const prompt = fs.readFileSync(0, "utf8");',
     'const path = require("node:path");',
-    'const cwd = process.cwd();',
+    'const cwd = process.env.WORKTREE_ALIAS || process.cwd();',
     'const real = fs.realpathSync.native(cwd);',
     `const roots = ${JSON.stringify(transcriptRoots)};`,
     'const folders = [...new Set(roots.map(root => root === "cwd" ? cwd : real).map(root =>',
@@ -319,7 +320,7 @@ function sessionFixture(t: TestContext, mismatch = false, exitCode = 0,
   const config = JSON.parse(fs.readFileSync(setup.opts.configPath, "utf8"));
   config.providers.worker = {
     kind: "local-cli", preset: "claude", command, claudeNativeSession: true,
-    env: { CLAUDE_CONFIG_DIR: path.join(dir, "claude"), FIXTURE_NODE: process.execPath, CALLS: log, WRONG: mismatch ? "1" : "0" },
+    env: { CLAUDE_CONFIG_DIR: path.join(dir, "claude"), FIXTURE_NODE: process.execPath, CALLS: log, WRONG: mismatch ? "1" : "0", WORKTREE_ALIAS: worktreeAlias },
   };
   setup.write("factory.yaml", config);
   const turns = () => fs.readFileSync(log, "utf8").trim().split(/\r?\n/).map(row => JSON.parse(row));
