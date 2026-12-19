@@ -6,6 +6,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { acquireDaemonLock, type DaemonLockHandle } from "../daemon/lock.js";
 import {
@@ -75,6 +76,7 @@ export interface FactoryServerOptions {
   schedulerIntervalMs?: number;
   watchdogIntervalMs?: number;
   watchdogSilentTimeoutMs?: number;
+  wsTicketTtlMs?: number;
   onShutdown?: () => void;
 }
 
@@ -143,6 +145,12 @@ function isAllowedLoopbackOrigin(origin: string | undefined, port: number): bool
 }
 
 function extractBearerToken(req: http.IncomingMessage): string | undefined {
+  if (
+    (req.headersDistinct.authorization?.length ?? 0) > 1 ||
+    (req.headersDistinct["x-sf-token"]?.length ?? 0) > 1
+  ) {
+    return undefined;
+  }
   const auth = req.headers.authorization;
   if (typeof auth === "string" && auth.toLowerCase().startsWith("bearer ")) {
     return auth.slice(7).trim();
@@ -152,6 +160,73 @@ function extractBearerToken(req: http.IncomingMessage): string | undefined {
     return headerToken.trim();
   }
   return undefined;
+}
+
+function extractWsHeaderToken(req: http.IncomingMessage): string | undefined {
+  const authHeaders = req.headersDistinct.authorization ?? [];
+  const xTokenHeaders = req.headersDistinct["x-sf-token"] ?? [];
+  if (authHeaders.length + xTokenHeaders.length !== 1) return undefined;
+  if (authHeaders.length === 1) {
+    const auth = req.headers.authorization;
+    if (typeof auth !== "string" || !auth.toLowerCase().startsWith("bearer ")) return undefined;
+    const token = auth.slice(7).trim();
+    return token || undefined;
+  }
+  const xToken = req.headers["x-sf-token"];
+  return typeof xToken === "string" && xToken.trim() ? xToken.trim() : undefined;
+}
+
+function extractWsTicket(req: http.IncomingMessage): string | undefined {
+  if ((req.headersDistinct["sec-websocket-protocol"]?.length ?? 0) > 1) return undefined;
+  const raw = req.headers["sec-websocket-protocol"];
+  if (typeof raw !== "string" || !raw) return undefined;
+  const protocols = raw.split(",").map((part) => part.trim());
+  if (protocols.length !== 2) return undefined;
+  if (protocols.filter((part) => part === "sf-ws").length !== 1) return undefined;
+  const ticketProtocols = protocols.filter((part) => part.startsWith("sf-ws-ticket."));
+  if (ticketProtocols.length !== 1) return undefined;
+  const ticket = ticketProtocols[0]!.slice("sf-ws-ticket.".length);
+  if (!/^[A-Za-z0-9_-]{43}$/.test(ticket)) return undefined;
+  return ticket;
+}
+
+function rejectUpgrade(socket: Duplex, status: 401 | 403, error: string): void {
+  const body = JSON.stringify({ error });
+  const reason = status === 401 ? "Unauthorized" : "Forbidden";
+  const response =
+    `HTTP/1.1 ${status} ${reason}\r\n` +
+    `Content-Type: application/json; charset=utf-8\r\n` +
+    `Content-Length: ${Buffer.byteLength(body)}\r\n` +
+    `Cache-Control: no-store\r\n` +
+    `Connection: close\r\n\r\n` +
+    body;
+  let timer: NodeJS.Timeout | undefined;
+  const cleanup = () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  socket.once("close", cleanup);
+  socket.once("error", () => {
+    cleanup();
+    socket.destroy();
+  });
+  socket.once("finish", () => {
+    cleanup();
+    socket.destroy();
+  });
+  timer = setTimeout(() => {
+    cleanup();
+    socket.destroy();
+  }, 500);
+  timer.unref();
+  try {
+    socket.end(response);
+  } catch {
+    cleanup();
+    socket.destroy();
+  }
 }
 
 function timingSafeEquals(a: string, b: string): boolean {
@@ -185,6 +260,42 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
 
   let actualPort = requestedPort;
   const startedAt = new Date().toISOString();
+  const wsTicketTtlMs = Math.max(0, opts?.wsTicketTtlMs ?? 30_000);
+  const wsTickets = new Map<string, number>();
+  const pendingUpgradeSockets = new Set<Duplex>();
+
+  const pruneExpiredWsTickets = (now = Date.now()): void => {
+    for (const [ticket, expiresAt] of wsTickets) {
+      if (expiresAt <= now) wsTickets.delete(ticket);
+    }
+  };
+
+  const issueWsTicket = (): { ticket: string; expiresAt: string } => {
+    const now = Date.now();
+    pruneExpiredWsTickets(now);
+    while (wsTickets.size >= 256) {
+      const oldest = wsTickets.keys().next().value;
+      if (oldest === undefined) break;
+      wsTickets.delete(oldest);
+    }
+    const ticket = crypto.randomBytes(32).toString("base64url");
+    const expiresAt = now + wsTicketTtlMs;
+    wsTickets.set(ticket, expiresAt);
+    return { ticket, expiresAt: new Date(expiresAt).toISOString() };
+  };
+
+  const consumeWsTicket = (ticket: string): boolean => {
+    const now = Date.now();
+    pruneExpiredWsTickets(now);
+    const expiresAt = wsTickets.get(ticket);
+    if (expiresAt === undefined) return false;
+    wsTickets.delete(ticket);
+    return expiresAt > now;
+  };
+
+  const server = http.createServer((req, res) => {
+    void handleHttpRequest(req, res);
+  });
 
   const checkWriteAuth = (req: http.IncomingMessage, res: http.ServerResponse): boolean => {
     const origin = req.headers.origin;
@@ -199,10 +310,6 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
     }
     return true;
   };
-
-  const server = http.createServer((req, res) => {
-    void handleHttpRequest(req, res);
-  });
 
   const traceStreams = createTraceStreams(kernel);
   const watchdog = new TaskWatchdog({
@@ -249,13 +356,18 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
   });
   kernel.setSchedulerProvider(scheduler);
 
-  const wss = new WebSocketServer({ noServer: true });
+  const wss = new WebSocketServer({
+    noServer: true,
+    handleProtocols: (protocols) => (protocols.has("sf-ws") ? "sf-ws" : false),
+  });
   const wsClients = new Map<
     WebSocket,
     { factoryId?: string; sessionId?: string; unsubscribe: () => void }
   >();
 
   server.on("upgrade", (req, socket, head) => {
+    pendingUpgradeSockets.add(socket);
+    socket.once("close", () => pendingUpgradeSockets.delete(socket));
     const url = new URL(req.url ?? "/", `http://${host}:${actualPort}`);
     if (url.pathname !== "/api/v1/ws") {
       socket.destroy();
@@ -263,9 +375,27 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
     }
     const origin = req.headers.origin;
     if (origin && !isAllowedLoopbackOrigin(origin, actualPort)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
+      rejectUpgrade(socket, 403, "Cross-origin WebSocket request rejected");
       return;
+    }
+    const hasAuthHeader =
+      req.headers.authorization !== undefined || req.headers["x-sf-token"] !== undefined;
+    if (hasAuthHeader) {
+      const provided = extractWsHeaderToken(req);
+      if (!provided || !timingSafeEquals(provided, token)) {
+        rejectUpgrade(
+          socket,
+          401,
+          "Missing or invalid daemon token. Read ~/.software-factory/daemon.json."
+        );
+        return;
+      }
+    } else {
+      const ticket = extractWsTicket(req);
+      if (!ticket || !consumeWsTicket(ticket)) {
+        rejectUpgrade(socket, 401, "Missing or invalid WebSocket ticket.");
+        return;
+      }
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
@@ -311,10 +441,21 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
         }
       });
 
-      ws.on("close", () => {
+      const cleanupWs = () => {
         const st = wsClients.get(ws);
-        st?.unsubscribe();
-        wsClients.delete(ws);
+        if (st) {
+          wsClients.delete(ws);
+          st.unsubscribe();
+        }
+      };
+      ws.on("close", cleanupWs);
+      ws.on("error", () => {
+        cleanupWs();
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
       });
     });
   });
@@ -380,6 +521,18 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
             sessionCount: sessions.length,
             activeSessions: sessions.filter(isActiveSession).length,
           });
+          return;
+        }
+
+        // Short-lived, one-time WebSocket-only capability for the same-origin browser UI.
+        if (pathname === "/api/v1/ws-ticket") {
+          if (method !== "POST") {
+            sendJson(res, 405, { error: `Method not allowed: ${method}` });
+            return;
+          }
+          if (!checkWriteAuth(req, res)) return;
+          await readJsonBody(req);
+          sendJson(res, 200, issueWsTicket());
           return;
         }
 
@@ -1904,7 +2057,10 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
       let html = fs.readFileSync(resolved, "utf8");
       const metaTag = `<meta name="sf-daemon-token" content="${token}">`;
       html = html.includes("</head>") ? html.replace("</head>", `  ${metaTag}\n</head>`) : `${metaTag}\n${html}`;
-      res.writeHead(200, { "Content-Type": mime, "Cache-Control": "no-store" });
+      res.writeHead(200, {
+        "Content-Type": mime,
+        "Cache-Control": "no-store",
+      });
       res.end(html);
       return;
     }
@@ -2010,6 +2166,15 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
       kernel.setSchedulerProvider(undefined);
       clearInterval(recovery);
       traceStreams.close();
+      wsTickets.clear();
+      for (const socket of pendingUpgradeSockets) {
+        try {
+          socket.destroy();
+        } catch {
+          // ignore
+        }
+      }
+      pendingUpgradeSockets.clear();
       for (const [ws, st] of wsClients.entries()) {
         st.unsubscribe();
         try {
@@ -2019,6 +2184,13 @@ export async function startFactoryServer(opts?: FactoryServerOptions): Promise<R
         }
       }
       wsClients.clear();
+      for (const ws of wss.clients) {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
       await new Promise<void>((resolve) => {
         wss.close(() => {
           server.close(() => resolve());

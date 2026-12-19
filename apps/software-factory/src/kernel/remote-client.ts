@@ -284,11 +284,15 @@ export class RemoteFactoryClient {
   subscribe(
     filter: { factoryId?: string; sessionId?: string },
     onEvent: (evt: FactoryEvent) => void,
-    onError?: (err: Error) => void
+    onError?: (err: Error) => void,
+    onOpen?: () => void
   ): () => void {
     const wsUrl = this.baseUrl.replace(/^http/i, "ws") + "/api/v1/ws";
-    const ws = new WebSocket(wsUrl);
+    const ws = this.token
+      ? new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${this.token}` } })
+      : new WebSocket(wsUrl);
     ws.on("open", () => {
+      onOpen?.();
       ws.send(JSON.stringify({ type: "subscribe", ...filter }));
     });
     ws.on("message", (raw) => {
