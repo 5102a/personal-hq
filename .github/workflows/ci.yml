@@ -85,10 +85,61 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: pnpm --dir apps/software-factory audit --prod --audit-level=high
 
+  personal-agent:
+    name: Personal Agent (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ">=24.12 <25"
+          cache: "pnpm"
+          cache-dependency-path: |
+            apps/software-factory/pnpm-lock.yaml
+            apps/personal-agent/pnpm-lock.yaml
+
+      - name: Install Software Factory dependencies (frozen lockfile)
+        run: pnpm --dir apps/software-factory install --frozen-lockfile
+
+      - name: Build Software Factory prerequisite
+        run: pnpm --dir apps/software-factory run build
+
+      - name: Install Personal Agent dependencies (frozen lockfile)
+        run: pnpm --dir apps/personal-agent install --frozen-lockfile
+
+      - name: Typecheck Personal Agent
+        run: pnpm --dir apps/personal-agent run typecheck
+
+      - name: Run Personal Agent TypeScript tests
+        run: pnpm --dir apps/personal-agent run test
+
+      - name: Run Personal Agent Python tests
+        run: python -I -B -m unittest discover -s apps/personal-agent/tests -p "test_*.py"
+
   ci-complete:
     name: CI Complete
     if: always()
-    needs: [repo-governance, software-factory]
+    needs: [repo-governance, software-factory, personal-agent]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -96,10 +147,12 @@ jobs:
         env:
           GOV_RESULT: ${{ needs.repo-governance.result }}
           SF_RESULT: ${{ needs.software-factory.result }}
+          PA_RESULT: ${{ needs.personal-agent.result }}
         run: |
           echo "repo-governance=$GOV_RESULT"
           echo "software-factory=$SF_RESULT"
-          if [ "$GOV_RESULT" != "success" ] || [ "$SF_RESULT" != "success" ]; then
+          echo "personal-agent=$PA_RESULT"
+          if [ "$GOV_RESULT" != "success" ] || [ "$SF_RESULT" != "success" ] || [ "$PA_RESULT" != "success" ]; then
             echo "One or more required CI jobs failed."
             exit 1
           fi
