@@ -34,6 +34,13 @@ pub fn windows_creation_flags() -> u32 {
     WINDOWS_CREATE_NO_WINDOW
 }
 
+/// Creation flags used for the initial suspended spawn before the process is
+/// attached to the Job Object.
+#[cfg(windows)]
+pub(crate) fn windows_spawn_creation_flags() -> u32 {
+    windows_creation_flags() | windows_sys::Win32::System::Threading::CREATE_SUSPENDED
+}
+
 /// Sanitized process manager errors. No raw OS message or input is retained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcError {
@@ -274,6 +281,9 @@ pub async fn run_process(
 
     let started = Instant::now();
     let normalized_env = normalize_env_vars(&spec.env, cfg!(windows));
+    #[cfg(windows)]
+    let mut job_tree = WindowsJobTree::create()?;
+
     let mut command = Command::new(&spec.program);
     command
         .args(&spec.args)
@@ -292,7 +302,7 @@ pub async fn run_process(
     }
     #[cfg(windows)]
     {
-        command.creation_flags(windows_creation_flags());
+        command.creation_flags(windows_spawn_creation_flags());
     }
 
     let mut child = match command.spawn() {
@@ -300,14 +310,26 @@ pub async fn run_process(
         Err(_) => return Err(ProcError::SpawnFailed),
     };
     #[cfg(windows)]
-    let mut tree = match WindowsJobTree::attach(&child) {
-        Ok(tree) => tree,
-        Err(error) => {
+    {
+        // The job already exists and the root is still suspended, so no
+        // descendant can be created outside the job before it is assigned.
+        if let Err(error) = job_tree.assign_process(&child) {
+            let _ = job_tree.terminate();
             let _ = child.start_kill();
-            let _ = child.wait().await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let _ = job_tree.cleanup();
             return Err(error);
         }
-    };
+        if let Err(error) = WindowsJobTree::resume_main_thread(&child) {
+            let _ = job_tree.terminate();
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let _ = job_tree.cleanup();
+            return Err(error);
+        }
+    }
+    #[cfg(windows)]
+    let mut tree = job_tree;
     #[cfg(not(windows))]
     let mut tree = PortableTree::new();
 
@@ -418,21 +440,39 @@ async fn finish_outcome(
     stderr_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
     started: Instant,
 ) -> Result<ProcessOutcome, ProcError> {
+    finish_outcome_with_reader_timeout(
+        termination,
+        exit_code,
+        tree,
+        stdout_task,
+        stderr_task,
+        started,
+        Duration::from_secs(2),
+    )
+    .await
+}
+
+async fn finish_outcome_with_reader_timeout(
+    termination: Termination,
+    exit_code: Option<i32>,
+    tree: &mut impl TreeCleanup,
+    stdout_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    stderr_task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    started: Instant,
+    reader_timeout: Duration,
+) -> Result<ProcessOutcome, ProcError> {
     // Closing the job or terminating it before joining the pipe readers ensures
     // descendants that inherited stdout/stderr handles cannot keep the readers
-    // alive after the root exits.
+    // alive after the root exits. Any reader that still does not finish is
+    // explicitly aborted and awaited so no detached task survives the call.
     let tree_cleaned = tree.cleanup();
 
-    let stdout_result = tokio::time::timeout(Duration::from_secs(2), stdout_task).await;
-    let stderr_result = tokio::time::timeout(Duration::from_secs(2), stderr_task).await;
-    let (stdout, stdout_truncated) = match stdout_result {
-        Ok(Ok((buffer, truncated))) => (buffer, truncated),
-        _ => (Vec::new(), true),
-    };
-    let (stderr, stderr_truncated) = match stderr_result {
-        Ok(Ok((buffer, truncated))) => (buffer, truncated),
-        _ => (Vec::new(), true),
-    };
+    let (stdout_result, stderr_result) = tokio::join!(
+        finish_reader(stdout_task, reader_timeout),
+        finish_reader(stderr_task, reader_timeout),
+    );
+    let (stdout, stdout_truncated) = stdout_result;
+    let (stderr, stderr_truncated) = stderr_result;
 
     Ok(ProcessOutcome {
         termination,
@@ -444,6 +484,21 @@ async fn finish_outcome(
         duration: started.elapsed(),
         tree_cleaned,
     })
+}
+
+async fn finish_reader(
+    mut task: tokio::task::JoinHandle<(Vec<u8>, bool)>,
+    timeout: Duration,
+) -> (Vec<u8>, bool) {
+    match tokio::time::timeout(timeout, &mut task).await {
+        Ok(Ok((buffer, truncated))) => (buffer, truncated),
+        Ok(Err(_)) => (Vec::new(), true),
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            (Vec::new(), true)
+        }
+    }
 }
 
 async fn read_bounded<R>(
@@ -516,12 +571,11 @@ unsafe impl Send for WindowsJobTree {}
 
 #[cfg(windows)]
 impl WindowsJobTree {
-    fn attach(child: &tokio::process::Child) -> Result<Self, ProcError> {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    fn create() -> Result<Self, ProcError> {
         use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-            SetInformationJobObject, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         };
         use windows_sys::Win32::System::Threading::IO_COUNTERS;
 
@@ -574,26 +628,100 @@ impl WindowsJobTree {
         };
         if set_ok == 0 {
             unsafe {
-                CloseHandle(job);
-            }
-            return Err(ProcError::JobSetupFailed);
-        }
-        let Some(raw_handle) = child.raw_handle() else {
-            unsafe {
-                CloseHandle(job);
-            }
-            return Err(ProcError::JobSetupFailed);
-        };
-        let process_handle: HANDLE = raw_handle as HANDLE;
-        let assigned = unsafe { AssignProcessToJobObject(job, process_handle) };
-        if assigned == 0 {
-            // Failure remains observable to the caller and cleanup is explicit.
-            unsafe {
-                CloseHandle(job);
+                windows_sys::Win32::Foundation::CloseHandle(job);
             }
             return Err(ProcError::JobSetupFailed);
         }
         Ok(tree)
+    }
+
+    /// Assign a newly spawned suspended process to the already configured Job.
+    fn assign_process(&self, child: &tokio::process::Child) -> Result<(), ProcError> {
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+        let Some(raw_handle) = child.raw_handle() else {
+            return Err(ProcError::JobSetupFailed);
+        };
+        let process_handle: HANDLE = raw_handle as HANDLE;
+        let assigned = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
+        if assigned == 0 {
+            Err(ProcError::JobSetupFailed)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn resume_main_thread(child: &tokio::process::Child) -> Result<(), ProcError> {
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        };
+
+        const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+        const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+        #[repr(C)]
+        struct ThreadEntry32 {
+            dw_size: u32,
+            cnt_usage: u32,
+            th32_thread_id: u32,
+            th32_owner_process_id: u32,
+            tp_base_pri: i32,
+            tp_delta_pri: i32,
+            dw_flags: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> HANDLE;
+            fn Thread32First(snapshot: HANDLE, entry: *mut ThreadEntry32) -> i32;
+            fn Thread32Next(snapshot: HANDLE, entry: *mut ThreadEntry32) -> i32;
+        }
+
+        let Some(pid) = child.id() else {
+            return Err(ProcError::JobSetupFailed);
+        };
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return Err(ProcError::JobSetupFailed);
+        }
+        let mut entry = ThreadEntry32 {
+            dw_size: std::mem::size_of::<ThreadEntry32>() as u32,
+            cnt_usage: 0,
+            th32_thread_id: 0,
+            th32_owner_process_id: 0,
+            tp_base_pri: 0,
+            tp_delta_pri: 0,
+            dw_flags: 0,
+        };
+        let mut thread_id = None;
+        let mut ok = unsafe { Thread32First(snapshot, &mut entry) };
+        while ok != 0 {
+            if entry.th32_owner_process_id == pid {
+                thread_id = Some(entry.th32_thread_id);
+                break;
+            }
+            entry.dw_size = std::mem::size_of::<ThreadEntry32>() as u32;
+            ok = unsafe { Thread32Next(snapshot, &mut entry) };
+        }
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        let Some(thread_id) = thread_id else {
+            return Err(ProcError::JobSetupFailed);
+        };
+        let thread_handle: HANDLE = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
+        if thread_handle.is_null() {
+            return Err(ProcError::JobSetupFailed);
+        }
+        let resumed = unsafe { ResumeThread(thread_handle) };
+        unsafe {
+            CloseHandle(thread_handle);
+        }
+        if resumed == u32::MAX {
+            Err(ProcError::JobSetupFailed)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -657,6 +785,17 @@ mod tests {
         assert!(has_create_no_window(windows_creation_flags()));
         assert!(!has_create_no_window(0));
         assert!(!has_create_no_window(0x0000_0100));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_creation_flags_include_no_window_and_suspended() {
+        let flags = windows_spawn_creation_flags();
+        assert!(has_create_no_window(flags));
+        assert_ne!(
+            flags & windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+            0
+        );
     }
 
     #[test]
@@ -733,6 +872,84 @@ mod tests {
             .expect("runtime")
             .block_on(run_process(ProcessSpec::new("cmd.exe"), Some(&token)));
         assert!(matches!(result, Err(ProcError::Cancelled)));
+    }
+
+    struct RecordingTreeCleanup {
+        cleanup_calls: usize,
+    }
+
+    impl TreeCleanup for RecordingTreeCleanup {
+        fn terminate(&mut self) -> Result<(), ()> {
+            Err(())
+        }
+
+        fn cleanup(&mut self) -> bool {
+            self.cleanup_calls += 1;
+            true
+        }
+    }
+
+    #[test]
+    fn leaked_reader_handle_is_aborted_and_awaited_at_timeout() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        struct DropGuard(Arc<AtomicBool>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (_writer, reader) = tokio::io::duplex(64);
+            let reader_dropped = Arc::new(AtomicBool::new(false));
+            let guard = DropGuard(reader_dropped.clone());
+            let stdout_task = tokio::spawn(async move {
+                let _guard = guard;
+                let mut reader = reader;
+                let mut bytes = Vec::new();
+                let mut truncated = false;
+                let _ = read_bounded(&mut reader, 64, &mut bytes, &mut truncated).await;
+                (bytes, truncated)
+            });
+            let (_stderr_writer, stderr_reader) = tokio::io::duplex(64);
+            let stderr_task = tokio::spawn(async move {
+                let mut reader = stderr_reader;
+                let mut bytes = Vec::new();
+                let mut truncated = false;
+                let _ = read_bounded(&mut reader, 64, &mut bytes, &mut truncated).await;
+                (bytes, truncated)
+            });
+            let mut cleanup = RecordingTreeCleanup { cleanup_calls: 0 };
+            let started = Instant::now();
+            let outcome = finish_outcome_with_reader_timeout(
+                Termination::TimedOut,
+                None,
+                &mut cleanup,
+                stdout_task,
+                stderr_task,
+                started,
+                Duration::from_millis(40),
+            )
+            .await
+            .expect("finish outcome");
+
+            // Keeping the write half alive simulates a leaked pipe handle: the
+            // reader never reaches EOF, so the manager must abort and await it.
+            assert!(reader_dropped.load(Ordering::SeqCst));
+            assert!(outcome.stdout.is_empty());
+            assert!(outcome.stdout_truncated);
+            assert!(outcome.stderr.is_empty());
+            assert!(outcome.stderr_truncated);
+            assert!(outcome.tree_cleaned);
+            assert_eq!(cleanup.cleanup_calls, 1);
+            assert!(started.elapsed() < Duration::from_millis(500));
+        });
     }
 
     #[test]
@@ -995,6 +1212,25 @@ mod tests {
             assert_eq!(outcome.termination, Termination::TimedOut);
             assert!(outcome.tree_cleaned);
             assert!(start.elapsed() < Duration::from_secs(6));
+            let pids = read_pids(&pidfile);
+            assert_eq!(pids.len(), 2);
+            wait_until_dead(&pids);
+        }
+
+        #[test]
+        fn immediate_descendant_is_cleaned_on_timeout() {
+            let runtime = test_runtime();
+            let directory = tempdir().expect("tempdir");
+            let pidfile = directory.path().join("immediate.pids");
+            // The helper spawns its child as soon as it starts. The root is
+            // suspended until after it joins the Job, so even an immediate
+            // descendant must remain inside the job and be cleaned up on timeout.
+            let spec = helper_spec(&pidfile, "wait").timeout(Duration::from_millis(250));
+            let outcome = runtime
+                .block_on(run_process(spec, None))
+                .expect("run helper");
+            assert_eq!(outcome.termination, Termination::TimedOut);
+            assert!(outcome.tree_cleaned);
             let pids = read_pids(&pidfile);
             assert_eq!(pids.len(), 2);
             wait_until_dead(&pids);

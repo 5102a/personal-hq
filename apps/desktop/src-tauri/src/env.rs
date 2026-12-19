@@ -52,16 +52,44 @@ fn trim_trailing_separators(value: &str) -> &str {
     value.trim_end_matches(['\\', '/'])
 }
 
+fn is_self_reference(value: &str, key: &str) -> bool {
+    let trimmed = value.trim().trim_matches('"');
+    let lower = trimmed.to_ascii_lowercase();
+    let key = key.to_ascii_lowercase();
+    lower.contains(&format!("%{key}%")) || lower.contains(&format!("${{{key}}}"))
+}
+
 fn resolve_system_root(vars: &[(String, String)], windows: bool) -> String {
     if let Some(root) = find_value(vars, "SystemRoot", windows) {
-        return trim_trailing_separators(root).to_string();
+        let root = trim_trailing_separators(root);
+        if !root.is_empty()
+            && !is_self_reference(root, "SystemRoot")
+            && !is_self_reference(root, "WINDIR")
+            && !is_self_reference(root, "SystemDrive")
+        {
+            return root.to_string();
+        }
     }
     if let Some(root) = find_value(vars, "WINDIR", windows) {
-        return trim_trailing_separators(root).to_string();
+        let root = trim_trailing_separators(root);
+        if !root.is_empty()
+            && !is_self_reference(root, "WINDIR")
+            && !is_self_reference(root, "SystemRoot")
+            && !is_self_reference(root, "SystemDrive")
+        {
+            return root.to_string();
+        }
     }
     if let Some(drive) = find_value(vars, "SystemDrive", windows) {
-        let drive = drive.trim_end_matches(['\\', '/']);
-        if !drive.is_empty() {
+        let drive = drive.trim_matches('"').trim_end_matches(['\\', '/']);
+        let looks_like_drive = drive.len() == 2
+            && drive.as_bytes()[0].is_ascii_alphabetic()
+            && drive.as_bytes()[1] == b':';
+        if looks_like_drive
+            && !is_self_reference(drive, "SystemDrive")
+            && !is_self_reference(drive, "SystemRoot")
+            && !is_self_reference(drive, "WINDIR")
+        {
             return format!("{drive}\\Windows");
         }
     }
@@ -85,30 +113,46 @@ fn normalize_path_entry_for_compare(entry: &str, root: &str, system_drive: Optio
         ("%SystemRoot%", root.to_string()),
         ("%WINDIR%", root.to_string()),
     ];
-    for (needle, replacement) in replacements {
-        let lower_needle = needle.to_ascii_lowercase();
-        loop {
-            let lower = normalized.to_ascii_lowercase();
-            let Some(index) = lower.find(&lower_needle) else {
-                break;
-            };
-            normalized.replace_range(index..index + needle.len(), &replacement);
+    // Bounded expansion: malformed/self-referential values stop after a few
+    // passes instead of looping forever.
+    const MAX_EXPANSION_PASSES: usize = 4;
+    for _ in 0..MAX_EXPANSION_PASSES {
+        let before = normalized.clone();
+        for (needle, replacement) in &replacements {
+            replace_ascii_case_insensitive(&mut normalized, needle, replacement);
         }
-    }
-    if let Some(drive) = system_drive {
-        let lower_needle = "%systemdrive%";
-        loop {
-            let lower = normalized.to_ascii_lowercase();
-            let Some(index) = lower.find(lower_needle) else {
-                break;
-            };
-            normalized.replace_range(index..index + lower_needle.len(), drive);
+        if let Some(drive) = system_drive {
+            replace_ascii_case_insensitive(&mut normalized, "%SystemDrive%", drive);
+        }
+        if normalized == before {
+            break;
         }
     }
     while normalized.ends_with('\\') {
         normalized.pop();
     }
     normalized.to_ascii_lowercase()
+}
+
+fn replace_ascii_case_insensitive(haystack: &mut String, needle: &str, replacement: &str) {
+    if needle.is_empty() {
+        return;
+    }
+    let mut search_from = 0;
+    loop {
+        let lower_haystack = haystack[search_from..].to_ascii_lowercase();
+        let lower_needle = needle.to_ascii_lowercase();
+        let Some(relative) = lower_haystack.find(&lower_needle) else {
+            break;
+        };
+        let start = search_from + relative;
+        let end = start + needle.len();
+        haystack.replace_range(start..end, replacement);
+        search_from = start + replacement.len();
+        if search_from >= haystack.len() {
+            break;
+        }
+    }
 }
 
 fn path_contains_system32(entries: &str, root: &str, system_drive: Option<&str>) -> bool {
@@ -183,8 +227,28 @@ pub fn normalize_env_vars(vars: &[(String, String)], windows: bool) -> Vec<(Stri
 
     let root = resolve_system_root(&normalized, true);
 
-    if find_value(&normalized, "SystemRoot", true).is_none() {
+    let system_root_is_usable = find_value(&normalized, "SystemRoot", true)
+        .map(|value| {
+            let value = trim_trailing_separators(value);
+            !is_self_reference(value, "SystemRoot")
+                && !is_self_reference(value, "WINDIR")
+                && !is_self_reference(value, "SystemDrive")
+        })
+        .unwrap_or(false);
+    if !system_root_is_usable {
         set_or_insert(&mut normalized, "SystemRoot", root.clone(), true);
+    }
+
+    let windir_is_usable = find_value(&normalized, "WINDIR", true)
+        .map(|value| {
+            let value = trim_trailing_separators(value);
+            !is_self_reference(value, "WINDIR")
+                && !is_self_reference(value, "SystemRoot")
+                && !is_self_reference(value, "SystemDrive")
+        })
+        .unwrap_or(false);
+    if !windir_is_usable {
+        set_or_insert(&mut normalized, "WINDIR", root.clone(), true);
     }
 
     if find_value(&normalized, "ComSpec", true).is_none() {
@@ -553,6 +617,45 @@ mod tests {
             ("pathext".into(), ".custom".into()),
         ];
         assert_eq!(normalize_env_vars(&input, false), input);
+    }
+
+    #[test]
+    fn self_referential_windows_roots_do_not_loop() {
+        for value in [
+            "%SystemRoot%",
+            "%SystemRoot%\\Windows",
+            "%SystemRoot% %SystemRoot%",
+            "${SystemRoot}",
+            "%WINDIR%",
+            "${WINDIR}",
+            "%SystemDrive%",
+            "${SystemDrive}",
+        ] {
+            let input = vec![
+                ("SystemRoot".into(), value.into()),
+                ("PATH".into(), format!("%SystemDrive%\\System32;{value}")),
+            ];
+            let started = std::time::Instant::now();
+            let normalized = normalize_env_vars(&input, true);
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+            let values = lower_map(&normalized);
+            assert_eq!(
+                values.get("systemroot").map(String::as_str),
+                Some("C:\\Windows"),
+                "self-referential root must fall back safely: {value}"
+            );
+            assert_eq!(
+                values.get("comspec").map(String::as_str),
+                Some("C:\\Windows\\System32\\cmd.exe"),
+                "ComSpec must be derived from the safe fallback: {value}"
+            );
+            assert!(
+                values
+                    .get("path")
+                    .is_some_and(|path| path.contains("C:\\Windows\\System32")),
+                "PATH must include the fallback System32 for {value}"
+            );
+        }
     }
 
     #[test]

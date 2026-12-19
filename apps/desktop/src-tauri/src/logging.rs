@@ -104,7 +104,10 @@ pub enum LogLayer {
     Proc,
 }
 
-/// Destination for already-redacted single-line JSONL records.
+/// Destination for single-line JSONL records.
+///
+/// The built-in sinks redact every line again immediately before storing it,
+/// so direct callers cannot bypass the logger's redaction boundary.
 pub trait LogSink: Send + Sync {
     fn write_line(&self, line: &str) -> Result<(), LogError>;
 }
@@ -140,10 +143,19 @@ impl MemorySink {
 
 impl LogSink for MemorySink {
     fn write_line(&self, line: &str) -> Result<(), LogError> {
+        let line = sanitize_sink_line(line)?;
         let mut guard = self.lines.lock().map_err(|_| LogError::Unavailable)?;
-        guard.push(line.to_string());
+        guard.push(line);
         Ok(())
     }
+}
+
+fn sanitize_sink_line(line: &str) -> Result<String, LogError> {
+    let redacted = redact_sensitive(line);
+    if redacted.contains('\n') || redacted.contains('\r') {
+        return Err(LogError::Serialization);
+    }
+    Ok(redacted)
 }
 
 struct FileSinkState {
@@ -328,6 +340,7 @@ impl JsonlFileSink {
 
 impl LogSink for JsonlFileSink {
     fn write_line(&self, line: &str) -> Result<(), LogError> {
+        let line = sanitize_sink_line(line)?;
         let mut bytes = Vec::with_capacity(line.len() + 1);
         bytes.extend_from_slice(line.as_bytes());
         bytes.push(b'\n');
@@ -547,7 +560,9 @@ struct Redactor {
     pem: Regex,
     file_uri: Regex,
     authorization: Regex,
+    authorization_escaped: Regex,
     cookie: Regex,
+    assignment_escaped: Regex,
     assignment_double: Regex,
     assignment_single: Regex,
     assignment_bare: Regex,
@@ -590,7 +605,13 @@ impl Redactor {
             authorization: compile(
                 r#"(?i)(\b(?:proxy[-_]?)?authorization\b["']?\s*[:=]\s*["']?)([^\r\n,;}"']+)"#,
             )?,
+            authorization_escaped: compile(
+                r#"(?i)(\\?["'](?:proxy[-_]?)?authorization\\?["']\s*[:=]\s*\\?["'])((?:\\?["']|[^\\"'\r\n])*?)(\\?["'])(\s*(?:[,}}\]]|$))"#,
+            )?,
             cookie: compile(r#"(?i)(\b(?:set[-_]?)?cookie\b["']?\s*[:=]\s*["']?)([^\r\n}"']+)"#)?,
+            assignment_escaped: compile(&format!(
+                r#"(?i)(\\?["'](?:{SENSITIVE_FIELDS})\\?["']\s*[:=]\s*\\?["'])((?:\\?["']|[^\\"'\r\n])*?)(\\?["'])(\s*(?:[,}}\]]|$))"#
+            ))?,
             assignment_double: compile(&format!(
                 r#"(?i)(\b(?:{SENSITIVE_FIELDS})\b["']?\s*[:=]\s*")([^"\r\n]*)"#
             ))?,
@@ -623,8 +644,16 @@ impl Redactor {
             .replace_all(&output, "${1}[REDACTED]")
             .into_owned();
         output = self
+            .authorization_escaped
+            .replace_all(&output, "${1}[REDACTED]${3}${4}")
+            .into_owned();
+        output = self
             .cookie
             .replace_all(&output, "${1}[REDACTED]")
+            .into_owned();
+        output = self
+            .assignment_escaped
+            .replace_all(&output, "${1}[REDACTED]${3}${4}")
             .into_owned();
         output = self
             .assignment_double
@@ -665,10 +694,27 @@ impl Redactor {
                     .map(|value| value.as_str())
                     .unwrap_or("file://");
                 let target = captures.get(2).map(|value| value.as_str()).unwrap_or("");
-                format!("{prefix}{}", classify_absolute_path(target))
+                let target = normalize_file_uri_target(target);
+                let classified = if target_is_tilde_or_unc(&target) {
+                    "<HOME>".to_string()
+                } else {
+                    classify_absolute_path(&target)
+                };
+                format!("{prefix}{classified}")
             })
             .into_owned()
     }
+}
+
+fn normalize_file_uri_target(target: &str) -> String {
+    if target.starts_with('/') {
+        return target.to_string();
+    }
+    format!("/{target}")
+}
+
+fn target_is_tilde_or_unc(target: &str) -> bool {
+    target.starts_with('~') || (target.starts_with("//") && !target.starts_with("///"))
 }
 
 fn is_path_delimiter(character: char) -> bool {
@@ -683,7 +729,57 @@ fn redact_absolute_and_tilde_paths(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut index = 0;
     while index < characters.len() {
+        let escaped_quote = characters[index] == '\\'
+            && index + 1 < characters.len()
+            && matches!(characters[index + 1], '"' | '\'');
+        if escaped_quote {
+            output.push(characters[index]);
+            output.push(characters[index + 1]);
+            index += 2;
+            continue;
+        }
         let start = index;
+        let is_url_prefix = characters[index] == ':'
+            && index + 2 < characters.len()
+            && characters[index + 1] == '/'
+            && characters[index + 2] == '/';
+        if is_url_prefix {
+            output.push(characters[index]);
+            output.push(characters[index + 1]);
+            output.push(characters[index + 2]);
+            index += 3;
+            while index < characters.len() {
+                let character = characters[index];
+                if character == '\\'
+                    && index + 1 < characters.len()
+                    && matches!(characters[index + 1], '"' | '\'')
+                {
+                    output.push(character);
+                    output.push(characters[index + 1]);
+                    index += 2;
+                    continue;
+                }
+                if character.is_whitespace()
+                    || matches!(
+                        character,
+                        '"' | '\'' | '<' | '>' | '|' | ',' | ';' | ')' | ']' | '}'
+                    )
+                {
+                    break;
+                }
+                output.push(character);
+                index += 1;
+            }
+            continue;
+        }
+        let starts_unc = characters[index] == '\\'
+            && index + 1 < characters.len()
+            && characters[index + 1] == '\\'
+            && index + 2 < characters.len()
+            && !matches!(
+                characters[index + 2],
+                '\\' | '/' | '"' | '\'' | ' ' | '\t' | '\r' | '\n'
+            );
         let starts_windows_absolute = index + 2 < characters.len()
             && characters[index].is_ascii_alphabetic()
             && characters[index + 1] == ':'
@@ -708,17 +804,18 @@ fn redact_absolute_and_tilde_paths(input: &str) -> String {
             );
         let starts_tilde = characters[index] == '~'
             && index + 1 < characters.len()
-            && characters[index + 1] == '/';
+            && matches!(characters[index + 1], '/' | '\\');
         let boundary_ok = index == 0
             || characters
                 .get(index - 1)
                 .map(|previous| {
-                    *previous == ' '
-                        || *previous == '\t'
+                    previous.is_whitespace()
                         || matches!(*previous, '=' | ':' | '(' | '[' | '{' | '`' | '"' | '\'')
                 })
                 .unwrap_or(true);
-        if !(starts_windows_absolute || starts_posix_absolute || starts_tilde) || !boundary_ok {
+        if !(starts_unc || starts_windows_absolute || starts_posix_absolute || starts_tilde)
+            || !boundary_ok
+        {
             output.push(characters[index]);
             index += 1;
             continue;
@@ -729,6 +826,12 @@ fn redact_absolute_and_tilde_paths(input: &str) -> String {
             && !is_path_delimiter(characters[end])
             && characters[end] != '\t'
         {
+            if characters[end] == '\\'
+                && end + 1 < characters.len()
+                && matches!(characters[end + 1], '"' | '\'')
+            {
+                break;
+            }
             if characters[end] == ' ' {
                 let mut lookahead = end + 1;
                 let mut has_separator = false;
@@ -752,6 +855,8 @@ fn redact_absolute_and_tilde_paths(input: &str) -> String {
         let matched: String = characters[start..end].iter().collect();
         if starts_tilde {
             output.push_str("<HOME>");
+        } else if starts_unc {
+            output.push_str(&classify_absolute_path(&format!("/{matched}")));
         } else {
             output.push_str(&classify_absolute_path(&matched));
         }
@@ -894,6 +999,20 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tempfile::tempdir;
 
+    fn decode_json_string_layers(input: &str) -> String {
+        let mut current = input.to_string();
+        for _ in 0..4 {
+            let Ok(decoded) = serde_json::from_str::<String>(&format!("\"{current}\"")) else {
+                break;
+            };
+            if decoded == current {
+                break;
+            }
+            current = decoded;
+        }
+        current
+    }
+
     struct FixedClock;
     impl Clock for FixedClock {
         fn now_rfc3339(&self) -> String {
@@ -950,6 +1069,57 @@ mod tests {
             redacted,
             r#"{"apiKey": "[REDACTED]", "clientSecret": '[REDACTED]', "safe": "visible"}"#
         );
+    }
+
+    #[test]
+    fn escaped_json_sensitive_fields_are_redacted_in_direct_and_logger_calls() {
+        let input = r#"{"outer":"{\"api_key\":\"escaped-secret\",\"safe\":\"visible\"}"}"#;
+        let redacted = redact_sensitive(input);
+        assert!(!redacted.contains("escaped-secret"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("visible"), "{redacted}");
+        assert!(redacted.contains(r#"\"api_key\":"#), "{redacted}");
+        assert!(redacted.contains(r#"\"safe\":\"visible\""#), "{redacted}");
+
+        let sink = Arc::new(MemorySink::new());
+        let logger = Logger::with_shared_sink(sink.clone());
+        logger
+            .emit(
+                LogLevel::Warn,
+                LogLayer::Ipc,
+                "ipc.request",
+                "corr-escaped",
+                input,
+            )
+            .expect("emit escaped json");
+        let lines = sink.lines().expect("lines");
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("escaped-secret"));
+        let parsed: serde_json::Value = serde_json::from_str(&lines[0]).expect("valid jsonl");
+        assert!(parsed["msg"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("[REDACTED]") && msg.contains("visible")));
+
+        let single =
+            r#"{"outer":"{\"password\":\"single-secret\",\"client_secret\":\"other-secret\"}"}"#;
+        let redacted_single = redact_sensitive(single);
+        assert!(
+            !redacted_single.contains("single-secret"),
+            "{redacted_single}"
+        );
+        assert!(
+            !redacted_single.contains("other-secret"),
+            "{redacted_single}"
+        );
+
+        let auth = r#"{"outer":"{\"Authorization\":\"Bearer escaped-auth-secret\",\"ok\":1}"}"#;
+        let redacted_auth = redact_sensitive(auth);
+        assert!(
+            !redacted_auth.contains("escaped-auth-secret"),
+            "{redacted_auth}"
+        );
+        assert!(redacted_auth.contains(r#"\"Authorization\":\"[REDACTED]\""#));
+        assert!(redacted_auth.contains(r#"\"ok\":1"#));
     }
 
     #[test]
@@ -1049,6 +1219,127 @@ mod tests {
             redact_sensitive("read ~/Documents/private.txt"),
             "read <HOME>"
         );
+    }
+
+    #[test]
+    fn multiline_unc_and_backslash_tilde_paths_are_redacted_and_urls_preserved() {
+        let input = concat!(
+            "first\nC:\\Users\\sample\\secret.txt\r\n",
+            "second \\\\server\\share\\private.txt\n",
+            "third ~\\Documents\\private.txt\n",
+            "GET https://example.com/api/v1/items"
+        );
+        let redacted = redact_sensitive(input);
+        assert!(!redacted.contains("C:\\Users\\sample"), "{redacted}");
+        assert!(!redacted.contains("\\\\server\\share"), "{redacted}");
+        assert!(!redacted.contains("Documents\\private.txt"), "{redacted}");
+        assert!(redacted.contains("first\n<HOME>\r\n"), "{redacted}");
+        assert!(redacted.contains("second <ABS_PATH>\n"), "{redacted}");
+        assert!(redacted.contains("third <HOME>\n"), "{redacted}");
+        assert!(
+            redacted.contains("GET https://example.com/api/v1/items"),
+            "{redacted}"
+        );
+
+        let nested_url = r#"{"outer":"GET https://example.com/api/v1/items?token=secret-value"}"#;
+        let nested = redact_sensitive(nested_url);
+        assert!(
+            nested.contains("https://example.com/api/v1/items"),
+            "{nested}"
+        );
+        assert!(!nested.contains("secret-value"), "{nested}");
+    }
+
+    #[test]
+    fn logger_emit_redacts_multiline_paths_and_unc() {
+        let sink = Arc::new(MemorySink::new());
+        let logger = Logger::with_shared_sink(sink.clone());
+        let message = "line1\nC:\\Users\\sample\\private.txt\r\nnext \\\\server\\share\\secret.txt\nhome ~/private.txt";
+        logger
+            .emit(
+                LogLevel::Info,
+                LogLayer::Proc,
+                "proc.run",
+                "corr-path",
+                message,
+            )
+            .expect("emit multiline");
+        let lines = sink.lines().expect("lines");
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("C:\\\\Users\\\\sample"));
+        assert!(!lines[0].contains("\\\\\\\\server\\\\share"));
+        assert!(!lines[0].contains("private.txt"));
+        assert!(lines[0].contains("<HOME>"));
+        assert!(lines[0].contains("<ABS_PATH>"));
+        let parsed: serde_json::Value = serde_json::from_str(&lines[0]).expect("valid jsonl");
+        assert_eq!(
+            parsed["msg"].as_str(),
+            Some("line1\n<HOME>\r\nnext <ABS_PATH>\nhome <HOME>")
+        );
+
+        let nested_logger = Logger::with_shared_sink(sink.clone());
+        let nested_message =
+            r#"{"error":"first\nC:\\Users\\sample\\secret.txt\n\\\\server\\share\\private.txt"}"#;
+        nested_logger
+            .emit(
+                LogLevel::Warn,
+                LogLayer::Proc,
+                "proc.escaped",
+                "corr-escaped-path",
+                nested_message,
+            )
+            .expect("emit escaped paths");
+        let lines = sink.lines().expect("lines");
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[1].contains("Users"), "{lines:?}");
+        assert!(!lines[1].contains("server"), "{lines:?}");
+        let parsed: serde_json::Value = serde_json::from_str(&lines[1]).expect("valid jsonl");
+        let msg = parsed["msg"].as_str().expect("msg");
+        assert!(!msg.contains("Users"), "{msg}");
+        assert!(!msg.contains("server"), "{msg}");
+        assert!(
+            msg.contains("<HOME>") || msg.contains("<ABS_PATH>"),
+            "{msg}"
+        );
+        assert!(msg.contains("first"), "{msg}");
+        let decoded = decode_json_string_layers(msg);
+        assert!(!decoded.contains("sample"), "{decoded}");
+        assert!(!decoded.contains("share"), "{decoded}");
+        assert!(
+            decoded.contains("<HOME>") || decoded.contains("<ABS_PATH>"),
+            "{decoded}"
+        );
+    }
+
+    #[test]
+    fn direct_sink_calls_redact_and_reject_multiline_input() {
+        let memory = MemorySink::new();
+        memory
+            .write_line(
+                r#"{"api_key":"direct-memory-secret","url":"https://example.com/api/v1/items"}"#,
+            )
+            .expect("write memory");
+        let lines = memory.lines().expect("lines");
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains("direct-memory-secret"));
+        assert!(lines[0].contains("[REDACTED]"));
+        assert!(lines[0].contains("https://example.com/api/v1/items"));
+        assert!(matches!(
+            memory.write_line("one\ntwo"),
+            Err(LogError::Serialization)
+        ));
+
+        let directory = tempdir().expect("tempdir");
+        let sink = JsonlFileSink::new(directory.path()).expect("sink");
+        sink.write_line(r#"{"client_secret":"direct-file-secret"}"#)
+            .expect("write file");
+        let content = fs::read_to_string(directory.path().join("desktop.log")).expect("read");
+        assert!(!content.contains("direct-file-secret"));
+        assert!(content.contains("[REDACTED]"));
+        assert!(matches!(
+            sink.write_line("one\ntwo"),
+            Err(LogError::Serialization)
+        ));
     }
 
     #[test]
