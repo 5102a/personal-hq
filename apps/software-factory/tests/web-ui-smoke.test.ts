@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import { createFactoryKernel } from "../src/kernel/kernel.js";
 import { startFactoryServer, type RunningFactoryServer } from "../src/server/index.js";
 
@@ -61,14 +62,31 @@ describe("Web control panel smoke checklist", () => {
     assert.ok(html.includes(`<meta name="sf-daemon-token" content="${f.server.token}">`));
     assert.match(html, /id="factory-list"/);
 
+    const js = "application/javascript; charset=utf-8";
+    const css = "text/css; charset=utf-8";
     const assets: Array<[string, string]> = [
-      ["/app.js", "application/javascript; charset=utf-8"],
-      ["/styles.css", "text/css; charset=utf-8"],
-      ["/trace.css", "text/css; charset=utf-8"],
-      ["/trace-graph.css", "text/css; charset=utf-8"],
-      ["/global.css", "text/css; charset=utf-8"],
-      ["/trace-project.js", "application/javascript; charset=utf-8"],
+      ["/app.js", js],
+      ["/compositions.js", js],
+      ["/delivery.js", js],
+      ["/global.js", js],
+      ["/labels.js", js],
+      ["/session-status.js", js],
+      ["/trace-graph.js", js],
+      ["/trace-project.js", js],
+      ["/trace-stream.js", js],
+      ["/trace.js", js],
+      ["/styles.css", css],
+      ["/trace.css", css],
+      ["/trace-graph.css", css],
+      ["/global.css", css],
     ];
+    // Every file shipped in web/ is walked here; index.html is served at / (checked above),
+    // and /trace-project.js is synthesized by the server rather than read from disk.
+    const shipped = fs.readdirSync(fileURLToPath(new URL("../../web/", import.meta.url))).sort();
+    assert.deepEqual(
+      assets.map(([asset]) => asset.replace(/^\//, "")).filter(name => name !== "trace-project.js").sort(),
+      shipped.filter(name => name !== "index.html"),
+    );
     for (const [asset, contentType] of assets) {
       const res = await fetch(f.server.url + asset);
       assert.equal(res.status, 200, asset);
@@ -76,6 +94,11 @@ describe("Web control panel smoke checklist", () => {
       assert.equal(res.headers.get("cache-control"), "no-store", asset);
       assert.ok((await res.text()).length > 0, asset);
     }
+    const indexHtml = await fetch(f.server.url + "/index.html");
+    assert.equal(indexHtml.status, 200);
+    assert.equal(indexHtml.headers.get("content-type"), "text/html; charset=utf-8");
+    assert.equal(indexHtml.headers.get("cache-control"), "no-store");
+    assert.ok((await indexHtml.text()).includes(`<meta name="sf-daemon-token" content="${f.server.token}">`));
 
     assert.equal((await fetch(f.server.url + "/missing.js")).status, 404);
     assert.equal((await fetch(f.server.url + "/package.json")).status, 404);
@@ -92,24 +115,35 @@ describe("Web control panel smoke checklist", () => {
     }
   });
 
-  it("answers every read endpoint the panel polls without mutating the factory home", async t => {
+  it("answers the panel and ops read endpoints without mutating the factory home", async t => {
     const f = await boot();
     t.after(f.close);
     const before = snapshotTree(f.home);
 
+    // 16 endpoints referenced by web/*.js GET reads plus 4 endpoints that are part of the API
+    // surface but never fetched by the web directory (exceptions, scheduler/status, agent-pool,
+    // pool/runtime); exceptions only appears in web/ as ack/resolve writes and overview counts.
     const endpoints = [
       "/api/v1/health",
       "/api/v1/presets",
       "/api/v1/factories",
       "/api/v1/global/overview",
+      "/api/v1/global/cost-coverage",
       "/api/v1/sessions",
       "/api/v1/notifications",
       "/api/v1/exceptions",
+      "/api/v1/scopes/global",
+      "/api/v1/adrs",
+      "/api/v1/optimization/readiness",
+      "/api/v1/optimization/profiles",
+      "/api/v1/optimization/policies",
+      "/api/v1/optimization/experiences",
+      "/api/v1/optimization/calibration",
+      "/api/v1/optimization/workflow-advice",
+      "/api/v1/version/check?peers=0",
       "/api/v1/scheduler/status",
       "/api/v1/agent-pool",
       "/api/v1/pool/runtime",
-      "/api/v1/adrs",
-      "/api/v1/optimization/readiness",
     ];
     for (const endpoint of endpoints) {
       const res = await fetch(f.server.url + endpoint);
@@ -118,6 +152,11 @@ describe("Web control panel smoke checklist", () => {
       assert.ok(body && typeof body === "object", endpoint);
       assert.ok(!JSON.stringify(body).includes(f.server.token), `${endpoint} must not echo the daemon token`);
     }
+
+    // version/check runs with peers=0 so no host AetherDesk descriptor is probed; remote peers are skipped.
+    const version = await (await fetch(f.server.url + "/api/v1/version/check?peers=0")).json();
+    assert.ok(Array.isArray(version.targets));
+    assert.ok(version.targets.some((target: { id: string; status: string }) => target.id === "aether-hub" && target.status === "offline"));
 
     const health = await (await fetch(f.server.url + "/api/v1/health")).json();
     assert.equal(health.ok, true);

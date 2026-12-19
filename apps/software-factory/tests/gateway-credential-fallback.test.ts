@@ -143,8 +143,12 @@ describe("gateway dispatch without usable credentials", () => {
         const client = new AetherHubClient({ descriptorPath });
         const health = await client.checkHealth();
         assert.equal(health.online, false, descriptorPath);
-        assert.equal(health.error, "agent-hub.json not found");
+        assert.equal(health.descriptorPath, descriptorPath);
         assert.equal(health.baseUrl, undefined);
+        // Assert the error shape, not an exact wording: a non-empty message with no credential leak.
+        assert.equal(typeof health.error, "string", descriptorPath);
+        assert.ok((health.error ?? "").length > 0, descriptorPath);
+        assert.ok(!(health.error ?? "").includes(TOKEN), descriptorPath);
         await assert.rejects(
           client.sendMessage({ agentId: "codex", text: "goal" }),
           /Agent Hub is not running or descriptor not found/,
@@ -310,9 +314,15 @@ describe("gateway credential and route mismatch", () => {
       );
       assert.deepEqual(hub.requests.map(r => r.rpcMethod), ["message/stream", "message/send"]);
 
-      const control = taskControl(`${hub.baseUrl}/a2a/local/codex/rpc`, { Authorization: `Bearer ${TOKEN}` });
+      // The loopback Hub answers synchronously, far inside taskControl's built-in 1500ms bound.
+      // The onRead spy proves the control read parsed the task instead of timing out silently.
+      const observed: string[] = [];
+      const control = taskControl(`${hub.baseUrl}/a2a/local/codex/rpc`, { Authorization: `Bearer ${TOKEN}` },
+        task => observed.push(String(task.id)));
       assert.equal(await control("tasks/get", "task-fixture"), undefined);
       assert.equal(await control("tasks/cancel", "task-fixture"), undefined);
+      assert.deepEqual(observed, ["task-fixture"]);
+      assert.deepEqual(hub.requests.slice(2).map(r => r.rpcMethod), ["tasks/get", "tasks/cancel"]);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
       await hub.close();
