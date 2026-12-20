@@ -9,6 +9,7 @@ import type {
 import {
   TRACE_FAILURE_STATUSES,
   applyTraceStreamBatch,
+  applyTraceStreamBatches,
   buildTraceReplay,
   dedupeTraceEvents,
   locateFirstTraceAnomaly,
@@ -312,5 +313,63 @@ describe("mergeTraceStreamBatch", () => {
     expect(applied.timeline.replay.truncatedAfterSeq).toBe(1);
     expect(applied.timeline.coverage.gaps).toEqual([{ from: 3, to: 5 }]);
     expect(applied.timeline.coverage.complete).toBe(false);
+  });
+
+  it("accumulates consecutive batches with ordered dedupe and retains every gap", () => {
+    const baseEvents = [makeEvent(1), makeEvent(2), makeEvent(3)];
+    const liveSnapshot = timeline([]);
+    const live: TraceTimelineDto = {
+      ...liveSnapshot,
+      events: baseEvents,
+      replay: {
+        mode: "live",
+        firstAnomaly: null,
+        reassignments: [],
+        truncated: false,
+        truncatedAfterSeq: null,
+        truncatedEventCount: 0,
+      },
+      coverage: { ...baseCoverage, lastSeq: 3 },
+    };
+    const firstGap: TraceStreamGapDto = {
+      kind: "stream_gap",
+      fromSeq: 8,
+      toSeq: 9,
+      lastContinuousSeq: 7,
+      observedSeq: 10,
+      resumeAfterSeq: 7,
+      reason: "first gap",
+    };
+    const secondGap: TraceStreamGapDto = {
+      kind: "stream_gap",
+      fromSeq: 12,
+      toSeq: 13,
+      lastContinuousSeq: 11,
+      observedSeq: 14,
+      resumeAfterSeq: 11,
+      reason: "second gap",
+    };
+    const firstBatch = makeBatch(
+      [makeEvent(5), makeEvent(4), makeEvent(5)],
+      {
+        gaps: [firstGap, firstGap],
+        nextAfterSeq: 5,
+        coverage: { ...baseCoverage, lastSeq: 5 },
+      },
+    );
+    const secondBatch = makeBatch(
+      [makeEvent(6), makeEvent(4)],
+      {
+        gaps: [secondGap, firstGap],
+        nextAfterSeq: 6,
+        closed: true,
+        coverage: { ...baseCoverage, lastSeq: 6, complete: true },
+      },
+    );
+    const accumulated = applyTraceStreamBatches(live, [firstBatch, secondBatch]);
+    expect(accumulated.timeline.events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(accumulated.gaps).toEqual([firstGap, secondGap]);
+    expect(accumulated.timeline.coverage.lastSeq).toBe(6);
+    expect(accumulated.timeline.coverage.complete).toBe(true);
   });
 });

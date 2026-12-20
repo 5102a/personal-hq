@@ -18,7 +18,7 @@ import {
   useTraceTimelineQuery,
 } from "./hooks/useSfReadonly";
 import { useTracesViewState } from "./hooks/useViewData";
-import { applyTraceStreamBatch } from "./traceReplay";
+import { applyTraceStreamBatches } from "./traceReplay";
 
 export interface TraceListViewProps {
   readonly state: ViewState<TraceSnapshot>;
@@ -487,11 +487,10 @@ export default function TraceListSection() {
     readonly runId: string;
   } | null>(null);
   const [replayMode, setReplayMode] = useState<TraceReplayMode>("first_anomaly");
-  const [streamBatch, setStreamBatch] = useState<{
+  const [streamAccumulator, setStreamAccumulator] = useState<{
     readonly runId: string;
-    readonly batch: TraceStreamBatchDto;
+    readonly batches: readonly TraceStreamBatchDto[];
   } | null>(null);
-  const [streamGaps, setStreamGaps] = useState<readonly TraceStreamGapDto[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [streamNote, setStreamNote] = useState<string | null>(null);
 
@@ -508,15 +507,13 @@ export default function TraceListSection() {
 
   useEffect(() => {
     setSelectedRun(null);
-    setStreamBatch(null);
-    setStreamGaps([]);
+    setStreamAccumulator(null);
     setStreamNote(null);
     setAfterSeq(null);
   }, [scopeKey]);
 
   useEffect(() => {
-    setStreamBatch(null);
-    setStreamGaps([]);
+    setStreamAccumulator(null);
     setStreamNote(null);
   }, [replayMode, effectiveRunId]);
 
@@ -526,18 +523,21 @@ export default function TraceListSection() {
   } => {
     if (
       timelineQuery.state.status !== "ok" ||
-      streamBatch === null ||
+      streamAccumulator === null ||
       effectiveRunId === null ||
-      streamBatch.runId !== effectiveRunId
+      streamAccumulator.runId !== effectiveRunId
     ) {
-      return { state: timelineQuery.state, gaps: streamGaps };
+      return { state: timelineQuery.state, gaps: [] };
     }
-    const applied = applyTraceStreamBatch(timelineQuery.state.data, streamBatch.batch);
+    const accumulated = applyTraceStreamBatches(
+      timelineQuery.state.data,
+      streamAccumulator.batches,
+    );
     return {
-      state: { status: "ok", data: applied.timeline },
-      gaps: [...streamGaps, ...applied.batchGaps],
+      state: { status: "ok", data: accumulated.timeline },
+      gaps: accumulated.gaps,
     };
-  }, [timelineQuery.state, streamBatch, streamGaps, effectiveRunId]);
+  }, [timelineQuery.state, streamAccumulator, effectiveRunId]);
 
   const handleResumeStream = async (after: number) => {
     if (scope === null || effectiveRunId === null || streaming) {
@@ -553,7 +553,11 @@ export default function TraceListSection() {
         after,
         { maxEvents: 500, idleMs: 400 },
       );
-      setStreamBatch({ runId: effectiveRunId, batch });
+      setStreamAccumulator((current) =>
+        current !== null && current.runId === effectiveRunId
+          ? { runId: effectiveRunId, batches: [...current.batches, batch] }
+          : { runId: effectiveRunId, batches: [batch] },
+      );
       setStreamNote(
         `流式续读完成：收到 ${batch.events.length} 条事件，gaps=${batch.gaps.length}，closed=${String(
           batch.closed,

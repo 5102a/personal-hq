@@ -375,7 +375,10 @@ const STREAM_BATCH: TraceStreamBatchDto = {
   retriedAfterRefresh: false,
 };
 
-function installSfRoutes(): void {
+function installSfRoutes(
+  streamBatchFor?: (afterSeq: number, runId: string) => TraceStreamBatchDto,
+  timelineFor?: (runId: string, mode: TraceReplayMode) => TraceTimelineDto,
+): void {
   invokeMock.mockImplementation((command: string, args?: Record<string, unknown>) => {
     const projectId = typeof args?.["projectId"] === "string" ? args["projectId"] : "proj-a";
     switch (command) {
@@ -409,10 +412,17 @@ function installSfRoutes(): void {
       case "sf_get_trace_timeline": {
         const runId = typeof args?.["runId"] === "string" ? args["runId"] : "run-1";
         const mode = args?.["mode"] === "live" ? "live" : "first_anomaly";
-        return Promise.resolve(makeTimeline(runId, mode));
+        return Promise.resolve(
+          timelineFor === undefined ? makeTimeline(runId, mode) : timelineFor(runId, mode),
+        );
       }
-      case "sf_resume_trace_stream":
-        return Promise.resolve(STREAM_BATCH);
+      case "sf_resume_trace_stream": {
+        const afterSeq = typeof args?.["afterSeq"] === "number" ? args["afterSeq"] : 0;
+        const runId = typeof args?.["runId"] === "string" ? args["runId"] : "run-1";
+        return Promise.resolve(
+          streamBatchFor === undefined ? STREAM_BATCH : streamBatchFor(afterSeq, runId),
+        );
+      }
       default:
         return Promise.reject(new Error(`unexpected command: ${command}`));
     }
@@ -582,6 +592,100 @@ describe("M2-02 trace timeline replay", () => {
     expect(
       screen.getAllByTestId("trace-timeline-event-row").map((row) => row.getAttribute("data-seq")),
     ).toEqual(["1", "2"]);
+  });
+
+  it("accumulates consecutive stream resumes without dropping events or earlier gaps", async () => {
+    enableTauriRuntime();
+    const gap: TraceStreamBatchDto["gaps"][number] = {
+      kind: "stream_gap",
+      fromSeq: 8,
+      toSeq: 9,
+      lastContinuousSeq: 7,
+      observedSeq: 10,
+      resumeAfterSeq: 7,
+      reason: "first batch gap",
+    };
+    installSfRoutes(
+      (afterSeq, runId) => {
+        if (afterSeq === 3) {
+          return {
+            events: [makeEvent(4, { runId }), makeEvent(5, { runId })],
+            gaps: [gap],
+            coverage: { ...STREAM_BATCH.coverage!, lastSeq: 5 },
+            nextAfterSeq: 5,
+            closed: false,
+            truncated: false,
+            retriedAfterRefresh: false,
+          };
+        }
+        return {
+          events: [makeEvent(6, { runId }), makeEvent(5, { runId })],
+          gaps: [],
+          coverage: { ...STREAM_BATCH.coverage!, lastSeq: 6 },
+          nextAfterSeq: 6,
+          closed: true,
+          truncated: false,
+          retriedAfterRefresh: false,
+        };
+      },
+      (runId, mode) => {
+        const base = makeTimeline(runId, mode);
+        return {
+          ...base,
+          coverage: {
+            ...base.coverage!,
+            gaps: [],
+            issues: [],
+            pending: 0,
+            lastSeq: 3,
+          },
+        };
+      },
+    );
+    selectScope("factory-a", "proj-a");
+    renderWithClient(<TraceListSection />);
+
+    await screen.findByTestId("trace-replay-panel");
+    fireEvent.click(screen.getByTestId("trace-replay-mode-live"));
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByTestId("trace-timeline-event-row")
+          .map((row) => row.getAttribute("data-seq")),
+      ).toEqual(["1", "2", "3"]),
+    );
+
+    fireEvent.click(screen.getByTestId("trace-stream-resume"));
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByTestId("trace-timeline-event-row")
+          .map((row) => row.getAttribute("data-seq")),
+      ).toEqual(["1", "2", "3", "4", "5"]),
+    );
+    expect(screen.getByTestId("trace-stream-note")).toHaveTextContent("收到 2 条事件");
+
+    fireEvent.click(screen.getByTestId("trace-stream-resume"));
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByTestId("trace-timeline-event-row")
+          .map((row) => row.getAttribute("data-seq")),
+      ).toEqual(["1", "2", "3", "4", "5", "6"]),
+    );
+    expect(screen.getByTestId("trace-stream-note")).toHaveTextContent("收到 2 条事件");
+    expect(
+      screen
+        .getAllByTestId("trace-gap-unknown")
+        .some(
+          (node) =>
+            node.textContent?.includes("stream_gap") &&
+            node.textContent?.includes("fromSeq=8") &&
+            node.textContent?.includes("toSeq=9"),
+        ),
+    ).toBe(true);
+    const calls = invokeMock.mock.calls.filter(([command]) => command === "sf_resume_trace_stream");
+    expect(calls.map(([, args]) => (args as { afterSeq: number }).afterSeq)).toEqual([3, 5]);
   });
 
   it("isolates scoped SF read-only caches when switching projects", async () => {

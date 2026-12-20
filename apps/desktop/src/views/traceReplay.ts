@@ -405,3 +405,47 @@ export function applyTraceStreamBatch(
     batchGaps: merged.batchGaps,
   };
 }
+
+export interface AccumulatedTraceStream {
+  readonly timeline: TraceTimelineDto;
+  readonly gaps: readonly TraceStreamGapDto[];
+}
+
+function traceGapKey(gap: TraceStreamGapDto): string {
+  return [
+    gap.kind,
+    gap.fromSeq ?? "null",
+    gap.toSeq ?? "null",
+    gap.lastContinuousSeq ?? "null",
+    gap.observedSeq ?? "null",
+    gap.resumeAfterSeq ?? "null",
+    gap.reason,
+  ].join("|");
+}
+
+/**
+ * Folds any number of consecutive `sf_resume_trace_stream` batches into the
+ * initial timeline. Events stay ordered/deduplicated by `seq`; gaps from every
+ * batch are retained in first-seen order without fabricating missing events;
+ * `first_anomaly` truncation is re-applied after every batch.
+ */
+export function applyTraceStreamBatches(
+  timeline: TraceTimelineDto,
+  batches: readonly TraceStreamBatchDto[],
+): AccumulatedTraceStream {
+  let current = timeline;
+  const gaps: TraceStreamGapDto[] = [];
+  const seenGaps = new Set<string>();
+  for (const batch of batches) {
+    const applied = applyTraceStreamBatch(current, batch);
+    current = applied.timeline;
+    for (const gap of applied.batchGaps) {
+      const key = traceGapKey(gap);
+      if (!seenGaps.has(key)) {
+        seenGaps.add(key);
+        gaps.push(gap);
+      }
+    }
+  }
+  return { timeline: current, gaps };
+}
