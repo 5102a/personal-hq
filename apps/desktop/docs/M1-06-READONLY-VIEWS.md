@@ -14,7 +14,7 @@
 
 ## 数据来源诚实性
 
-- 当前 Rust 宿主仅注册八个 IPC 命令：`desktop_get_status`、`desktop_window_hide`、`desktop_app_quit`、`pa_get_brief`、`pa_get_history`、`pa_get_projects`、`ad_probe_hub`、`desktop_get_db_status`。SF 的流水线、会话、日志、Trace、Bot 目录只读代理尚未实现。
+- M1-06 的只读视图使用八个 IPC 命令：`desktop_get_status`、`desktop_window_hide`、`desktop_app_quit`、`pa_get_brief`、`pa_get_history`、`pa_get_projects`、`ad_probe_hub`、`desktop_get_db_status`；M2-01 另注册受控写命令 `sf_write_preflight` / `sf_write_confirm`（见 [M2-01-WRITE-OPS.md](M2-01-WRITE-OPS.md)）。SF 的流水线、会话、日志、Trace、Bot 目录只读代理尚未实现。
 - 这些视图通过 `src/views/data/sources.ts` 的 `ViewSources` 接口取数。生产默认 `DEFAULT_VIEW_SOURCES` 将未实现的来源标记为 `available: false`，界面展示 `unavailable` 状态并说明“只读代理尚未注册，unavailable”，不会伪造数据，也不会调用未注册命令；直接调用默认来源会 reject。
 - 测试通过 `ViewSourcesProvider` 注入合成夹具（`tests/fixtures/viewFixtures.ts`）。视图不包含 `fetch` / `WebSocket` / `EventSource`，也不使用 `dangerouslySetInnerHTML`，宿主文本一律按纯文本渲染。
 - 已注册命令复用 `ShellWorkbench` 的全局查询键（`desktop-status`、`pa-brief`、`pa-projects`、`ad-hub`、`desktop-db-status`），共享查询缓存且不产生重复 IPC 调用。

@@ -11,6 +11,8 @@ import {
   paGetBrief,
   paGetHistory,
   paGetProjects,
+  sfWriteConfirm,
+  sfWritePreflight,
 } from "./client";
 import { RENDERER_ERROR_CODES } from "./errors";
 
@@ -20,16 +22,34 @@ vi.mock("@tauri-apps/api/core", () => ({
 
 const mockedInvoke = vi.mocked(invoke);
 
-/** Command name paired with the wrapper that must invoke exactly that command. */
-const COMMAND_WRAPPERS: readonly (readonly [string, () => Promise<unknown>])[] = [
-  ["desktop_get_status", desktopGetStatus],
-  ["desktop_window_hide", desktopWindowHide],
-  ["desktop_app_quit", desktopAppQuit],
-  ["pa_get_brief", paGetBrief],
-  ["pa_get_history", async () => paGetHistory(0)],
-  ["pa_get_projects", paGetProjects],
-  ["ad_probe_hub", adProbeHub],
-  ["desktop_get_db_status", desktopGetDbStatus],
+const PREFLIGHT_ARGS = {
+  sessionId: "sess-1",
+  action: "approve" as const,
+  factoryId: "factory-1",
+  projectId: "project-1",
+};
+
+const CONFIRM_ARGS = {
+  ...PREFLIGHT_ARGS,
+  confirmDigest: "a".repeat(64),
+  expectedRevision: 3,
+  basis: "synthetic basis",
+  grantRef: null,
+  expectedSnapshot: null,
+};
+
+/** Command name paired with the wrapper and the exact payload it must send. */
+const COMMAND_WRAPPERS: readonly (readonly [string, () => Promise<unknown>, readonly unknown[]])[] = [
+  ["desktop_get_status", desktopGetStatus, []],
+  ["desktop_window_hide", desktopWindowHide, []],
+  ["desktop_app_quit", desktopAppQuit, []],
+  ["pa_get_brief", paGetBrief, []],
+  ["pa_get_history", async () => paGetHistory(0), [{ after: 0 }]],
+  ["pa_get_projects", paGetProjects, []],
+  ["ad_probe_hub", adProbeHub, []],
+  ["desktop_get_db_status", desktopGetDbStatus, []],
+  ["sf_write_preflight", async () => sfWritePreflight(PREFLIGHT_ARGS), [PREFLIGHT_ARGS]],
+  ["sf_write_confirm", async () => sfWriteConfirm(CONFIRM_ARGS), [CONFIRM_ARGS]],
 ];
 
 function enableTauriRuntime(): void {
@@ -69,10 +89,10 @@ describe("typed IPC client without a Tauri runtime", () => {
 describe("typed IPC client with a Tauri runtime", () => {
   it("invokes each command by its registered host name", async () => {
     enableTauriRuntime();
-    for (const [name, call] of COMMAND_WRAPPERS) {
+    for (const [name, call, payload] of COMMAND_WRAPPERS) {
       mockedInvoke.mockResolvedValueOnce(undefined);
       await call();
-      expect(mockedInvoke).toHaveBeenLastCalledWith(name, ...(name === "pa_get_history" ? [{ after: 0 }] : []));
+      expect(mockedInvoke).toHaveBeenLastCalledWith(name, ...payload);
     }
     expect(mockedInvoke).toHaveBeenCalledTimes(COMMAND_WRAPPERS.length);
   });

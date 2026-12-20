@@ -112,10 +112,22 @@ describe("presentIpcError", () => {
   });
 
   it("marks reserved §3.8 codes as reserved instead of host-emitted", () => {
-    const presentation = presentIpcError(toIpcErrorView({ code: "SF_UNAVAILABLE" }));
-    expect(presentation.kind).toBe("offline");
+    const presentation = presentIpcError(toIpcErrorView({ code: "STREAM_GAP" }));
+    expect(presentation.kind).toBe("gap");
     expect(presentation.source).toBe("reserved");
     expect(presentation.detail).toContain("宿主当前尚未发出此错误码");
+  });
+
+  it("presents M2-01 write codes as host-emitted with honest kinds", () => {
+    const conflict = presentIpcError(toIpcErrorView({ code: "WRITE_OPS_CONFLICT" }));
+    expect(conflict.kind).toBe("blocked");
+    expect(conflict.source).toBe("host");
+    expect(conflict.allowsManualRetry).toBe(false);
+    expect(presentIpcError(toIpcErrorView({ code: "RECONCILE_REQUIRED" })).source).toBe("host");
+    expect(presentIpcError(toIpcErrorView({ code: "SF_UNAVAILABLE" })).kind).toBe("offline");
+    const upstream = presentIpcError(toIpcErrorView({ code: "WRITE_OPS_UPSTREAM" }));
+    expect(upstream.kind).toBe("degraded");
+    expect(upstream.allowsManualRetry).toBe(false);
   });
 
   it("reports an unregistered code as unknown instead of guessing", () => {

@@ -8,6 +8,7 @@ import {
   useSessionDetailViewState,
   useSessionsViewState,
 } from "./hooks/useViewData";
+import SessionWriteOpsPanel from "./SessionWriteOpsPanel";
 import VirtualizedLogsSection from "./VirtualizedLogsView";
 
 export interface SessionDetailViewProps {
@@ -126,6 +127,11 @@ export default function SessionDetailSection() {
         detailState={detailState}
         onRetrySessions={sessions.retry}
         onRetryDetail={detail.retry}
+      />
+      <SessionWriteOpsPanel
+        sessionId={effectiveSessionId}
+        factoryId={scope?.factoryId ?? null}
+        projectId={scope?.projectId ?? null}
       />
       <VirtualizedLogsSection key={effectiveSessionId ?? "no-session"} sessionId={effectiveSessionId} />
     </>
