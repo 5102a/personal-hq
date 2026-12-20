@@ -19,7 +19,33 @@
 //!   read-only SQLite connection cannot read a WAL database without side
 //!   effects: it creates `-wal`/`-shm` in the store directory and writes read
 //!   locks into the wal-index. The read-only guarantee is therefore scoped to
-//!   rollback-journal databases, which is what [`open_or_migrate`] creates.
+//!   rollback-journal databases, which is what [`open_or_migrate`] creates;
+//! - a header read failure (open error, empty file, truncated header) also
+//!   fails closed with [`DesktopDbError::OpenFailed`] before SQLite is opened,
+//!   so a short or unreadable file can never fall through to a SQLite open
+//!   that might create side effects.
+//!
+//! ## Error codes
+//!
+//! | Code | Variant | Meaning |
+//! | --- | --- | --- |
+//! | `DESKTOP_DB_MISSING` | [`DesktopDbError::Missing`] | The store file does not exist; read-only open never creates it. |
+//! | `DESKTOP_DB_OPEN_FAILED` | [`DesktopDbError::OpenFailed`] | The SQLite header could not be read, or SQLite could not open/query the file (including corrupt content). |
+//! | `DESKTOP_DB_VERSION_TOO_NEW` | [`DesktopDbError::VersionTooNew`] | `user_version` is newer than this build supports; fail-closed with zero writes. |
+//! | `DESKTOP_DB_WAL_UNSUPPORTED` | [`DesktopDbError::WalUnsupported`] | The store is in WAL journal mode. The read-only surface refuses it because a read-only SQLite connection would create `-wal`/`-shm` and write into the wal-index. Converting a WAL store back to rollback-journal mode (or checkpointing it) is a **write** operation and is out of scope for the read-only surface. |
+//! | `DESKTOP_DB_SCHEMA_MISSING` | [`DesktopDbError::SchemaMissing`] | A table required by the requested read is absent. |
+//! | `DESKTOP_DB_BACKUP_FAILED` | [`DesktopDbError::BackupFailed`] | The pre-upgrade backup could not be written. |
+//! | `DESKTOP_DB_MIGRATION_FAILED` | [`DesktopDbError::MigrationFailed`] | A migration step failed; its transaction was rolled back. |
+//!
+//! ## Residual TOCTOU window
+//!
+//! WAL detection reads the first 20 header bytes and then opens SQLite in a
+//! separate step. A concurrent process that swaps the file for a WAL-mode
+//! database between those two steps can still make SQLite create `-wal`/`-shm`
+//! or write wal-index locks. The library layer cannot close that window without
+//! trusted filesystem locking or opening with `immutable=1` (which changes read
+//! semantics), so it is documented here as a known residual risk rather than
+//! claimed to be fixed.
 //!
 //! Errors carry static codes only: no path, no SQL text, and no SQLite message
 //! is retained.
@@ -86,7 +112,9 @@ pub enum DesktopDbError {
     OpenFailed,
     /// The stored `user_version` is newer than this build supports.
     VersionTooNew { found: i64, supported: i64 },
-    /// The file is a WAL-mode database, which cannot be read without side effects.
+    /// The file is a WAL-mode database, which cannot be read without side
+    /// effects (`DESKTOP_DB_WAL_UNSUPPORTED`). Converting WAL back to
+    /// rollback-journal mode is a write operation outside the read-only surface.
     WalUnsupported,
     /// A table required by the requested read is absent.
     SchemaMissing,
@@ -204,18 +232,32 @@ impl fmt::Debug for DesktopDb {
     }
 }
 
-/// Reads the first bytes of the SQLite header without opening a connection.
+/// Inspects the first bytes of the SQLite header without opening a SQLite
+/// connection.
 ///
-/// Returns `true` only for a real SQLite file whose format versions mark WAL
-/// mode. Any other input (short file, foreign content, unreadable file) returns
-/// `false` and is left to SQLite, so corrupt files keep reporting
-/// [`DesktopDbError::OpenFailed`].
-fn file_marks_wal_mode(path: &Path) -> bool {
+/// Returns `Ok(true)` only for a real SQLite file whose format versions mark
+/// WAL mode. A missing file maps to [`DesktopDbError::Missing`]; every other
+/// header open/read failure (permission or sharing error, empty file, truncated
+/// header) fails closed with [`DesktopDbError::OpenFailed`] so SQLite is never
+/// asked to open a file whose header could not be classified. Foreign content
+/// with a complete header returns `Ok(false)` and is left to SQLite, which
+/// reports [`DesktopDbError::OpenFailed`] for corrupt databases.
+///
+/// This header check and the later `Connection::open_with_flags` are separate
+/// filesystem operations; a concurrent replacement in between is a residual
+/// TOCTOU window documented in the module docs.
+fn detect_wal_mode(path: &Path) -> Result<bool, DesktopDbError> {
+    let mut file = std::fs::File::open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            DesktopDbError::Missing
+        } else {
+            DesktopDbError::OpenFailed
+        }
+    })?;
     let mut header = [0u8; SQLITE_HEADER_PREFIX_LEN];
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    file.read_exact(&mut header).is_ok() && header_marks_wal_mode(&header)
+    file.read_exact(&mut header)
+        .map_err(|_| DesktopDbError::OpenFailed)?;
+    Ok(header_marks_wal_mode(&header))
 }
 
 /// True when `header` starts with the SQLite magic string and carries a WAL
@@ -231,12 +273,15 @@ fn header_marks_wal_mode(header: &[u8]) -> bool {
 /// A WAL-mode store fails closed with [`DesktopDbError::WalUnsupported`]: the
 /// WAL format cannot be read without creating `-wal`/`-shm` and writing read
 /// locks into the wal-index, so the file is inspected byte-wise first and
-/// SQLite is never asked to open it.
+/// SQLite is never asked to open it. Header read failures fail closed with
+/// [`DesktopDbError::OpenFailed`] for the same reason. Converting a WAL store
+/// back to rollback-journal mode is a write operation outside this surface.
+///
+/// Residual risk: because header inspection and SQLite open are separate
+/// operations, an external replacement of the file in between (TOCTOU) can
+/// still introduce WAL side effects; see the module docs.
 pub fn open_readonly(path: &Path) -> Result<DesktopDb, DesktopDbError> {
-    if !path.exists() {
-        return Err(DesktopDbError::Missing);
-    }
-    if file_marks_wal_mode(path) {
+    if detect_wal_mode(path)? {
         return Err(DesktopDbError::WalUnsupported);
     }
     let conn = Connection::open_with_flags(
