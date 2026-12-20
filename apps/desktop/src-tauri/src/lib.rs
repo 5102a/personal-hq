@@ -254,6 +254,17 @@ impl HostPaths {
         }
         pa_client::PaClient::new(config)
     }
+
+    /// SF client resolved from the host's `daemon.json` descriptor path. The
+    /// descriptor is re-read on every request so rotated tokens are picked up
+    /// (reads retry once on 401; writes never replay).
+    fn sf_client(&self) -> sf_client::SfClient {
+        let mut config = sf_client::SfClientConfig::from_daemon_descriptor();
+        config.credential_source = std::sync::Arc::new(
+            sf_client::DaemonDescriptorCredentialSource::from_path(self.sf_descriptor_path.clone()),
+        );
+        sf_client::SfClient::new(config)
+    }
 }
 
 /// Renderer-safe IPC error: a stable static code plus optional non-sensitive
