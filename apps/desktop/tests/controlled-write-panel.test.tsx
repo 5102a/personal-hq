@@ -61,14 +61,12 @@ function makePreflight(overrides: Partial<WritePreflightDto> = {}): WritePreflig
       lastSeq: 7,
       approvalProvenance: "audit",
       waitReason: "yellow_gate_approval",
-      waitSince: null,
       approvalId: "approval-1",
       actionsKind: "approval",
       nextAction: null,
       receiptDigest: DIGEST_A,
       relatedRunId: null,
       error: null,
-      revision: 7,
     },
     reconcile: null,
     ...overrides,
@@ -86,7 +84,7 @@ function makeReceipt(overrides: Partial<WriteConfirmDto> = {}): WriteConfirmDto 
     status: "running",
     reason: null,
     classification: null,
-    holds: [],
+    holds: null,
     newStatus: null,
     ...overrides,
   };
@@ -183,11 +181,60 @@ describe("SessionWriteOpsPanel", () => {
     expect(screen.getByTestId("write-receipt-outcome")).toHaveTextContent("approved");
     expect(screen.getByTestId("write-receipt-applied")).toHaveTextContent("true");
     expect(screen.getByTestId("write-receipt-status")).toHaveTextContent("running");
-    expect(screen.getByTestId("write-receipt-holds")).toHaveTextContent("无");
+    expect(screen.getByTestId("write-receipt-holds")).toHaveTextContent("unknown");
     expect(screen.queryByTestId("write-grant-ref-input")).toBeNull();
     expect(document.body.textContent ?? "").not.toContain(GRANT_REF);
     // A completed write drops the preflight snapshot; no re-confirm without re-preflight.
     expect(screen.queryByTestId("write-confirm-button")).toBeNull();
+  });
+
+  it("hides grantRef and sends null when approval provenance is audit", async () => {
+    renderPanel();
+    await runPreflightAndShow(makePreflight());
+    expect(screen.getByTestId("write-snapshot-provenance")).toHaveTextContent("audit");
+    expect(screen.queryByTestId("write-grant-ref-input")).toBeNull();
+    expect(screen.queryByTestId("write-grant-ref-required")).toBeNull();
+
+    fireEvent.change(screen.getByTestId("write-basis-input"), { target: { value: "ok" } });
+    fireEvent.click(screen.getByTestId("write-confirm-checkbox"));
+    invokeMock.mockResolvedValueOnce(makeReceipt());
+    fireEvent.click(screen.getByTestId("write-confirm-button"));
+    await screen.findByTestId("write-confirm-receipt");
+
+    expect(invokeMock).toHaveBeenLastCalledWith("sf_write_confirm", {
+      sessionId: "sess-1",
+      action: "approve",
+      factoryId: "factory-1",
+      projectId: "project-1",
+      confirmDigest: DIGEST_A,
+      expectedRevision: 7,
+      basis: "ok",
+      grantRef: null,
+      expectedSnapshot: null,
+    });
+  });
+
+  it("clears a typed strict grantRef when re-preflight is audit mode", async () => {
+    renderPanel();
+    await runPreflightAndShow(makePreflight({ requiresGrantRef: true }));
+    fireEvent.change(screen.getByTestId("write-grant-ref-input"), {
+      target: { value: GRANT_REF },
+    });
+    invokeMock.mockResolvedValueOnce(makePreflight());
+    fireEvent.click(screen.getByTestId("write-preflight-button"));
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
+    await screen.findByTestId("write-preflight-snapshot");
+    expect(screen.queryByTestId("write-grant-ref-input")).toBeNull();
+
+    fireEvent.change(screen.getByTestId("write-basis-input"), { target: { value: "ok" } });
+    fireEvent.click(screen.getByTestId("write-confirm-checkbox"));
+    invokeMock.mockResolvedValueOnce(makeReceipt());
+    fireEvent.click(screen.getByTestId("write-confirm-button"));
+    await screen.findByTestId("write-confirm-receipt");
+
+    const args = invokeMock.mock.calls.at(-1)?.[1] as { grantRef: unknown };
+    expect(args.grantRef).toBeNull();
+    expect(document.body.textContent ?? "").not.toContain(GRANT_REF);
   });
 
   it("blocks confirm and shows the block reason for a blocked preflight", async () => {
@@ -250,6 +297,7 @@ describe("SessionWriteOpsPanel", () => {
         newStatus: "waiting_inputs",
         classification: "safe_auto_resume",
         reason: "Owner exited before dispatch",
+        holds: [],
       }),
     );
     fireEvent.click(screen.getByTestId("write-confirm-button"));
@@ -314,6 +362,53 @@ describe("SessionWriteOpsPanel", () => {
     expect(screen.getByTestId("write-ops-panel")).toHaveAttribute("data-write-gate", "yellow");
     expect(screen.queryByTestId("write-confirm-button")).toBeNull();
     expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("drops preflight state when factory or project scope changes", async () => {
+    const { rerender } = renderPanel();
+    await runPreflightAndShow(makePreflight());
+    rerender(
+      <SessionWriteOpsPanel sessionId="sess-1" factoryId="factory-2" projectId="project-1" />,
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("write-preflight-snapshot")).toBeNull(),
+    );
+    expect(screen.queryByTestId("write-confirm-button")).toBeNull();
+
+    await runPreflightAndShow(makePreflight({ factoryId: "factory-2" }));
+    rerender(
+      <SessionWriteOpsPanel sessionId="sess-1" factoryId="factory-2" projectId="project-2" />,
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId("write-preflight-snapshot")).toBeNull(),
+    );
+    expect(screen.queryByTestId("write-confirm-button")).toBeNull();
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("drops receipt and preflight snapshot when the action changes", async () => {
+    renderPanel();
+    await runPreflightAndShow(makePreflight());
+    fireEvent.change(screen.getByTestId("write-basis-input"), { target: { value: "ok" } });
+    fireEvent.click(screen.getByTestId("write-confirm-checkbox"));
+    invokeMock.mockResolvedValueOnce(makeReceipt());
+    fireEvent.click(screen.getByTestId("write-confirm-button"));
+    await screen.findByTestId("write-confirm-receipt");
+
+    fireEvent.click(screen.getByTestId("write-action-resume"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("write-confirm-receipt")).toBeNull(),
+    );
+    expect(screen.queryByTestId("write-preflight-snapshot")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("write-action-approve"));
+    await runPreflightAndShow(makePreflight());
+    fireEvent.click(screen.getByTestId("write-action-reject"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("write-preflight-snapshot")).toBeNull(),
+    );
+    expect(screen.queryByTestId("write-confirm-button")).toBeNull();
+    expect(invokeMock).toHaveBeenCalledTimes(3);
   });
 
   it("drops preflight state when the selected session changes", async () => {

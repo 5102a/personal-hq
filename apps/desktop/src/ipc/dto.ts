@@ -163,25 +163,23 @@ export const WRITE_ACTIONS: readonly WriteAction[] = [
 export interface WriteSnapshotDto {
   readonly sessionId: string;
   readonly factoryId: string;
-  readonly projectId: string;
-  readonly specId: string;
+  readonly projectId: string | null;
+  readonly specId: string | null;
   readonly status: string;
   readonly currentStage: string | null;
   readonly approved: boolean | null;
   readonly updatedAt: string | null;
-  readonly healthStatus: string;
+  readonly healthStatus: string | null;
   readonly healthReason: string | null;
-  readonly lastSeq: number;
+  readonly lastSeq: number | null;
   readonly approvalProvenance: string;
   readonly waitReason: string | null;
-  readonly waitSince: string | null;
   readonly approvalId: string | null;
   readonly actionsKind: string | null;
   readonly nextAction: string | null;
   readonly receiptDigest: string | null;
   readonly relatedRunId: string | null;
   readonly error: string | null;
-  readonly revision: number;
 }
 
 /** `ReconcilePreflightDto` — SF reconcile dry-run result (`snapshotDigest` is the confirm token). */
@@ -227,7 +225,7 @@ export interface WriteConfirmDto {
   readonly status: string | null;
   readonly reason: string | null;
   readonly classification: string | null;
-  readonly holds: readonly string[];
+  readonly holds: readonly string[] | null;
   readonly newStatus: string | null;
 }
 

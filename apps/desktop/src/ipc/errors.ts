@@ -345,7 +345,7 @@ const ERROR_SPECS: Readonly<Record<string, ErrorSpec>> = {
     kind: "blocked",
     source: "host",
     title: "需要先对账",
-    detail: "会话健康状态为 `needs_reconciliation` / `unconfirmed`：本地阻断审批、恢复与取消，先执行对账预检与确认。",
+    detail: "会话健康状态为 `needs_reconciliation` / `unconfirmed`：本地阻断批准、拒绝、恢复与取消（零写请求），先执行对账预检与确认。",
     allowsManualRetry: false,
   },
   WRITE_OPS_INVALID_REQUEST: {

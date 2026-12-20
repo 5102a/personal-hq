@@ -107,7 +107,7 @@ function SnapshotFacts({ preflight }: { readonly preflight: WritePreflightDto })
       ) : null}
       {preflight.needsReconciliation ? (
         <p className="hq-write-warning" data-testid="write-needs-reconciliation">
-          健康状态为 needs_reconciliation / unconfirmed：必须先对账，不能直接审批或恢复。
+          健康状态为 needs_reconciliation / unconfirmed：必须先对账，不能直接批准、拒绝、恢复或取消。
         </p>
       ) : null}
       {preflight.requiresGrantRef ? (
@@ -228,7 +228,11 @@ export function SessionWriteOpsPanel({
     factoryId !== null &&
     factoryId.trim().length > 0;
   const activePreflight =
-    preflight !== null && preflight.action === action && preflight.sessionId === sessionId
+    preflight !== null &&
+    preflight.action === action &&
+    preflight.sessionId === sessionId &&
+    preflight.factoryId === factoryId &&
+    preflight.projectId === projectId
       ? preflight
       : null;
   const draft = { basis, grantRef, acknowledged };
@@ -267,6 +271,9 @@ export function SessionWriteOpsPanel({
         factoryId,
         projectId: projectId ?? null,
       });
+      if (!next.requiresGrantRef) {
+        setGrantRef("");
+      }
       setPreflight(next);
     } catch (error: unknown) {
       setPreflightError(describeIpcError(error));
@@ -372,20 +379,24 @@ export function SessionWriteOpsPanel({
                 disabled={pending !== null}
                 onChange={(event) => setBasis(event.target.value)}
               />
-              <label className="hq-write-label" htmlFor="write-grant-ref-input">
-                授权引用 grantRef（严格模式必填，64 位小写十六进制；不回显）
-              </label>
-              <input
-                id="write-grant-ref-input"
-                className="hq-write-input"
-                data-testid="write-grant-ref-input"
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
-                value={grantRef}
-                disabled={pending !== null}
-                onChange={(event) => setGrantRef(event.target.value)}
-              />
+              {activePreflight.requiresGrantRef ? (
+                <>
+                  <label className="hq-write-label" htmlFor="write-grant-ref-input">
+                    授权引用 grantRef（严格模式必填，64 位小写十六进制；不回显）
+                  </label>
+                  <input
+                    id="write-grant-ref-input"
+                    className="hq-write-input"
+                    data-testid="write-grant-ref-input"
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={grantRef}
+                    disabled={pending !== null}
+                    onChange={(event) => setGrantRef(event.target.value)}
+                  />
+                </>
+              ) : null}
             </div>
           ) : null}
 

@@ -38,14 +38,12 @@ function preflight(overrides: Partial<WritePreflightDto> = {}): WritePreflightDt
       lastSeq: 7,
       approvalProvenance: "audit",
       waitReason: null,
-      waitSince: null,
       approvalId: "approval-1",
       actionsKind: "approval",
       nextAction: null,
       receiptDigest: DIGEST_A,
       relatedRunId: null,
       error: null,
-      revision: 7,
     },
     reconcile: null,
     ...overrides,
@@ -98,6 +96,23 @@ describe("writeOps pure guards", () => {
         grantRef: "",
         acknowledged: true,
       }),
+    ).toEqual([]);
+  });
+
+  it("validates any non-empty grantRef shape even in audit mode or for non-decisions", () => {
+    const audit = preflight();
+    expect(
+      confirmBlockers(audit, "approve", { basis: "ok", grantRef: "NOT-HEX", acknowledged: true }),
+    ).toEqual(["grantRef 必须为 64 位小写十六进制"]);
+    expect(
+      confirmBlockers(audit, "resume", {
+        basis: "",
+        grantRef: "NOT-HEX",
+        acknowledged: true,
+      }),
+    ).toEqual(["grantRef 必须为 64 位小写十六进制"]);
+    expect(
+      confirmBlockers(audit, "approve", { basis: "ok", grantRef: "", acknowledged: true }),
     ).toEqual([]);
   });
 
@@ -155,6 +170,16 @@ describe("writeOps pure guards", () => {
   });
 
   it("builds the exact confirm payload per action", () => {
+    const audit = preflight();
+    expect(
+      buildConfirmArgs(
+        audit,
+        "approve",
+        { factoryId: "factory-1", projectId: "project-1" },
+        { basis: "ok", grantRef: DIGEST_A, acknowledged: true },
+      ),
+    ).toMatchObject({ basis: "ok", grantRef: null, expectedSnapshot: null });
+
     const decision = preflight({ requiresGrantRef: true });
     expect(
       buildConfirmArgs(

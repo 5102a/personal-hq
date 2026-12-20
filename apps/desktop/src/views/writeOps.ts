@@ -66,17 +66,16 @@ export function confirmBlockers(
   if (preflight.needsReconciliation && action !== "reconcile") {
     blockers.push("会话健康状态需要先对账（RECONCILE_REQUIRED）");
   }
+  const grantRef = normalizedText(draft.grantRef);
+  if (grantRef !== null && !isHexDigest(grantRef)) {
+    blockers.push("grantRef 必须为 64 位小写十六进制");
+  }
   if (isDecisionAction(action)) {
     if (normalizedText(draft.basis) === null) {
       blockers.push("批准/拒绝必须填写审批依据");
     }
-    if (preflight.requiresGrantRef) {
-      const grantRef = normalizedText(draft.grantRef);
-      if (grantRef === null) {
-        blockers.push("严格模式必须提供 grantRef");
-      } else if (!isHexDigest(grantRef)) {
-        blockers.push("grantRef 必须为 64 位小写十六进制");
-      }
+    if (preflight.requiresGrantRef && grantRef === null) {
+      blockers.push("严格模式必须提供 grantRef");
     }
   }
   if (action === "reconcile") {
@@ -95,8 +94,9 @@ export function confirmBlockers(
 }
 
 /**
- * Builds the exact camelCase `sf_write_confirm` payload. `basis`/`grantRef`
- * are sent only for approve/reject; `expectedSnapshot` only for reconcile.
+ * Builds the exact camelCase `sf_write_confirm` payload. `basis` is sent only
+ * for approve/reject; `grantRef` only for approve/reject in strict approval
+ * mode (audit mode never forwards it); `expectedSnapshot` only for reconcile.
  */
 export function buildConfirmArgs(
   preflight: WritePreflightDto,
@@ -113,7 +113,7 @@ export function buildConfirmArgs(
     confirmDigest: preflight.confirmDigest,
     expectedRevision: preflight.expectedRevision,
     basis: decision ? normalizedText(draft.basis) : null,
-    grantRef: decision ? normalizedText(draft.grantRef) : null,
+    grantRef: decision && preflight.requiresGrantRef ? normalizedText(draft.grantRef) : null,
     expectedSnapshot:
       action === "reconcile" ? (preflight.reconcile?.snapshotDigest ?? null) : null,
   };

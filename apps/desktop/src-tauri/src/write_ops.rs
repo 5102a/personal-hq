@@ -14,7 +14,7 @@
 
 use crate::sanitize::sanitize_text;
 use crate::sf_client::{AuthMode, SfClient, SfError, SfErrorCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -174,7 +174,7 @@ pub struct WriteConfirmRequest {
 }
 
 /// Sanitized read-only session snapshot shown before a write.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteSnapshotDto {
     pub session_id: String,
@@ -187,20 +187,20 @@ pub struct WriteSnapshotDto {
     pub updated_at: Option<String>,
     pub health_status: Option<String>,
     pub health_reason: Option<String>,
-    pub health_last_seq: Option<u64>,
+    pub last_seq: Option<u64>,
     /// `strict`, `audit`, or `unknown` when SF omitted the field.
     pub approval_provenance: String,
     pub wait_reason: Option<String>,
     pub approval_id: Option<String>,
     pub actions_kind: Option<String>,
-    pub actions_next_action: Option<String>,
+    pub next_action: Option<String>,
     pub receipt_digest: Option<String>,
     pub related_run_id: Option<String>,
     pub error: Option<String>,
 }
 
 /// Result of the reconcile dry-run shown with the preflight snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReconcilePreflightDto {
     pub classification: Option<String>,
@@ -217,7 +217,7 @@ pub struct ReconcilePreflightDto {
 }
 
 /// Output of `sf_write_preflight`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WritePreflightDto {
     pub session_id: String,
@@ -236,7 +236,7 @@ pub struct WritePreflightDto {
 }
 
 /// Output of `sf_write_confirm`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteConfirmDto {
     pub action: String,
@@ -255,10 +255,17 @@ pub struct WriteConfirmDto {
 #[derive(Debug, Clone)]
 struct ParsedSnapshot {
     snapshot: WriteSnapshotDto,
-    confirm_digest: String,
     revision: u64,
     requires_grant_ref: bool,
     needs_reconciliation: bool,
+}
+
+impl ParsedSnapshot {
+    /// Snapshot digest bound to the requested action, so a digest minted by an
+    /// `approve` preflight can never be replayed to confirm a `cancel`.
+    fn digest_for(&self, action: WriteAction) -> String {
+        snapshot_digest(&self.snapshot, self.revision, action)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -386,8 +393,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn snapshot_digest(snapshot: &WriteSnapshotDto, revision: u64) -> String {
+fn snapshot_digest(snapshot: &WriteSnapshotDto, revision: u64, action: WriteAction) -> String {
     let canonical = json!({
+        "action": action.as_str(),
         "sessionId": &snapshot.session_id,
         "factoryId": &snapshot.factory_id,
         "projectId": &snapshot.project_id,
@@ -398,12 +406,12 @@ fn snapshot_digest(snapshot: &WriteSnapshotDto, revision: u64) -> String {
         "updatedAt": &snapshot.updated_at,
         "healthStatus": &snapshot.health_status,
         "healthReason": &snapshot.health_reason,
-        "healthLastSeq": &snapshot.health_last_seq,
+        "lastSeq": &snapshot.last_seq,
         "approvalProvenance": &snapshot.approval_provenance,
         "waitReason": &snapshot.wait_reason,
         "approvalId": &snapshot.approval_id,
         "actionsKind": &snapshot.actions_kind,
-        "actionsNextAction": &snapshot.actions_next_action,
+        "nextAction": &snapshot.next_action,
         "receiptDigest": &snapshot.receipt_digest,
         "relatedRunId": &snapshot.related_run_id,
         "error": &snapshot.error,
@@ -482,14 +490,14 @@ fn parse_detail(
             .or_else(|| text_field(state, "updatedAt")),
         health_status: text_field(health, "status"),
         health_reason: text_field(health, "reason"),
-        health_last_seq,
+        last_seq: health_last_seq,
         approval_provenance: approval_provenance
             .clone()
             .unwrap_or_else(|| "unknown".to_string()),
         wait_reason: text_field(wait, "reason"),
         approval_id: text_field(wait, "approvalId"),
         actions_kind: text_field(actions, "kind"),
-        actions_next_action: text_field(actions, "nextAction"),
+        next_action: text_field(actions, "nextAction"),
         receipt_digest: text_field(actions, "receiptDigest"),
         related_run_id: text_field(actions, "relatedRunId"),
         error: text_field(Some(summary), "error"),
@@ -499,10 +507,8 @@ fn parse_detail(
         snapshot.health_status.as_deref(),
         Some("needs_reconciliation") | Some("unconfirmed")
     );
-    let confirm_digest = snapshot_digest(&snapshot, revision);
     Ok(ParsedSnapshot {
         snapshot,
-        confirm_digest,
         revision,
         requires_grant_ref,
         needs_reconciliation,
@@ -540,6 +546,12 @@ fn parse_reconcile_result(body: &Value) -> Result<ReconcilePreflightDto, WriteOp
 }
 
 fn evaluate_block(action: WriteAction, parsed: &ParsedSnapshot) -> Option<PreflightBlock> {
+    if action != WriteAction::Reconcile && parsed.needs_reconciliation {
+        return Some(PreflightBlock::ReconcileRequired(
+            "健康状态为 needs_reconciliation/unconfirmed，本地阻断非对账写操作，需先对账"
+                .to_string(),
+        ));
+    }
     let snapshot = &parsed.snapshot;
     match action {
         WriteAction::Approve | WriteAction::Reject => {
@@ -558,22 +570,21 @@ fn evaluate_block(action: WriteAction, parsed: &ParsedSnapshot) -> Option<Prefli
                         .unwrap_or_else(|| "unknown".to_string())
                 )));
             }
-            if snapshot.receipt_digest.is_none() {
+            if snapshot
+                .receipt_digest
+                .as_deref()
+                .map_or(true, str::is_empty)
+            {
                 return Some(PreflightBlock::NotActionable(
                     "缺少审批回执摘要".to_string(),
                 ));
             }
-            if snapshot.approval_id.is_none() {
+            if snapshot.approval_id.as_deref().map_or(true, str::is_empty) {
                 return Some(PreflightBlock::NotActionable("缺少审批 ID".to_string()));
             }
             None
         }
         WriteAction::Resume => {
-            if parsed.needs_reconciliation {
-                return Some(PreflightBlock::ReconcileRequired(
-                    "健康状态为 needs_reconciliation/unconfirmed，本地阻断恢复".to_string(),
-                ));
-            }
             if snapshot.status != "waiting_inputs" {
                 return Some(PreflightBlock::NotActionable(format!(
                     "会话状态为 {}，不在可恢复的 waiting_inputs 状态",
@@ -693,11 +704,7 @@ fn prepare_confirm(request: WriteConfirmRequest) -> Result<PreparedConfirm, Writ
     let basis = if action.is_decision() {
         Some(normalize_basis(request.basis.as_deref())?)
     } else {
-        if request
-            .basis
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty())
-        {
+        if request.basis.is_some() {
             return Err(WriteOpsError::invalid_request(
                 "basis is only valid for approve/reject",
             ));
@@ -861,7 +868,7 @@ impl WriteOpsService {
             action: action.as_str().to_string(),
             factory_id: sanitize_text(&factory_id),
             project_id: parsed.snapshot.project_id.clone(),
-            confirm_digest: parsed.confirm_digest.clone(),
+            confirm_digest: parsed.digest_for(action),
             expected_revision: parsed.revision,
             blocked,
             block_reason_code,
@@ -887,7 +894,7 @@ impl WriteOpsService {
                 prepared.project_id.as_deref(),
             )
             .await?;
-        if parsed.confirm_digest != prepared.confirm_digest
+        if parsed.digest_for(prepared.action) != prepared.confirm_digest
             || parsed.revision != prepared.expected_revision
         {
             return Err(WriteOpsError::conflict(
@@ -912,23 +919,25 @@ impl WriteOpsService {
         prepared: &PreparedConfirm,
         parsed: &ParsedSnapshot,
     ) -> Result<WriteConfirmDto, WriteOpsError> {
-        if parsed.requires_grant_ref && prepared.grant_ref.is_none() {
-            return Err(WriteOpsError::grant_ref_required(
-                "strict approval mode requires a 64-hex grantRef",
-            ));
-        }
         let decision = if prepared.action == WriteAction::Approve {
             "approve"
         } else {
             "reject"
         };
-        let approval_id =
-            parsed.snapshot.approval_id.clone().ok_or_else(|| {
-                WriteOpsError::not_actionable("session has no pending approval id")
+        let approval_id = parsed
+            .snapshot
+            .approval_id
+            .clone()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| WriteOpsError::not_actionable("session has no pending approval id"))?;
+        let receipt_digest = parsed
+            .snapshot
+            .receipt_digest
+            .clone()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                WriteOpsError::not_actionable("session has no waiting receipt digest")
             })?;
-        let receipt_digest = parsed.snapshot.receipt_digest.clone().ok_or_else(|| {
-            WriteOpsError::not_actionable("session has no waiting receipt digest")
-        })?;
         let basis = prepared.basis.clone().unwrap_or_default();
         let mut body = json!({
             "factoryId": &prepared.factory_id,
@@ -938,8 +947,17 @@ impl WriteOpsService {
             "comment": basis,
             "wait": false,
         });
-        if let Some(grant_ref) = &prepared.grant_ref {
-            body["grantRef"] = json!(grant_ref);
+        if parsed.requires_grant_ref {
+            match &prepared.grant_ref {
+                Some(grant_ref) => {
+                    body["grantRef"] = json!(grant_ref);
+                }
+                None => {
+                    return Err(WriteOpsError::grant_ref_required(
+                        "strict approval mode requires a 64-hex grantRef",
+                    ));
+                }
+            }
         }
         let path = format!("/api/v1/sessions/{}/approve", prepared.session_id);
         let response = self
@@ -1198,6 +1216,20 @@ mod tests {
             "WRITE_OPS_INVALID_REQUEST"
         );
 
+        let mut request = confirm_request("resume");
+        request.basis = Some("   \n\t ".to_string());
+        assert_eq!(
+            prepare_confirm(request).unwrap_err().code(),
+            "WRITE_OPS_INVALID_REQUEST"
+        );
+
+        let mut request = confirm_request("resume");
+        request.basis = Some(String::new());
+        assert_eq!(
+            prepare_confirm(request).unwrap_err().code(),
+            "WRITE_OPS_INVALID_REQUEST"
+        );
+
         let request = confirm_request("resume");
         assert!(prepare_confirm(request).unwrap().basis.is_none());
     }
@@ -1279,17 +1311,20 @@ mod tests {
         assert_eq!(parsed.revision, 7);
         assert!(!parsed.requires_grant_ref);
         assert!(!parsed.needs_reconciliation);
-        assert!(is_hex_digest(&parsed.confirm_digest));
+        let approve_digest = parsed.digest_for(WriteAction::Approve);
+        assert!(is_hex_digest(&approve_digest));
         let again = parse_detail(
             &detail("paused_for_approval", "audit"),
             "sess-1",
             "factory-1",
         )
         .unwrap();
-        assert_eq!(parsed.confirm_digest, again.confirm_digest);
+        assert_eq!(approve_digest, again.digest_for(WriteAction::Approve));
+        assert_ne!(approve_digest, parsed.digest_for(WriteAction::Reject));
+        assert_ne!(approve_digest, parsed.digest_for(WriteAction::Cancel));
 
         let changed = parse_detail(&detail("running", "audit"), "sess-1", "factory-1").unwrap();
-        assert_ne!(parsed.confirm_digest, changed.confirm_digest);
+        assert_ne!(approve_digest, changed.digest_for(WriteAction::Approve));
 
         let strict = parse_detail(
             &detail("paused_for_approval", "strict"),
@@ -1332,26 +1367,53 @@ mod tests {
 
     #[test]
     fn needs_reconciliation_and_unconfirmed_are_local_blocks() {
-        let mut body = detail("running", "audit");
+        let mut body = detail("paused_for_approval", "audit");
         body["summary"]["health"] =
             json!({"status": "needs_reconciliation", "reason": "owner dead", "lastSeq": 9});
         let parsed = parse_detail(&body, "sess-1", "factory-1").unwrap();
         assert!(parsed.needs_reconciliation);
+        for action in [
+            WriteAction::Approve,
+            WriteAction::Reject,
+            WriteAction::Resume,
+            WriteAction::Cancel,
+        ] {
+            assert_eq!(
+                evaluate_block(action, &parsed).unwrap().code(),
+                "RECONCILE_REQUIRED",
+                "{action:?}"
+            );
+        }
         assert_eq!(
-            evaluate_block(WriteAction::Resume, &parsed),
-            Some(PreflightBlock::ReconcileRequired(
-                "健康状态为 needs_reconciliation/unconfirmed，本地阻断恢复".to_string()
-            ))
+            evaluate_block(WriteAction::Reconcile, &parsed)
+                .unwrap()
+                .code(),
+            "WRITE_OPS_NOT_ACTIONABLE"
         );
+
+        let mut running = detail("running", "audit");
+        running["summary"]["health"] =
+            json!({"status": "needs_reconciliation", "reason": "owner dead", "lastSeq": 9});
+        running["summary"]["actions"] = json!({"kind": "unavailable"});
+        let running = parse_detail(&running, "sess-1", "factory-1").unwrap();
+        assert!(evaluate_block(WriteAction::Reconcile, &running).is_none());
 
         let mut body = detail("waiting_inputs", "audit");
         body["summary"]["health"] =
             json!({"status": "unconfirmed", "reason": "owner unknown", "lastSeq": 2});
         let parsed = parse_detail(&body, "sess-1", "factory-1").unwrap();
-        assert_eq!(
-            evaluate_block(WriteAction::Resume, &parsed).unwrap().code(),
-            "RECONCILE_REQUIRED"
-        );
+        for action in [
+            WriteAction::Approve,
+            WriteAction::Reject,
+            WriteAction::Resume,
+            WriteAction::Cancel,
+        ] {
+            assert_eq!(
+                evaluate_block(action, &parsed).unwrap().code(),
+                "RECONCILE_REQUIRED",
+                "{action:?}"
+            );
+        }
     }
 
     #[test]
@@ -1385,6 +1447,22 @@ mod tests {
                 .code(),
             "WRITE_OPS_NOT_ACTIONABLE"
         );
+
+        for (pointer, value) in [
+            ("/summary/wait/approvalId", json!("")),
+            ("/summary/actions/receiptDigest", json!("")),
+        ] {
+            let mut empty = detail("paused_for_approval", "audit");
+            *empty.pointer_mut(pointer).unwrap() = value;
+            let parsed = parse_detail(&empty, "sess-1", "factory-1").unwrap();
+            assert_eq!(
+                evaluate_block(WriteAction::Approve, &parsed)
+                    .unwrap()
+                    .code(),
+                "WRITE_OPS_NOT_ACTIONABLE",
+                "{pointer}"
+            );
+        }
 
         let waiting =
             parse_detail(&detail("waiting_inputs", "strict"), "sess-1", "factory-1").unwrap();
@@ -1512,5 +1590,62 @@ mod tests {
             );
         }
         assert_eq!(codes.len(), 12);
+    }
+
+    const CONTRACT_FIXTURE: &str = include_str!("../../src/ipc/writeOpsContract.json");
+
+    #[test]
+    fn serialized_dtos_match_cross_language_contract_fixture() {
+        let fixture: Value = serde_json::from_str(CONTRACT_FIXTURE).expect("contract fixture json");
+        for key in ["preflight", "preflightMinimal", "reconcilePreflight"] {
+            let preflight: WritePreflightDto = serde_json::from_value(fixture[key].clone())
+                .unwrap_or_else(|error| panic!("{key} fixture: {error}"));
+            assert_eq!(
+                serde_json::to_value(&preflight).expect("serialize preflight"),
+                fixture[key],
+                "{key}"
+            );
+        }
+        for key in ["confirm", "confirmReconcile"] {
+            let confirm: WriteConfirmDto = serde_json::from_value(fixture[key].clone())
+                .unwrap_or_else(|error| panic!("{key} fixture: {error}"));
+            assert_eq!(
+                serde_json::to_value(&confirm).expect("serialize confirm"),
+                fixture[key],
+                "{key}"
+            );
+        }
+
+        let mut snapshot_keys = fixture["preflight"]["snapshot"]
+            .as_object()
+            .expect("snapshot object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        snapshot_keys.sort_unstable();
+        assert_eq!(
+            snapshot_keys,
+            vec![
+                "actionsKind",
+                "approvalId",
+                "approvalProvenance",
+                "approved",
+                "currentStage",
+                "error",
+                "factoryId",
+                "healthReason",
+                "healthStatus",
+                "lastSeq",
+                "nextAction",
+                "projectId",
+                "receiptDigest",
+                "relatedRunId",
+                "sessionId",
+                "specId",
+                "status",
+                "updatedAt",
+                "waitReason",
+            ]
+        );
     }
 }

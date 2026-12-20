@@ -386,6 +386,35 @@ async fn strict_mode_valid_grant_ref_is_forwarded_once() {
 }
 
 #[tokio::test]
+async fn audit_mode_never_forwards_grant_ref() {
+    let (addr, observed, server) = spawn_scripted_server(vec![
+        ("200 OK", detail_json(|_| {}).to_string()),
+        ("200 OK", detail_json(|_| {}).to_string()),
+        (
+            "202 Accepted",
+            json!({"sessionId": "sess-1", "factoryId": "factory-1", "status": "running"})
+                .to_string(),
+        ),
+    ])
+    .await;
+    let svc = service(addr);
+    let preflight = svc
+        .preflight(preflight_request("approve"))
+        .await
+        .expect("preflight");
+    assert!(!preflight.requires_grant_ref);
+    let mut request = confirm_request("approve", &preflight);
+    request.grant_ref = Some(DIGEST_C.to_string());
+    let receipt = svc.confirm(request).await.expect("confirm");
+    assert_eq!(receipt.outcome, "approved");
+    let requests = observed.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(count_posts(&requests), 1);
+    assert!(requests[2].body.get("grantRef").is_none());
+    server.abort();
+}
+
+#[tokio::test]
 async fn malformed_grant_ref_fails_before_http() {
     let (addr, observed, server) = spawn_scripted_server(vec![]).await;
     let svc = service(addr);
@@ -436,6 +465,58 @@ async fn blank_basis_fails_before_any_http_request() {
         "WRITE_OPS_APPROVAL_BASIS_REQUIRED"
     );
     assert!(observed.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn non_decision_basis_is_rejected_before_http() {
+    let (addr, observed, server) = spawn_scripted_server(vec![]).await;
+    let svc = service(addr);
+    for (action, basis) in [("resume", "   "), ("cancel", ""), ("reconcile", "\n")] {
+        let request = WriteConfirmRequest {
+            session_id: "sess-1".to_string(),
+            action: action.to_string(),
+            factory_id: Some("factory-1".to_string()),
+            project_id: None,
+            confirm_digest: DIGEST_A.to_string(),
+            expected_revision: 7,
+            basis: Some(basis.to_string()),
+            grant_ref: None,
+            expected_snapshot: if action == "reconcile" {
+                Some(DIGEST_B.to_string())
+            } else {
+                None
+            },
+        };
+        assert_eq!(
+            svc.confirm(request).await.unwrap_err().code(),
+            "WRITE_OPS_INVALID_REQUEST",
+            "{action}"
+        );
+    }
+    assert!(observed.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn cross_action_preflight_replay_is_rejected_without_post() {
+    let (addr, observed, server) = spawn_scripted_server(vec![
+        ("200 OK", detail_json(|_| {}).to_string()),
+        ("200 OK", detail_json(|_| {}).to_string()),
+    ])
+    .await;
+    let svc = service(addr);
+    let preflight = svc
+        .preflight(preflight_request("approve"))
+        .await
+        .expect("preflight");
+    let mut request = confirm_request("cancel", &preflight);
+    request.basis = None;
+    let error = svc.confirm(request).await.unwrap_err();
+    assert_eq!(error.code(), "WRITE_OPS_CONFLICT");
+    let requests = observed.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(count_posts(&requests), 0);
     server.abort();
 }
 
@@ -619,6 +700,68 @@ async fn needs_reconciliation_blocks_resume_without_post() {
     server.abort();
 }
 
+async fn assert_needs_reconciliation_blocks_action(action: &str, status: &str) {
+    let blocked = detail_json(|value| {
+        value["summary"]["status"] = json!(status);
+        value["summary"]["health"] = json!({
+            "status": "needs_reconciliation",
+            "reason": "owner died before dispatch",
+            "lastSeq": 9
+        });
+        if action == "cancel" {
+            value["summary"]["actions"] = json!({"kind": "unavailable", "nextAction": "Reconcile"});
+        }
+        value["events"] = json!([{"seq": 3}, {"seq": 9}]);
+    });
+    let (addr, observed, server) = spawn_scripted_server(vec![
+        ("200 OK", blocked.to_string()),
+        ("200 OK", blocked.to_string()),
+    ])
+    .await;
+    let svc = service(addr);
+    let preflight = svc
+        .preflight(preflight_request(action))
+        .await
+        .expect("preflight");
+    assert!(preflight.blocked, "{action}");
+    assert_eq!(
+        preflight.block_reason_code.as_deref(),
+        Some("RECONCILE_REQUIRED"),
+        "{action}"
+    );
+    assert!(preflight.needs_reconciliation, "{action}");
+    assert!(preflight.reconcile.is_none(), "{action}");
+    let mut request = confirm_request(action, &preflight);
+    if action == "cancel" {
+        request.basis = None;
+    }
+    let error = svc.confirm(request).await.unwrap_err();
+    assert_eq!(error.code(), "RECONCILE_REQUIRED", "{action}");
+    let requests = observed.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "{action}");
+    assert_eq!(count_posts(&requests), 0, "{action}");
+    assert!(
+        requests.iter().all(|request| request.method == "GET"),
+        "{action}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn needs_reconciliation_blocks_approve_without_post() {
+    assert_needs_reconciliation_blocks_action("approve", "paused_for_approval").await;
+}
+
+#[tokio::test]
+async fn needs_reconciliation_blocks_reject_without_post() {
+    assert_needs_reconciliation_blocks_action("reject", "paused_for_approval").await;
+}
+
+#[tokio::test]
+async fn needs_reconciliation_blocks_cancel_without_post() {
+    assert_needs_reconciliation_blocks_action("cancel", "running").await;
+}
+
 #[tokio::test]
 async fn resume_waiting_inputs_posts_approval_id_once() {
     let waiting = detail_json(|value| {
@@ -670,11 +813,6 @@ async fn resume_waiting_inputs_posts_approval_id_once() {
 async fn cancel_reports_owner_unconfirmed_honestly() {
     let running = detail_json(|value| {
         value["summary"]["status"] = json!("running");
-        value["summary"]["health"] = json!({
-            "status": "needs_reconciliation",
-            "reason": "owner died",
-            "lastSeq": 6
-        });
         value["summary"]["actions"] = json!({"kind": "unavailable", "nextAction": "Reconcile"});
         value["events"] = json!([{"seq": 6}]);
     });
@@ -694,7 +832,7 @@ async fn cancel_reports_owner_unconfirmed_honestly() {
         .await
         .expect("preflight");
     assert!(!preflight.blocked);
-    assert!(preflight.needs_reconciliation);
+    assert!(!preflight.needs_reconciliation);
     let mut request = confirm_request("cancel", &preflight);
     request.basis = None;
     let receipt = svc.confirm(request).await.expect("confirm");
@@ -1002,6 +1140,40 @@ async fn approve_requires_pending_approval_action_and_status() {
     );
     assert_eq!(count_posts(&observed.lock().unwrap()), 0);
     server.abort();
+}
+
+#[tokio::test]
+async fn empty_approval_id_or_receipt_digest_blocks_without_post() {
+    for pointer in ["/summary/wait/approvalId", "/summary/actions/receiptDigest"] {
+        let empty = detail_json(|value| {
+            *value.pointer_mut(pointer).expect("pointer") = json!("");
+        });
+        let (addr, observed, server) = spawn_scripted_server(vec![
+            ("200 OK", empty.to_string()),
+            ("200 OK", empty.to_string()),
+        ])
+        .await;
+        let svc = service(addr);
+        let preflight = svc
+            .preflight(preflight_request("approve"))
+            .await
+            .expect("preflight");
+        assert!(preflight.blocked, "{pointer}");
+        assert_eq!(
+            preflight.block_reason_code.as_deref(),
+            Some("WRITE_OPS_NOT_ACTIONABLE"),
+            "{pointer}"
+        );
+        let error = svc
+            .confirm(confirm_request("approve", &preflight))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "WRITE_OPS_NOT_ACTIONABLE", "{pointer}");
+        let requests = observed.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{pointer}");
+        assert_eq!(count_posts(&requests), 0, "{pointer}");
+        server.abort();
+    }
 }
 
 #[tokio::test]

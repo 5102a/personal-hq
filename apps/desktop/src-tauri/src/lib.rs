@@ -2044,6 +2044,11 @@ mod tests {
         assert_eq!(preflight["blocked"], json!(false));
         assert_eq!(preflight["snapshot"]["approvalId"], json!("approval-1"));
         assert_eq!(preflight["snapshot"]["receiptDigest"], json!(digest));
+        assert_eq!(
+            preflight["snapshot"]["nextAction"],
+            json!("Approve or reject")
+        );
+        assert_eq!(preflight["snapshot"]["lastSeq"], Value::Null);
         assert_eq!(preflight["expectedRevision"], json!(4));
         let confirm_digest = preflight["confirmDigest"]
             .as_str()
