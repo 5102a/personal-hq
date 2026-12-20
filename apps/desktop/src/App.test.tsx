@@ -1,94 +1,196 @@
+import { QueryClientProvider, type QueryClient } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
-import { OFFLINE_SKELETON_STATUS, type DesktopSkeletonStatus } from "./ipc/skeleton";
+import {
+  RENDERER_ERROR_CODES,
+  type AdHubSummaryDto,
+  type DesktopDbStatus,
+  type DesktopSkeletonStatus,
+  type PaBriefDto,
+  type PaProjectsDto,
+} from "./ipc";
+import { createDesktopQueryClient } from "./store/queryClient";
+import { globalQueryKey, scopedQueryKey } from "./store/queryKeys";
+import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "./store/workbenchStore";
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(),
 }));
 
 const mockedInvoke = vi.mocked(invoke);
+
+const OFFLINE_HOST_STATUS: DesktopSkeletonStatus = {
+  appName: "Personal HQ",
+  version: "0.1.0",
+  stage: "m1-01-skeleton",
+  transportMode: "unknown",
+  sfStatus: "unavailable",
+  paStatus: "unavailable",
+  adHubStatus: "unavailable",
+  routingObserverStatus: "unavailable",
+  trayConfigured: false,
+  cspConfigured: false,
+};
+
 const HOST_STATUS: DesktopSkeletonStatus = {
-  ...OFFLINE_SKELETON_STATUS,
+  ...OFFLINE_HOST_STATUS,
   trayConfigured: true,
   cspConfigured: true,
+};
+
+const BRIEF: PaBriefDto = {
+  sequence: 1,
+  goals: [],
+  decisions: [],
+  tasks: [],
+};
+
+const PROJECTS: PaProjectsDto = {
+  projects: [
+    { id: "proj-a", factoryId: "factory-a", riskLevel: null, baseSha: null, checks: [] },
+    { id: "proj-b", factoryId: "factory-a", riskLevel: null, baseSha: null, checks: [] },
+  ],
+};
+
+const AD_HUB: AdHubSummaryDto = {
+  baseUrl: "http://127.0.0.1:8765",
+  endpointId: "ep-1",
+  schemaVersion: 1,
+  tokenPresent: true,
+};
+
+const DB_STATUS: DesktopDbStatus = { userVersion: 1, supportedSchemaVersion: 1 };
+
+const ROUTES: Readonly<Record<string, unknown>> = {
+  desktop_get_status: HOST_STATUS,
+  desktop_window_hide: undefined,
+  desktop_app_quit: undefined,
+  pa_get_brief: BRIEF,
+  pa_get_history: { entries: [], pageLimitReached: false, nextAfter: null },
+  pa_get_projects: PROJECTS,
+  ad_probe_hub: AD_HUB,
+  desktop_get_db_status: DB_STATUS,
 };
 
 function enableTauriRuntime(): void {
   (window as unknown as { __TAURI_INTERNALS__?: Record<string, never> }).__TAURI_INTERNALS__ = {};
 }
 
+function installHost(overrides: Readonly<Record<string, () => unknown>> = {}): void {
+  mockedInvoke.mockImplementation((command: string) => {
+    const override = overrides[command];
+    if (override !== undefined) {
+      return Promise.resolve(override());
+    }
+    const value = ROUTES[command];
+    return value === undefined && command !== "desktop_window_hide" && command !== "desktop_app_quit"
+      ? Promise.reject(new Error(`unexpected command: ${command}`))
+      : Promise.resolve(value);
+  });
+}
+
+function renderApp(): { client: QueryClient } {
+  const client = createDesktopQueryClient();
+  render(
+    <QueryClientProvider client={client}>
+      <App />
+    </QueryClientProvider>,
+  );
+  return { client };
+}
+
+function scopedKey(projectId: string) {
+  return scopedQueryKey(
+    { level: "project", factoryId: "factory-a", projectId, runId: null, revision: 1 },
+    "overview",
+  );
+}
+
 beforeEach(() => {
   mockedInvoke.mockReset();
+  useWorkbenchStore.setState({ ...INITIAL_WORKBENCH_STATE });
 });
 
 afterEach(() => {
   Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
 });
 
-describe("Personal HQ M1-01 desktop skeleton", () => {
-  it("renders three-column shell with honest offline unavailable states", async () => {
-    render(<App />);
+describe("Personal HQ desktop renderer wiring", () => {
+  it("renders the workbench shell with honest offline unavailable states", async () => {
+    renderApp();
 
-    expect(screen.getByTestId("hq-shell")).toBeInTheDocument();
-    expect(screen.getByTestId("offline-banner")).toBeInTheDocument();
-    expect(screen.getByTestId("sf-status")).toHaveTextContent("unavailable");
-    expect(screen.getByTestId("pa-status")).toHaveTextContent("unavailable");
-    expect(screen.getByTestId("transport-mode")).toHaveTextContent("unknown");
-    expect(await screen.findByTestId("host-status")).toHaveTextContent("unavailable");
-    expect(screen.getByTestId("csp-status")).toHaveTextContent("unknown");
-    expect(screen.getByTestId("tray-status")).toHaveTextContent("unknown");
-    expect(screen.getByRole("button", { name: "隐藏到托盘" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "退出" })).toBeDisabled();
+    expect(screen.getByTestId("workbench-shell")).toBeInTheDocument();
+    expect(screen.getByTestId("workbench-nav")).toBeInTheDocument();
+    expect(screen.getByTestId("workbench-content")).toBeInTheDocument();
+    expect(screen.getByTestId("workbench-inspector")).toBeInTheDocument();
+    expect(await screen.findByTestId("offline-banner")).toBeInTheDocument();
+    expect(screen.queryByTestId("degraded-banner")).not.toBeInTheDocument();
+    expect(screen.getByTestId("host-status")).toHaveTextContent("unavailable");
+    expect(screen.getByTestId("app-version")).toHaveTextContent("unknown");
+    expect(screen.getByTestId("app-stage")).toHaveTextContent("unknown");
+    expect(screen.getByTestId("source-host-code")).toHaveTextContent(
+      RENDERER_ERROR_CODES.hostUnavailable,
+    );
+    expect(screen.getByTestId("source-pa-brief-idle")).toHaveTextContent("unavailable");
+    expect(screen.getByTestId("scope-unavailable")).toHaveTextContent("unavailable");
+    expect(screen.getByTestId("hide-to-tray")).toBeDisabled();
+    expect(screen.getByTestId("quit-app")).toBeDisabled();
     expect(mockedInvoke).not.toHaveBeenCalled();
   });
 
   it("switches active navigation section cleanly without external calls", async () => {
-    render(<App />);
+    renderApp();
 
     const traceBtn = screen.getByRole("button", { name: /执行追踪/ });
     fireEvent.click(traceBtn);
 
     expect(traceBtn).toHaveAttribute("aria-current", "page");
-    expect(screen.getByRole("heading", { name: /执行追踪（骨架占位）/ })).toBeInTheDocument();
+    expect(screen.getByTestId("workbench-content")).toHaveTextContent("执行追踪");
     expect(await screen.findByTestId("host-status")).toHaveTextContent("unavailable");
+    expect(mockedInvoke).not.toHaveBeenCalled();
   });
 
   it("keeps host controls disabled and unverified labels unknown when host reports false", async () => {
     enableTauriRuntime();
-    mockedInvoke.mockResolvedValueOnce({
-      ...OFFLINE_SKELETON_STATUS,
-      trayConfigured: false,
-      cspConfigured: false,
+    installHost({
+      desktop_get_status: () => ({
+        ...OFFLINE_HOST_STATUS,
+        trayConfigured: false,
+        cspConfigured: false,
+      }),
     });
-    render(<App />);
+    renderApp();
 
     await waitFor(() =>
       expect(screen.getByTestId("host-status")).toHaveTextContent("tauri-ipc"),
     );
-    expect(screen.getByTestId("csp-status")).toHaveTextContent("unknown");
-    expect(screen.getByTestId("tray-status")).toHaveTextContent("unknown");
-    expect(screen.getByRole("button", { name: "隐藏到托盘" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "退出" })).toBeEnabled();
+    const hostFacts = await screen.findByTestId("source-host-facts");
+    expect(hostFacts).toHaveTextContent(/CSP 策略\s*unknown/);
+    expect(hostFacts).toHaveTextContent(/托盘托管\s*unknown/);
+    expect(screen.getByTestId("hide-to-tray")).toBeDisabled();
+    expect(screen.getByTestId("quit-app")).toBeEnabled();
   });
 
   it("shows configured labels without claiming runtime enforcement and dispatches IPC actions", async () => {
     enableTauriRuntime();
-    mockedInvoke
-      .mockResolvedValueOnce(HOST_STATUS)
-      .mockResolvedValueOnce(undefined);
-    render(<App />);
+    installHost();
+    renderApp();
 
     await waitFor(() =>
       expect(screen.getByTestId("host-status")).toHaveTextContent("tauri-ipc"),
     );
-    expect(screen.getByTestId("csp-status")).toHaveTextContent("已配置（运行时未验证）");
-    expect(screen.getByTestId("tray-status")).toHaveTextContent("已注册（运行时未验证）");
+    const hostFacts = await screen.findByTestId("source-host-facts");
+    expect(hostFacts).toHaveTextContent(/CSP 策略\s*已配置（运行时未验证）/);
+    expect(hostFacts).toHaveTextContent(/托盘托管\s*已注册（运行时未验证）/);
+    expect(hostFacts).toHaveTextContent(/SF Daemon\s*unavailable/);
+    expect(hostFacts).toHaveTextContent(/PA CLI\s*unavailable/);
+    expect(hostFacts).toHaveTextContent(/单轨模式\s*unknown/);
     expect(screen.queryByText(/strict-self-only/)).not.toBeInTheDocument();
 
-    const hideButton = screen.getByRole("button", { name: "隐藏到托盘" });
-    const quitButton = screen.getByRole("button", { name: "退出" });
+    const hideButton = screen.getByTestId("hide-to-tray");
+    const quitButton = screen.getByTestId("quit-app");
     expect(hideButton).toBeEnabled();
     expect(quitButton).toBeEnabled();
 
@@ -102,18 +204,77 @@ describe("Personal HQ M1-01 desktop skeleton", () => {
 
   it("derives tray and CSP display independently from host status fields", async () => {
     enableTauriRuntime();
-    mockedInvoke.mockResolvedValueOnce({
-      ...OFFLINE_SKELETON_STATUS,
-      trayConfigured: false,
-      cspConfigured: true,
+    installHost({
+      desktop_get_status: () => ({
+        ...OFFLINE_HOST_STATUS,
+        trayConfigured: false,
+        cspConfigured: true,
+      }),
     });
-    render(<App />);
+    renderApp();
 
     await waitFor(() =>
       expect(screen.getByTestId("host-status")).toHaveTextContent("tauri-ipc"),
     );
-    expect(screen.getByTestId("csp-status")).toHaveTextContent("已配置（运行时未验证）");
-    expect(screen.getByTestId("tray-status")).toHaveTextContent("unknown");
-    expect(screen.getByRole("button", { name: "隐藏到托盘" })).toBeDisabled();
+    const hostFacts = await screen.findByTestId("source-host-facts");
+    expect(hostFacts).toHaveTextContent(/CSP 策略\s*已配置（运行时未验证）/);
+    expect(hostFacts).toHaveTextContent(/托盘托管\s*unknown/);
+    expect(screen.getByTestId("hide-to-tray")).toBeDisabled();
+  });
+
+  it("evicts scoped project snapshots when the project scope switches or is cleared", async () => {
+    enableTauriRuntime();
+    installHost();
+    const { client } = renderApp();
+
+    await screen.findByTestId("scope-list");
+    const keyA = scopedKey("proj-a");
+    const keyB = scopedKey("proj-b");
+    const globalKey = globalQueryKey("wiring-probe");
+    client.setQueryData(keyA, { cached: "a" });
+    client.setQueryData(keyB, { cached: "b" });
+    client.setQueryData(globalKey, { cached: "global" });
+
+    fireEvent.click(screen.getByRole("button", { name: /proj-b/ }));
+    await waitFor(() => expect(client.getQueryData(keyA)).toBeUndefined());
+    expect(client.getQueryData(keyB)).toEqual({ cached: "b" });
+    expect(client.getQueryData(globalKey)).toEqual({ cached: "global" });
+
+    fireEvent.click(screen.getByTestId("scope-clear"));
+    await waitFor(() => expect(client.getQueryData(keyB)).toBeUndefined());
+    expect(client.getQueryData(globalKey)).toEqual({ cached: "global" });
+  });
+
+  it("presents DESKTOP_DB_WAL_UNSUPPORTED with its registered fail-closed copy", async () => {
+    enableTauriRuntime();
+    installHost({
+      desktop_get_db_status: () => Promise.reject({ code: "DESKTOP_DB_WAL_UNSUPPORTED" }),
+    });
+    renderApp();
+
+    const banner = await screen.findByTestId("degraded-banner");
+    expect(banner).toHaveTextContent("desktop.sqlite");
+    expect(banner).toHaveTextContent("DESKTOP_DB_WAL_UNSUPPORTED");
+    expect(banner).toHaveTextContent("desktop.sqlite：只读面不支持 WAL 库格式");
+
+    const card = screen.getByTestId("source-desktop-db-error");
+    expect(card).toHaveTextContent("desktop.sqlite：只读面不支持 WAL 库格式");
+    expect(card).toHaveTextContent("DESKTOP_DB_WAL_UNSUPPORTED");
+    expect(card).toHaveTextContent("fail-closed");
+    expect(card).toHaveTextContent("不创建附属文件");
+    expect(card).not.toHaveTextContent("未登记错误码");
+    expect(card).not.toHaveTextContent("unknown");
+    expect(screen.queryByTestId("source-desktop-db-retry")).not.toBeInTheDocument();
+
+    const calledCommands = mockedInvoke.mock.calls.map(([command]) => command);
+    expect(new Set(calledCommands)).toEqual(
+      new Set([
+        "desktop_get_status",
+        "pa_get_brief",
+        "pa_get_projects",
+        "ad_probe_hub",
+        "desktop_get_db_status",
+      ]),
+    );
   });
 });

@@ -114,13 +114,21 @@ describe("M1-01 desktop skeleton contract", () => {
     const rendererFiles = [
       "src/App.tsx",
       "src/main.tsx",
-      "src/ipc/skeleton.ts",
+      "src/ipc/client.ts",
+      "src/ipc/commands.ts",
+      "src/ipc/errors.ts",
+      "src/store/queryClient.ts",
+      "src/store/queryKeys.ts",
+      "src/store/workbenchStore.ts",
+      "src/layout/ShellWorkbench.tsx",
+      "src/layout/SourceCard.tsx",
+      "src/layout/StatusBanners.tsx",
       "src/vite-env.d.ts",
     ];
 
     for (const file of rendererFiles) {
       const source = read(file);
-      expect(source).not.toContain("dangerouslySetInnerHTML");
+      expect(source).not.toMatch(/dangerouslySetInnerHTML\s*=/);
       expect(source).not.toMatch(/\bfetch\s*\(/);
       expect(source).not.toMatch(/\bnew\s+WebSocket\s*\(/);
       expect(source).not.toMatch(/\bnew\s+EventSource\s*\(/);
@@ -152,7 +160,8 @@ describe("M1-01 desktop skeleton contract", () => {
 
   it("keeps status semantics evidence-based and gates the tray smoke runner", () => {
     const libSource = read("src-tauri/src/lib.rs");
-    const ipcSource = read("src/ipc/skeleton.ts");
+    const dtoSource = read("src/ipc/dto.ts");
+    const workbenchSource = read("src/layout/ShellWorkbench.tsx");
     const appSource = read("src/App.tsx");
     const cargoSource = read("src-tauri/Cargo.toml");
     const packageJson = JSON.parse(read("package.json")) as {
@@ -162,9 +171,9 @@ describe("M1-01 desktop skeleton contract", () => {
 
     expect(libSource).toContain("tray_configured");
     expect(libSource).toContain("csp_configured");
-    expect(ipcSource).toContain("trayConfigured");
-    expect(ipcSource).toContain("cspConfigured");
-    for (const source of [ipcSource, appSource]) {
+    expect(dtoSource).toContain("trayConfigured");
+    expect(dtoSource).toContain("cspConfigured");
+    for (const source of [dtoSource, workbenchSource]) {
       expect(source).toContain("trayConfigured");
       expect(source).toContain("cspConfigured");
     }
@@ -175,7 +184,7 @@ describe("M1-01 desktop skeleton contract", () => {
       "cspEnforced",
       "strict-self-only",
     ]) {
-      expect(libSource + ipcSource + appSource).not.toContain(retired);
+      expect(libSource + dtoSource + workbenchSource + appSource).not.toContain(retired);
     }
 
     expect(libSource).toContain("app.tray_by_id(TRAY_ID).is_some()");

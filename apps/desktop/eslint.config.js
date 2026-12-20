@@ -38,6 +38,19 @@ export default tseslint.config(
             "Direct loopback fetch from the renderer is forbidden. Route all loopback requests through Tauri Rust IPC.",
         },
         {
+          // Catches `const url = ...; fetch(url)`, `const f = fetch; f(url)` and
+          // member accesses such as `window.fetch(url)`, which the literal
+          // selectors above cannot see.
+          selector: "Identifier[name='fetch']",
+          message:
+            "Direct fetch from the renderer is forbidden, including via variables or aliases. Route loopback requests through Tauri Rust IPC.",
+        },
+        {
+          selector: "MemberExpression[computed=true][property.value='fetch']",
+          message:
+            "Direct fetch from the renderer is forbidden, including computed property access. Route loopback requests through Tauri Rust IPC.",
+        },
+        {
           selector: "NewExpression[callee.name='WebSocket']",
           message:
             "Direct WebSocket connections from the renderer are forbidden. Subscribe via Tauri Rust IPC.",
