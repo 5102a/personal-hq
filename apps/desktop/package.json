@@ -21,6 +21,9 @@
     "test:tray": "python -I -B scripts/m1-01-tray-smoke.py",
     "test:release-security": "python -I -B scripts/m1-01-release-security-check.py",
     "bench:startup": "node scripts/bench-startup.mjs",
+    "bench:render": "node scripts/bench-render.mjs",
+    "bench:soak": "node scripts/bench-soak.mjs",
+    "bench:gateway": "node scripts/bench-gateway.mjs",
     "test:smoke": "node tests/smoke/desktop-smoke.mjs",
     "tauri": "tauri"
   },
