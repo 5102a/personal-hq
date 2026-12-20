@@ -81,6 +81,7 @@
     "agy:check": "node scripts/agy-headless-contract-check.mjs",
     "bench:gateway": "node scripts/gateway-bench.mjs",
     "acceptance:blind": "node scripts/acceptance-blind.mjs",
+    "harness:e2e": "node scripts/harness-e2e.mjs",
     "test:gateway": "node --test dist/tests/gateway-bench.test.js",
     "prepack": "pnpm run build",
     "sf": "node dist/src/cli.js"
