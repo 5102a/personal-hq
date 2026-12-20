@@ -1,0 +1,146 @@
+{
+  "schema": "sf-holdout-manifest/v1",
+  "manifestId": "baseline-v0.9-synthetic",
+  "frozenAt": "2026-12-20T00:00:00Z",
+  "isolation": "synthetic",
+  "cases": [
+    {
+      "id": "page-end",
+      "taskType": "bugfix",
+      "complexity": "low",
+      "smokeSha256": "691dfba6df926969e0f77da617858065df2d708466f8d7197119dc5c693a09cd",
+      "holdoutSha256": "fbbd67ea8454f28d695f34ceb7dbb213a144b89b39a579b6ce88991bb8166829",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "zero-cost",
+      "taskType": "bugfix",
+      "complexity": "low",
+      "smokeSha256": "de38bbe138a7066860f677a754438d61a9d46a121d5f58df7ea105feaa2ca34d",
+      "holdoutSha256": "077d070e58237c2c0c460a336f5974a1b0cc879509d55819c0d3ee69067be70b",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "status-filter",
+      "taskType": "feature",
+      "complexity": "medium",
+      "smokeSha256": "9b84fd55a94a2a925984af738ff1eaec71fbd980a4a287ce3b95bbbc2be79300",
+      "holdoutSha256": "3516598c5084ef41b38c13228ded0eb4d94dd75d01735bd15bbd73cb601619b3",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "csv-export",
+      "taskType": "feature",
+      "complexity": "medium",
+      "smokeSha256": "3d1a0ddb61e1c6a0c2a646f2f8c32cec04f38ca27d98b0d43502cae4a9b202e0",
+      "holdoutSha256": "7ea37499ecb21725eab70004691575777e241ba24a2135cf36853aad69b635cc",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "cancel-queue",
+      "taskType": "feature",
+      "complexity": "medium",
+      "smokeSha256": "f5eaeb005892d22c7095b295e07930eacc6403457f06e803d3a5c8d4a5432777",
+      "holdoutSha256": "2f09cb7fd24b60c9c1c1d210092753f56c099a0d48db33e7fd4485f5e50959ce",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "optional-label",
+      "taskType": "cross-module",
+      "complexity": "high",
+      "smokeSha256": "65e3e327e4a166756a84c4bf42abc53f177c37a497ef617579cf98886f6811ce",
+      "holdoutSha256": "40b83e352b84e89f64eb384e3715aba31cd3bebc9dac12932e6cfa11a9c4d629",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "retry-receipt",
+      "taskType": "bugfix",
+      "complexity": "medium",
+      "smokeSha256": "7e9e61f589341384dd3c9184d9cf753ebd44d8c1b6cde1ce2dcf250546ca596a",
+      "holdoutSha256": "994505bed1cee1fed387d16813d7029fc07eadf98b150853684077dfc2e59cab",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "offline-peer",
+      "taskType": "portability",
+      "complexity": "high",
+      "smokeSha256": "70a384c9084f02cd75a1088a1446394088a6a7f9a5045638e17f08df1ce5aa3c",
+      "holdoutSha256": "dd03322265760edb3e6c75c58961bf14fa86faaf9c3a5522c977c670e3514213",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "lost-ack",
+      "taskType": "recovery",
+      "complexity": "high",
+      "smokeSha256": "505c5b4404bfaf3f23c82a92ee99178c269df675147e03e06aebcd42b2746248",
+      "holdoutSha256": "6ccfe7020de61636e82a6e03c2073e3c3e96954085744ce45b3821fa9992752a",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "compat-matrix",
+      "taskType": "research",
+      "complexity": "medium",
+      "smokeSha256": "d9a67019f27be2ea49a80116886c4fe1f8a7d3a21e19ff1a4df6245ed4bd15aa",
+      "holdoutSha256": "02ff49e1b1476f724ea760e0ca2b605d8b1f7791bb944570d32aa55221e1c5b8",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "incident-timeline",
+      "taskType": "research",
+      "complexity": "medium",
+      "smokeSha256": "8b999973570ebc02fbf9d2f13c7ed09bf6be10a3acd71d2c760fe0b54d2eabf6",
+      "holdoutSha256": "2990f30bff6e325e897ef65e17f8219b4f81623b5ec85fbe3bb1cd1ac0c39f8a",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "indexed-lookup",
+      "taskType": "performance",
+      "complexity": "high",
+      "smokeSha256": "1a6e3c9d5bc3577cca4e597e772df2a7113501bb6fd965d891c5638eee99c224",
+      "holdoutSha256": "9e0982377276b936536ab0e7b39af41aacd16fd0db75369373ba4cef12c7ebe9",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "error-contract",
+      "taskType": "cross-module",
+      "complexity": "high",
+      "smokeSha256": "90eeb2df567ec4073c901b4257f586e1c68b687df36d81ec3aeaf7c4996233cc",
+      "holdoutSha256": "3cee11c5c9e30f78145211f6403f55e0ff3519270d5283c3fad98003dbb2a2e9",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    },
+    {
+      "id": "stream-export",
+      "taskType": "performance",
+      "complexity": "high",
+      "smokeSha256": "8d31c883e03f2ee19a891e659adeff853423dc49f5e3c4f603b4ea654e2edeeb",
+      "holdoutSha256": "4c8ead7e01d295c68305944c227876219383a4e1f85dc548fa12ea4456b218c7",
+      "checkFlags": [
+        "--allow-child-process"
+      ],
+      "checkTimeoutSec": 60
+    },
+    {
+      "id": "path-roundtrip",
+      "taskType": "portability",
+      "complexity": "high",
+      "smokeSha256": "8873867db0450af77254f86536c51c0ed523254c4fcb7ed94b3d502f2c9b7924",
+      "holdoutSha256": "12b9b779ba52edcccb1e6702198ea57be18e9256153f3c62c3b3e276b612c8e2",
+      "checkFlags": [],
+      "checkTimeoutSec": 10
+    }
+  ],
+  "contentSha256": "6123b7cff5ec2aaf42abb0316ba49a0405def72634f035229249dc9234470609"
+}

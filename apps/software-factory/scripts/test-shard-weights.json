@@ -1,7 +1,8 @@
 {
-  "measuredFrom": "GitHub Actions run 50543124217 (main 5b780d2, 2026-12-19): top-level node:test duration_ms summed per compiled test file; ci-test-shard.test.js was added later and estimated at 0.5; benchmark-p1-4.test.js was added by O3 P1-4: 4-test version measured 15.8s in PR #65 Windows CI plus ~5.2s locally for the two regression tests added in the review fix, entered as 21.0 (isolated local full-file duration_ms 18934, 2026-12-20); gateway-bench.test.js was added by O2 KR2.4 and measured locally at 6.3s (isolated full-file duration_ms 6280, 2026-12-20)",
+  "measuredFrom": "GitHub Actions run 50543124217 (main 5b780d2, 2026-12-19): top-level node:test duration_ms summed per compiled test file; ci-test-shard.test.js was added later and estimated at 0.5; benchmark-p1-4.test.js was added by O3 P1-4: 4-test version measured 15.8s in PR #65 Windows CI plus ~5.2s locally for the two regression tests added in the review fix, entered as 21.0 (isolated local full-file duration_ms 18934, 2026-12-20); gateway-bench.test.js was added by O2 KR2.4 and measured locally at 6.3s (isolated full-file duration_ms 6280, 2026-12-20); acceptance-blind.test.js was added by KR1.4 slice A and measured locally at 6.4s (isolated full-file duration_ms 6340, 2026-12-20)",
   "fallbackSecondsPerKb": 0.85,
   "secondsByFile": {
+    "acceptance-blind.test.js": 6.4,
     "adapters-and-silent-exec.test.js": 19.25,
     "aether-recovery.test.js": 24.466,
     "agent-output-streaming.test.js": 3.652,

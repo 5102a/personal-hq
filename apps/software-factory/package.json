@@ -80,6 +80,7 @@
     "test:all": "pnpm run typecheck && pnpm run build && pnpm run test",
     "agy:check": "node scripts/agy-headless-contract-check.mjs",
     "bench:gateway": "node scripts/gateway-bench.mjs",
+    "acceptance:blind": "node scripts/acceptance-blind.mjs",
     "test:gateway": "node --test dist/tests/gateway-bench.test.js",
     "prepack": "pnpm run build",
     "sf": "node dist/src/cli.js"
