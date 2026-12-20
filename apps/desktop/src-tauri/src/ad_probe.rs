@@ -10,6 +10,9 @@
 //! - missing file → `AD_HUB_DESCRIPTOR_MISSING`;
 //! - unreadable / non-regular / symlinked path → `AD_HUB_DESCRIPTOR_UNREADABLE`
 //!   or `AD_HUB_DESCRIPTOR_UNSAFE_PATH`;
+//! - parent traversal, symlinked/reparse parent directory, a file resolving
+//!   outside its canonicalized parent, or a file not owned by the current user
+//!   → `AD_HUB_DESCRIPTOR_UNSAFE_PATH`;
 //! - invalid UTF-8 or invalid JSON, or a non-object document →
 //!   `AD_HUB_DESCRIPTOR_MALFORMED`;
 //! - `schema_version` above [`AD_HUB_SUPPORTED_SCHEMA_VERSION`] →
@@ -30,6 +33,7 @@
 //! schema version → unknown fields → `base_url` → `auth_token` → `endpoint_id`
 //! → known optional field types.
 
+use crate::sf_client::{is_symlink_or_reparse_link, verify_file_owned_by_current_user};
 use serde::Serialize;
 use std::fmt;
 use std::io::Read;
@@ -72,7 +76,10 @@ pub enum AdProbeError {
     DescriptorMissing,
     /// The file exists but could not be read.
     DescriptorUnreadable,
-    /// The path is a symlink, a directory, or another non-regular file.
+    /// The path is a symlink, a directory, or another non-regular file; the
+    /// parent directory is a link; the path contains parent traversal or
+    /// resolves outside its canonicalized parent; or the file is not owned by
+    /// the current user.
     DescriptorUnsafePath,
     /// The file is larger than [`AD_HUB_MAX_DESCRIPTOR_BYTES`].
     DescriptorTooLarge,
@@ -354,7 +361,18 @@ pub fn parse_descriptor(raw: &str) -> Result<AdHubDescriptor, AdProbeError> {
 
 /// Reads and validates one descriptor file. Read-only: no write, no chmod, no
 /// network.
+///
+/// Path safety reuses the `sf_client` descriptor rules: no parent traversal,
+/// no symlink/reparse parent directory, the resolved file must stay inside its
+/// canonicalized parent directory, and the file must belong to the current
+/// user.
 pub fn probe_descriptor(path: &Path) -> Result<AdHubDescriptor, AdProbeError> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(AdProbeError::DescriptorUnsafePath);
+    }
     let metadata = std::fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             AdProbeError::DescriptorMissing
@@ -362,8 +380,30 @@ pub fn probe_descriptor(path: &Path) -> Result<AdHubDescriptor, AdProbeError> {
             AdProbeError::DescriptorUnreadable
         }
     })?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    if is_symlink_or_reparse_link(path, &metadata) || !metadata.is_file() {
         return Err(AdProbeError::DescriptorUnsafePath);
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let parent_metadata = std::fs::symlink_metadata(parent).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                AdProbeError::DescriptorMissing
+            } else {
+                AdProbeError::DescriptorUnreadable
+            }
+        })?;
+        if is_symlink_or_reparse_link(parent, &parent_metadata) || !parent_metadata.is_dir() {
+            return Err(AdProbeError::DescriptorUnsafePath);
+        }
+        let canonical_parent =
+            std::fs::canonicalize(parent).map_err(|_| AdProbeError::DescriptorUnreadable)?;
+        let canonical_file =
+            std::fs::canonicalize(path).map_err(|_| AdProbeError::DescriptorUnreadable)?;
+        if canonical_file.parent() != Some(canonical_parent.as_path()) {
+            return Err(AdProbeError::DescriptorUnsafePath);
+        }
     }
     // Bounded read: never trust the metadata length, cap the byte stream at
     // the limit plus one so growth between metadata and read cannot bypass it.
@@ -375,6 +415,7 @@ pub fn probe_descriptor(path: &Path) -> Result<AdHubDescriptor, AdProbeError> {
     {
         return Err(AdProbeError::DescriptorUnsafePath);
     }
+    verify_file_owned_by_current_user(&file).map_err(|_| AdProbeError::DescriptorUnsafePath)?;
     let mut bytes = Vec::new();
     file.take(AD_HUB_MAX_DESCRIPTOR_BYTES + 1)
         .read_to_end(&mut bytes)

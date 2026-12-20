@@ -51,6 +51,16 @@ export default tseslint.config(
             "Direct fetch from the renderer is forbidden, including computed property access. Route loopback requests through Tauri Rust IPC.",
         },
         {
+          selector: "Identifier[name='XMLHttpRequest']",
+          message:
+            "XMLHttpRequest is forbidden in the renderer, including via variables or aliases. Route requests through Tauri Rust IPC.",
+        },
+        {
+          selector: "MemberExpression[computed=true][property.value='XMLHttpRequest']",
+          message:
+            "XMLHttpRequest is forbidden in the renderer, including computed property access. Route requests through Tauri Rust IPC.",
+        },
+        {
           selector: "NewExpression[callee.name='WebSocket']",
           message:
             "Direct WebSocket connections from the renderer are forbidden. Subscribe via Tauri Rust IPC.",

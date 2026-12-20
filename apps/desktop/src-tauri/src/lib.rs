@@ -13,7 +13,7 @@
 //!   command shares [`MainWindowGuard`], including the three M1-01 skeleton
 //!   commands.
 
-use crate::sanitize::sanitize_text;
+use crate::sanitize::{sanitize_json, sanitize_text};
 use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -274,7 +274,9 @@ impl IpcCommandError {
 
     fn from_pa(error: pa_client::PaError) -> Self {
         let detected_node = match error {
-            pa_client::PaError::RuntimeIncompatible { detected } => Some(detected.to_string()),
+            pa_client::PaError::RuntimeIncompatible { detected } => {
+                Some(sanitize_text(&detected.to_string()))
+            }
             _ => None,
         };
         Self {
@@ -336,11 +338,24 @@ impl From<pa_client::LeaseView> for PaLeaseViewDto {
         Self {
             state: view.state.as_str(),
             epoch: view.epoch,
-            holder: view.holder.map(|holder| sanitize_text(&holder)),
+            holder: sanitize_optional_text(view.holder),
             expires_at: view.expires_at,
             truncated: view.truncated,
         }
     }
+}
+
+/// Applies [`sanitize_text`] to an outward-facing optional string field.
+fn sanitize_optional_text(value: Option<String>) -> Option<String> {
+    value.map(|text| sanitize_text(&text))
+}
+
+/// Applies [`sanitize_text`] to every item of an outward-facing string array.
+fn sanitize_string_list(values: Vec<String>) -> Vec<String> {
+    values
+        .into_iter()
+        .map(|value| sanitize_text(&value))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -356,11 +371,11 @@ pub struct PaGoalDto {
 impl From<pa_client::PaGoal> for PaGoalDto {
     fn from(goal: pa_client::PaGoal) -> Self {
         Self {
-            id: goal.id,
+            id: sanitize_text(&goal.id),
             title: sanitize_text(&goal.title),
             acceptance: sanitize_text(&goal.acceptance),
             priority: goal.priority,
-            status: goal.status,
+            status: sanitize_optional_text(goal.status),
         }
     }
 }
@@ -377,9 +392,9 @@ pub struct PaDecisionDto {
 impl From<pa_client::PaDecision> for PaDecisionDto {
     fn from(decision: pa_client::PaDecision) -> Self {
         Self {
-            id: decision.id,
-            goal_id: decision.goal_id,
-            source_ref: decision.source_ref,
+            id: sanitize_text(&decision.id),
+            goal_id: sanitize_text(&decision.goal_id),
+            source_ref: sanitize_text(&decision.source_ref),
             summary: sanitize_text(&decision.summary),
         }
     }
@@ -406,18 +421,18 @@ pub struct PaTaskDto {
 impl From<pa_client::PaTask> for PaTaskDto {
     fn from(task: pa_client::PaTask) -> Self {
         Self {
-            id: task.id,
-            goal_id: task.goal_id,
+            id: sanitize_text(&task.id),
+            goal_id: sanitize_text(&task.goal_id),
             title: sanitize_text(&task.title),
-            owner: task.owner,
-            depends_on: task.depends_on,
+            owner: sanitize_text(&task.owner),
+            depends_on: sanitize_string_list(task.depends_on),
             version: task.version,
-            status: task.status,
-            delegation: task.delegation,
-            evidence: task.evidence,
-            exception: task.exception.map(|exception| sanitize_text(&exception)),
-            observed_at: task.observed_at,
-            waiting_for: task.waiting_for,
+            status: sanitize_text(&task.status),
+            delegation: task.delegation.as_ref().map(sanitize_json),
+            evidence: task.evidence.iter().map(sanitize_json).collect(),
+            exception: sanitize_optional_text(task.exception),
+            observed_at: sanitize_optional_text(task.observed_at),
+            waiting_for: sanitize_string_list(task.waiting_for),
             lease: task.lease.into(),
         }
     }
@@ -462,11 +477,11 @@ impl From<pa_client::PaHistoryEntry> for PaHistoryEntryDto {
     fn from(entry: pa_client::PaHistoryEntry) -> Self {
         Self {
             seq: entry.seq,
-            kind: entry.kind,
-            id: entry.id,
-            at: entry.at,
-            action: entry.action,
-            data: entry.data,
+            kind: sanitize_text(&entry.kind),
+            id: sanitize_text(&entry.id),
+            at: sanitize_text(&entry.at),
+            action: sanitize_text(&entry.action),
+            data: sanitize_json(&entry.data),
         }
     }
 }
@@ -506,15 +521,11 @@ pub struct PaProjectDto {
 impl From<pa_client::PaProject> for PaProjectDto {
     fn from(project: pa_client::PaProject) -> Self {
         Self {
-            id: project.id,
-            factory_id: project.factory_id,
-            risk_level: project.risk_level,
-            base_sha: project.base_sha,
-            checks: project
-                .checks
-                .into_iter()
-                .map(|check| sanitize_text(&check))
-                .collect(),
+            id: sanitize_text(&project.id),
+            factory_id: sanitize_text(&project.factory_id),
+            risk_level: sanitize_optional_text(project.risk_level),
+            base_sha: sanitize_optional_text(project.base_sha),
+            checks: sanitize_string_list(project.checks),
         }
     }
 }
@@ -550,8 +561,8 @@ pub struct AdHubSummaryDto {
 impl From<ad_probe::AdHubProbeSummary> for AdHubSummaryDto {
     fn from(summary: ad_probe::AdHubProbeSummary) -> Self {
         Self {
-            base_url: summary.base_url,
-            endpoint_id: summary.endpoint_id,
+            base_url: sanitize_text(&summary.base_url),
+            endpoint_id: sanitize_text(&summary.endpoint_id),
             schema_version: summary.schema_version,
             token_present: summary.token_present,
         }
@@ -649,7 +660,9 @@ pub enum TrayAction {
 
 fn show_main_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        window.show().map_err(|err| err.to_string())?;
+        window
+            .show()
+            .map_err(|err| sanitize_text(&err.to_string()))?;
         let _ = window.unminimize();
         let _ = window.set_focus();
     }
@@ -658,7 +671,9 @@ fn show_main_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String>
 
 fn hide_main_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        window.hide().map_err(|err| err.to_string())?;
+        window
+            .hide()
+            .map_err(|err| sanitize_text(&err.to_string()))?;
     }
     Ok(())
 }
@@ -744,8 +759,36 @@ macro_rules! registered_ipc_handler {
     };
 }
 
+/// Webview navigation allow-list (ARCHITECTURE.md §3.6).
+///
+/// Only Tauri application origins (`tauri://localhost`, `http(s)://tauri.localhost`)
+/// and the local dev server declared by `build.devUrl` in `tauri.conf.json`
+/// may be loaded. Every remote URL, `file:`/`data:`/`javascript:` URL, and
+/// loopback origin on another port is refused.
+fn is_allowed_navigation_url(url: &url::Url) -> bool {
+    const DEV_SERVER_PORT: u16 = 1420;
+    match url.scheme() {
+        "tauri" => matches!(url.host_str(), Some("localhost") | Some("tauri.localhost")),
+        "https" => url.host_str() == Some("tauri.localhost"),
+        "http" => match url.host_str() {
+            Some("tauri.localhost") => true,
+            Some("127.0.0.1") | Some("localhost") => url.port() == Some(DEV_SERVER_PORT),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Navigation guard applied to every webview of the app.
+fn navigation_guard_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("navigation-guard")
+        .on_navigation(|_webview, url| is_allowed_navigation_url(url))
+        .build()
+}
+
 fn build_app() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
+        .plugin(navigation_guard_plugin())
         .manage(AppLifecycle::default())
         .setup(|app| {
             setup_tray(app.handle())?;
@@ -1138,6 +1181,44 @@ mod tests {
         assert!(csp_matches_strict(
             context.config().app.security.csp.as_ref()
         ));
+    }
+
+    #[test]
+    fn navigation_guard_allows_only_tauri_and_local_dev_origins() {
+        for allowed in [
+            "tauri://localhost/",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+            "http://127.0.0.1:1420/",
+            "http://localhost:1420/index.html",
+        ] {
+            let url = allowed.parse::<url::Url>().expect("parse allowed url");
+            assert!(is_allowed_navigation_url(&url), "must allow {allowed}");
+        }
+        for denied in [
+            "https://example.invalid/",
+            "http://example.invalid/",
+            "http://127.0.0.1:9999/",
+            "http://localhost:1421/",
+            "https://127.0.0.1:1420/",
+            "http://tauri.localhost.invalid/",
+            "file:///etc/passwd",
+            "data:text/html,synthetic",
+            "javascript:alert(1)",
+        ] {
+            let url = denied.parse::<url::Url>().expect("parse denied url");
+            assert!(!is_allowed_navigation_url(&url), "must deny {denied}");
+        }
+    }
+
+    #[test]
+    fn generated_context_denies_new_windows_explicitly() {
+        let context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        assert_eq!(
+            context.config().app.windows[0].on_new_window,
+            tauri::utils::config::OnNewWindow::Deny
+        );
     }
 
     #[test]
@@ -1771,6 +1852,174 @@ exit /b !PHQ_EXIT_CODE!\r\n";
                     "detectedNode": "v24.11.0"
                 }))
             );
+        }
+
+        /// End-to-end IPC boundary proof: the mock Tauri runtime, the fake Node
+        /// PA CLI, and the real registered handlers must never return an
+        /// unsanitized string to the renderer.
+        #[test]
+        fn pa_ipc_boundary_redacts_every_field_and_rejects_malformed_keys() {
+            let (directory, host) = fixture();
+            let root = directory.path();
+            let app = mock_ipc_app(host);
+            let window = mock_window(&app, "main");
+            std::fs::write(root.join("version.txt"), "v24.12.0\r\n").expect("version");
+
+            let hex_token = "0123456789abcdef0123456789abcdef0123456789abcdef";
+            let windows_path = ["C:", "Users", "alice", "secret.txt"].join("\\");
+            let macos_path = ["", "Users", "bob", "secret.txt"].join("/");
+            let pem = [
+                "-----",
+                "BEGIN ",
+                "OPENSSH ",
+                "PRIVATE KEY-----",
+                "\nsynthetic-key-material\n",
+                "-----",
+                "END ",
+                "OPENSSH ",
+                "PRIVATE KEY-----",
+            ]
+            .concat();
+            let email = "alice@example.org";
+
+            let brief_document = json!({
+                "sequence": 1,
+                "goals": [{
+                    "id": hex_token,
+                    "title": format!("goal token=synthetic-goal-token {windows_path}"),
+                    "acceptance": format!("accept {email} Bearer synthetic-bearer-secret"),
+                    "priority": 1,
+                    "status": "open token=synthetic-goal-status"
+                }],
+                "decisions": [{
+                    "id": hex_token,
+                    "goalId": hex_token,
+                    "sourceRef": hex_token,
+                    "summary": format!("summary {pem}")
+                }],
+                "tasks": [{
+                    "id": hex_token,
+                    "goalId": hex_token,
+                    "title": format!("task {macos_path}"),
+                    "owner": hex_token,
+                    "dependsOn": [hex_token],
+                    "version": 2,
+                    "status": "ready",
+                    "delegation": {"token": "synthetic-delegation-token"},
+                    "evidence": [{"note": format!("evidence token=synthetic-evidence-token {email}")}],
+                    "exception": "Bearer synthetic-exception-secret",
+                    "observedAt": email,
+                    "waitingFor": [hex_token]
+                }]
+            });
+            std::fs::write(root.join("stdout.txt"), brief_document.to_string())
+                .expect("brief stdout");
+            let brief = invoke_ipc(&window, "pa_get_brief", json!({})).expect("brief");
+            for secret in [
+                hex_token,
+                "synthetic-goal-token",
+                "synthetic-goal-status",
+                "synthetic-bearer-secret",
+                "synthetic-key-material",
+                "synthetic-delegation-token",
+                "synthetic-evidence-token",
+                "synthetic-exception-secret",
+                "alice",
+                "bob",
+                email,
+            ] {
+                assert!(
+                    !brief.to_string().contains(secret),
+                    "leaked {secret:?} in {brief}"
+                );
+            }
+            assert_eq!(brief["goals"][0]["id"], "REDACTED");
+            assert_eq!(
+                brief["goals"][0]["status"],
+                sanitize::sanitize_text("open token=synthetic-goal-status")
+            );
+            assert_eq!(brief["decisions"][0]["goalId"], "REDACTED");
+            assert_eq!(brief["decisions"][0]["sourceRef"], "REDACTED");
+            assert_eq!(brief["tasks"][0]["owner"], "REDACTED");
+            assert_eq!(brief["tasks"][0]["dependsOn"], json!(["REDACTED"]));
+            assert_eq!(brief["tasks"][0]["waitingFor"], json!(["REDACTED"]));
+            assert_eq!(brief["tasks"][0]["observedAt"], "REDACTED");
+            assert_eq!(brief["tasks"][0]["lease"]["state"], "unknown");
+
+            let history_document = json!({
+                "entries": [{
+                    "seq": 1,
+                    "kind": "task token=synthetic-history-kind",
+                    "id": hex_token,
+                    "at": email,
+                    "action": "Bearer synthetic-history-action",
+                    "data": {
+                        "note": format!("note {windows_path}"),
+                        "token": "synthetic-history-data-token"
+                    }
+                }]
+            });
+            std::fs::write(root.join("stdout.txt"), history_document.to_string())
+                .expect("history stdout");
+            let history =
+                invoke_ipc(&window, "pa_get_history", json!({"after": 0})).expect("history");
+            for secret in [
+                hex_token,
+                "synthetic-history-kind",
+                "synthetic-history-action",
+                "synthetic-history-data-token",
+                "alice",
+                email,
+            ] {
+                assert!(
+                    !history.to_string().contains(secret),
+                    "leaked {secret:?} in {history}"
+                );
+            }
+            assert_eq!(history["entries"][0]["id"], "REDACTED");
+
+            let projects_document = json!({
+                "projects": [{
+                    "id": hex_token,
+                    "factoryId": hex_token,
+                    "riskLevel": "high token=synthetic-risk-token",
+                    "baseSha": hex_token,
+                    "checks": [format!("check {macos_path}"), email]
+                }]
+            });
+            std::fs::write(root.join("stdout.txt"), projects_document.to_string())
+                .expect("projects stdout");
+            let projects = invoke_ipc(&window, "pa_get_projects", json!({})).expect("projects");
+            for secret in [hex_token, "synthetic-risk-token", "bob", email] {
+                assert!(
+                    !projects.to_string().contains(secret),
+                    "leaked {secret:?} in {projects}"
+                );
+            }
+            assert_eq!(projects["projects"][0]["id"], "REDACTED");
+            assert_eq!(projects["projects"][0]["factoryId"], "REDACTED");
+            assert_eq!(projects["projects"][0]["baseSha"], "REDACTED");
+            assert_eq!(projects["projects"][0]["checks"][1], "REDACTED");
+
+            // Defense in depth: a key field outside the PA `key()` contract is
+            // rejected before any DTO is built.
+            let malformed = json!({
+                "sequence": 1,
+                "goals": [],
+                "decisions": [{
+                    "id": "d1",
+                    "goalId": "g1",
+                    "sourceRef": "token=synthetic-malformed-source",
+                    "summary": "s"
+                }],
+                "tasks": []
+            });
+            std::fs::write(root.join("stdout.txt"), malformed.to_string())
+                .expect("malformed stdout");
+            let error = invoke_ipc(&window, "pa_get_brief", json!({}))
+                .expect_err("malformed key fields must fail closed");
+            assert_eq!(error, json!({"code": "PA_OUTPUT_MALFORMED"}));
+            assert!(!error.to_string().contains("synthetic-malformed-source"));
         }
     }
 }

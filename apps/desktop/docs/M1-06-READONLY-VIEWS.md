@@ -50,4 +50,4 @@
 - 真实 Tauri 窗口运行时下的视图渲染（本次仅在 jsdom + mock IPC 下验证）。
 - 未实现 SF 只读代理的真实数据路径（当前生产默认来源为 unavailable）。
 - `test:tray`、`test:release-security` 等仓库既有脚本不在本次改动范围内，未重新运行。
-- 仓库 CI 目前没有 `apps/desktop` 作业，PR 的必需检查不覆盖本前端构建与测试。
+- 仓库 CI 已有 `desktop` 作业（`.github/workflows/ci.yml`，`windows-latest`），依次执行 `install --frozen-lockfile`、`typecheck`、`lint`、`test`、`build:web`、`cargo fmt --all -- --check` 与 `cargo test`，并作为 `CI Complete` 的依赖项；本前端构建与测试已在 PR 必需检查覆盖范围内。
