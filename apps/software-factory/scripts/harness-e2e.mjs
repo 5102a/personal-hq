@@ -233,7 +233,27 @@ export function verifySuiteManifestAgainstCatalog(manifest, catalog) {
   return errors;
 }
 
-export function runNodeCheck({ workspace, name, scriptPath, repoPath, flags, timeoutMs }) {
+export function classifyProcessResult(result) {
+  const timedOut = Boolean(result.error && result.error.code === "ETIMEDOUT");
+  const exitCode = typeof result.status === "number" ? result.status : null;
+  let spawnError = null;
+  if (result.error && !timedOut) {
+    spawnError = String(result.error.code ?? "spawn-failed");
+  } else if (!timedOut && exitCode === null) {
+    spawnError = typeof result.signal === "string" ? "signal " + result.signal : "no-exit-status";
+  }
+  return { exitCode, timedOut, spawnError };
+}
+
+export function runNodeCheck({
+  workspace,
+  name,
+  scriptPath,
+  repoPath,
+  flags,
+  timeoutMs,
+  executable = process.execPath,
+}) {
   const started = performance.now();
   const args = [
     "--permission",
@@ -243,29 +263,28 @@ export function runNodeCheck({ workspace, name, scriptPath, repoPath, flags, tim
     scriptPath,
     repoPath,
   ];
-  const command = [process.execPath, ...args]
+  const command = [executable, ...args]
     .map(part => (/\s/.test(part) ? JSON.stringify(part) : part))
     .join(" ");
-  const result = spawnSync(process.execPath, args, {
+  const result = spawnSync(executable, args, {
     cwd: workspace,
     encoding: "utf8",
     timeout: timeoutMs,
     windowsHide: true,
     maxBuffer: MAX_OUTPUT_BYTES,
   });
-  const timedOut = Boolean(result.error && result.error.code === "ETIMEDOUT");
-  const spawnError = result.error && !timedOut ? String(result.error.code ?? "spawn-failed") : null;
+  const outcome = classifyProcessResult(result);
   const stdout = typeof result.stdout === "string" ? result.stdout : "";
   const stderr = typeof result.stderr === "string" ? result.stderr : "";
   return {
     name,
     command,
-    exitCode: typeof result.status === "number" ? result.status : null,
-    timedOut,
+    exitCode: outcome.exitCode,
+    timedOut: outcome.timedOut,
     durationMs: Math.round((performance.now() - started) * 1000) / 1000,
     stdout,
     stderr,
-    spawnError,
+    spawnError: outcome.spawnError,
   };
 }
 
@@ -363,7 +382,7 @@ export function taskConsistencyErrors(task, evidence) {
   return errors;
 }
 
-function runTask({ entry, item, evidenceDir, evidencePrefix }) {
+function runTask({ entry, item, evidenceDir, evidencePrefix, nodeExecutable }) {
   const started = performance.now();
   let status = "rollback";
   let failureSummary = null;
@@ -397,17 +416,24 @@ function runTask({ entry, item, evidenceDir, evidencePrefix }) {
       fs.writeFileSync(holdoutPath, item.holdout, { encoding: "utf8" });
       const flags = checkFlagsFor(item).slice(1);
       const timeoutMs = checkTimeoutSecFor(item) * 1000;
-      const smokeResult = runNodeCheck({ workspace, name: "smoke", scriptPath: smokePath, repoPath, flags, timeoutMs });
-      const holdoutResult = runNodeCheck({ workspace, name: "holdout", scriptPath: holdoutPath, repoPath, flags, timeoutMs });
-      if (smokeResult.spawnError || holdoutResult.spawnError) {
+      const smokeResult = runNodeCheck({
+        workspace, name: "smoke", scriptPath: smokePath, repoPath, flags, timeoutMs, executable: nodeExecutable,
+      });
+      let holdoutResult = null;
+      if (!smokeResult.spawnError) {
+        holdoutResult = runNodeCheck({
+          workspace, name: "holdout", scriptPath: holdoutPath, repoPath, flags, timeoutMs, executable: nodeExecutable,
+        });
+      }
+      const spawnFailures = [];
+      if (smokeResult.spawnError) spawnFailures.push("smoke: " + smokeResult.spawnError);
+      if (holdoutResult && holdoutResult.spawnError) spawnFailures.push("holdout: " + holdoutResult.spawnError);
+      if (spawnFailures.length > 0) {
         status = "error";
         verification = [];
         if (!smokeResult.spawnError) verification.push(processEvidence(smokeResult));
-        if (!holdoutResult.spawnError) verification.push(processEvidence(holdoutResult));
-        const spawnFailures = [];
-        if (smokeResult.spawnError) spawnFailures.push("smoke: " + smokeResult.spawnError);
-        if (holdoutResult.spawnError) spawnFailures.push("holdout: " + holdoutResult.spawnError);
-        failureSummary = "verification spawn failed: " + spawnFailures.join(", ");
+        if (holdoutResult && !holdoutResult.spawnError) verification.push(processEvidence(holdoutResult));
+        failureSummary = "verification process failed: " + spawnFailures.join(", ");
       } else {
         verification = [processEvidence(smokeResult), processEvidence(holdoutResult)];
         if (smokeResult.timedOut || holdoutResult.timedOut) {
@@ -430,8 +456,9 @@ function runTask({ entry, item, evidenceDir, evidencePrefix }) {
     } catch (error) {
       status = "rollback";
       verification = [];
+      commit = null;
+      changedPaths = [];
       failureSummary = "workspace preparation failed: " + (error instanceof Error ? error.message : String(error));
-      if (commit === null) changedPaths = [];
     } finally {
       if (workspace) {
         try {
@@ -547,7 +574,13 @@ function isInside(target, root) {
   return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
 }
 
-export function runE2E({ manifestPath, outDir, repoRoot, catalog = loadCaseCatalog() }) {
+export function runE2E({
+  manifestPath,
+  outDir,
+  repoRoot,
+  catalog = loadCaseCatalog(),
+  nodeExecutable = process.execPath,
+}) {
   const manifestResolved = path.resolve(manifestPath);
   const { manifest, sha256 } = loadSuiteManifest(manifestResolved);
   const catalogErrors = verifySuiteManifestAgainstCatalog(manifest, catalog);
@@ -580,7 +613,7 @@ export function runE2E({ manifestPath, outDir, repoRoot, catalog = loadCaseCatal
     const tasks = [];
     for (const entry of manifest.tasks) {
       const item = catalog.get(entry.id);
-      tasks.push(runTask({ entry, item, evidenceDir, evidencePrefix }));
+      tasks.push(runTask({ entry, item, evidenceDir, evidencePrefix, nodeExecutable }));
     }
     const summary = summarize(manifest, tasks);
     const receipt = {

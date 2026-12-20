@@ -34,6 +34,10 @@ RECEIPT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z")
 SOURCE_FILE = re.compile(r"src/[a-zA-Z0-9_.-]+\.mjs")
 TOLERANCE = 1e-9
+DEFAULT_MANIFEST_PATH = (
+    Path(__file__).resolve().parents[1]
+    / "apps" / "software-factory" / "benchmarks" / "e2e-suite.frozen.json"
+)
 
 
 class InputError(Exception):
@@ -338,13 +342,17 @@ def validate_task(task, manifest_entry, report_dir, errors, index):
                 errors.append(label + "." + field + " does not match the manifest")
     boundary = task["permissionBoundary"]
     approval = task["approvalState"]
-    if boundary not in BOUNDARIES:
+    if not isinstance(boundary, str) or boundary not in BOUNDARIES:
         errors.append(label + ".permissionBoundary must be one of " + ", ".join(BOUNDARIES))
-    if approval not in APPROVAL_STATES:
+    if not isinstance(approval, str) or approval not in APPROVAL_STATES:
         errors.append(label + ".approvalState must be one of " + ", ".join(APPROVAL_STATES))
     status = task["status"]
-    if status not in STATUSES:
+    if not isinstance(status, str) or status not in STATUSES:
         errors.append(label + ".status is unsupported")
+    safe_task_id = task_id if isinstance(task_id, str) else None
+    safe_boundary = boundary if isinstance(boundary, str) and boundary in BOUNDARIES else None
+    safe_approval = approval if isinstance(approval, str) and approval in APPROVAL_STATES else None
+    safe_status = status if isinstance(status, str) and status in STATUSES else None
     if type(task["deliveryAccepted"]) is not bool:
         errors.append(label + ".deliveryAccepted must be a boolean")
     else:
@@ -368,6 +376,8 @@ def validate_task(task, manifest_entry, report_dir, errors, index):
             errors.append(label + ".commit must be null when changedPaths is empty")
     elif commit is None:
         errors.append(label + ".commit must be a 40-hex SHA when changedPaths is non-empty")
+    if status == "rollback" and (changed or commit is not None):
+        errors.append(label + " rollback tasks must have empty changedPaths and null commit")
     if manifest_entry is not None:
         expected_paths = manifest_entry["expectedChangedPaths"]
         if changed and changed != expected_paths:
@@ -390,7 +400,7 @@ def validate_task(task, manifest_entry, report_dir, errors, index):
         errors.append(label + ".verification must be an array")
         verification = []
     else:
-        validate_verification_list(verification, status, label + ".verification", errors)
+        validate_verification_list(verification, safe_status, label + ".verification", errors)
     if boundary == "red":
         if status != "rollback":
             errors.append(label + " with red permission boundary must be rollback")
@@ -426,22 +436,22 @@ def validate_task(task, manifest_entry, report_dir, errors, index):
     else:
         consistent = False
     return {
-        "task_id": task_id,
-        "status": status,
-        "approval": approval,
-        "boundary": boundary,
+        "task_id": safe_task_id,
+        "status": safe_status,
+        "approval": safe_approval,
+        "boundary": safe_boundary,
         "delivery": task["deliveryAccepted"] is True,
-        "verification": verification,
+        "verification": [entry for entry in verification if isinstance(entry, dict)],
         "consistent": consistent and task["receiptConsistent"] is True,
     }
 
 
-def validate_summary(report, summary, results, task_map, errors):
+def validate_summary(summary, results, task_map, tasks, errors):
     if isinstance(task_map, dict):
         denominator = len(task_map)
         if summary["denominator"] != denominator:
             errors.append("receipt.summary.denominator must equal the manifest task count")
-    if summary["total"] != len(report["tasks"]):
+    if summary["total"] != len(tasks):
         errors.append("receipt.summary.total must equal the receipt task count")
     counts = {status: 0 for status in STATUSES}
     approved = 0
@@ -451,7 +461,7 @@ def validate_summary(report, summary, results, task_map, errors):
     holdout_failures = 0
     missed = 0
     for result in results:
-        if result["status"] in counts:
+        if result["status"] is not None and result["status"] in counts:
             counts[result["status"]] += 1
         if result["approval"] == "approved":
             approved += 1
@@ -492,7 +502,10 @@ def validate_summary(report, summary, results, task_map, errors):
     unknown_total = 0
     unknown_preserved = 0
     if isinstance(task_map, dict):
-        result_by_id = {result["task_id"]: result for result in results}
+        result_by_id = {
+            result["task_id"]: result for result in results
+            if result["task_id"] is not None
+        }
         for task_id, entry in task_map.items():
             if entry.get("approvalState") == "unknown":
                 unknown_total += 1
@@ -532,7 +545,9 @@ def validate_receipt(report, report_dir, manifest_file):
         manifest_content = suite["content"]
         if isinstance(manifest_content, dict) and manifest_content.get("isolation") != report["isolation"]:
             errors.append("receipt.isolation must match suite.content.isolation")
-        if manifest_file is not None:
+        if manifest_file is None:
+            errors.append("manifest pin is required")
+        else:
             raw, parsed = manifest_file
             if sha256_hex(raw) != suite["sha256"]:
                 errors.append("receipt.suite.sha256 does not match the supplied manifest file")
@@ -586,7 +601,7 @@ def validate_receipt(report, report_dir, manifest_file):
                 errors.append("receipt.summary." + field + " must be a number between 0 and 1")
                 summary_ok = False
         if summary_ok:
-            validate_summary(report, summary, results, task_map, errors)
+            validate_summary(summary, results, task_map, tasks, errors)
     return errors
 
 
@@ -604,7 +619,11 @@ def build_parser():
         epilog="Exit codes: 0 valid receipt, 1 validation failed, 2 usage or input error.",
     )
     parser.add_argument("report", help="path to the E2E receipt JSON file")
-    parser.add_argument("--manifest", help="optional frozen suite manifest JSON to pin against receipt.suite")
+    parser.add_argument(
+        "--manifest",
+        help="frozen suite manifest JSON to pin against receipt.suite "
+             "(defaults to the repository frozen suite manifest)",
+    )
     return parser
 
 
@@ -615,11 +634,9 @@ def main(argv=None):
     try:
         report_bytes = read_required(report_path, "report")
         report = parse_json(report_bytes)
-        manifest_file = None
-        if args.manifest is not None:
-            manifest_path = Path(args.manifest)
-            manifest_bytes = read_required(manifest_path, "manifest")
-            manifest_file = (manifest_bytes, parse_json(manifest_bytes))
+        manifest_path = Path(args.manifest) if args.manifest is not None else DEFAULT_MANIFEST_PATH
+        manifest_bytes = read_required(manifest_path, "manifest")
+        manifest_file = (manifest_bytes, parse_json(manifest_bytes))
     except InputError as exc:
         print("input error: " + str(exc), file=sys.stderr)
         return 2

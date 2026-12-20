@@ -1,5 +1,5 @@
 {
-  "measuredFrom": "GitHub Actions run 50543124217 (main 5b780d2, 2026-12-19): top-level node:test duration_ms summed per compiled test file; ci-test-shard.test.js was added later and estimated at 0.5; benchmark-p1-4.test.js was added by O3 P1-4: 4-test version measured 15.8s in PR #65 Windows CI plus ~5.2s locally for the two regression tests added in the review fix, entered as 21.0 (isolated local full-file duration_ms 18934, 2026-12-20); gateway-bench.test.js was added by O2 KR2.4 and measured locally at 6.3s (isolated full-file duration_ms 6280, 2026-12-20); acceptance-blind.test.js was added by KR1.4 slice A and measured locally at 6.4s (isolated full-file duration_ms 6340, 2026-12-20); e2e-harness.test.js was added by KR3.1 slice A and measured locally at 33.0s (isolated full-file duration_ms 32628, 2026-12-20)",
+  "measuredFrom": "GitHub Actions run 50543124217 (main 5b780d2, 2026-12-19): top-level node:test duration_ms summed per compiled test file; ci-test-shard.test.js was added later and estimated at 0.5; benchmark-p1-4.test.js was added by O3 P1-4: 4-test version measured 15.8s in PR #65 Windows CI plus ~5.2s locally for the two regression tests added in the review fix, entered as 21.0 (isolated local full-file duration_ms 18934, 2026-12-20); gateway-bench.test.js was added by O2 KR2.4 and measured locally at 6.3s (isolated full-file duration_ms 6280, 2026-12-20); acceptance-blind.test.js was added by KR1.4 slice A and measured locally at 6.4s (isolated full-file duration_ms 6340, 2026-12-20); e2e-harness.test.js was added by KR3.1 slice A and measured locally at 41.3s (isolated full-file duration_ms 41272, 2026-12-20; re-measured after review fixes)",
   "fallbackSecondsPerKb": 0.85,
   "secondsByFile": {
     "acceptance-blind.test.js": 6.4,
@@ -32,7 +32,7 @@
     "daemon-v07-m1.test.js": 3.249,
     "delivery-api-v05.test.js": 1.466,
     "delivery-journey-v05.test.js": 15.722,
-    "e2e-harness.test.js": 33,
+    "e2e-harness.test.js": 41.3,
     "exceptions-notify-decompose-v07.test.js": 0.824,
     "execution-parity.test.js": 5.019,
     "factory-discovery.test.js": 0.219,

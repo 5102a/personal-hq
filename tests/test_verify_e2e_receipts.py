@@ -12,6 +12,8 @@ sys.path.insert(0, str(SCRIPTS))
 import verify_e2e_receipts as validator
 
 SCRIPT = SCRIPTS / "verify_e2e_receipts.py"
+DEFAULT_MANIFEST = (SCRIPTS.parent / "apps" / "software-factory"
+                    / "benchmarks" / "e2e-suite.frozen.json")
 CREATION_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 COMMIT_SHA = "a" * 40
 
@@ -288,12 +290,19 @@ class ValidatorTests(unittest.TestCase):
     def rewrite(self, fixture, receipt=None):
         write_json(fixture.receipt_path, fixture.receipt if receipt is None else receipt)
 
+    def run_fixture(self, fixture, *extra):
+        args = [str(fixture.receipt_path)]
+        if "--manifest" not in extra:
+            args.extend(["--manifest", str(fixture.manifest_path)])
+        return self.run_cli(*args, *extra)
+
     def assert_invalid(self, fixture, extra=()):
-        result = self.run_cli(str(fixture.receipt_path), *extra)
+        result = self.run_fixture(fixture, *extra)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         payload = json.loads(result.stdout)
         self.assertFalse(payload["ok"])
         self.assertTrue(payload["errors"])
+        self.assertNotIn("Traceback", result.stderr)
         return payload
 
     def test_valid_receipt_covers_all_statuses_and_stays_read_only(self):
@@ -321,8 +330,13 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(fixture.receipt_path.read_bytes(), before_receipt)
         self.assertEqual(fixture.manifest_path.read_bytes(), before_manifest)
         self.assertEqual(sorted(path.read_bytes() for path in fixture.evidence_dir.iterdir()), before_evidence)
+        self.assertTrue(DEFAULT_MANIFEST.is_file())
         plain = self.run_cli(str(fixture.receipt_path))
-        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertEqual(plain.returncode, 1, plain.stdout + plain.stderr)
+        plain_payload = json.loads(plain.stdout)
+        self.assertFalse(plain_payload["ok"])
+        self.assertTrue(any("does not match the supplied manifest file" in error
+                            for error in plain_payload["errors"]), plain_payload["errors"])
 
     def test_manifest_tamper_and_pin(self):
         fixture = self.fixture()
@@ -389,6 +403,12 @@ class ValidatorTests(unittest.TestCase):
             fixture.receipt["tasks"],
         )
         self.rewrite(fixture)
+        plain = self.run_cli(str(fixture.receipt_path))
+        self.assertEqual(plain.returncode, 1, plain.stdout + plain.stderr)
+        plain_payload = json.loads(plain.stdout)
+        self.assertFalse(plain_payload["ok"])
+        self.assertTrue(any("does not match the supplied manifest file" in error
+                            for error in plain_payload["errors"]), plain_payload["errors"])
         self.assert_invalid(fixture, ("--manifest", str(fixture.manifest_path)))
         fixture = self.fixture()
         fixture.receipt["tasks"][1] = copy.deepcopy(fixture.receipt["tasks"][0])
@@ -549,7 +569,7 @@ class ValidatorTests(unittest.TestCase):
         evidence_path.write_bytes(original + b" ")
         self.assert_invalid(fixture)
         evidence_path.write_bytes(original)
-        self.assertEqual(self.run_cli(str(fixture.receipt_path)).returncode, 0)
+        self.assertEqual(self.run_fixture(fixture).returncode, 0)
         evidence = json.loads(original.decode("utf-8"))
         evidence["failureSummary"] = "tampered"
         evidence_path.write_bytes((json.dumps(evidence, indent=2) + "\n").encode("utf-8"))
@@ -620,9 +640,65 @@ class ValidatorTests(unittest.TestCase):
     def test_non_object_root_is_validation_failure(self):
         fixture = self.fixture()
         fixture.receipt_path.write_text("[]", encoding="utf-8")
-        result = self.run_cli(str(fixture.receipt_path))
+        result = self.run_fixture(fixture)
         self.assertEqual(result.returncode, 1)
         self.assertFalse(json.loads(result.stdout)["ok"])
+
+    def test_malformed_types_return_validation_json_not_traceback(self):
+        mutations = {
+            "tasks-null": lambda receipt: receipt.update({"tasks": None}),
+            "tasks-bool": lambda receipt: receipt.update({"tasks": True}),
+            "tasks-number": lambda receipt: receipt.update({"tasks": 1.5}),
+            "task-id-list": lambda receipt: receipt["tasks"][0].update({"taskId": []}),
+            "task-id-dict": lambda receipt: receipt["tasks"][0].update(
+                {"taskId": {"id": "pass-approved"}}),
+            "task-id-number": lambda receipt: receipt["tasks"][0].update({"taskId": 7}),
+            "status-list": lambda receipt: receipt["tasks"][0].update({"status": []}),
+            "status-dict": lambda receipt: receipt["tasks"][0].update({"status": {}}),
+            "boundary-list": lambda receipt: receipt["tasks"][0].update(
+                {"permissionBoundary": ["green"]}),
+            "approval-dict": lambda receipt: receipt["tasks"][0].update(
+                {"approvalState": {"value": "approved"}}),
+            "changed-paths-dict": lambda receipt: receipt["tasks"][0].update(
+                {"changedPaths": {"src/main.mjs": True}}),
+            "commit-list": lambda receipt: receipt["tasks"][0].update({"commit": []}),
+            "verification-dict": lambda receipt: receipt["tasks"][0].update({"verification": {}}),
+            "evidence-list": lambda receipt: receipt["tasks"][0].update({"evidence": []}),
+            "task-object-list": lambda receipt: receipt.update({"tasks": [["not-an-object"]]}),
+            "summary-list": lambda receipt: receipt.update({"summary": []}),
+            "suite-list": lambda receipt: receipt.update({"suite": []}),
+            "suite-content-list": lambda receipt: receipt["suite"].update({"content": []}),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(name=name):
+                fixture = self.fixture()
+                mutate(fixture.receipt)
+                self.rewrite(fixture)
+                result = self.run_fixture(fixture)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, "")
+                payload = json.loads(result.stdout)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["schema"], validator.RECEIPT_SCHEMA)
+                self.assertTrue(payload["errors"])
+
+    def test_rollback_requires_empty_changes_and_null_commit(self):
+        for task_id in ("red-task", "rollback-yellow"):
+            with self.subTest(task=task_id):
+                fixture = self.fixture()
+                task = next(item for item in fixture.tasks if item["taskId"] == task_id)
+                task["changedPaths"] = ["src/main.mjs"]
+                task["commit"] = "f" * 40
+                evidence_path = fixture.root / task["evidence"]["path"]
+                evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+                evidence["changedPaths"] = ["src/main.mjs"]
+                evidence["commit"] = "f" * 40
+                write_json(evidence_path, evidence)
+                task["evidence"]["sha256"] = validator.sha256_hex(evidence_path.read_bytes())
+                self.rewrite(fixture)
+                payload = self.assert_invalid(fixture)
+                self.assertTrue(any("rollback tasks must have empty changedPaths and null commit" in error
+                                    for error in payload["errors"]), payload["errors"])
 
 
 if __name__ == "__main__":

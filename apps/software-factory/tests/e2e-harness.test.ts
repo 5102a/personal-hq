@@ -119,11 +119,18 @@ interface HarnessModule {
   loadSuiteManifest(manifestPath: string): { manifest: Manifest; sha256: string };
   verifySuiteManifestAgainstCatalog(manifest: Manifest, catalog: Map<string, CaseItem>): string[];
   taskConsistencyErrors(task: ReceiptTask, evidence: unknown): string[];
+  summarize(manifest: Manifest, tasks: ReceiptTask[]): Summary;
+  classifyProcessResult(result: {
+    status: number | null;
+    signal?: string | null;
+    error?: { code?: string } | null;
+  }): { exitCode: number | null; timedOut: boolean; spawnError: string | null };
   runE2E(options: {
     manifestPath: string;
     outDir: string;
     repoRoot: string;
     catalog?: Map<string, CaseItem>;
+    nodeExecutable?: string;
   }): { receipt: Receipt; exitCode: number };
   parseCliArgs(argv: string[]): { help?: boolean; suite?: string; out?: string };
 }
@@ -339,6 +346,20 @@ test("CLI runs the frozen suite, accounts failures and rollbacks, and validator 
   assert.equal(pinned.status, 0, pinned.stdout + pinned.stderr);
   assert.equal(JSON.parse(pinned.stdout).ok, true);
 
+  const dropped = structuredClone(receipt);
+  dropped.suite.content.tasks = dropped.suite.content.tasks.filter(task => task.id !== "page-end");
+  dropped.suite.content = mod.sealSuiteManifest(dropped.suite.content);
+  dropped.suite.sha256 = mod.sha256Hex(JSON.stringify(dropped.suite.content));
+  dropped.tasks = dropped.tasks.filter(task => task.taskId !== "page-end");
+  dropped.summary = mod.summarize(dropped.suite.content, dropped.tasks);
+  const droppedPath = path.join(root, "dropped-resealed.json");
+  writeJson(droppedPath, dropped);
+  const droppedRun = runValidator([droppedPath]);
+  assert.equal(droppedRun.status, 1, droppedRun.stdout + droppedRun.stderr);
+  const droppedPayload = JSON.parse(droppedRun.stdout) as { ok: boolean; errors: string[] };
+  assert.equal(droppedPayload.ok, false);
+  assert.ok(droppedPayload.errors.some(error => error.includes("does not match the supplied manifest file")));
+
   assert.equal(runCli(["--help"]).status, 0);
   assert.equal(runCli([]).status, 2);
   assert.equal(runCli(["--suite", "other", "--out", path.join(root, "other-out")]).status, 2);
@@ -389,12 +410,15 @@ test("passing fixtures are delivered only when approved and tampering fails clos
   const receiptPath = path.join(outDir, "receipt.json");
   const valid = runValidator([receiptPath, "--manifest", manifestFile]);
   assert.equal(valid.status, 0, valid.stdout + valid.stderr);
+  const defaultPin = runValidator([receiptPath]);
+  assert.equal(defaultPin.status, 1, defaultPin.stdout + defaultPin.stderr);
+  assert.match(defaultPin.stdout, /does not match the supplied manifest file/);
 
   const tampered = structuredClone(result.receipt);
   tampered.tasks[1]!.deliveryAccepted = true;
   const tamperedPath = path.join(root, "tampered.json");
   writeJson(tamperedPath, tampered);
-  const rejected = runValidator([tamperedPath]);
+  const rejected = runValidator([tamperedPath, "--manifest", manifestFile]);
   assert.equal(rejected.status, 1, rejected.stdout + rejected.stderr);
 
   const approvedOnly = mod.buildSuiteManifest(items, {
@@ -411,7 +435,7 @@ test("passing fixtures are delivered only when approved and tampering fails clos
   const approved = mod.runE2E({ manifestPath: approvedFile, outDir: approvedOut, repoRoot, catalog });
   assert.equal(approved.exitCode, 0);
   assert.equal(approved.receipt.summary.e2eSuccessRate, 1);
-  assert.equal(runValidator([path.join(approvedOut, "receipt.json")]).status, 0);
+  assert.equal(runValidator([path.join(approvedOut, "receipt.json"), "--manifest", approvedFile]).status, 0);
 });
 
 test("failures, timeouts, rollbacks and cleanup are recorded honestly", t => {
@@ -470,6 +494,10 @@ test("failures, timeouts, rollbacks and cleanup are recorded honestly", t => {
   assert.equal(byId.get("red-task")!.verification.length, 0);
   assert.equal(byId.get("yellow-unknown")!.status, "rollback");
   assert.match(byId.get("yellow-unknown")!.failureSummary ?? "", /yellow boundary/);
+  for (const id of ["red-task", "yellow-unknown"]) {
+    assert.deepEqual(byId.get(id)!.changedPaths, []);
+    assert.equal(byId.get(id)!.commit, null);
+  }
   const receiptPath = path.join(outDir, "receipt.json");
   const valid = runValidator([receiptPath, "--manifest", manifestFile]);
   assert.equal(valid.status, 0, valid.stdout + valid.stderr);
@@ -510,7 +538,7 @@ test("regression misses, manifest drift and inside-repo output fail closed", t =
   assert.equal(missedResult.exitCode, 1);
   assert.equal(missedResult.receipt.summary.failed, 1);
   assert.equal(missedResult.receipt.summary.regressionMissRate, 1);
-  const missedValidation = runValidator([path.join(missedOut, "receipt.json")]);
+  const missedValidation = runValidator([path.join(missedOut, "receipt.json"), "--manifest", missedFile]);
   assert.equal(missedValidation.status, 1, missedValidation.stdout + missedValidation.stderr);
   assert.match(missedValidation.stdout, /regressionMissRate/);
 
@@ -563,4 +591,49 @@ test("regression misses, manifest drift and inside-repo output fail closed", t =
     assert.throws(() => mod.parseCliArgs(args), /argument|required|unsupported|missing/,
       `expected rejection for ${JSON.stringify(args)}`);
   }
+});
+
+test("spawn failures skip later checks and signal termination is classified as error", t => {
+  assert.deepEqual(mod.classifyProcessResult({ status: 0, signal: null, error: null }),
+    { exitCode: 0, timedOut: false, spawnError: null });
+  assert.deepEqual(mod.classifyProcessResult({ status: null, signal: "SIGKILL", error: null }),
+    { exitCode: null, timedOut: false, spawnError: "signal SIGKILL" });
+  assert.deepEqual(mod.classifyProcessResult({ status: null, signal: null, error: { code: "ENOENT" } }),
+    { exitCode: null, timedOut: false, spawnError: "ENOENT" });
+  assert.deepEqual(mod.classifyProcessResult({ status: null, signal: null, error: { code: "ETIMEDOUT" } }),
+    { exitCode: null, timedOut: true, spawnError: null });
+
+  const root = makeScratch(t);
+  const item = passingCase("spawn-fail");
+  const catalog = makeCatalog([item]);
+  const manifest = mod.buildSuiteManifest([item], {
+    suiteId: "fixture-spawn",
+    frozenAt: "2026-12-20T00:00:00Z",
+    metadata: metadataFor([
+      ["spawn-fail", { taskType: "bugfix", permissionBoundary: "green", approvalState: "approved" }],
+    ]),
+  });
+  const manifestFile = path.join(root, "manifest.json");
+  writeJson(manifestFile, manifest);
+  const outDir = path.join(root, "out");
+  const before = snapshotTempDirs();
+  const result = mod.runE2E({
+    manifestPath: manifestFile,
+    outDir,
+    repoRoot,
+    catalog,
+    nodeExecutable: path.join(root, "missing-node-executable"),
+  });
+  assert.equal(result.exitCode, 1);
+  const task = result.receipt.tasks[0]!;
+  assert.equal(task.status, "error");
+  assert.deepEqual(task.verification, []);
+  assert.match(task.failureSummary ?? "", /verification process failed: smoke: ENOENT/);
+  assert.equal(result.receipt.summary.error, 1);
+  assert.equal(result.receipt.summary.regressionMissRate, 0);
+  assert.deepEqual(snapshotTempDirs(), before);
+  const receiptPath = path.join(outDir, "receipt.json");
+  const validation = runValidator([receiptPath, "--manifest", manifestFile]);
+  assert.equal(validation.status, 0, validation.stdout + validation.stderr);
+  assert.equal(JSON.parse(validation.stdout).ok, true);
 });
