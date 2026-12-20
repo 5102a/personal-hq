@@ -1,0 +1,73 @@
+import { useQuery, type UseQueryResult } from "@tanstack/react-query";
+import {
+  adProbeHub,
+  desktopGetDbStatus,
+  desktopGetStatus,
+  paGetBrief,
+  paGetProjects,
+  type AdHubSummaryDto,
+  type DesktopDbStatus,
+  type DesktopSkeletonStatus,
+  type PaBriefDto,
+  type PaProjectsDto,
+} from "../../ipc";
+import { globalQueryKey } from "../../store/queryKeys";
+import { viewStateFromQuery, type ViewState } from "../data/state";
+
+export interface HostConnection {
+  readonly query: UseQueryResult<DesktopSkeletonStatus>;
+  readonly state: ViewState<DesktopSkeletonStatus>;
+  readonly connected: boolean;
+  readonly offline: boolean;
+}
+
+/**
+ * Shared read-only queries over the registered IPC commands. Query keys match
+ * `ShellWorkbench` so views reuse the same cache entries instead of issuing
+ * duplicate IPC calls.
+ */
+export function useHostConnection(): HostConnection {
+  const query = useQuery({
+    queryKey: globalQueryKey("desktop-status"),
+    queryFn: desktopGetStatus,
+  });
+  const state = viewStateFromQuery(query);
+  return {
+    query,
+    state,
+    connected: state.status === "ok",
+    offline: state.status === "offline",
+  };
+}
+
+export function usePaBriefQuery(enabled: boolean): UseQueryResult<PaBriefDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-brief"),
+    queryFn: paGetBrief,
+    enabled,
+  });
+}
+
+export function usePaProjectsQuery(enabled: boolean): UseQueryResult<PaProjectsDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-projects"),
+    queryFn: paGetProjects,
+    enabled,
+  });
+}
+
+export function useAdHubQuery(enabled: boolean): UseQueryResult<AdHubSummaryDto> {
+  return useQuery({
+    queryKey: globalQueryKey("ad-hub"),
+    queryFn: adProbeHub,
+    enabled,
+  });
+}
+
+export function useDbStatusQuery(enabled: boolean): UseQueryResult<DesktopDbStatus> {
+  return useQuery({
+    queryKey: globalQueryKey("desktop-db-status"),
+    queryFn: desktopGetDbStatus,
+    enabled,
+  });
+}
