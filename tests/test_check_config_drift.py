@@ -1,4 +1,5 @@
 """Config drift self-check tests on synthetic repositories. No network, no repository writes."""
+import hashlib
 import io
 import json
 import os
@@ -65,6 +66,13 @@ def git(root, *args):
         timeout=120,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+
+
+def write_files(root, files):
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
 
 
 class FixtureCase(unittest.TestCase):
@@ -451,6 +459,255 @@ class FlowStyleTests(FixtureCase):
                         code, output = self.run_cli("--json")
                         self.assertEqual(code, code_expected)
                         self.assertNotIn(PLAIN_VALUE, output)
+
+
+COMPARE_BASE_FILES = {
+    ".github/dependabot.yml": (
+        "version: 2\n"
+        "updates:\n"
+        '  - package-ecosystem: "npm"\n'
+        '    directory: "/apps/alpha"\n'
+        "    schedule:\n"
+        '      interval: "weekly"\n'
+        '  - package-ecosystem: "npm"\n'
+        '    directory: "/apps/beta"\n'
+        "    schedule:\n"
+        '      interval: "weekly"\n'
+        '  - package-ecosystem: "npm"\n'
+        '    directory: "/apps/software-factory"\n'
+        "    schedule:\n"
+        '      interval: "weekly"\n'
+        '  - package-ecosystem: "npm"\n'
+        '    directory: "/apps/personal-agent"\n'
+        "    schedule:\n"
+        '      interval: "weekly"\n'
+    ),
+    ".github/CODEOWNERS": (
+        "* @owner\n"
+        "/apps/alpha/ @owner\n"
+        "/apps/beta/ @owner\n"
+        "/apps/software-factory/ @owner\n"
+        "/apps/personal-agent/ @owner\n"
+    ),
+    ".github/workflows/ci.yml": "name: CI\non: push\n",
+    ".harness/skills.json": '{"schema": 1}\n',
+    "apps/alpha/factory.yaml": (
+        "apiVersion: software-factory/v1\n"
+        "kind: FactoryConfig\n"
+        "runtime:\n"
+        "  transportMode: aether-hub\n"
+        "providers:\n"
+        "  local-codex:\n"
+        "    kind: aether-a2a\n"
+    ),
+    "apps/beta/keep.txt": "keep\n",
+    "apps/software-factory/schemas/pa-v0.11.schema.json": '{"$id": "synthetic"}\n',
+    "apps/software-factory/src/config/loader.ts": "export const loader = 1;\n",
+    "apps/software-factory/src/optimization/router.ts": "export const router = 1;\n",
+    "apps/software-factory/src/pa/protocol.ts": "export const protocol = 1;\n",
+    "apps/software-factory/package.json": '{"name": "sf"}\n',
+    "apps/personal-agent/package.json": '{"name": "pa"}\n',
+    "notes.txt": "unrelated\n",
+}
+
+
+@unittest.skipUnless(shutil.which("git"), "git required")
+class CompareModeTests(unittest.TestCase):
+    def setUp(self):
+        temp = local_scratch() if sys.platform == "win32" else tempfile.TemporaryDirectory()
+        self.root = Path(self.enterContext(temp))
+        self.enterContext(patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.root.parent)}))
+        self.assertEqual(git(self.root, "init", "-q").returncode, 0)
+        write_files(self.root, COMPARE_BASE_FILES)
+        self.base = self.commit("base")
+
+    def commit(self, message):
+        self.assertEqual(git(self.root, "add", "-A").returncode, 0)
+        result = git(
+            self.root,
+            "-c", "user.name=synthetic",
+            "-c", "user.email=synthetic@example.invalid",
+            "-c", "commit.gpgsign=false",
+            "commit", "-q", "-m", message,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
+        return git(self.root, "rev-parse", "HEAD").stdout.decode("utf-8").strip()
+
+    def run_cli(self, *args):
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            code = drift.main(["--root", str(self.root), *args])
+        return code, stream.getvalue()
+
+    def test_same_commit_passes_and_reports_hashes(self):
+        code, output = self.run_cli("--base", self.base, "--head", self.base[:7])
+        self.assertEqual(code, 0)
+        self.assertIn("config drift compare: ok", output)
+        self.assertIn(f"base={self.base}", output)
+        self.assertIn(f"head={self.base}", output)
+        self.assertIn("affected=0", output)
+        code, payload_text = self.run_cli("--json", "--base", self.base, "--head", self.base)
+        self.assertEqual(code, 0)
+        payload = json.loads(payload_text)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["mode"], "compare")
+        self.assertEqual(payload["conclusion"], "no-drift")
+        self.assertEqual(payload["affected"], [])
+        self.assertEqual(payload["errors"], [])
+        by_path = {item["path"]: item for item in payload["files"]}
+        expected = hashlib.sha256(
+            COMPARE_BASE_FILES["apps/alpha/factory.yaml"].encode("utf-8")
+        ).hexdigest()
+        record = by_path["apps/alpha/factory.yaml"]
+        self.assertEqual(record["category"], "factory-config")
+        self.assertEqual(record["status"], "unchanged")
+        self.assertEqual(record["before_sha256"], expected)
+        self.assertEqual(record["after_sha256"], expected)
+        self.assertEqual(by_path[".github/workflows/ci.yml"]["category"], "ci-workflow")
+        self.assertEqual(
+            by_path["apps/software-factory/schemas/pa-v0.11.schema.json"]["category"],
+            "contract-schema",
+        )
+        self.assertNotIn("notes.txt", by_path)
+        self.assertEqual(git(self.root, "status", "--porcelain").stdout, b"")
+
+    def test_real_drift_detects_changed_added_removed(self):
+        changed_path = "apps/alpha/factory.yaml"
+        removed_path = ".github/workflows/ci.yml"
+        added_path = "apps/software-factory/schemas/receipt.schema.json"
+        changed_text = COMPARE_BASE_FILES[changed_path] + "  # drift\n"
+        write_files(self.root, {
+            changed_path: changed_text,
+            added_path: '{"$id": "receipt"}\n',
+            "notes.txt": "unrelated change\n",
+        })
+        (self.root / removed_path).unlink()
+        head = self.commit("drift")
+        before = hashlib.sha256(COMPARE_BASE_FILES[changed_path].encode("utf-8")).hexdigest()
+        after = hashlib.sha256(changed_text.encode("utf-8")).hexdigest()
+        code, output = self.run_cli("--base", self.base, "--head", head)
+        self.assertEqual(code, 1)
+        self.assertIn("config drift compare: drift", output)
+        self.assertIn(f"- changed: {changed_path} (factory-config) sha256 {before} -> {after}", output)
+        self.assertIn(f"- removed: {removed_path} (ci-workflow) sha256 ", output)
+        self.assertIn(f"- added: {added_path} (contract-schema) sha256 none -> ", output)
+        self.assertNotIn("notes.txt", output)
+        self.assertNotIn("# drift", output)
+        code, payload_text = self.run_cli("--json", "--base", self.base, "--head", head)
+        self.assertEqual(code, 1)
+        payload = json.loads(payload_text)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["conclusion"], "drift")
+        self.assertEqual(payload["affected"], [removed_path, changed_path, added_path])
+        by_path = {item["path"]: item for item in payload["files"]}
+        self.assertEqual(by_path[changed_path]["status"], "changed")
+        self.assertEqual(by_path[changed_path]["before_sha256"], before)
+        self.assertEqual(by_path[changed_path]["after_sha256"], after)
+        self.assertEqual(by_path[removed_path]["status"], "removed")
+        self.assertIsNone(by_path[removed_path]["after_sha256"])
+        self.assertEqual(by_path[added_path]["status"], "added")
+        self.assertIsNone(by_path[added_path]["before_sha256"])
+        unchanged = by_path["apps/software-factory/schemas/pa-v0.11.schema.json"]
+        self.assertEqual(unchanged["status"], "unchanged")
+
+    def test_default_mode_contract_unchanged(self):
+        code, output = self.run_cli()
+        self.assertEqual(code, 0)
+        self.assertEqual(output.strip(), "config drift check: ok")
+        code, payload_text = self.run_cli("--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(payload_text), {"ok": True, "errors": [], "findings": []})
+
+    def test_invalid_or_missing_sha_fails_closed(self):
+        tree = git(self.root, "rev-parse", "HEAD^{tree}").stdout.decode("utf-8").strip()
+        cases = (
+            (("--base", self.base), "usage:base-head-pair"),
+            (("--head", self.base), "usage:base-head-pair"),
+            (("--base", "not-a-sha", "--head", self.base), "invalid-sha:base"),
+            (("--base", self.base, "--head", "xyz"), "invalid-sha:head"),
+            (("--base", "0" * 40, "--head", self.base), "unknown-commit:base"),
+            (("--base", self.base, "--head", "f" * 40), "unknown-commit:head"),
+            (("--base", tree, "--head", self.base), "unknown-commit:base"),
+        )
+        for args, expected in cases:
+            with self.subTest(args=args):
+                code, output = self.run_cli(*args)
+                self.assertEqual(code, 2)
+                self.assertIn(f"config drift check: error: {expected}", output)
+                code, payload_text = self.run_cli("--json", *args)
+                self.assertEqual(code, 2)
+                self.assertEqual(
+                    json.loads(payload_text),
+                    {"ok": False, "errors": [expected], "findings": []},
+                )
+
+    def test_missing_root_and_non_git_fail_closed(self):
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            code = drift.main([
+                "--root", str(self.root / "absent"), "--base", self.base, "--head", self.base,
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn("invalid-root", stream.getvalue())
+        temp = local_scratch() if sys.platform == "win32" else tempfile.TemporaryDirectory()
+        non_git = Path(self.enterContext(temp))
+        write_files(non_git, {"notes.txt": "x\n"})
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            code = drift.main([
+                "--root", str(non_git), "--base", self.base, "--head", self.base,
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn("not-a-git-repository", stream.getvalue())
+        self.assertEqual(git(non_git, "rev-parse", "--show-toplevel").returncode, 128)
+
+    def test_empty_inventory_fails_closed(self):
+        temp = local_scratch() if sys.platform == "win32" else tempfile.TemporaryDirectory()
+        root = Path(self.enterContext(temp))
+        self.enterContext(patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(root.parent)}))
+        self.assertEqual(git(root, "init", "-q").returncode, 0)
+        write_files(root, {"notes.txt": "only unrelated\n"})
+        self.assertEqual(git(root, "add", "-A").returncode, 0)
+        result = git(
+            root,
+            "-c", "user.name=synthetic",
+            "-c", "user.email=synthetic@example.invalid",
+            "-c", "commit.gpgsign=false",
+            "commit", "-q", "-m", "only",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
+        sha = git(root, "rev-parse", "HEAD").stdout.decode("utf-8").strip()
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            code = drift.main(["--root", str(root), "--base", sha, "--head", sha])
+        self.assertEqual(code, 2)
+        self.assertIn("inventory-empty", stream.getvalue())
+
+    def test_oversize_inventory_blob_fails_closed(self):
+        with patch.object(drift, "MAX_COMPARE_BYTES", 4):
+            code, output = self.run_cli("--json", "--base", self.base, "--head", self.base)
+        self.assertEqual(code, 2)
+        payload = json.loads(output)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(len(payload["errors"]), 1)
+        self.assertTrue(payload["errors"][0].startswith("oversize:"))
+
+    def test_alias_script_delegates_to_canonical_gate(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "verify_config_drift.py"
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        for args, expected in (
+            (("--base", self.base, "--head", self.base), "config drift compare: ok"),
+            ((), "config drift check: ok"),
+        ):
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", str(script), "--root", str(self.root), *args],
+                    capture_output=True,
+                    timeout=120,
+                    creationflags=flags,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", errors="replace"))
+                self.assertIn(expected, result.stdout.decode("utf-8"))
 
 
 @unittest.skipUnless(shutil.which("git"), "git required")
