@@ -11,6 +11,12 @@ import {
   paGetBrief,
   paGetHistory,
   paGetProjects,
+  sfGetTraceTimeline,
+  sfListCheckpoints,
+  sfListFlowRuns,
+  sfListFlows,
+  sfListTraces,
+  sfResumeTraceStream,
   sfWriteConfirm,
   sfWritePreflight,
 } from "./client";
@@ -50,6 +56,54 @@ const COMMAND_WRAPPERS: readonly (readonly [string, () => Promise<unknown>, read
   ["desktop_get_db_status", desktopGetDbStatus, []],
   ["sf_write_preflight", async () => sfWritePreflight(PREFLIGHT_ARGS), [PREFLIGHT_ARGS]],
   ["sf_write_confirm", async () => sfWriteConfirm(CONFIRM_ARGS), [CONFIRM_ARGS]],
+  [
+    "sf_list_flows",
+    async () => sfListFlows("factory-a", "proj-a"),
+    [{ factoryId: "factory-a", projectId: "proj-a" }],
+  ],
+  [
+    "sf_list_flow_runs",
+    async () => sfListFlowRuns("factory-a", "proj-a"),
+    [{ factoryId: "factory-a", projectId: "proj-a" }],
+  ],
+  [
+    "sf_list_checkpoints",
+    async () => sfListCheckpoints("factory-a", "proj-a"),
+    [{ factoryId: "factory-a", projectId: "proj-a" }],
+  ],
+  [
+    "sf_list_traces",
+    async () => sfListTraces("factory-a", "proj-a"),
+    [{ factoryId: "factory-a", projectId: "proj-a" }],
+  ],
+  [
+    "sf_get_trace_timeline",
+    async () => sfGetTraceTimeline("factory-a", "proj-a", "run-1"),
+    [
+      {
+        factoryId: "factory-a",
+        projectId: "proj-a",
+        runId: "run-1",
+        afterSeq: null,
+        atSeq: null,
+        mode: "first_anomaly",
+      },
+    ],
+  ],
+  [
+    "sf_resume_trace_stream",
+    async () => sfResumeTraceStream("factory-a", "proj-a", "run-1", 7),
+    [
+      {
+        factoryId: "factory-a",
+        projectId: "proj-a",
+        runId: "run-1",
+        afterSeq: 7,
+        maxEvents: null,
+        idleMs: null,
+      },
+    ],
+  ],
 ];
 
 function enableTauriRuntime(): void {
