@@ -2592,8 +2592,13 @@ exit /b !PHQ_EXIT_CODE!\r\n";
             let digest = "a".repeat(64);
             let diff = json!({
                 "changedFields": ["constraints"],
-                "unchangedFields": ["title", "owner", "acceptance", "priority"],
+                "unchangedFields": ["priorityNote", "title", "owner", "acceptance", "priority"],
                 "diffLines": ["constraints +1"],
+                "title": { "before": "Goal One", "after": "Goal One", "changed": false },
+                "owner": { "before": "owner-a", "after": "owner-a", "changed": false },
+                "acceptance": { "before": "Acceptance", "after": "Acceptance", "changed": false },
+                "priority": { "before": 1, "after": 1, "changed": false },
+                "priorityNote": { "before": null, "after": null, "changed": false },
                 "constraints": {
                     "before": ["c1"],
                     "after": ["c1", "c2"],

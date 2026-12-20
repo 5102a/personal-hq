@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { StatePanel } from "../components/StatePanel";
 import {
   describeIpcError,
@@ -21,6 +21,21 @@ import { usePaGoalWorkspaceQuery } from "./hooks/useRegisteredSources";
 
 function errorPresentation(error: unknown): IpcErrorPresentation {
   return describeIpcError(error);
+}
+
+function randomUuid(): string {
+  if (typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.randomUUID === "function") {
+    return globalThis.crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (char) => {
+    const random = Math.floor(Math.random() * 16);
+    const value = char === "x" ? random : (random & 0x3) | 0x8;
+    return value.toString(16);
+  });
+}
+
+function makeIdempotencyKey(prefix: "a1" | "c1", goalId: string, baseRevision: number): string {
+  return `${prefix}-${goalId}-${baseRevision}-${randomUuid()}`;
 }
 
 function ErrorNote({
@@ -132,13 +147,12 @@ function GoalRevisionPanel({
   readonly onConfirmed: () => void;
 }) {
   const [text, setText] = useState("");
-  const [decider, setDecider] = useState("user-synthetic");
+  const [decider, setDecider] = useState("user");
   const [pending, setPending] = useState<A1Pending | null>(null);
   const [clarify, setClarify] = useState<PaGoalClarifyDto | null>(null);
   const [confirmed, setConfirmed] = useState<PaGoalReviseConfirmDto | null>(null);
   const [error, setError] = useState<IpcErrorPresentation | null>(null);
   const [busy, setBusy] = useState<"draft" | "confirm" | null>(null);
-  const sequence = useRef(0);
 
   async function handleDraft() {
     setBusy("draft");
@@ -152,12 +166,11 @@ function GoalRevisionPanel({
         setClarify(result);
         return;
       }
-      sequence.current += 1;
       setPending({
         result,
         text,
         decider,
-        idempotencyKey: `a1-${result.goalId}-${result.baseRevision}-${sequence.current}`,
+        idempotencyKey: makeIdempotencyKey("a1", result.goalId, result.baseRevision),
       });
     } catch (caught: unknown) {
       setError(errorPresentation(caught));
@@ -376,7 +389,7 @@ function DirectionAdjustmentPanel({
   readonly onConfirmed: () => void;
 }) {
   const [text, setText] = useState("");
-  const [decider, setDecider] = useState("user-synthetic");
+  const [decider, setDecider] = useState("user");
   const [acceptanceChange, setAcceptanceChange] = useState("");
   const [pending, setPending] = useState<C1Pending | null>(null);
   const [clarify, setClarify] = useState<PaGoalClarifyDto | null>(null);
@@ -384,7 +397,6 @@ function DirectionAdjustmentPanel({
   const [error, setError] = useState<IpcErrorPresentation | null>(null);
   const [backNote, setBackNote] = useState<string | null>(null);
   const [busy, setBusy] = useState<"preview" | "confirm" | null>(null);
-  const sequence = useRef(0);
 
   async function handlePreview() {
     setBusy("preview");
@@ -406,13 +418,12 @@ function DirectionAdjustmentPanel({
         setClarify(result);
         return;
       }
-      sequence.current += 1;
       setPending({
         preview: result,
         text,
         decider,
         acceptanceChange: normalizedAcceptance,
-        idempotencyKey: `c1-${result.goalId}-${result.baseRevision}-${sequence.current}`,
+        idempotencyKey: makeIdempotencyKey("c1", result.goalId, result.baseRevision),
       });
     } catch (caught: unknown) {
       setError(errorPresentation(caught));

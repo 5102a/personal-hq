@@ -339,7 +339,7 @@ impl PaReadOnlyOp {
 }
 
 fn validate_request_text(value: &str) -> Result<(), PaError> {
-    if value.trim().is_empty() || value.len() > 8192 {
+    if value.trim().is_empty() || value.encode_utf16().count() > 8192 {
         return Err(PaError::RequestInvalid);
     }
     Ok(())
@@ -933,10 +933,40 @@ fn validate_goal_revision(map: &Map<String, Value>) -> Result<(), PaError> {
     Ok(())
 }
 
+fn validate_goal_text_diff(
+    map: &Map<String, Value>,
+    key: &str,
+    allow_null: bool,
+) -> Result<(), PaError> {
+    let diff = as_object(required(map, key)?)?;
+    for bound in ["before", "after"] {
+        match required(diff, bound)? {
+            Value::String(_) => {}
+            Value::Null if allow_null => {}
+            _ => return Err(malformed()),
+        }
+    }
+    required_bool(diff, "changed")?;
+    Ok(())
+}
+
+fn validate_goal_number_diff(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    let diff = as_object(required(map, key)?)?;
+    required_i64(diff, "before")?;
+    required_i64(diff, "after")?;
+    required_bool(diff, "changed")?;
+    Ok(())
+}
+
 fn validate_goal_diff(map: &Map<String, Value>) -> Result<(), PaError> {
-    required(map, "changedFields")?;
-    required(map, "unchangedFields")?;
+    string_array(map, "changedFields")?;
+    string_array(map, "unchangedFields")?;
     string_array(map, "diffLines")?;
+    validate_goal_text_diff(map, "title", false)?;
+    validate_goal_text_diff(map, "owner", false)?;
+    validate_goal_text_diff(map, "acceptance", false)?;
+    validate_goal_number_diff(map, "priority")?;
+    validate_goal_text_diff(map, "priorityNote", true)?;
     let constraints = as_object(required(map, "constraints")?)?;
     string_array(constraints, "before")?;
     string_array(constraints, "after")?;
@@ -1353,10 +1383,9 @@ impl PaClient {
     }
 
     async fn run_cli_request(&self, op: &'static str, request: String) -> Result<Value, PaError> {
-        debug_assert!(
-            PA_READ_ONLY_OPS.contains(&op) || PA_GOAL_WRITE_OPS.contains(&op),
-            "unregistered PA op {op}"
-        );
+        if !PA_READ_ONLY_OPS.contains(&op) && !PA_GOAL_WRITE_OPS.contains(&op) {
+            return Err(PaError::RequestInvalid);
+        }
         self.ensure_runtime().await?;
         if !self.config.cli_script.is_file() {
             return Err(PaError::CliScriptMissing);
@@ -1674,8 +1703,13 @@ mod tests {
             },
             "diff": {
                 "changedFields": ["constraints"],
-                "unchangedFields": ["title"],
+                "unchangedFields": ["priorityNote", "title", "owner", "acceptance", "priority"],
                 "diffLines": ["constraints +1"],
+                "title": { "before": "Synthetic goal", "after": "Synthetic goal", "changed": false },
+                "owner": { "before": "owner-a", "after": "owner-a", "changed": false },
+                "acceptance": { "before": "Acceptance", "after": "Acceptance", "changed": false },
+                "priority": { "before": 1, "after": 1, "changed": false },
+                "priorityNote": { "before": null, "after": null, "changed": false },
                 "constraints": {
                     "before": [],
                     "after": ["c1"],
@@ -1715,6 +1749,45 @@ mod tests {
         );
         assert_eq!(
             validate_goal_workspace_response(&json!({ "goals": [{ "id": "goal-1" }] })),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_changed_fields = draft.clone();
+        bad_changed_fields["diff"]["changedFields"] = json!(1);
+        assert_eq!(
+            validate_goal_draft_response(&bad_changed_fields),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_unchanged_fields = draft.clone();
+        bad_unchanged_fields["diff"]["unchangedFields"] = json!("title");
+        assert_eq!(
+            validate_goal_draft_response(&bad_unchanged_fields),
+            Err(PaError::OutputMalformed)
+        );
+        let mut missing_field_diff = draft.clone();
+        missing_field_diff["diff"]
+            .as_object_mut()
+            .expect("diff")
+            .remove("title");
+        assert_eq!(
+            validate_goal_draft_response(&missing_field_diff),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_priority_diff = draft.clone();
+        bad_priority_diff["diff"]["priority"]["after"] = json!("high");
+        assert_eq!(
+            validate_goal_draft_response(&bad_priority_diff),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_priority_note = draft.clone();
+        bad_priority_note["diff"]["priorityNote"]["before"] = json!(1);
+        assert_eq!(
+            validate_goal_draft_response(&bad_priority_note),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_changed_flag = draft.clone();
+        bad_changed_flag["diff"]["owner"]["changed"] = json!("no");
+        assert_eq!(
+            validate_goal_draft_response(&bad_changed_flag),
             Err(PaError::OutputMalformed)
         );
         assert_eq!(
@@ -2096,5 +2169,33 @@ mod tests {
         assert!(is_valid_key("t0_1.2-3:4"));
         assert!(!is_valid_key("_leading"));
         assert!(!is_valid_key("has/slash"));
+    }
+
+    #[test]
+    fn request_text_limit_counts_utf16_code_units_like_the_pa_cli() {
+        assert!(validate_request_text(&"中".repeat(8192)).is_ok());
+        assert_eq!(
+            validate_request_text(&"中".repeat(8193)),
+            Err(PaError::RequestInvalid)
+        );
+        assert!(validate_request_text(&"😀".repeat(4096)).is_ok());
+        assert_eq!(
+            validate_request_text(&"😀".repeat(4097)),
+            Err(PaError::RequestInvalid)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cli_request_rejects_unregistered_ops_before_spawning_cli() {
+        let client = PaClient::new(PaClientConfig::new(
+            "missing-node-binary",
+            "missing-cli.mjs",
+        ));
+        assert_eq!(
+            client
+                .run_cli_request("unregisteredOp", "{}".to_owned())
+                .await,
+            Err(PaError::RequestInvalid)
+        );
     }
 }

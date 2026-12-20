@@ -320,7 +320,7 @@ test("C1 direction adjustment preview is read-only and confirm records impact, d
   assert.equal(preview.preserved.originalAcceptance, ACCEPTANCE);
   assert.equal(preview.preserved.originalAcceptanceRef, `${GOAL_ID}@1`);
   assert.equal(preview.preserved.acceptance.changed, false);
-  assert.deepEqual(preview.unaffected, ["pico-local-av 已完成成果", "原验收项"]);
+  assert.deepEqual(preview.unaffected, ["pico-local-av 在制/原单不受影响", "原验收项"]);
   assert.equal(preview.onBack, "原计划保持不变，无修改");
   assert.equal(preview.acceptanceChange, null);
   assert.equal(preview.noChange, false);
@@ -444,6 +444,26 @@ test("C1 direction adjustment preview is read-only and confirm records impact, d
     "确认时间",
   ]);
   assert.equal(adjustmentResult.decidedAt, confirmed.decidedAt);
+});
+
+test("C1 preview reports completed focus tasks separately from in-progress ones", t => {
+  const { open } = openStore(t);
+  const store = open();
+  seedScenario(store);
+  store.update(store.task("pico-local-av"), "observed", { status: "completed" });
+
+  const preview = store.goalProposalPreview({
+    goalId: GOAL_ID,
+    text: "本地影音优先",
+    decider: "user",
+  });
+  assert.equal(preview.kind, "preview");
+  if (preview.kind !== "preview") return;
+  assert.deepEqual(preview.unaffected, [
+    "pico-local-av 已完成成果",
+    "ad-stream-wait-new-sdk 未受影响",
+    "原验收项",
+  ]);
 });
 
 test("C1 acceptance changes are explicit, preserve the original reference, and removal is rejected", t => {

@@ -666,7 +666,11 @@ export function computeGoalProposal(
   }
 
   const unaffected: string[] = [];
-  for (const task of focusTasks) unaffected.push(`${task.id} 已完成成果`);
+  for (const task of focusTasks) {
+    unaffected.push(
+      task.status === "completed" ? `${task.id} 已完成成果` : `${task.id} 在制/原单不受影响`,
+    );
+  }
   const affectedIds = new Set([...focusTasks, ...deferredTasks].map((task) => task.id));
   for (const task of tasks) {
     if (affectedIds.has(task.id)) continue;

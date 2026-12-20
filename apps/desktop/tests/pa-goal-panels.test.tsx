@@ -54,7 +54,7 @@ const DRAFT: PaGoalDraftDto = {
     acceptance: "Acceptance One",
     priority: 1,
     constraints: ["不得重发已受理任务", "不中断在制的任务"],
-    decider: "user-synthetic",
+    decider: "user",
     source: "natural_language_draft",
   },
   diff: DIFF,
@@ -68,7 +68,7 @@ const REVISED: PaGoalReviseConfirmDto = {
   revision: 2,
   previousRevision: 1,
   adjustmentId: "adj-1",
-  decider: "user-synthetic",
+  decider: "user",
   source: "natural_language_draft",
   recordedAt: "2026-01-01T00:00:01Z",
   diff: DIFF,
@@ -82,7 +82,7 @@ const REVISED: PaGoalReviseConfirmDto = {
     acceptance: "Acceptance One",
     priority: 1,
     constraints: ["不得重发已受理任务", "不中断在制的任务"],
-    decider: "user-synthetic",
+    decider: "user",
     source: "natural_language_draft",
     recordedAt: "2026-01-01T00:00:01Z",
   },
@@ -117,7 +117,7 @@ const PREVIEW: PaGoalProposalPreviewDto = {
   proposalId: "prop-1",
   goalId: "goal-1",
   baseRevision: 1,
-  decider: "user-synthetic",
+  decider: "user",
   text: C1_TEXT,
   continue: ["pico-local-av"],
   pause: ["ad-stream-wait-new-sdk"],
@@ -125,7 +125,7 @@ const PREVIEW: PaGoalProposalPreviewDto = {
   resumeCondition: ["新版 AD SDK 就绪且兼容核验通过"],
   preserved: PRESERVED,
   affected: AFFECTED,
-  unaffected: ["pico-local-av 已完成成果", "原验收项"],
+  unaffected: ["pico-local-av 在制/原单不受影响", "原验收项"],
   onBack: "原计划保持不变，无修改",
   acceptanceChange: null,
   proposed: {
@@ -147,11 +147,11 @@ const RECORDED: PaGoalProposalConfirmDto = {
   baseRevision: 1,
   resultRevision: 2,
   previousRevision: 1,
-  decider: "user-synthetic",
+  decider: "user",
   decidedAt: "2026-01-01T00:00:02Z",
-  recorded: ["具体影响", "决定人 user-synthetic", "确认时间"],
+  recorded: ["具体影响", "决定人 user", "确认时间"],
   affected: AFFECTED,
-  unaffected: ["pico-local-av 已完成成果", "原验收项"],
+  unaffected: ["pico-local-av 在制/原单不受影响", "原验收项"],
   continue: PREVIEW.continue,
   pause: PREVIEW.pause,
   keepOriginalOrder: PREVIEW.keepOriginalOrder,
@@ -170,7 +170,7 @@ const RECORDED: PaGoalProposalConfirmDto = {
     acceptance: "Acceptance One",
     priority: 1,
     constraints: ["不得重发已受理任务", "AD 串流等待新版 SDK"],
-    decider: "user-synthetic",
+    decider: "user",
     source: "direction_adjustment",
     recordedAt: "2026-01-01T00:00:02Z",
   },
@@ -245,13 +245,76 @@ describe("A1 goal revision panel", () => {
 
     expect(await screen.findByTestId("pa-a1-draft")).toHaveTextContent("constraints +1");
     expect(screen.getByTestId("pa-a1-confirm-digest")).toHaveTextContent(DIGEST);
-    expect(draftArgs).toEqual({ text: A1_TEXT, decider: "user-synthetic", goalId: "goal-1" });
+    expect(draftArgs).toEqual({ text: A1_TEXT, decider: "user", goalId: "goal-1" });
     expect(callsOf("pa_goal_revise_confirm")).toHaveLength(0);
 
     fireEvent.click(screen.getByTestId("pa-a1-cancel-button"));
     expect(screen.queryByTestId("pa-a1-draft")).not.toBeInTheDocument();
     expect(callsOf("pa_goal_revise_confirm")).toHaveLength(0);
     expect(workspaceCalls).toBe(1);
+  });
+
+  it("defaults the decider to user and allows an explicit edit", async () => {
+    enableTauriRuntime();
+    let draftArgs: unknown;
+    installHost({
+      pa_goal_workspace: () => PA_GOAL_WORKSPACE,
+      pa_goal_draft: (args) => {
+        draftArgs = args;
+        return DRAFT;
+      },
+    });
+    renderPanels();
+    await screen.findByTestId("pa-a1-card");
+
+    expect(screen.getByTestId("pa-a1-decider")).toHaveValue("user");
+    fireEvent.change(screen.getByTestId("pa-a1-decider"), { target: { value: "operator-a" } });
+    fireEvent.change(screen.getByTestId("pa-a1-text"), { target: { value: A1_TEXT } });
+    fireEvent.click(screen.getByTestId("pa-a1-draft-button"));
+
+    await screen.findByTestId("pa-a1-draft");
+    expect(draftArgs).toEqual({ text: A1_TEXT, decider: "operator-a", goalId: "goal-1" });
+  });
+
+  it("uses a fresh idempotency key after remount for different noChange confirmations", async () => {
+    enableTauriRuntime();
+    const keys: string[] = [];
+    const noChangeDraft: PaGoalDraftDto = {
+      ...DRAFT,
+      proposedRevision: 1,
+      noChange: true,
+    };
+    installHost({
+      pa_goal_workspace: () => PA_GOAL_WORKSPACE,
+      pa_goal_draft: () => noChangeDraft,
+      pa_goal_revise_confirm: (args) => {
+        keys.push((args as { idempotencyKey: string }).idempotencyKey);
+        return REVISED;
+      },
+    });
+    const first = renderPanels();
+    await screen.findByTestId("pa-a1-card");
+    fireEvent.change(screen.getByTestId("pa-a1-text"), { target: { value: A1_TEXT } });
+    fireEvent.click(screen.getByTestId("pa-a1-draft-button"));
+    await screen.findByTestId("pa-a1-draft");
+    fireEvent.click(screen.getByTestId("pa-a1-confirm-button"));
+    await screen.findByTestId("pa-a1-confirm-result");
+    first.unmount();
+
+    renderPanels();
+    await screen.findByTestId("pa-a1-card");
+    fireEvent.change(screen.getByTestId("pa-a1-text"), { target: { value: `${A1_TEXT}（第二轮）` } });
+    fireEvent.click(screen.getByTestId("pa-a1-draft-button"));
+    await screen.findByTestId("pa-a1-draft");
+    fireEvent.click(screen.getByTestId("pa-a1-confirm-button"));
+    await waitFor(() => expect(keys).toHaveLength(2));
+
+    expect(keys[0]).not.toBe(keys[1]);
+    for (const key of keys) {
+      expect(key).toMatch(
+        /^a1-goal-1-1-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+      );
+    }
   });
 
   it("confirms with the draft digest, stable idempotency key and records the decider", async () => {
@@ -280,16 +343,16 @@ describe("A1 goal revision panel", () => {
     const result = await screen.findByTestId("pa-a1-confirm-result");
     expect(result).toHaveTextContent("r2");
     expect(result).toHaveTextContent("adj-1");
-    expect(result).toHaveTextContent("user-synthetic");
+    expect(result).toHaveTextContent("user");
     expect(result).toHaveTextContent("2026-01-01T00:00:01Z");
     expect(confirmArgs).toMatchObject({
       goalId: "goal-1",
       text: A1_TEXT,
-      decider: "user-synthetic",
+      decider: "user",
       confirmDigest: DIGEST,
     });
     expect((confirmArgs as { idempotencyKey: string }).idempotencyKey).toMatch(
-      /^a1-goal-1-1-\d+$/,
+      /^a1-goal-1-1-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
     );
     await waitFor(() => expect(workspaceCalls).toBeGreaterThanOrEqual(2));
     expect(screen.queryByTestId("pa-a1-draft")).not.toBeInTheDocument();
@@ -369,7 +432,7 @@ describe("C1 direction adjustment panel", () => {
     expect(previewArgs).toEqual({
       goalId: "goal-1",
       text: C1_TEXT,
-      decider: "user-synthetic",
+      decider: "user",
       proposalId: null,
       acceptanceChange: null,
     });
@@ -407,19 +470,19 @@ describe("C1 direction adjustment panel", () => {
     const result = await screen.findByTestId("pa-c1-confirm-result");
     expect(result).toHaveTextContent("r1 → r2");
     expect(result).toHaveTextContent("adj-dir-1");
-    expect(result).toHaveTextContent("user-synthetic");
+    expect(result).toHaveTextContent("user");
     expect(result).toHaveTextContent("2026-01-01T00:00:02Z");
     expect(screen.getByTestId("pa-c1-recorded")).toHaveTextContent("具体影响");
     expect(confirmArgs).toMatchObject({
       goalId: "goal-1",
       text: C1_TEXT,
-      decider: "user-synthetic",
+      decider: "user",
       confirmDigest: PREVIEW_DIGEST,
       proposalId: "prop-1",
       acceptanceChange: null,
     });
     expect((confirmArgs as { idempotencyKey: string }).idempotencyKey).toMatch(
-      /^c1-goal-1-1-\d+$/,
+      /^c1-goal-1-1-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
     );
     await waitFor(() => expect(workspaceCalls).toBeGreaterThanOrEqual(2));
     expect(screen.queryByTestId("pa-c1-preview")).not.toBeInTheDocument();
@@ -482,7 +545,7 @@ describe("C1 direction adjustment panel", () => {
         kind: "clarify",
         goalId: "goal-1",
         question: "未找到要调整的任务，请说明具体任务？",
-        missing: "task",
+        missing: "continueTarget",
       }),
       pa_goal_proposal_confirm: () => {
         throw new Error("confirm must not be called");
@@ -496,6 +559,7 @@ describe("C1 direction adjustment panel", () => {
 
     const clarify = await screen.findByTestId("pa-c1-clarify");
     expect(clarify).toHaveTextContent("未找到要调整的任务，请说明具体任务？");
+    expect(clarify).toHaveTextContent("missing=continueTarget");
     expect(clarify).toHaveTextContent("未写入任何调整");
     expect(screen.getByTestId("pa-c1-confirm-button")).toBeDisabled();
     expect(callsOf("pa_goal_proposal_confirm")).toHaveLength(0);
