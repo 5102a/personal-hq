@@ -27,6 +27,7 @@ import { selectedScopeOf, useWorkbenchStore } from "../store/workbenchStore";
 import { NAV_SECTIONS, findNavSection } from "./navSections";
 import { SourceCard, type Fact, type SourceState } from "./SourceCard";
 import { DegradedBanner, OfflineBanner, type DegradedEntry } from "./StatusBanners";
+import ViewRouter from "../views/ViewRouter";
 import "./shell.css";
 
 /**
@@ -96,9 +97,9 @@ function desktopDbFacts(status: DesktopDbStatus): readonly Fact[] {
  * Three-column shell workbench (global nav / content / inspector) over the
  * typed IPC contract and the project-isolated query cache.
  *
- * Only the shell, the contract layer and cache isolation ship with M1-05; the
- * per-section views arrive with M1-06, so the content column stays an honest
- * placeholder instead of rendering invented data.
+ * The content column renders the M1-06 read-only views through `ViewRouter`.
+ * Views backed by unimplemented SF proxies report unavailable honestly instead
+ * of inventing data; registered IPC sources are shared through the query cache.
  */
 export default function ShellWorkbench() {
   const queryClient = useQueryClient();
@@ -327,17 +328,10 @@ export default function ShellWorkbench() {
         <section className="hq-wb-content" aria-label="模块内容" data-testid="workbench-content">
           <div className="hq-wb-panel-title">{section.label}</div>
           <div className="hq-wb-card">
-            <h2>{section.label}</h2>
-            <p>{section.description}</p>
-            <p className="hq-wb-muted">
-              视图接入阶段：<code>{section.plannedStage}</code>。M1-05 仅交付强类型 IPC 契约层、缓存隔离与本工作台外壳。
-            </p>
-          </div>
-          <div className="hq-wb-card">
             <h3>当前查询作用域</h3>
             {selectedScope === null ? (
               <p className="hq-wb-muted" data-testid="scope-summary">
-                未选择项目（全局作用域）。项目级只读视图待 M1-06 接入。
+                未选择项目（全局作用域）。
               </p>
             ) : (
               <dl className="hq-wb-kv" data-testid="scope-summary">
@@ -352,15 +346,7 @@ export default function ShellWorkbench() {
               </dl>
             )}
           </div>
-          <div className="hq-wb-card">
-            <h3>渲染层边界</h3>
-            <ul className="hq-wb-checklist">
-              <li>凭据：无（IPC DTO 仅返回脱敏字段）</li>
-              <li>回环直连：已由 ESLint 阻断 fetch / WebSocket / EventSource</li>
-              <li>危险 HTML：禁用 dangerouslySetInnerHTML，宿主文本一律按纯文本渲染</li>
-              <li>自动重试：关闭（仅手动重试；写请求永不重放）</li>
-            </ul>
-          </div>
+          <ViewRouter section={section.id} />
         </section>
 
         <aside

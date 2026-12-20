@@ -1,0 +1,123 @@
+/* M1-06 read-only views. Class names are prefixed `hq-view-`/`hq-log-`/
+   `hq-vlist-` so they coexist with the M1-05 shell workbench styles. */
+
+.hq-view {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hq-view-banner {
+  padding: 6px 10px;
+  border: 1px solid var(--warn-border, #78551a);
+  border-radius: 4px;
+  background: var(--warn-bg, #2a210f);
+  color: var(--warn-text, #fde68a);
+  font-size: 12px;
+}
+
+.hq-view-banner-offline {
+  border-color: var(--danger, #f87171);
+}
+
+.hq-view-banner p {
+  margin: 0 0 4px;
+}
+
+.hq-view-error {
+  font-size: 12px;
+}
+
+.hq-view-error p {
+  margin: 0 0 4px;
+}
+
+.hq-view-gap {
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border: 1px solid #b45309;
+  border-radius: 4px;
+  background: #2a210f;
+  color: var(--warn-text, #fde68a);
+  font-size: 12px;
+}
+
+.hq-view-gap p {
+  margin: 0 0 4px;
+}
+
+.hq-view-list {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.hq-view-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.hq-view-table th,
+.hq-view-table td {
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border, #263654);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.hq-view-table th {
+  color: var(--text-muted, #94a3b8);
+  font-weight: 600;
+}
+
+.hq-wb-btn.is-active {
+  border-color: var(--accent, #38bdf8);
+}
+
+.hq-vlist {
+  border: 1px solid var(--border, #263654);
+  border-radius: 4px;
+  background: #0b1220;
+}
+
+.hq-vlist-inner {
+  position: relative;
+  width: 100%;
+}
+
+.hq-vlist-window {
+  position: absolute;
+  left: 0;
+  right: 0;
+}
+
+.hq-log-row {
+  display: flex;
+  gap: 8px;
+  padding: 0 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 20px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.hq-log-seq {
+  color: var(--text-muted, #94a3b8);
+  min-width: 72px;
+  flex: none;
+}
+
+.hq-log-stream {
+  color: var(--accent, #38bdf8);
+  min-width: 48px;
+  flex: none;
+}
+
+.hq-log-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
