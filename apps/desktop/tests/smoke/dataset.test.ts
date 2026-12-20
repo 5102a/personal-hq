@@ -107,7 +107,7 @@ describe("synthetic dataset generator", () => {
       /[A-Za-z]:[\\/]/,
       /\/Users\//i,
       /\/home\//i,
-      /\b(?:192\.168|10)\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/,
+      /\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})\b/,
     ];
     for (const relative of listFiles(outDir)) {
       const content = readFileSync(path.join(outDir, relative), "utf8");
