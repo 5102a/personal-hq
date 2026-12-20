@@ -353,6 +353,145 @@ export interface PaOperatingViewDto {
   readonly tree: PaOperatingTreeDto;
 }
 
+// ---------------------------------------------------------------------------
+// KR1.6 C2 three-state adjustment execution verification
+// (`pa_adjustment_execution` / `pa-adjustment-execution/v1`)
+// ---------------------------------------------------------------------------
+
+export type PaAdjustmentRecordOriginDto = "synthetic" | "real" | "unknown";
+export type PaAdjustmentStageStateDto = "verified" | "pending_sync" | "unknown" | "error";
+export type PaAdjustmentWriteChannelDto = "delivery" | "order_update" | "execution";
+export type PaAdjustmentPendingReasonDto =
+  | "write_interface_unavailable"
+  | "write_interface_unknown"
+  | "delivery_receipt_missing"
+  | "order_update_receipt_missing"
+  | "execution_receipt_missing"
+  | "execution_acceptance_missing";
+export type PaAdjustmentErrorReasonDto =
+  | "recipient_not_owner"
+  | "goal_mismatch"
+  | "order_update_no_change"
+  | "order_update_revision_mismatch"
+  | "task_not_found"
+  | "task_owner_mismatch"
+  | "task_goal_mismatch"
+  | "execution_receipt_invalid";
+export type PaAdjustmentStageReasonDto =
+  | PaAdjustmentPendingReasonDto
+  | PaAdjustmentErrorReasonDto;
+export type PaAdjustmentExceptionKindDto =
+  | "unknown_adjustment"
+  | PaAdjustmentErrorReasonDto;
+
+export interface PaAdjustmentWriteInterfaceDto {
+  readonly channel: PaAdjustmentWriteChannelDto;
+  readonly state: "available" | "unavailable" | "unknown";
+  readonly available: boolean | null;
+  readonly reason: string | null;
+  readonly checkedAt: string | null;
+  readonly sourceRef: string | null;
+  readonly origin: PaAdjustmentRecordOriginDto;
+}
+
+export interface PaAdjustmentDeliveryReceiptDto {
+  readonly id: string;
+  readonly recipient: string;
+  readonly deliveredAt: string;
+  readonly sourceRef: string;
+  readonly origin: PaAdjustmentRecordOriginDto;
+}
+
+export interface PaAdjustmentOrderUpdateDto {
+  readonly id: string;
+  readonly before: PaGoalFieldsDto;
+  readonly after: PaGoalFieldsDto;
+  readonly changedFields: readonly string[];
+  readonly updatedAt: string;
+  readonly decider: string;
+  readonly sourceRef: string;
+  readonly beforeRevision: number | null;
+  readonly afterRevision: number | null;
+  readonly origin: PaAdjustmentRecordOriginDto;
+}
+
+export interface PaAdjustmentExecutionReceiptDto {
+  readonly id: string;
+  readonly taskId: string;
+  readonly taskTitle: string | null;
+  readonly owner: string;
+  readonly plan: string;
+  readonly status: "assigned" | "accepted" | "started";
+  readonly acceptedAt: string | null;
+  readonly sourceRef: string;
+  readonly origin: PaAdjustmentRecordOriginDto;
+}
+
+export interface PaAdjustmentDeliveryStageDto {
+  readonly state: PaAdjustmentStageStateDto;
+  readonly verified: boolean;
+  readonly receipt: PaAdjustmentDeliveryReceiptDto | null;
+  readonly reason: PaAdjustmentStageReasonDto | null;
+}
+
+export interface PaAdjustmentOrderUpdateStageDto {
+  readonly state: PaAdjustmentStageStateDto;
+  readonly verified: boolean;
+  readonly update: PaAdjustmentOrderUpdateDto | null;
+  readonly reason: PaAdjustmentStageReasonDto | null;
+}
+
+export interface PaAdjustmentExecutionStageDto {
+  readonly state: PaAdjustmentStageStateDto;
+  readonly verified: boolean;
+  readonly receipt: PaAdjustmentExecutionReceiptDto | null;
+  readonly reason: PaAdjustmentStageReasonDto | null;
+}
+
+export interface PaAdjustmentExecutionItemDto {
+  readonly adjustmentId: string;
+  readonly goalId: string;
+  readonly goalTitle: string | null;
+  readonly decider: string;
+  readonly decidedAt: string;
+  readonly confirmationKind: "recorded" | "unchanged";
+  readonly baseRevision: number;
+  readonly resultRevision: number;
+  readonly origin: PaOperatingOriginDto;
+  readonly delivered: PaAdjustmentDeliveryStageDto;
+  readonly orderUpdated: PaAdjustmentOrderUpdateStageDto;
+  readonly execution: PaAdjustmentExecutionStageDto;
+  readonly pendingSync: {
+    readonly pending: boolean;
+    readonly reasons: readonly PaAdjustmentPendingReasonDto[];
+  };
+}
+
+export interface PaAdjustmentExecutionExceptionDto {
+  readonly kind: PaAdjustmentExceptionKindDto;
+  readonly identity: string;
+  readonly message: string;
+  readonly adjustmentId: string | null;
+  readonly receiptId: string | null;
+}
+
+export interface PaAdjustmentExecutionCountsDto {
+  readonly adjustments: number;
+  readonly delivered: number;
+  readonly orderUpdated: number;
+  readonly executionVerified: number;
+  readonly pendingSync: number;
+}
+
+export interface PaAdjustmentExecutionDto {
+  readonly schema: "pa-adjustment-execution/v1";
+  readonly origin: PaOperatingOriginDto;
+  readonly writeInterface: readonly PaAdjustmentWriteInterfaceDto[];
+  readonly items: readonly PaAdjustmentExecutionItemDto[];
+  readonly counts: PaAdjustmentExecutionCountsDto;
+  readonly exceptions: readonly PaAdjustmentExecutionExceptionDto[];
+}
+
 /** One field diff (`GoalFieldDiff`). */
 export interface PaGoalFieldDiffDto {
   readonly before: string | number | readonly string[] | null;

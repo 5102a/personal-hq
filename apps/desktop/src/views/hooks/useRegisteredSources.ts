@@ -3,6 +3,7 @@ import {
   adProbeHub,
   desktopGetDbStatus,
   desktopGetStatus,
+  paGetAdjustmentExecution,
   paGetBrief,
   paGetGoalWorkspace,
   paGetOperatingView,
@@ -11,6 +12,7 @@ import {
   type AdHubSummaryDto,
   type DesktopDbStatus,
   type DesktopSkeletonStatus,
+  type PaAdjustmentExecutionDto,
   type PaBriefDto,
   type PaGoalWorkspaceDto,
   type PaOperatingViewDto,
@@ -66,6 +68,16 @@ export function usePaOperatingViewQuery(enabled: boolean): UseQueryResult<PaOper
   return useQuery({
     queryKey: globalQueryKey("pa-operating-view"),
     queryFn: paGetOperatingView,
+    enabled,
+  });
+}
+
+export function usePaAdjustmentExecutionQuery(
+  enabled: boolean,
+): UseQueryResult<PaAdjustmentExecutionDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-adjustment-execution"),
+    queryFn: paGetAdjustmentExecution,
     enabled,
   });
 }

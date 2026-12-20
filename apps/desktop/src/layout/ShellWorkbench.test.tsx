@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RENDERER_ERROR_CODES, type AdHubSummaryDto, type DesktopDbStatus, type DesktopSkeletonStatus, type PaBriefDto, type PaOperatingViewDto, type PaProjectsDto } from "../ipc";
 import { createDesktopQueryClient } from "../store/queryClient";
+import { PA_ADJUSTMENT_EXECUTION } from "../../tests/fixtures/viewFixtures";
 import { scopedQueryKey } from "../store/queryKeys";
 import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "../store/workbenchStore";
 import ShellWorkbench from "./ShellWorkbench";
@@ -96,6 +97,7 @@ const ROUTES: Readonly<Record<string, unknown>> = {
   pa_get_brief: BRIEF,
   pa_get_history: { entries: [], pageLimitReached: false, nextAfter: null },
   pa_get_operating_view: OPERATING_VIEW,
+  pa_adjustment_execution: PA_ADJUSTMENT_EXECUTION,
   pa_get_projects: PROJECTS,
   ad_probe_hub: AD_HUB,
   desktop_get_db_status: DB_STATUS,

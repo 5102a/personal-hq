@@ -9,7 +9,9 @@ import {
   computeGoalProposal,
   digestValue,
   goalFieldsEqual,
+  goalFieldsOf,
   type GoalDraftResult,
+  type GoalFields,
   type GoalProposalPreviewResult,
   type GoalRevision,
 } from "./goal-adjustments.ts";
@@ -25,6 +27,17 @@ import {
   type BusinessTask,
   type OperatingView,
 } from "./business.ts";
+import {
+  deriveAdjustmentExecution,
+  type AdjustmentExecutionView,
+  type AdjustmentWriteChannel,
+  type DeliveryReceiptRecord,
+  type DirectionAdjustmentRecord,
+  type ExecutionReceiptRecord,
+  type GoalRevisionRecord,
+  type OrderUpdateRecord,
+  type WriteInterfaceRecord,
+} from "./adjustment-execution.ts";
 
 type Decision = BusinessDecision;
 export type SfLink = {
@@ -51,6 +64,11 @@ type BusinessRecord =
   | BusinessSource
   | BusinessFocus
   | BusinessBlocker;
+type AdjustmentEvidenceRecord =
+  | DeliveryReceiptRecord
+  | OrderUpdateRecord
+  | ExecutionReceiptRecord
+  | WriteInterfaceRecord;
 type Kind =
   | "goal"
   | "task"
@@ -60,7 +78,11 @@ type Kind =
   | "artifact"
   | "source"
   | "focusDelivery"
-  | "blocker";
+  | "blocker"
+  | "deliveryReceipt"
+  | "orderUpdate"
+  | "executionReceipt"
+  | "writeInterface";
 
 export function check(ok: unknown, reason = "invalid_input"): asserts ok {
   if (!ok) throw new Error(reason);
@@ -133,6 +155,39 @@ function parseConstraints(value: unknown): string[] {
     result.push(normalized);
   }
   return result;
+}
+
+function requiredTimestamp(value: unknown): string {
+  const parsed = timestamp(value);
+  check(parsed !== null);
+  return parsed;
+}
+
+function optionalPositiveInt(value: unknown): number | null {
+  if (value === undefined || value === null) return null;
+  check(typeof value === "number" && Number.isSafeInteger(value) && value >= 1);
+  return value;
+}
+
+function parseGoalFieldsInput(value: unknown): GoalFields {
+  check(value && typeof value === "object" && !Array.isArray(value));
+  const map = value as Record<string, unknown>;
+  check(
+    Object.keys(map).every((item) =>
+      ["title", "owner", "acceptance", "priority", "constraints", "priorityNote"].includes(item),
+    ),
+  );
+  const priority = map.priority;
+  check(typeof priority === "number" && Number.isSafeInteger(priority));
+  const priorityNote = optionalText(map.priorityNote);
+  return {
+    title: text(map.title),
+    owner: key(map.owner),
+    acceptance: text(map.acceptance),
+    priority,
+    constraints: parseConstraints(map.constraints ?? []),
+    ...(priorityNote ? { priorityNote } : {}),
+  };
 }
 
 function normalizeLegacyGoal(
@@ -260,6 +315,22 @@ export class Store {
 
   private row(kind: Kind, id: string) {
     return this.db.prepare("SELECT original,data FROM records WHERE kind=? AND id=?").get(kind, id);
+  }
+
+  private assertDirectionAdjustment(adjustmentId: string, goalId: string): void {
+    const rows = this.db
+      .prepare("SELECT goal_id, data FROM goal_adjustments WHERE kind='direction_adjustment' ORDER BY rowid")
+      .all();
+    let found: string | null = null;
+    for (const row of rows) {
+      const data = JSON.parse(String(row.data)) as Record<string, unknown>;
+      if (data.adjustmentId === adjustmentId) {
+        found = String(row.goal_id);
+        break;
+      }
+    }
+    check(found !== null, "unknown_adjustment");
+    check(found === goalId, "goal_mismatch");
   }
 
   private goalRevision(id: string): GoalRevision {
@@ -712,7 +783,7 @@ export class Store {
 
   private save(
     kind: Kind,
-    value: GoalRevision | Decision | Task | BusinessRecord,
+    value: GoalRevision | Decision | Task | BusinessRecord | AdjustmentEvidenceRecord,
     action: string,
     lease?: LeaseInfo,
     at = new Date().toISOString(),
@@ -765,7 +836,7 @@ export class Store {
         return existing;
       }
 
-      const saveNew = (kind: Kind, recordValue: Task | Decision | BusinessRecord) => {
+      const saveNew = (kind: Kind, recordValue: Task | Decision | BusinessRecord | AdjustmentEvidenceRecord) => {
         const prior = this.row(kind, id);
         if (!prior) return this.save(kind, recordValue, "created");
         check(isDeepStrictEqual(JSON.parse(String(prior.original)), recordValue), "id_conflict");
@@ -864,6 +935,98 @@ export class Store {
           title: text(input.title),
           blocks,
           owner: key(input.owner),
+          sourceRef: key(input.sourceRef),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "deliveryReceipt") {
+        fields(input, [
+          "op", "id", "adjustmentId", "goalId", "recipient", "deliveredAt",
+          "sourceRef", "synthetic",
+        ]);
+        const adjustmentId = key(input.adjustmentId);
+        const goalId = key(input.goalId);
+        this.assertDirectionAdjustment(adjustmentId, goalId);
+        return saveNew("deliveryReceipt", {
+          id,
+          adjustmentId,
+          goalId,
+          recipient: key(input.recipient),
+          deliveredAt: requiredTimestamp(input.deliveredAt),
+          sourceRef: key(input.sourceRef),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "orderUpdate") {
+        fields(input, [
+          "op", "id", "adjustmentId", "goalId", "before", "after", "beforeRevision",
+          "afterRevision", "updatedAt", "decider", "sourceRef", "synthetic",
+        ]);
+        const adjustmentId = key(input.adjustmentId);
+        const goalId = key(input.goalId);
+        this.assertDirectionAdjustment(adjustmentId, goalId);
+        return saveNew("orderUpdate", {
+          id,
+          adjustmentId,
+          goalId,
+          before: parseGoalFieldsInput(input.before),
+          after: parseGoalFieldsInput(input.after),
+          beforeRevision: optionalPositiveInt(input.beforeRevision),
+          afterRevision: optionalPositiveInt(input.afterRevision),
+          updatedAt: requiredTimestamp(input.updatedAt),
+          decider: key(input.decider),
+          sourceRef: key(input.sourceRef),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "executionReceipt") {
+        fields(input, [
+          "op", "id", "adjustmentId", "goalId", "taskId", "owner", "plan",
+          "status", "acceptedAt", "sourceRef", "synthetic",
+        ]);
+        const adjustmentId = key(input.adjustmentId);
+        const goalId = key(input.goalId);
+        this.assertDirectionAdjustment(adjustmentId, goalId);
+        const taskId = key(input.taskId);
+        const task = this.task(taskId);
+        check(task.goalId === goalId, "invalid_dependency");
+        check(
+          input.status === "assigned" || input.status === "accepted" || input.status === "started",
+        );
+        const status = input.status;
+        const acceptedAt = timestamp(input.acceptedAt);
+        if (status === "assigned") check(acceptedAt === null);
+        else check(acceptedAt !== null);
+        return saveNew("executionReceipt", {
+          id,
+          adjustmentId,
+          goalId,
+          taskId,
+          owner: key(input.owner),
+          plan: text(input.plan),
+          status,
+          acceptedAt,
+          sourceRef: key(input.sourceRef),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "writeInterface") {
+        fields(input, [
+          "op", "id", "channel", "available", "reason", "checkedAt", "sourceRef", "synthetic",
+        ]);
+        check(
+          input.channel === "delivery" ||
+            input.channel === "order_update" ||
+            input.channel === "execution",
+        );
+        check(typeof input.available === "boolean");
+        const reason = optionalText(input.reason);
+        return saveNew("writeInterface", {
+          id,
+          channel: input.channel as AdjustmentWriteChannel,
+          available: input.available,
+          reason: reason ?? null,
+          checkedAt: requiredTimestamp(input.checkedAt),
           sourceRef: key(input.sourceRef),
           synthetic: optionalBool(input.synthetic),
         });
@@ -978,6 +1141,59 @@ export class Store {
         sources: rows<BusinessSource>("source"),
         focusDeliveries: rows<BusinessFocus>("focusDelivery"),
         blockers: rows<BusinessBlocker>("blocker"),
+      });
+    }, false);
+  }
+
+  adjustmentExecution(): AdjustmentExecutionView {
+    check(!this.#lease, "lease_invalid");
+    return this.transaction(() => {
+      const rows = <T>(kind: Kind): T[] =>
+        this.db
+          .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid")
+          .all(kind)
+          .map((row) => JSON.parse(String(row.data)) as T);
+      const adjustments = this.db
+        .prepare(
+          `SELECT goal_id, base_revision, result_revision, decider, created_at, data
+           FROM goal_adjustments WHERE kind='direction_adjustment' ORDER BY rowid`,
+        )
+        .all()
+        .map((row): DirectionAdjustmentRecord => {
+          const data = JSON.parse(String(row.data)) as Record<string, unknown>;
+          const adjustmentId = data.adjustmentId;
+          check(typeof adjustmentId === "string" && adjustmentId.length > 0);
+          check(data.kind === "recorded" || data.kind === "unchanged");
+          return {
+            adjustmentId,
+            goalId: String(row.goal_id),
+            baseRevision: Number(row.base_revision),
+            resultRevision: Number(row.result_revision),
+            decider: String(row.decider),
+            createdAt: String(row.created_at),
+            confirmationKind: data.kind,
+          };
+        });
+      const revisions = this.db
+        .prepare("SELECT goal_id, revision, data FROM goal_revisions ORDER BY goal_id, revision")
+        .all()
+        .map((row): GoalRevisionRecord => {
+          const raw = JSON.parse(String(row.data)) as GoalRevision;
+          return {
+            goalId: String(row.goal_id),
+            revision: Number(row.revision),
+            fields: goalFieldsOf(raw),
+          };
+        });
+      return deriveAdjustmentExecution({
+        adjustments,
+        goals: rows<GoalRevision>("goal"),
+        revisions,
+        tasks: rows<Task>("task"),
+        deliveryReceipts: rows<DeliveryReceiptRecord>("deliveryReceipt"),
+        orderUpdates: rows<OrderUpdateRecord>("orderUpdate"),
+        executionReceipts: rows<ExecutionReceiptRecord>("executionReceipt"),
+        writeInterfaces: rows<WriteInterfaceRecord>("writeInterface"),
       });
     }, false);
   }

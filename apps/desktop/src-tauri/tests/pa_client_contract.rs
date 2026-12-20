@@ -410,6 +410,7 @@ async fn read_only_ops_are_the_only_requests_the_adapter_can_send() {
         PaReadOnlyOp::GoalDraft,
         PaReadOnlyOp::GoalProposalPreview,
         PaReadOnlyOp::OperatingView,
+        PaReadOnlyOp::AdjustmentExecution,
     ]
     .iter()
     .map(PaReadOnlyOp::as_str)
@@ -425,6 +426,7 @@ async fn read_only_ops_are_the_only_requests_the_adapter_can_send() {
                 | "goalDraft"
                 | "goalProposalPreview"
                 | "operatingView"
+                | "adjustmentExecution"
         ));
     }
     assert_eq!(

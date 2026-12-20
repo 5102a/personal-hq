@@ -2,6 +2,7 @@ import type {
   AdHubSummaryDto,
   DesktopDbStatus,
   DesktopSkeletonStatus,
+  PaAdjustmentExecutionDto,
   PaBriefDto,
   PaGoalWorkspaceDto,
   PaOperatingViewDto,
@@ -509,6 +510,229 @@ export const PA_SYNC_STATUS: PaSyncStatusDto = {
     { seq: 1, kind: "task", taskId: "task-a", at: "2026-01-01T00:00:00Z", action: "transfer" },
   ],
   counts: { reconciled: 0, pending: 1, unknown: 1, failed: 1 },
+};
+
+const ADJUSTMENT_BEFORE = {
+  title: "Goal One",
+  owner: "owner-a",
+  acceptance: "Acceptance One",
+  priority: 1,
+  constraints: ["不得重发已受理任务"],
+} as const;
+
+const ADJUSTMENT_AFTER = {
+  title: "Goal One",
+  owner: "owner-a",
+  acceptance: "Acceptance One",
+  priority: 1,
+  constraints: ["不得重发已受理任务", "不中断在制的任务"],
+  priorityNote: "本地影音优先",
+} as const;
+
+const ADJUSTMENT_UPDATE = {
+  id: "update-1",
+  before: ADJUSTMENT_BEFORE,
+  after: ADJUSTMENT_AFTER,
+  changedFields: ["constraints", "priorityNote"],
+  updatedAt: "2026-12-21T00:02:00Z",
+  decider: "user-synthetic",
+  sourceRef: "source-update-synthetic",
+  beforeRevision: 1,
+  afterRevision: 2,
+  origin: "synthetic" as const,
+};
+
+const ADJUSTMENT_DELIVERY_RECEIPT = {
+  id: "delivery-1",
+  recipient: "owner-a",
+  deliveredAt: "2026-12-21T00:01:00Z",
+  sourceRef: "source-delivery-synthetic",
+  origin: "synthetic" as const,
+};
+
+const ADJUSTMENT_EXECUTION_RECEIPT = {
+  id: "exec-1",
+  taskId: "task-exec-1",
+  taskTitle: "执行任务",
+  owner: "worker-a",
+  plan: "按新约束执行",
+  status: "accepted" as const,
+  acceptedAt: "2026-12-21T00:03:00Z",
+  sourceRef: "source-exec-synthetic",
+  origin: "synthetic" as const,
+};
+
+const ADJUSTMENT_WRITE_INTERFACE = [
+  {
+    channel: "delivery" as const,
+    state: "available" as const,
+    available: true,
+    reason: null,
+    checkedAt: "2026-12-21T00:00:00Z",
+    sourceRef: "source-interface-synthetic",
+    origin: "synthetic" as const,
+  },
+  {
+    channel: "order_update" as const,
+    state: "available" as const,
+    available: true,
+    reason: null,
+    checkedAt: "2026-12-21T00:00:00Z",
+    sourceRef: "source-interface-synthetic",
+    origin: "synthetic" as const,
+  },
+  {
+    channel: "execution" as const,
+    state: "available" as const,
+    available: true,
+    reason: null,
+    checkedAt: "2026-12-21T00:00:00Z",
+    sourceRef: "source-interface-synthetic",
+    origin: "synthetic" as const,
+  },
+];
+
+function adjustmentItemBase(adjustmentId: string) {
+  return {
+    adjustmentId,
+    goalId: "goal-1",
+    goalTitle: "Goal One",
+    decider: "user-synthetic",
+    decidedAt: "2026-12-21T00:00:00Z",
+    confirmationKind: "recorded" as const,
+    baseRevision: 1,
+    resultRevision: 2,
+  };
+}
+
+export const PA_ADJUSTMENT_EXECUTION: PaAdjustmentExecutionDto = {
+  schema: "pa-adjustment-execution/v1",
+  origin: "synthetic",
+  writeInterface: ADJUSTMENT_WRITE_INTERFACE.map((entry) => ({ ...entry })),
+  items: [
+    {
+      ...adjustmentItemBase("adj-confirm-only"),
+      confirmationKind: "unchanged",
+      resultRevision: 1,
+      origin: "unknown",
+      delivered: {
+        state: "pending_sync",
+        verified: false,
+        receipt: null,
+        reason: "delivery_receipt_missing",
+      },
+      orderUpdated: {
+        state: "pending_sync",
+        verified: false,
+        update: null,
+        reason: "order_update_receipt_missing",
+      },
+      execution: {
+        state: "pending_sync",
+        verified: false,
+        receipt: null,
+        reason: "execution_receipt_missing",
+      },
+      pendingSync: {
+        pending: true,
+        reasons: [
+          "delivery_receipt_missing",
+          "order_update_receipt_missing",
+          "execution_receipt_missing",
+        ],
+      },
+    },
+    {
+      ...adjustmentItemBase("adj-delivered"),
+      origin: "synthetic",
+      delivered: {
+        state: "verified",
+        verified: true,
+        receipt: { ...ADJUSTMENT_DELIVERY_RECEIPT },
+        reason: null,
+      },
+      orderUpdated: {
+        state: "pending_sync",
+        verified: false,
+        update: null,
+        reason: "order_update_receipt_missing",
+      },
+      execution: {
+        state: "pending_sync",
+        verified: false,
+        receipt: null,
+        reason: "execution_receipt_missing",
+      },
+      pendingSync: {
+        pending: true,
+        reasons: ["order_update_receipt_missing", "execution_receipt_missing"],
+      },
+    },
+    {
+      ...adjustmentItemBase("adj-updated"),
+      origin: "synthetic",
+      delivered: {
+        state: "verified",
+        verified: true,
+        receipt: { ...ADJUSTMENT_DELIVERY_RECEIPT },
+        reason: null,
+      },
+      orderUpdated: {
+        state: "verified",
+        verified: true,
+        update: {
+          ...ADJUSTMENT_UPDATE,
+          before: { ...ADJUSTMENT_BEFORE, constraints: [...ADJUSTMENT_BEFORE.constraints] },
+          after: { ...ADJUSTMENT_AFTER, constraints: [...ADJUSTMENT_AFTER.constraints] },
+          changedFields: [...ADJUSTMENT_UPDATE.changedFields],
+        },
+        reason: null,
+      },
+      execution: {
+        state: "pending_sync",
+        verified: false,
+        receipt: null,
+        reason: "execution_receipt_missing",
+      },
+      pendingSync: { pending: true, reasons: ["execution_receipt_missing"] },
+    },
+    {
+      ...adjustmentItemBase("adj-executed"),
+      origin: "synthetic",
+      delivered: {
+        state: "verified",
+        verified: true,
+        receipt: { ...ADJUSTMENT_DELIVERY_RECEIPT },
+        reason: null,
+      },
+      orderUpdated: {
+        state: "verified",
+        verified: true,
+        update: {
+          ...ADJUSTMENT_UPDATE,
+          before: { ...ADJUSTMENT_BEFORE, constraints: [...ADJUSTMENT_BEFORE.constraints] },
+          after: { ...ADJUSTMENT_AFTER, constraints: [...ADJUSTMENT_AFTER.constraints] },
+          changedFields: [...ADJUSTMENT_UPDATE.changedFields],
+        },
+        reason: null,
+      },
+      execution: {
+        state: "verified",
+        verified: true,
+        receipt: { ...ADJUSTMENT_EXECUTION_RECEIPT },
+        reason: null,
+      },
+      pendingSync: { pending: false, reasons: [] },
+    },
+  ],
+  counts: {
+    adjustments: 4,
+    delivered: 3,
+    orderUpdated: 2,
+    executionVerified: 1,
+    pendingSync: 3,
+  },
+  exceptions: [],
 };
 
 export const AD_HUB: AdHubSummaryDto = {

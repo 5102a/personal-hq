@@ -26,6 +26,7 @@ import {
   AD_HUB,
   DB_STATUS,
   HOST_STATUS,
+  PA_ADJUSTMENT_EXECUTION,
   PA_BRIEF,
   PA_OPERATING_VIEW,
   PA_PROJECTS,
@@ -54,6 +55,7 @@ const ROUTES: Readonly<Record<string, unknown>> = {
   desktop_app_quit: undefined,
   pa_get_brief: PA_BRIEF,
   pa_get_operating_view: PA_OPERATING_VIEW,
+  pa_adjustment_execution: PA_ADJUSTMENT_EXECUTION,
   pa_get_projects: PA_PROJECTS,
   pa_get_sync_status: PA_SYNC_STATUS,
   ad_probe_hub: AD_HUB,
@@ -594,7 +596,7 @@ describe("ShellWorkbench notification drawer integration", () => {
   });
 
   it("keeps only read-only command names on the notification path", () => {
-    for (const command of ["desktop_get_status", "pa_get_brief", "pa_get_operating_view", "pa_get_projects", "pa_get_sync_status"]) {
+    for (const command of ["desktop_get_status", "pa_get_brief", "pa_get_operating_view", "pa_adjustment_execution", "pa_get_projects", "pa_get_sync_status"]) {
       expect(IPC_COMMAND_NAMES).toContain(command);
       expect(MUTATION_IPC_COMMANDS).not.toContain(command);
     }

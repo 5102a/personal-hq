@@ -80,6 +80,7 @@ describe("IPC command contract", () => {
       "pa_goal_workspace",
       "pa_goal_draft",
       "pa_goal_proposal_preview",
+      "pa_adjustment_execution",
     ]) {
       expect(MUTATION_IPC_COMMANDS).not.toContain(readOnly);
     }

@@ -47,7 +47,7 @@ pub const PA_DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const PA_HISTORY_PAGE_LIMIT: usize = 100;
 /// The complete set of read-only/preview ops this adapter may send.
 /// Anything else outside [`PA_GOAL_WRITE_OPS`] is rejected.
-pub const PA_READ_ONLY_OPS: [&str; 7] = [
+pub const PA_READ_ONLY_OPS: [&str; 8] = [
     "brief",
     "history",
     "projects",
@@ -55,6 +55,7 @@ pub const PA_READ_ONLY_OPS: [&str; 7] = [
     "goalDraft",
     "goalProposalPreview",
     "operatingView",
+    "adjustmentExecution",
 ];
 
 /// The only explicit PA confirmation writes this adapter may send. They are
@@ -314,6 +315,8 @@ pub enum PaReadOnlyOp {
     GoalProposalPreview,
     /// `{"op":"operatingView"}` — read-only B1 operating home + B2 goal tree.
     OperatingView,
+    /// `{"op":"adjustmentExecution"}` — read-only C2 three-state verification.
+    AdjustmentExecution,
 }
 
 impl PaReadOnlyOp {
@@ -326,6 +329,7 @@ impl PaReadOnlyOp {
             Self::GoalDraft => "goalDraft",
             Self::GoalProposalPreview => "goalProposalPreview",
             Self::OperatingView => "operatingView",
+            Self::AdjustmentExecution => "adjustmentExecution",
         }
     }
 
@@ -339,6 +343,7 @@ impl PaReadOnlyOp {
             Self::GoalDraft => json!({ "op": "goalDraft" }).to_string(),
             Self::GoalProposalPreview => json!({ "op": "goalProposalPreview" }).to_string(),
             Self::OperatingView => json!({ "op": "operatingView" }).to_string(),
+            Self::AdjustmentExecution => json!({ "op": "adjustmentExecution" }).to_string(),
         }
     }
 }
@@ -1390,6 +1395,587 @@ fn validate_operating_view_response(value: &Value) -> Result<(), PaError> {
     Ok(())
 }
 
+/// Strict RFC3339 timestamp check (UTC `Z` or `±HH:MM`, 1-3 fractional digits).
+fn is_valid_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 {
+        return false;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    for range in [0..4, 5..7, 8..10, 11..13, 14..16, 17..19] {
+        if !bytes[range].iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+    }
+    let number = |range: std::ops::Range<usize>| -> u32 {
+        value[range]
+            .parse::<u32>()
+            .expect("ascii digits checked above")
+    };
+    let month = number(5..7);
+    let day = number(8..10);
+    let hour = number(11..13);
+    let minute = number(14..16);
+    let second = number(17..19);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return false;
+    }
+    let mut rest = &value[19..];
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || digits > 3 {
+            return false;
+        }
+        rest = &fraction[digits..];
+    }
+    if rest == "Z" {
+        return true;
+    }
+    if rest.len() != 6 {
+        return false;
+    }
+    let offset = rest.as_bytes();
+    if (offset[0] != b'+' && offset[0] != b'-') || offset[3] != b':' {
+        return false;
+    }
+    if !offset[1].is_ascii_digit()
+        || !offset[2].is_ascii_digit()
+        || !offset[4].is_ascii_digit()
+        || !offset[5].is_ascii_digit()
+    {
+        return false;
+    }
+    let hours = rest[1..3].parse::<u32>().unwrap_or(99);
+    let minutes = rest[4..6].parse::<u32>().unwrap_or(99);
+    hours <= 23 && minutes <= 59
+}
+
+fn validate_timestamp_field(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    if !is_valid_timestamp(&required_str(map, key)?) {
+        return Err(malformed());
+    }
+    Ok(())
+}
+
+fn validate_nullable_timestamp_field(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required(map, key)? {
+        Value::Null => Ok(()),
+        Value::String(text) if is_valid_timestamp(text) => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_nullable_positive_u64(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required(map, key)? {
+        Value::Null => Ok(()),
+        value if value.as_u64().is_some_and(|number| number >= 1) => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_positive_u64(map: &Map<String, Value>, key: &str) -> Result<u64, PaError> {
+    match required_u64(map, key)? {
+        number if number >= 1 => Ok(number),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_adjustment_origin(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required_str(map, key)?.as_str() {
+        "synthetic" | "real" | "unknown" => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_adjustment_goal_fields(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    if !["title", "owner", "acceptance", "priority", "constraints"]
+        .iter()
+        .all(|key| map.contains_key(*key))
+    {
+        return Err(malformed());
+    }
+    for key in map.keys() {
+        if ![
+            "title",
+            "owner",
+            "acceptance",
+            "priority",
+            "constraints",
+            "priorityNote",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(malformed());
+        }
+    }
+    required_str(map, "title")?;
+    required_key(map, "owner")?;
+    required_str(map, "acceptance")?;
+    required_i64(map, "priority")?;
+    string_array(map, "constraints")?;
+    match map.get("priorityNote") {
+        None | Some(Value::Null) | Some(Value::String(_)) => {}
+        _ => return Err(malformed()),
+    }
+    Ok(())
+}
+
+fn validate_adjustment_delivery_receipt(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    required_key(map, "id")?;
+    required_key(map, "recipient")?;
+    validate_timestamp_field(map, "deliveredAt")?;
+    required_key(map, "sourceRef")?;
+    validate_adjustment_origin(map, "origin")?;
+    Ok(())
+}
+
+fn validate_adjustment_order_update(value: &Value) -> Result<Vec<String>, PaError> {
+    let map = as_object(value)?;
+    required_key(map, "id")?;
+    validate_adjustment_goal_fields(required(map, "before")?)?;
+    validate_adjustment_goal_fields(required(map, "after")?)?;
+    let changed = string_array(map, "changedFields")?;
+    let allowed = [
+        "title",
+        "owner",
+        "acceptance",
+        "priority",
+        "constraints",
+        "priorityNote",
+    ];
+    if changed.len() > allowed.len()
+        || changed
+            .iter()
+            .any(|field| !allowed.contains(&field.as_str()))
+    {
+        return Err(malformed());
+    }
+    validate_timestamp_field(map, "updatedAt")?;
+    required_key(map, "decider")?;
+    required_key(map, "sourceRef")?;
+    validate_nullable_positive_u64(map, "beforeRevision")?;
+    validate_nullable_positive_u64(map, "afterRevision")?;
+    validate_adjustment_origin(map, "origin")?;
+    Ok(changed)
+}
+
+fn validate_adjustment_execution_receipt(value: &Value) -> Result<String, PaError> {
+    let map = as_object(value)?;
+    required_key(map, "id")?;
+    required_key(map, "taskId")?;
+    validate_nullable_str(map, "taskTitle")?;
+    required_key(map, "owner")?;
+    required_str(map, "plan")?;
+    let status = required_str(map, "status")?;
+    if !matches!(status.as_str(), "assigned" | "accepted" | "started") {
+        return Err(malformed());
+    }
+    match required(map, "acceptedAt")? {
+        Value::Null => {
+            if status != "assigned" {
+                return Err(malformed());
+            }
+        }
+        Value::String(text) => {
+            if status == "assigned" || !is_valid_timestamp(text) {
+                return Err(malformed());
+            }
+        }
+        _ => return Err(malformed()),
+    }
+    required_key(map, "sourceRef")?;
+    validate_adjustment_origin(map, "origin")?;
+    Ok(status)
+}
+
+fn adjustment_stage_allows_reason(stage: &str, state: &str, reason: &str) -> bool {
+    match state {
+        "pending_sync" => match stage {
+            "delivery" => matches!(
+                reason,
+                "write_interface_unavailable"
+                    | "write_interface_unknown"
+                    | "delivery_receipt_missing"
+            ),
+            "order_update" => matches!(
+                reason,
+                "write_interface_unavailable"
+                    | "write_interface_unknown"
+                    | "order_update_receipt_missing"
+            ),
+            "execution" => matches!(
+                reason,
+                "write_interface_unavailable"
+                    | "write_interface_unknown"
+                    | "execution_receipt_missing"
+                    | "execution_acceptance_missing"
+            ),
+            _ => false,
+        },
+        "error" => match stage {
+            "delivery" => matches!(reason, "recipient_not_owner" | "goal_mismatch"),
+            "order_update" => matches!(
+                reason,
+                "goal_mismatch" | "order_update_no_change" | "order_update_revision_mismatch"
+            ),
+            "execution" => matches!(
+                reason,
+                "goal_mismatch"
+                    | "task_not_found"
+                    | "task_owner_mismatch"
+                    | "task_goal_mismatch"
+                    | "execution_receipt_invalid"
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn missing_receipt_reason(stage: &str) -> &'static str {
+    match stage {
+        "delivery" => "delivery_receipt_missing",
+        "order_update" => "order_update_receipt_missing",
+        _ => "execution_receipt_missing",
+    }
+}
+
+/// Validates one stage and returns `(state, reason, has_evidence)`.
+fn validate_adjustment_stage(
+    value: &Value,
+    stage: &str,
+    interface_state: &str,
+) -> Result<(String, Option<String>, bool), PaError> {
+    let map = as_object(value)?;
+    let state = required_str(map, "state")?;
+    if !matches!(
+        state.as_str(),
+        "verified" | "pending_sync" | "unknown" | "error"
+    ) {
+        return Err(malformed());
+    }
+    let verified = required_bool(map, "verified")?;
+    if verified != (state == "verified") {
+        return Err(malformed());
+    }
+    let reason = match required(map, "reason")? {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        _ => return Err(malformed()),
+    };
+    let evidence_key = if stage == "order_update" {
+        "update"
+    } else {
+        "receipt"
+    };
+    let evidence = required(map, evidence_key)?;
+    let has_evidence = !evidence.is_null();
+    match state.as_str() {
+        "verified" => {
+            if reason.is_some() || !has_evidence {
+                return Err(malformed());
+            }
+        }
+        "pending_sync" => {
+            let pending_reason = reason.as_deref().ok_or_else(malformed)?;
+            if !adjustment_stage_allows_reason(stage, "pending_sync", pending_reason) {
+                return Err(malformed());
+            }
+            let acceptance_pending =
+                stage == "execution" && pending_reason == "execution_acceptance_missing";
+            if has_evidence != acceptance_pending {
+                return Err(malformed());
+            }
+            if !has_evidence {
+                let expected = match interface_state {
+                    "unavailable" => "write_interface_unavailable",
+                    "unknown" => "write_interface_unknown",
+                    "available" => missing_receipt_reason(stage),
+                    _ => return Err(malformed()),
+                };
+                if pending_reason != expected {
+                    return Err(malformed());
+                }
+            }
+        }
+        "error" => {
+            let error_reason = reason.as_deref().ok_or_else(malformed)?;
+            if !adjustment_stage_allows_reason(stage, "error", error_reason) || !has_evidence {
+                return Err(malformed());
+            }
+        }
+        "unknown" => {
+            if reason.is_some() || has_evidence {
+                return Err(malformed());
+            }
+        }
+        _ => unreachable!(),
+    }
+    if has_evidence {
+        let evidence_map = as_object(evidence)?;
+        match stage {
+            "delivery" => validate_adjustment_delivery_receipt(evidence)?,
+            "order_update" => {
+                let changed = validate_adjustment_order_update(evidence)?;
+                if state == "verified" && changed.is_empty() {
+                    return Err(malformed());
+                }
+                if reason.as_deref() == Some("order_update_no_change") && !changed.is_empty() {
+                    return Err(malformed());
+                }
+            }
+            "execution" => {
+                let status = validate_adjustment_execution_receipt(evidence)?;
+                if state == "verified" && status == "assigned" {
+                    return Err(malformed());
+                }
+                if reason.as_deref() == Some("execution_acceptance_missing") && status != "assigned"
+                {
+                    return Err(malformed());
+                }
+            }
+            _ => return Err(malformed()),
+        }
+        if required_str(evidence_map, "origin")?.is_empty() {
+            return Err(malformed());
+        }
+    }
+    Ok((state, reason, has_evidence))
+}
+
+fn validate_adjustment_write_interface(value: &Value) -> Result<(String, String), PaError> {
+    let map = as_object(value)?;
+    let channel = required_str(map, "channel")?;
+    if !matches!(channel.as_str(), "delivery" | "order_update" | "execution") {
+        return Err(malformed());
+    }
+    let state = required_str(map, "state")?;
+    if !matches!(state.as_str(), "available" | "unavailable" | "unknown") {
+        return Err(malformed());
+    }
+    match required(map, "available")? {
+        Value::Null => {
+            if state != "unknown" {
+                return Err(malformed());
+            }
+        }
+        Value::Bool(flag) => {
+            let flag = *flag;
+            if (state == "available" && !flag)
+                || (state == "unavailable" && flag)
+                || state == "unknown"
+            {
+                return Err(malformed());
+            }
+        }
+        _ => return Err(malformed()),
+    }
+    validate_nullable_str(map, "reason")?;
+    validate_nullable_timestamp_field(map, "checkedAt")?;
+    match required(map, "sourceRef")? {
+        Value::Null => {
+            if state != "unknown" {
+                return Err(malformed());
+            }
+        }
+        Value::String(text) => {
+            if !is_valid_key(text) || state == "unknown" {
+                return Err(malformed());
+            }
+        }
+        _ => return Err(malformed()),
+    }
+    let origin = required_str(map, "origin")?;
+    if state == "unknown" {
+        if origin != "unknown" {
+            return Err(malformed());
+        }
+        if !matches!(required(map, "reason")?, Value::Null)
+            || !matches!(required(map, "checkedAt")?, Value::Null)
+            || !matches!(required(map, "sourceRef")?, Value::Null)
+        {
+            return Err(malformed());
+        }
+    } else {
+        if !matches!(origin.as_str(), "synthetic" | "real") {
+            return Err(malformed());
+        }
+        if !matches!(required(map, "checkedAt")?, Value::String(_))
+            || !matches!(required(map, "sourceRef")?, Value::String(_))
+        {
+            return Err(malformed());
+        }
+    }
+    Ok((channel, state))
+}
+
+fn validate_adjustment_execution_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    if required_str(map, "schema")? != "pa-adjustment-execution/v1" {
+        return Err(malformed());
+    }
+    validate_operating_origin(map, "origin")?;
+
+    let write_interfaces = required_array(map, "writeInterface")?;
+    if write_interfaces.len() != 3 {
+        return Err(malformed());
+    }
+    let mut interface_states = Vec::new();
+    for entry in write_interfaces {
+        let (channel, state) = validate_adjustment_write_interface(entry)?;
+        if interface_states
+            .iter()
+            .any(|(existing, _)| existing == &channel)
+        {
+            return Err(malformed());
+        }
+        interface_states.push((channel, state));
+    }
+    let interface_state = |channel: &str| -> Result<String, PaError> {
+        interface_states
+            .iter()
+            .find(|(name, _)| name == channel)
+            .map(|(_, state)| state.clone())
+            .ok_or_else(malformed)
+    };
+
+    let items = required_array(map, "items")?;
+    let mut delivered_count = 0u64;
+    let mut updated_count = 0u64;
+    let mut execution_count = 0u64;
+    let mut pending_count = 0u64;
+    for item in items {
+        let item_map = as_object(item)?;
+        required_key(item_map, "adjustmentId")?;
+        required_key(item_map, "goalId")?;
+        validate_nullable_str(item_map, "goalTitle")?;
+        required_key(item_map, "decider")?;
+        validate_timestamp_field(item_map, "decidedAt")?;
+        let confirmation_kind = required_str(item_map, "confirmationKind")?;
+        if !matches!(confirmation_kind.as_str(), "recorded" | "unchanged") {
+            return Err(malformed());
+        }
+        let base_revision = validate_positive_u64(item_map, "baseRevision")?;
+        let result_revision = validate_positive_u64(item_map, "resultRevision")?;
+        if confirmation_kind == "unchanged" {
+            if result_revision != base_revision {
+                return Err(malformed());
+            }
+        } else if result_revision <= base_revision {
+            return Err(malformed());
+        }
+        validate_operating_origin(item_map, "origin")?;
+
+        let delivered = validate_adjustment_stage(
+            required(item_map, "delivered")?,
+            "delivery",
+            &interface_state("delivery")?,
+        )?;
+        let order_updated = validate_adjustment_stage(
+            required(item_map, "orderUpdated")?,
+            "order_update",
+            &interface_state("order_update")?,
+        )?;
+        let execution = validate_adjustment_stage(
+            required(item_map, "execution")?,
+            "execution",
+            &interface_state("execution")?,
+        )?;
+
+        let pending_sync = as_object(required(item_map, "pendingSync")?)?;
+        let pending = required_bool(pending_sync, "pending")?;
+        let reasons = string_array(pending_sync, "reasons")?;
+        let mut expected_reasons: Vec<String> = Vec::new();
+        for (state, reason, _) in [&delivered, &order_updated, &execution] {
+            if state == "pending_sync" {
+                let reason = reason.as_ref().ok_or_else(malformed)?.clone();
+                if !expected_reasons.contains(&reason) {
+                    expected_reasons.push(reason);
+                }
+            }
+        }
+        if pending != !expected_reasons.is_empty() || reasons != expected_reasons {
+            return Err(malformed());
+        }
+        if reasons.iter().any(|reason| {
+            !matches!(
+                reason.as_str(),
+                "write_interface_unavailable"
+                    | "write_interface_unknown"
+                    | "delivery_receipt_missing"
+                    | "order_update_receipt_missing"
+                    | "execution_receipt_missing"
+                    | "execution_acceptance_missing"
+            )
+        }) {
+            return Err(malformed());
+        }
+
+        if delivered.0 == "verified" {
+            delivered_count += 1;
+        }
+        if order_updated.0 == "verified" {
+            updated_count += 1;
+        }
+        if execution.0 == "verified" {
+            execution_count += 1;
+        }
+        if pending {
+            pending_count += 1;
+        }
+    }
+
+    let counts = as_object(required(map, "counts")?)?;
+    if required_u64(counts, "adjustments")? != items.len() as u64
+        || required_u64(counts, "delivered")? != delivered_count
+        || required_u64(counts, "orderUpdated")? != updated_count
+        || required_u64(counts, "executionVerified")? != execution_count
+        || required_u64(counts, "pendingSync")? != pending_count
+    {
+        return Err(malformed());
+    }
+
+    for exception in required_array(map, "exceptions")? {
+        let exception = as_object(exception)?;
+        if !matches!(
+            required_str(exception, "kind")?.as_str(),
+            "unknown_adjustment"
+                | "recipient_not_owner"
+                | "goal_mismatch"
+                | "order_update_no_change"
+                | "order_update_revision_mismatch"
+                | "task_not_found"
+                | "task_owner_mismatch"
+                | "task_goal_mismatch"
+                | "execution_receipt_invalid"
+        ) {
+            return Err(malformed());
+        }
+        if required_str(exception, "identity")?.is_empty()
+            || required_str(exception, "message")?.is_empty()
+        {
+            return Err(malformed());
+        }
+        validate_nullable_str(exception, "adjustmentId")?;
+        validate_nullable_str(exception, "receiptId")?;
+    }
+    Ok(())
+}
+
 /// How the adapter reaches the PA CLI.
 #[derive(Debug, Clone)]
 pub struct PaClientConfig {
@@ -1685,6 +2271,13 @@ impl PaClient {
         Ok(sanitize_json(&value))
     }
 
+    /// Read-only `adjustmentExecution`: C2 three-state adjustment verification.
+    pub async fn adjustment_execution(&self) -> Result<Value, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::AdjustmentExecution).await?;
+        validate_adjustment_execution_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
     /// Read-only A1 draft. Never persists; only `goalReviseConfirm` writes.
     pub async fn goal_draft(&self, request: &PaGoalDraftRequest) -> Result<Value, PaError> {
         request.validate()?;
@@ -1818,6 +2411,10 @@ mod tests {
             (PaReadOnlyOp::Projects.to_request_json(), &["op"][..]),
             (PaReadOnlyOp::GoalWorkspace.to_request_json(), &["op"][..]),
             (PaReadOnlyOp::OperatingView.to_request_json(), &["op"][..]),
+            (
+                PaReadOnlyOp::AdjustmentExecution.to_request_json(),
+                &["op"][..],
+            ),
             (
                 PaGoalDraftRequest {
                     text: "再加一条限制：不要中断已经在制的任务".to_owned(),
@@ -2621,6 +3218,510 @@ mod tests {
             }
             assert_eq!(
                 validate_operating_view_response(&broken),
+                Err(PaError::OutputMalformed),
+                "mutated {label} must fail closed"
+            );
+        }
+    }
+
+    fn adjustment_execution_fixture() -> Value {
+        let receipt = |name: &str| {
+            json!({
+                "id": format!("{name}-receipt"),
+                "recipient": "owner-synthetic",
+                "deliveredAt": "2026-12-21T00:01:00Z",
+                "sourceRef": format!("source-{name}-synthetic"),
+                "origin": "synthetic"
+            })
+        };
+        let update = json!({
+            "id": "update-receipt",
+            "before": {
+                "title": "目标",
+                "owner": "owner-synthetic",
+                "acceptance": "验收",
+                "priority": 10,
+                "constraints": ["c1"]
+            },
+            "after": {
+                "title": "目标",
+                "owner": "owner-synthetic",
+                "acceptance": "验收",
+                "priority": 10,
+                "constraints": ["c1", "c2"],
+                "priorityNote": "优先"
+            },
+            "changedFields": ["constraints", "priorityNote"],
+            "updatedAt": "2026-12-21T00:02:00Z",
+            "decider": "user-synthetic",
+            "sourceRef": "source-update-synthetic",
+            "beforeRevision": 1,
+            "afterRevision": 2,
+            "origin": "synthetic"
+        });
+        let execution = json!({
+            "id": "exec-receipt",
+            "taskId": "task-synthetic",
+            "taskTitle": "任务",
+            "owner": "worker-synthetic",
+            "plan": "计划",
+            "status": "accepted",
+            "acceptedAt": "2026-12-21T00:03:00Z",
+            "sourceRef": "source-exec-synthetic",
+            "origin": "synthetic"
+        });
+        let interface = |channel: &str, state: &str, available: Value| {
+            json!({
+                "channel": channel,
+                "state": state,
+                "available": available,
+                "reason": null,
+                "checkedAt": "2026-12-21T00:00:00Z",
+                "sourceRef": "source-interface-synthetic",
+                "origin": "synthetic"
+            })
+        };
+        json!({
+            "schema": "pa-adjustment-execution/v1",
+            "origin": "synthetic",
+            "writeInterface": [
+                interface("delivery", "available", json!(true)),
+                interface("order_update", "available", json!(true)),
+                interface("execution", "available", json!(true))
+            ],
+            "items": [
+                {
+                    "adjustmentId": "adj-synthetic",
+                    "goalId": "goal-1",
+                    "goalTitle": "目标",
+                    "decider": "user-synthetic",
+                    "decidedAt": "2026-12-21T00:00:00Z",
+                    "confirmationKind": "recorded",
+                    "baseRevision": 1,
+                    "resultRevision": 2,
+                    "origin": "synthetic",
+                    "delivered": {
+                        "state": "verified",
+                        "verified": true,
+                        "receipt": receipt("delivery"),
+                        "reason": null
+                    },
+                    "orderUpdated": {
+                        "state": "verified",
+                        "verified": true,
+                        "update": update,
+                        "reason": null
+                    },
+                    "execution": {
+                        "state": "verified",
+                        "verified": true,
+                        "receipt": execution,
+                        "reason": null
+                    },
+                    "pendingSync": { "pending": false, "reasons": [] }
+                },
+                {
+                    "adjustmentId": "adj-pending",
+                    "goalId": "goal-1",
+                    "goalTitle": "目标",
+                    "decider": "user-synthetic",
+                    "decidedAt": "2026-12-21T00:00:00Z",
+                    "confirmationKind": "recorded",
+                    "baseRevision": 1,
+                    "resultRevision": 2,
+                    "origin": "unknown",
+                    "delivered": {
+                        "state": "pending_sync",
+                        "verified": false,
+                        "receipt": null,
+                        "reason": "delivery_receipt_missing"
+                    },
+                    "orderUpdated": {
+                        "state": "pending_sync",
+                        "verified": false,
+                        "update": null,
+                        "reason": "order_update_receipt_missing"
+                    },
+                    "execution": {
+                        "state": "pending_sync",
+                        "verified": false,
+                        "receipt": null,
+                        "reason": "execution_receipt_missing"
+                    },
+                    "pendingSync": {
+                        "pending": true,
+                        "reasons": [
+                            "delivery_receipt_missing",
+                            "order_update_receipt_missing",
+                            "execution_receipt_missing"
+                        ]
+                    }
+                }
+            ],
+            "counts": {
+                "adjustments": 2,
+                "delivered": 1,
+                "orderUpdated": 1,
+                "executionVerified": 1,
+                "pendingSync": 1
+            },
+            "exceptions": [{
+                "kind": "unknown_adjustment",
+                "identity": "deliveryReceipt:orphan-synthetic",
+                "message": "证据引用了未确认的调整",
+                "adjustmentId": "adj-missing",
+                "receiptId": "orphan-synthetic"
+            }]
+        })
+    }
+
+    #[test]
+    fn adjustment_execution_validator_accepts_documented_shape_and_mutations() {
+        let valid = adjustment_execution_fixture();
+        validate_adjustment_execution_response(&valid).expect("valid adjustment execution");
+        let sanitized = sanitize_json(&valid);
+        validate_adjustment_execution_response(&sanitized).expect("sanitized execution view");
+
+        // Pending stage that already carries an assigned receipt is valid.
+        let mut assigned_pending = valid.clone();
+        assigned_pending["items"][1]["execution"] = json!({
+            "state": "pending_sync",
+            "verified": false,
+            "receipt": {
+                "id": "exec-assigned",
+                "taskId": "task-synthetic",
+                "taskTitle": "任务",
+                "owner": "worker-synthetic",
+                "plan": "计划",
+                "status": "assigned",
+                "acceptedAt": null,
+                "sourceRef": "source-exec-synthetic",
+                "origin": "synthetic"
+            },
+            "reason": "execution_acceptance_missing"
+        });
+        assigned_pending["items"][1]["pendingSync"]["reasons"] = json!([
+            "delivery_receipt_missing",
+            "order_update_receipt_missing",
+            "execution_acceptance_missing"
+        ]);
+        validate_adjustment_execution_response(&assigned_pending)
+            .expect("assigned execution receipt pending acceptance is valid");
+
+        let mutations: Vec<(&str, Value, Box<dyn Fn(&mut Value)>)> = vec![
+            (
+                "schema",
+                valid.clone(),
+                Box::new(|doc| doc["schema"] = json!("pa-adjustment-execution/v2")),
+            ),
+            (
+                "origin enum",
+                valid.clone(),
+                Box::new(|doc| doc["origin"] = json!("local")),
+            ),
+            (
+                "write interface count",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["writeInterface"].as_array_mut().unwrap().pop();
+                }),
+            ),
+            (
+                "write interface duplicate channel",
+                valid.clone(),
+                Box::new(|doc| doc["writeInterface"][1]["channel"] = json!("delivery")),
+            ),
+            (
+                "write interface state/available mismatch",
+                valid.clone(),
+                Box::new(|doc| doc["writeInterface"][0]["available"] = json!(false)),
+            ),
+            (
+                "write interface unknown origin",
+                valid.clone(),
+                Box::new(|doc| doc["writeInterface"][0]["origin"] = json!("unknown")),
+            ),
+            (
+                "write interface missing timestamp",
+                valid.clone(),
+                Box::new(|doc| doc["writeInterface"][0]["checkedAt"] = json!("not-a-timestamp")),
+            ),
+            (
+                "item timestamp",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["decidedAt"] = json!("2026-13-40T99:00:00Z")),
+            ),
+            (
+                "item confirmation kind",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["confirmationKind"] = json!("accepted")),
+            ),
+            (
+                "item revision consistency",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["confirmationKind"] = json!("unchanged");
+                }),
+            ),
+            (
+                "item origin enum",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["origin"] = json!("local")),
+            ),
+            (
+                "stage verified bool mismatch",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["delivered"]["verified"] = json!(false)),
+            ),
+            (
+                "verified stage with reason",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["reason"] = json!("delivery_receipt_missing");
+                }),
+            ),
+            (
+                "verified stage missing receipt",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["execution"]["receipt"] = Value::Null),
+            ),
+            (
+                "pending reason disagrees with interface",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["writeInterface"][0]["state"] = json!("unavailable");
+                    doc["writeInterface"][0]["available"] = json!(false);
+                }),
+            ),
+            (
+                "error stage missing evidence",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["state"] = json!("error");
+                    doc["items"][0]["delivered"]["verified"] = json!(false);
+                    doc["items"][0]["delivered"]["reason"] = json!("recipient_not_owner");
+                    doc["items"][0]["delivered"]["receipt"] = Value::Null;
+                }),
+            ),
+            (
+                "error stage wrong reason family",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["state"] = json!("error");
+                    doc["items"][0]["delivered"]["verified"] = json!(false);
+                    doc["items"][0]["delivered"]["reason"] = json!("task_not_found");
+                }),
+            ),
+            (
+                "pendingSync pending mismatch",
+                valid.clone(),
+                Box::new(|doc| doc["items"][1]["pendingSync"]["pending"] = json!(false)),
+            ),
+            (
+                "pendingSync reasons mismatch",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][1]["pendingSync"]["reasons"] =
+                        json!(["delivery_receipt_missing", "order_update_receipt_missing"]);
+                }),
+            ),
+            (
+                "pendingSync unknown reason",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][1]["pendingSync"]["reasons"] = json!(["other_reason"]);
+                }),
+            ),
+            (
+                "counts delivered mismatch",
+                valid.clone(),
+                Box::new(|doc| doc["counts"]["delivered"] = json!(2)),
+            ),
+            (
+                "counts missing",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["counts"].as_object_mut().unwrap().remove("pendingSync");
+                }),
+            ),
+            (
+                "exception kind",
+                valid.clone(),
+                Box::new(|doc| doc["exceptions"][0]["kind"] = json!("other")),
+            ),
+            (
+                "exception empty identity",
+                valid.clone(),
+                Box::new(|doc| doc["exceptions"][0]["identity"] = json!("")),
+            ),
+            (
+                "delivery receipt timestamp",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["receipt"]["deliveredAt"] =
+                        json!("2026-12-21 00:01:00");
+                }),
+            ),
+            (
+                "delivery receipt recipient key",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["receipt"]["recipient"] = json!("bad recipient");
+                }),
+            ),
+            (
+                "delivery receipt origin enum",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["receipt"]["origin"] = json!("mixed");
+                }),
+            ),
+            (
+                "update before missing field",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["before"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("acceptance");
+                }),
+            ),
+            (
+                "update changedFields invalid",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] =
+                        json!(["unknownField"]);
+                }),
+            ),
+            (
+                "verified update empty changedFields",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] = json!([]);
+                }),
+            ),
+            (
+                "update beforeRevision zero",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["beforeRevision"] = json!(0);
+                }),
+            ),
+            (
+                "execution receipt status accepted null acceptedAt",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["acceptedAt"] = Value::Null;
+                }),
+            ),
+            (
+                "execution receipt assigned with acceptedAt",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["status"] = json!("assigned");
+                }),
+            ),
+            (
+                "verified execution assigned",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["status"] = json!("assigned");
+                    doc["items"][0]["execution"]["receipt"]["acceptedAt"] = Value::Null;
+                }),
+            ),
+            (
+                "execution taskId key",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["taskId"] = json!("bad task");
+                }),
+            ),
+            (
+                "execution taskTitle type",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["taskTitle"] = json!(3);
+                }),
+            ),
+            (
+                "execution origin enum",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["origin"] = json!("mixed");
+                }),
+            ),
+            (
+                "execution pending acceptance missing receipt",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][1]["execution"]["reason"] = json!("execution_acceptance_missing");
+                    doc["items"][1]["pendingSync"]["reasons"] = json!([
+                        "delivery_receipt_missing",
+                        "order_update_receipt_missing",
+                        "execution_acceptance_missing"
+                    ]);
+                }),
+            ),
+            (
+                "item goalTitle type",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["goalTitle"] = json!(7)),
+            ),
+            (
+                "item adjustmentId key",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["adjustmentId"] = json!("bad id")),
+            ),
+            (
+                "item missing execution stage",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0].as_object_mut().unwrap().remove("execution");
+                }),
+            ),
+            (
+                "item missing pendingSync",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("pendingSync");
+                }),
+            ),
+            (
+                "delivery receipt missing sourceRef",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["receipt"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("sourceRef");
+                }),
+            ),
+            (
+                "update after extra key",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["after"]["unexpected"] = json!("x");
+                }),
+            ),
+            (
+                "write interface reason type",
+                valid.clone(),
+                Box::new(|doc| doc["writeInterface"][0]["reason"] = json!(3)),
+            ),
+            (
+                "exception receiptId type",
+                valid.clone(),
+                Box::new(|doc| doc["exceptions"][0]["receiptId"] = json!(9)),
+            ),
+        ];
+        for (label, mut document, mutate) in mutations {
+            mutate(&mut document);
+            assert_eq!(
+                validate_adjustment_execution_response(&document),
                 Err(PaError::OutputMalformed),
                 "mutated {label} must fail closed"
             );

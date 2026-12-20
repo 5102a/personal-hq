@@ -8,6 +8,7 @@ import type {
   DesktopSkeletonStatus,
   FlowRunsResponseDto,
   FlowsResponseDto,
+  PaAdjustmentExecutionDto,
   PaBriefDto,
   PaGoalDraftArgs,
   PaGoalDraftResultDto,
@@ -117,6 +118,11 @@ export function paGetProjects(): Promise<PaProjectsDto> {
 /** KR1.5 read-only operating home (B1) and goal/OKR tree (B2). */
 export function paGetOperatingView(): Promise<PaOperatingViewDto> {
   return invokeCommand("pa_get_operating_view", undefined);
+}
+
+/** KR1.6 read-only C2 three-state adjustment execution verification. */
+export function paGetAdjustmentExecution(): Promise<PaAdjustmentExecutionDto> {
+  return invokeCommand("pa_adjustment_execution", undefined);
 }
 
 /**

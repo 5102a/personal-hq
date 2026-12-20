@@ -1,14 +1,21 @@
 import type { ReactNode } from "react";
 import { StatePanel } from "../components/StatePanel";
-import type { PaBriefDto, PaProjectsDto, PaSyncStatusDto } from "../ipc";
+import type {
+  PaAdjustmentExecutionDto,
+  PaBriefDto,
+  PaProjectsDto,
+  PaSyncStatusDto,
+} from "../ipc";
 import { gateOnHost, type ViewState } from "./data/state";
 import { formatBooleanUnknown, formatUnknown, formatUnknownList } from "./format";
 import {
   useHostConnection,
+  usePaAdjustmentExecutionQuery,
   usePaBriefQuery,
   usePaProjectsQuery,
   usePaSyncStatusQuery,
 } from "./hooks/useRegisteredSources";
+import { PaAdjustmentExecutionCard } from "./PaAdjustmentExecutionCard";
 import { PaGoalPanels } from "./PaGoalPanels";
 import { describeSyncGap, readSyncSnapshot, reconciliationLabel } from "./paSyncModel";
 
@@ -16,9 +23,11 @@ export interface PaReconciliationViewProps {
   readonly briefState: ViewState<PaBriefDto>;
   readonly projectsState: ViewState<PaProjectsDto>;
   readonly syncStatusState?: ViewState<PaSyncStatusDto>;
+  readonly adjustmentExecutionState?: ViewState<PaAdjustmentExecutionDto>;
   readonly onRetryBrief?: () => void;
   readonly onRetryProjects?: () => void;
   readonly onRetrySyncStatus?: () => void;
+  readonly onRetryAdjustmentExecution?: () => void;
   readonly goalPanels?: ReactNode;
 }
 
@@ -26,14 +35,22 @@ export function PaReconciliationView({
   briefState,
   projectsState,
   syncStatusState,
+  adjustmentExecutionState,
   onRetryBrief,
   onRetryProjects,
   onRetrySyncStatus,
+  onRetryAdjustmentExecution,
   goalPanels,
 }: PaReconciliationViewProps) {
   return (
     <div className="hq-view" data-testid="pa-reconciliation-view">
       {goalPanels}
+      {adjustmentExecutionState !== undefined && (
+        <PaAdjustmentExecutionCard
+          state={adjustmentExecutionState}
+          onRetry={onRetryAdjustmentExecution}
+        />
+      )}
       {syncStatusState !== undefined && (
         <PaSyncStatusCard state={syncStatusState} onRetry={onRetrySyncStatus} />
       )}
@@ -396,18 +413,22 @@ export default function PaReconciliationSection() {
   const briefQuery = usePaBriefQuery(host.connected);
   const projectsQuery = usePaProjectsQuery(host.connected);
   const syncStatusQuery = usePaSyncStatusQuery(host.connected);
+  const adjustmentExecutionQuery = usePaAdjustmentExecutionQuery(host.connected);
   const briefState = gateOnHost(host.state, briefQuery);
   const projectsState = gateOnHost(host.state, projectsQuery);
   const syncStatusState = gateOnHost(host.state, syncStatusQuery);
+  const adjustmentExecutionState = gateOnHost(host.state, adjustmentExecutionQuery);
 
   return (
     <PaReconciliationView
       briefState={briefState}
       projectsState={projectsState}
       syncStatusState={syncStatusState}
+      adjustmentExecutionState={adjustmentExecutionState}
       onRetryBrief={() => void briefQuery.refetch()}
       onRetryProjects={() => void projectsQuery.refetch()}
       onRetrySyncStatus={() => void syncStatusQuery.refetch()}
+      onRetryAdjustmentExecution={() => void adjustmentExecutionQuery.refetch()}
       goalPanels={<PaGoalPanels hostState={host.state} enabled={host.connected} />}
     />
   );

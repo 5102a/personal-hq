@@ -25,6 +25,7 @@ import {
   createFixtureViewSources,
   DB_STATUS,
   HOST_STATUS,
+  PA_ADJUSTMENT_EXECUTION,
   PA_BRIEF,
   PA_OPERATING_VIEW,
   PA_PROJECTS,
@@ -391,6 +392,8 @@ function installSfRoutes(
         return Promise.resolve(PA_PROJECTS);
       case "pa_get_operating_view":
         return Promise.resolve(PA_OPERATING_VIEW);
+      case "pa_adjustment_execution":
+        return Promise.resolve(PA_ADJUSTMENT_EXECUTION);
       case "pa_get_history":
         return Promise.resolve({ entries: [], pageLimitReached: false, nextAfter: null });
       case "ad_probe_hub":

@@ -695,6 +695,18 @@ async fn pa_get_operating_view(
 }
 
 #[tauri::command]
+async fn pa_adjustment_execution(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .adjustment_execution()
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
 async fn pa_goal_draft(
     _guard: MainWindowGuard,
     host: State<'_, HostPaths>,
@@ -1102,6 +1114,8 @@ macro_rules! registered_ipc_handler {
             pa_get_projects,
             // KR1.5 read-only operating home + goal tree (B1/B2).
             pa_get_operating_view,
+            // KR1.6 read-only C2 three-state adjustment verification.
+            pa_adjustment_execution,
             // M2-04 read-only PA sync reconciliation snapshot.
             pa_get_sync_status,
             // A1/C1 goal revisions + direction adjustment: draft/preview/workspace
@@ -2069,7 +2083,7 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 24] = [
+        let commands: [(&str, serde_json::Value); 25] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
@@ -2077,6 +2091,7 @@ mod tests {
             ("pa_get_history", json!({"after": 0})),
             ("pa_get_projects", json!({})),
             ("pa_get_operating_view", json!({})),
+            ("pa_adjustment_execution", json!({})),
             ("pa_get_sync_status", json!({})),
             ("pa_goal_workspace", json!({})),
             (
@@ -2671,6 +2686,93 @@ exit /b !PHQ_EXIT_CODE!\r\n";
                     .expect("stdin")
                     .trim(),
                 "{\"op\":\"operatingView\"}"
+            );
+
+            let execution = json!({
+                "schema": "pa-adjustment-execution/v1",
+                "origin": "synthetic",
+                "writeInterface": [{
+                    "channel": "delivery", "state": "available", "available": true,
+                    "reason": null, "checkedAt": "2026-12-21T00:00:00Z",
+                    "sourceRef": "source-interface-synthetic", "origin": "synthetic"
+                }, {
+                    "channel": "order_update", "state": "available", "available": true,
+                    "reason": null, "checkedAt": "2026-12-21T00:00:00Z",
+                    "sourceRef": "source-interface-synthetic", "origin": "synthetic"
+                }, {
+                    "channel": "execution", "state": "available", "available": true,
+                    "reason": null, "checkedAt": "2026-12-21T00:00:00Z",
+                    "sourceRef": "source-interface-synthetic", "origin": "synthetic"
+                }],
+                "items": [{
+                    "adjustmentId": "adj-synthetic", "goalId": "goal-1",
+                    "goalTitle": "Bearer synthetic-adjustment-secret",
+                    "decider": "user-synthetic", "decidedAt": "2026-12-21T00:00:00Z",
+                    "confirmationKind": "recorded", "baseRevision": 1, "resultRevision": 2,
+                    "origin": "synthetic",
+                    "delivered": {
+                        "state": "verified", "verified": true,
+                        "receipt": {
+                            "id": "delivery-receipt", "recipient": "owner-synthetic",
+                            "deliveredAt": "2026-12-21T00:01:00Z",
+                            "sourceRef": "source-delivery-synthetic", "origin": "synthetic"
+                        },
+                        "reason": null
+                    },
+                    "orderUpdated": {
+                        "state": "verified", "verified": true,
+                        "update": {
+                            "id": "update-receipt",
+                            "before": {
+                                "title": "目标", "owner": "owner-synthetic", "acceptance": "验收",
+                                "priority": 10, "constraints": ["c1"]
+                            },
+                            "after": {
+                                "title": "目标", "owner": "owner-synthetic", "acceptance": "验收",
+                                "priority": 10, "constraints": ["c1", "c2"], "priorityNote": "优先"
+                            },
+                            "changedFields": ["constraints", "priorityNote"],
+                            "updatedAt": "2026-12-21T00:02:00Z", "decider": "user-synthetic",
+                            "sourceRef": "source-update-synthetic",
+                            "beforeRevision": 1, "afterRevision": 2, "origin": "synthetic"
+                        },
+                        "reason": null
+                    },
+                    "execution": {
+                        "state": "verified", "verified": true,
+                        "receipt": {
+                            "id": "exec-receipt", "taskId": "task-synthetic", "taskTitle": "任务",
+                            "owner": "worker-synthetic", "plan": "计划", "status": "accepted",
+                            "acceptedAt": "2026-12-21T00:03:00Z",
+                            "sourceRef": "source-exec-synthetic", "origin": "synthetic"
+                        },
+                        "reason": null
+                    },
+                    "pendingSync": { "pending": false, "reasons": [] }
+                }],
+                "counts": {
+                    "adjustments": 1, "delivered": 1, "orderUpdated": 1,
+                    "executionVerified": 1, "pendingSync": 0
+                },
+                "exceptions": []
+            });
+            std::fs::write(root.join("stdout.txt"), execution.to_string()).expect("execution");
+            let execution =
+                invoke_ipc(&window, "pa_adjustment_execution", json!({})).expect("execution view");
+            assert_eq!(execution["schema"], "pa-adjustment-execution/v1");
+            assert_eq!(execution["counts"]["executionVerified"], 1);
+            assert_eq!(execution["items"][0]["delivered"]["verified"], json!(true));
+            assert!(
+                !execution
+                    .to_string()
+                    .contains("synthetic-adjustment-secret"),
+                "adjustment execution secrets must be redacted at the IPC boundary"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                "{\"op\":\"adjustmentExecution\"}"
             );
 
             let digest = "a".repeat(64);
