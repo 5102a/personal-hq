@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { readFileSync, readdirSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -28,6 +28,34 @@ function read(relativePath: string): string {
     /\r\n/g,
     "\n",
   );
+}
+
+/**
+ * Every renderer source file under `src`, excluding the test directory and
+ * colocated `*.test.ts(x)` files. The scan is recursive so a newly added view,
+ * hook or component is covered by the transport ban without editing this list.
+ */
+function listRendererFiles(): string[] {
+  const root = resolve(DESKTOP_ROOT, "src");
+  const files: string[] = [];
+  const walk = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const absolute = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        if (relative(root, absolute) === "test") {
+          continue;
+        }
+        walk(absolute);
+        continue;
+      }
+      if (!/\.tsx?$/.test(entry.name) || /\.test\.tsx?$/.test(entry.name)) {
+        continue;
+      }
+      files.push(relative(DESKTOP_ROOT, absolute).split("\\").join("/"));
+    }
+  };
+  walk(root);
+  return files.sort();
 }
 
 describe("M1-01 desktop skeleton contract", () => {
@@ -111,7 +139,11 @@ describe("M1-01 desktop skeleton contract", () => {
   });
 
   it("keeps the renderer free of raw HTML injection and direct loopback transports", () => {
-    const rendererFiles = [
+    const rendererFiles = listRendererFiles();
+
+    // The recursive scan must really cover the read-only views, their data
+    // layer, shared components, hooks and navigation model.
+    for (const required of [
       "src/App.tsx",
       "src/main.tsx",
       "src/ipc/client.ts",
@@ -123,8 +155,16 @@ describe("M1-01 desktop skeleton contract", () => {
       "src/layout/ShellWorkbench.tsx",
       "src/layout/SourceCard.tsx",
       "src/layout/StatusBanners.tsx",
+      "src/layout/navSections.ts",
+      "src/components/StatePanel.tsx",
+      "src/components/VirtualList.tsx",
+      "src/views/OverviewView.tsx",
+      "src/views/data/ViewSourcesProvider.tsx",
+      "src/views/hooks/useViewData.ts",
       "src/vite-env.d.ts",
-    ];
+    ]) {
+      expect(rendererFiles).toContain(required);
+    }
 
     for (const file of rendererFiles) {
       const source = read(file);
@@ -132,6 +172,7 @@ describe("M1-01 desktop skeleton contract", () => {
       expect(source).not.toMatch(/\bfetch\s*\(/);
       expect(source).not.toMatch(/\bnew\s+WebSocket\s*\(/);
       expect(source).not.toMatch(/\bnew\s+EventSource\s*\(/);
+      expect(source).not.toMatch(/\bXMLHttpRequest\b/);
     }
 
     const indexHtml = read("index.html");

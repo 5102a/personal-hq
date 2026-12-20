@@ -30,13 +30,22 @@ describe("renderer fetch lint constraint", () => {
     ],
     ["window member access", 'void window.fetch("http://127.0.0.1:8765/api");\n'],
     ["computed window member access", 'void window["fetch"]("http://127.0.0.1:8765/api");\n'],
+    ["XMLHttpRequest construction", "const request = new XMLHttpRequest();\nvoid request;\n"],
+    ["XMLHttpRequest window member access", "void window.XMLHttpRequest;\n"],
+    [
+      "XMLHttpRequest computed window member access",
+      'void window["XMLHttpRequest"];\n',
+    ],
+    ["aliased XMLHttpRequest identifier", "const transport = XMLHttpRequest;\nvoid transport;\n"],
   ])("rejects %s", async (_name, code) => {
     const messages = await lintSnippet(code);
     expect(messages.some((message) => message.ruleId === "no-restricted-syntax")).toBe(true);
   });
 
-  it("accepts renderer code that does not touch the network global", async () => {
-    const messages = await lintSnippet('export const label = "fetch";\n');
+  it("accepts renderer code that does not touch the network globals", async () => {
+    const messages = await lintSnippet(
+      'export const label = "fetch";\nexport const transport = "XMLHttpRequest";\n',
+    );
     expect(messages.filter((message) => message.ruleId === "no-restricted-syntax")).toEqual([]);
   });
 });

@@ -555,12 +555,16 @@ struct DaemonDescriptorFile {
     url: Option<String>,
 }
 
-fn is_symlink_or_reparse_link(path: &Path, meta: &fs::Metadata) -> bool {
+/// True when `path` is a symlink or any other reparse-point link.
+///
+/// Shared with [`crate::ad_probe`] so every descriptor reader applies the
+/// same link rejection.
+pub(crate) fn is_symlink_or_reparse_link(path: &Path, meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink() || fs::read_link(path).is_ok()
 }
 
 #[cfg(windows)]
-fn verify_file_owned_by_current_user(file: &fs::File) -> Result<(), SfError> {
+pub(crate) fn verify_file_owned_by_current_user(file: &fs::File) -> Result<(), SfError> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
     use windows_sys::Win32::Security::{
@@ -693,7 +697,7 @@ fn verify_file_owned_by_current_user(file: &fs::File) -> Result<(), SfError> {
 }
 
 #[cfg(unix)]
-fn verify_file_owned_by_current_user(file: &fs::File) -> Result<(), SfError> {
+pub(crate) fn verify_file_owned_by_current_user(file: &fs::File) -> Result<(), SfError> {
     use std::os::unix::fs::MetadataExt;
     extern "C" {
         fn geteuid() -> u32;
@@ -717,7 +721,7 @@ fn verify_file_owned_by_current_user(file: &fs::File) -> Result<(), SfError> {
 }
 
 #[cfg(not(any(windows, unix)))]
-fn verify_file_owned_by_current_user(_file: &fs::File) -> Result<(), SfError> {
+pub(crate) fn verify_file_owned_by_current_user(_file: &fs::File) -> Result<(), SfError> {
     Ok(())
 }
 

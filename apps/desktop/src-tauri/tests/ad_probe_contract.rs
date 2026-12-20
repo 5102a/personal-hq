@@ -284,3 +284,34 @@ fn descriptor_debug_and_equality_do_not_leak_the_token() {
     assert_eq!(descriptor, other);
     assert!(!format!("{descriptor:?}").contains(TOKEN));
 }
+
+#[test]
+fn parent_traversal_is_rejected_as_unsafe() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let nested = directory.path().join("nested");
+    fs::create_dir(&nested).expect("nested dir");
+    write_descriptor(&directory, &descriptor_json());
+
+    let traversal = nested.join("..").join("agent-hub.json");
+
+    assert_eq!(
+        probe_descriptor(&traversal).expect_err("traversal must fail"),
+        AdProbeError::DescriptorUnsafePath
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_parent_directory_is_rejected_as_unsafe() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let real = directory.path().join("real");
+    fs::create_dir(&real).expect("real dir");
+    fs::write(real.join("agent-hub.json"), descriptor_json()).expect("write descriptor");
+    let link = directory.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink parent");
+
+    assert_eq!(
+        probe_descriptor(&link.join("agent-hub.json")).expect_err("linked parent must fail"),
+        AdProbeError::DescriptorUnsafePath
+    );
+}

@@ -549,10 +549,43 @@ fn string_array(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, PaEr
         .collect()
 }
 
+/// The PA store `key()` contract (`apps/personal-agent/src/store.ts`):
+/// `^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$`.
+///
+/// This is a defense-in-depth check on the fields PA itself validates with
+/// `key()`. It never replaces the DTO-boundary [`crate::sanitize::sanitize_text`]
+/// pass: a key-formatted value such as a 48-character hex daemon token is still
+/// redacted before it leaves the host.
+fn is_valid_key(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 || !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'))
+}
+
+fn required_key(map: &Map<String, Value>, key: &str) -> Result<String, PaError> {
+    let value = required_str(map, key)?;
+    if !is_valid_key(&value) {
+        return Err(malformed());
+    }
+    Ok(value)
+}
+
+fn key_array(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, PaError> {
+    let values = string_array(map, key)?;
+    if values.iter().any(|value| !is_valid_key(value)) {
+        return Err(malformed());
+    }
+    Ok(values)
+}
+
 fn parse_goal(value: &Value) -> Result<PaGoal, PaError> {
     let map = as_object(value)?;
     Ok(PaGoal {
-        id: required_str(map, "id")?,
+        id: required_key(map, "id")?,
         title: required_str(map, "title")?,
         acceptance: required_str(map, "acceptance")?,
         priority: required_i64(map, "priority")?,
@@ -563,9 +596,9 @@ fn parse_goal(value: &Value) -> Result<PaGoal, PaError> {
 fn parse_decision(value: &Value) -> Result<PaDecision, PaError> {
     let map = as_object(value)?;
     Ok(PaDecision {
-        id: required_str(map, "id")?,
-        goal_id: required_str(map, "goalId")?,
-        source_ref: required_str(map, "sourceRef")?,
+        id: required_key(map, "id")?,
+        goal_id: required_key(map, "goalId")?,
+        source_ref: required_key(map, "sourceRef")?,
         summary: required_str(map, "summary")?,
     })
 }
@@ -573,11 +606,11 @@ fn parse_decision(value: &Value) -> Result<PaDecision, PaError> {
 fn parse_task(value: &Value) -> Result<PaTask, PaError> {
     let map = as_object(value)?;
     Ok(PaTask {
-        id: required_str(map, "id")?,
-        goal_id: required_str(map, "goalId")?,
+        id: required_key(map, "id")?,
+        goal_id: required_key(map, "goalId")?,
         title: required_str(map, "title")?,
-        owner: required_str(map, "owner")?,
-        depends_on: string_array(map, "dependsOn")?,
+        owner: required_key(map, "owner")?,
+        depends_on: key_array(map, "dependsOn")?,
         version: required_u64(map, "version")?,
         status: required_str(map, "status")?,
         delegation: map.get("delegation").map(sanitize_json),
@@ -587,7 +620,7 @@ fn parse_task(value: &Value) -> Result<PaTask, PaError> {
             .collect(),
         exception: optional_str(map, "exception")?,
         observed_at: optional_str(map, "observedAt")?,
-        waiting_for: string_array(map, "waitingFor")?,
+        waiting_for: key_array(map, "waitingFor")?,
         // `store.brief()` projects no lease column; see ARCHITECTURE.md §7.2.
         lease: LeaseView::unknown(false),
     })
@@ -598,7 +631,7 @@ fn parse_history_entry(value: &Value) -> Result<PaHistoryEntry, PaError> {
     Ok(PaHistoryEntry {
         seq: required_u64(map, "seq")?,
         kind: required_str(map, "kind")?,
-        id: required_str(map, "id")?,
+        id: required_key(map, "id")?,
         at: required_str(map, "at")?,
         action: required_str(map, "action")?,
         data: sanitize_json(required(map, "data")?),
@@ -608,8 +641,8 @@ fn parse_history_entry(value: &Value) -> Result<PaHistoryEntry, PaError> {
 fn parse_project(value: &Value) -> Result<PaProject, PaError> {
     let map = as_object(value)?;
     Ok(PaProject {
-        id: required_str(map, "id")?,
-        factory_id: required_str(map, "factoryId")?,
+        id: required_key(map, "id")?,
+        factory_id: required_key(map, "factoryId")?,
         risk_level: optional_str(map, "riskLevel")?,
         base_sha: optional_str(map, "baseSha")?,
         checks: string_array(map, "checks")?,
@@ -1307,5 +1340,89 @@ mod tests {
             parse_projects(&json!({ "projects": [{ "id": "p1" }] })),
             Err(PaError::OutputMalformed)
         );
+    }
+
+    #[test]
+    fn key_fields_fail_closed_on_malformed_pa_identifiers() {
+        let windows_path = ["C:", "Users", "alice", "secret.txt"].join("\\");
+        for malformed in [
+            "token=synthetic-key-token".to_owned(),
+            "alice@example.org".to_owned(),
+            windows_path,
+            ".leading-dot".to_owned(),
+            "has space".to_owned(),
+            "x".repeat(129),
+            String::new(),
+        ] {
+            assert_eq!(
+                parse_brief(&json!({
+                    "sequence": 1,
+                    "goals": [{ "id": malformed, "title": "t", "acceptance": "a", "priority": 0 }],
+                    "decisions": [],
+                    "tasks": []
+                })),
+                Err(PaError::OutputMalformed),
+                "goal id {malformed:?} must fail closed"
+            );
+            assert_eq!(
+                parse_brief(&json!({
+                    "sequence": 1,
+                    "goals": [],
+                    "decisions": [{ "id": "d1", "goalId": "g1", "sourceRef": malformed, "summary": "s" }],
+                    "tasks": []
+                })),
+                Err(PaError::OutputMalformed),
+                "decision sourceRef {malformed:?} must fail closed"
+            );
+            assert_eq!(
+                parse_brief(&json!({
+                    "sequence": 1,
+                    "goals": [],
+                    "decisions": [],
+                    "tasks": [{
+                        "id": "t1", "goalId": "g1", "title": "t", "owner": malformed,
+                        "dependsOn": [malformed], "version": 1, "status": "ready",
+                        "evidence": [], "waitingFor": [malformed]
+                    }]
+                })),
+                Err(PaError::OutputMalformed),
+                "task owner/dependsOn/waitingFor {malformed:?} must fail closed"
+            );
+            assert_eq!(
+                parse_history(&json!({
+                    "entries": [{ "seq": 1, "kind": "task", "id": malformed, "at": "2026-01-01T00:00:00Z", "action": "created", "data": {} }]
+                })),
+                Err(PaError::OutputMalformed),
+                "history id {malformed:?} must fail closed"
+            );
+            assert_eq!(
+                parse_projects(&json!({
+                    "projects": [{ "id": malformed, "factoryId": malformed, "checks": [] }]
+                })),
+                Err(PaError::OutputMalformed),
+                "project id/factoryId {malformed:?} must fail closed"
+            );
+        }
+
+        // Key-formatted values stay accepted; a 48-character hex token is
+        // redacted at the DTO boundary instead of the parser.
+        let hex_token = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let brief = parse_brief(&json!({
+            "sequence": 1,
+            "goals": [{ "id": "g1", "title": "t", "acceptance": "a", "priority": 0 }],
+            "decisions": [{ "id": "d1", "goalId": "g1", "sourceRef": hex_token, "summary": "s" }],
+            "tasks": [{
+                "id": "t1", "goalId": "g1", "title": "t", "owner": hex_token,
+                "dependsOn": [hex_token], "version": 1, "status": "ready",
+                "evidence": [], "waitingFor": [hex_token]
+            }]
+        }))
+        .expect("key-formatted values must parse");
+        assert_eq!(brief.decisions[0].source_ref, hex_token);
+        assert!(is_valid_key("g1"));
+        assert!(is_valid_key("2026-01-02T00:00:00Z"));
+        assert!(is_valid_key("t0_1.2-3:4"));
+        assert!(!is_valid_key("_leading"));
+        assert!(!is_valid_key("has/slash"));
     }
 }
