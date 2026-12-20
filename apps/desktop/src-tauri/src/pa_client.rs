@@ -45,15 +45,28 @@ pub const PA_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PA_DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Server-side `history` page cap (`LIMIT 100` in `store.ts`).
 pub const PA_HISTORY_PAGE_LIMIT: usize = 100;
-/// The complete set of ops this adapter may send. Anything else is a write.
-pub const PA_READ_ONLY_OPS: [&str; 3] = ["brief", "history", "projects"];
+/// The complete set of read-only/preview ops this adapter may send.
+/// Anything else outside [`PA_GOAL_WRITE_OPS`] is rejected.
+pub const PA_READ_ONLY_OPS: [&str; 6] = [
+    "brief",
+    "history",
+    "projects",
+    "goalWorkspace",
+    "goalDraft",
+    "goalProposalPreview",
+];
+
+/// The only explicit PA confirmation writes this adapter may send. They are
+/// never reachable through [`PaReadOnlyOp`]; each requires a typed request
+/// carrying the preview's `confirmDigest` and an idempotency key.
+pub const PA_GOAL_WRITE_OPS: [&str; 2] = ["goalReviseConfirm", "goalProposalConfirm"];
 
 /// `cli.ts` error codes that may be passed through to the UI.
 ///
 /// The list mirrors the `known` array in `apps/personal-agent/src/cli.ts`.
 /// Any other stderr code (including the CLI's own `invalid_or_unavailable`
 /// fallback) collapses into [`PaError::CliFailed`].
-pub const PA_CLI_ERROR_WHITELIST: [&str; 27] = [
+pub const PA_CLI_ERROR_WHITELIST: [&str; 30] = [
     "invalid_project",
     "unknown_project",
     "invalid_criteria",
@@ -81,6 +94,9 @@ pub const PA_CLI_ERROR_WHITELIST: [&str; 27] = [
     "intent_conflict",
     "local_only",
     "missing_capability",
+    "proposal_mismatch",
+    "idempotency_conflict",
+    "invalid_acceptance",
 ];
 
 /// Parent environment keys forwarded to the PA CLI child.
@@ -208,6 +224,8 @@ pub enum PaError {
     CliScriptMissing,
     /// The serialized request exceeds the CLI stdin limit.
     RequestTooLarge,
+    /// A typed request field failed host-side validation before spawn.
+    RequestInvalid,
     /// The child process could not be spawned.
     SpawnFailed,
     /// The process manager failed for a reason other than spawn/timeout.
@@ -237,6 +255,7 @@ impl PaError {
             Self::RuntimeIncompatible { .. } => "PA_RUNTIME_INCOMPATIBLE",
             Self::CliScriptMissing => "PA_CLI_SCRIPT_MISSING",
             Self::RequestTooLarge => "PA_REQUEST_TOO_LARGE",
+            Self::RequestInvalid => "PA_REQUEST_INVALID",
             Self::SpawnFailed => "PA_CLI_SPAWN_FAILED",
             Self::ProcessFailed => "PA_CLI_PROCESS_FAILED",
             Self::Timeout => "PA_CLI_TIMEOUT",
@@ -286,6 +305,12 @@ pub enum PaReadOnlyOp {
     History { after: u64 },
     /// `{"op":"projects"}` — the project catalog summary.
     Projects,
+    /// `{"op":"goalWorkspace"}` — goals with append-only revisions/adjustments.
+    GoalWorkspace,
+    /// `{"op":"goalDraft"}` — read-only natural-language draft (never persists).
+    GoalDraft,
+    /// `{"op":"goalProposalPreview"}` — read-only direction adjustment preview.
+    GoalProposalPreview,
 }
 
 impl PaReadOnlyOp {
@@ -294,6 +319,9 @@ impl PaReadOnlyOp {
             Self::Brief => "brief",
             Self::History { .. } => "history",
             Self::Projects => "projects",
+            Self::GoalWorkspace => "goalWorkspace",
+            Self::GoalDraft => "goalDraft",
+            Self::GoalProposalPreview => "goalProposalPreview",
         }
     }
 
@@ -303,7 +331,179 @@ impl PaReadOnlyOp {
             Self::Brief => json!({ "op": "brief" }).to_string(),
             Self::History { after } => json!({ "op": "history", "after": after }).to_string(),
             Self::Projects => json!({ "op": "projects" }).to_string(),
+            Self::GoalWorkspace => json!({ "op": "goalWorkspace" }).to_string(),
+            Self::GoalDraft => json!({ "op": "goalDraft" }).to_string(),
+            Self::GoalProposalPreview => json!({ "op": "goalProposalPreview" }).to_string(),
         }
+    }
+}
+
+fn validate_request_text(value: &str) -> Result<(), PaError> {
+    if value.trim().is_empty() || value.len() > 8192 {
+        return Err(PaError::RequestInvalid);
+    }
+    Ok(())
+}
+
+fn validate_request_key(value: &str) -> Result<(), PaError> {
+    if is_valid_key(value) {
+        Ok(())
+    } else {
+        Err(PaError::RequestInvalid)
+    }
+}
+
+fn validate_optional_key(value: &Option<String>) -> Result<(), PaError> {
+    if let Some(value) = value {
+        validate_request_key(value)?;
+    }
+    Ok(())
+}
+
+fn validate_optional_text(value: &Option<String>) -> Result<(), PaError> {
+    if let Some(value) = value {
+        validate_request_text(value)?;
+    }
+    Ok(())
+}
+
+fn validate_confirm_digest(value: &str) -> Result<(), PaError> {
+    let valid = value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if valid {
+        Ok(())
+    } else {
+        Err(PaError::RequestInvalid)
+    }
+}
+
+/// A1 draft request (`goalDraft`). Drafts are read-only: they never persist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaGoalDraftRequest {
+    pub text: String,
+    pub decider: String,
+    pub goal_id: Option<String>,
+}
+
+impl PaGoalDraftRequest {
+    pub fn validate(&self) -> Result<(), PaError> {
+        validate_request_text(&self.text)?;
+        validate_request_key(&self.decider)?;
+        validate_optional_key(&self.goal_id)
+    }
+
+    pub fn to_request_json(&self) -> String {
+        json!({
+            "op": "goalDraft",
+            "text": self.text,
+            "decider": self.decider,
+            "goalId": self.goal_id,
+        })
+        .to_string()
+    }
+}
+
+/// A1 explicit confirmation request (`goalReviseConfirm`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaGoalReviseConfirmRequest {
+    pub goal_id: String,
+    pub text: String,
+    pub decider: String,
+    pub idempotency_key: String,
+    pub confirm_digest: String,
+}
+
+impl PaGoalReviseConfirmRequest {
+    pub fn validate(&self) -> Result<(), PaError> {
+        validate_request_key(&self.goal_id)?;
+        validate_request_text(&self.text)?;
+        validate_request_key(&self.decider)?;
+        validate_request_key(&self.idempotency_key)?;
+        validate_confirm_digest(&self.confirm_digest)
+    }
+
+    pub fn to_request_json(&self) -> String {
+        json!({
+            "op": "goalReviseConfirm",
+            "goalId": self.goal_id,
+            "text": self.text,
+            "decider": self.decider,
+            "idempotencyKey": self.idempotency_key,
+            "confirmDigest": self.confirm_digest,
+        })
+        .to_string()
+    }
+}
+
+/// C1 read-only direction adjustment preview request (`goalProposalPreview`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaGoalProposalPreviewRequest {
+    pub goal_id: String,
+    pub text: String,
+    pub decider: String,
+    pub proposal_id: Option<String>,
+    pub acceptance_change: Option<String>,
+}
+
+impl PaGoalProposalPreviewRequest {
+    pub fn validate(&self) -> Result<(), PaError> {
+        validate_request_key(&self.goal_id)?;
+        validate_request_text(&self.text)?;
+        validate_request_key(&self.decider)?;
+        validate_optional_key(&self.proposal_id)?;
+        validate_optional_text(&self.acceptance_change)
+    }
+
+    pub fn to_request_json(&self) -> String {
+        json!({
+            "op": "goalProposalPreview",
+            "goalId": self.goal_id,
+            "text": self.text,
+            "decider": self.decider,
+            "proposalId": self.proposal_id,
+            "acceptanceChange": self.acceptance_change,
+        })
+        .to_string()
+    }
+}
+
+/// C1 explicit confirmation request (`goalProposalConfirm`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaGoalProposalConfirmRequest {
+    pub goal_id: String,
+    pub text: String,
+    pub decider: String,
+    pub idempotency_key: String,
+    pub confirm_digest: String,
+    pub proposal_id: Option<String>,
+    pub acceptance_change: Option<String>,
+}
+
+impl PaGoalProposalConfirmRequest {
+    pub fn validate(&self) -> Result<(), PaError> {
+        validate_request_key(&self.goal_id)?;
+        validate_request_text(&self.text)?;
+        validate_request_key(&self.decider)?;
+        validate_request_key(&self.idempotency_key)?;
+        validate_confirm_digest(&self.confirm_digest)?;
+        validate_optional_key(&self.proposal_id)?;
+        validate_optional_text(&self.acceptance_change)
+    }
+
+    pub fn to_request_json(&self) -> String {
+        json!({
+            "op": "goalProposalConfirm",
+            "goalId": self.goal_id,
+            "text": self.text,
+            "decider": self.decider,
+            "idempotencyKey": self.idempotency_key,
+            "confirmDigest": self.confirm_digest,
+            "proposalId": self.proposal_id,
+            "acceptanceChange": self.acceptance_change,
+        })
+        .to_string()
     }
 }
 
@@ -700,6 +900,233 @@ pub fn parse_projects(value: &Value) -> Result<PaProjects, PaError> {
     })
 }
 
+fn required_bool(map: &Map<String, Value>, key: &str) -> Result<bool, PaError> {
+    required(map, key)?.as_bool().ok_or_else(malformed)
+}
+
+fn validate_goal_fields(map: &Map<String, Value>, require_id: bool) -> Result<(), PaError> {
+    if require_id {
+        required_key(map, "id")?;
+    }
+    required_str(map, "title")?;
+    required_str(map, "owner")?;
+    required_str(map, "acceptance")?;
+    required_i64(map, "priority")?;
+    string_array(map, "constraints")?;
+    Ok(())
+}
+
+fn validate_goal_revision(map: &Map<String, Value>) -> Result<(), PaError> {
+    validate_goal_fields(map, true)?;
+    required_u64(map, "revision")?;
+    match required(map, "previousRevision")? {
+        Value::Null => {}
+        value if value.as_u64().is_some() => {}
+        _ => return Err(malformed()),
+    }
+    required_str(map, "decider")?;
+    required_str(map, "source")?;
+    match required(map, "recordedAt")? {
+        Value::Null | Value::String(_) => {}
+        _ => return Err(malformed()),
+    }
+    Ok(())
+}
+
+fn validate_goal_diff(map: &Map<String, Value>) -> Result<(), PaError> {
+    required(map, "changedFields")?;
+    required(map, "unchangedFields")?;
+    string_array(map, "diffLines")?;
+    let constraints = as_object(required(map, "constraints")?)?;
+    string_array(constraints, "before")?;
+    string_array(constraints, "after")?;
+    string_array(constraints, "added")?;
+    string_array(constraints, "removed")?;
+    required_bool(constraints, "changed")?;
+    Ok(())
+}
+
+fn validate_acceptance(map: &Map<String, Value>) -> Result<(), PaError> {
+    required_str(map, "original")?;
+    required_str(map, "proposed")?;
+    required_str(map, "originalRef")?;
+    required_bool(map, "changed")?;
+    Ok(())
+}
+
+fn validate_preserved(map: &Map<String, Value>) -> Result<(), PaError> {
+    required_str(map, "core")?;
+    string_array(map, "items")?;
+    required_str(map, "originalAcceptance")?;
+    required_str(map, "originalAcceptanceRef")?;
+    validate_acceptance(as_object(required(map, "acceptance")?)?)
+}
+
+fn validate_affected(map: &Map<String, Value>) -> Result<(), PaError> {
+    for item in required_array(map, "affected")? {
+        let item = as_object(item)?;
+        required_key(item, "objectId")?;
+        required_str(item, "objectType")?;
+        required_str(item, "effect")?;
+        required_str(item, "impact")?;
+    }
+    Ok(())
+}
+
+fn validate_confirm_digest_field(map: &Map<String, Value>) -> Result<(), PaError> {
+    let digest = required_str(map, "confirmDigest")?;
+    validate_confirm_digest(&digest).map_err(|_| malformed())
+}
+
+fn validate_goal_draft_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    match required_str(map, "kind")?.as_str() {
+        "clarify" => {
+            required_str(map, "question")?;
+            required_str(map, "missing")?;
+            Ok(())
+        }
+        "draft" => {
+            required_key(map, "goalId")?;
+            required_u64(map, "baseRevision")?;
+            required_u64(map, "proposedRevision")?;
+            required_bool(map, "noChange")?;
+            let draft = as_object(required(map, "draft")?)?;
+            validate_goal_fields(draft, true)?;
+            required_str(draft, "decider")?;
+            required_str(draft, "source")?;
+            validate_goal_diff(as_object(required(map, "diff")?)?)?;
+            string_array(map, "diffLines")?;
+            validate_confirm_digest_field(map)
+        }
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_goal_revise_confirm_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    match required_str(map, "kind")?.as_str() {
+        "revised" => {
+            required_key(map, "goalId")?;
+            required_u64(map, "revision")?;
+            required_u64(map, "previousRevision")?;
+            required_key(map, "adjustmentId")?;
+            required_str(map, "decider")?;
+            required_str(map, "source")?;
+            required_str(map, "recordedAt")?;
+            required_bool(map, "replayed")?;
+            validate_goal_revision(as_object(required(map, "revisionData")?)?)?;
+            as_object(required(map, "draft")?)?;
+            validate_goal_diff(as_object(required(map, "diff")?)?)?;
+            string_array(map, "diffLines")?;
+            Ok(())
+        }
+        "unchanged" => {
+            required_key(map, "goalId")?;
+            required_u64(map, "revision")?;
+            required_u64(map, "previousRevision")?;
+            required_key(map, "adjustmentId")?;
+            required_str(map, "decider")?;
+            required_str(map, "source")?;
+            required_str(map, "recordedAt")?;
+            required_bool(map, "replayed")?;
+            validate_goal_diff(as_object(required(map, "diff")?)?)?;
+            string_array(map, "diffLines")?;
+            Ok(())
+        }
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_goal_proposal_preview_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    match required_str(map, "kind")?.as_str() {
+        "clarify" => {
+            required_str(map, "question")?;
+            required_str(map, "missing")?;
+            Ok(())
+        }
+        "preview" => {
+            required_key(map, "proposalId")?;
+            required_key(map, "goalId")?;
+            required_u64(map, "baseRevision")?;
+            required_str(map, "decider")?;
+            required_str(map, "text")?;
+            string_array(map, "continue")?;
+            string_array(map, "pause")?;
+            string_array(map, "keepOriginalOrder")?;
+            string_array(map, "resumeCondition")?;
+            string_array(map, "unaffected")?;
+            validate_preserved(as_object(required(map, "preserved")?)?)?;
+            validate_affected(map)?;
+            required_str(map, "onBack")?;
+            match required(map, "acceptanceChange")? {
+                Value::Null => {}
+                other => validate_acceptance(as_object(other)?)?,
+            }
+            validate_goal_fields(as_object(required(map, "proposed")?)?, false)?;
+            required_bool(map, "noChange")?;
+            validate_confirm_digest_field(map)
+        }
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_goal_proposal_confirm_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    match required_str(map, "kind")?.as_str() {
+        "recorded" | "unchanged" => {
+            required_key(map, "adjustmentId")?;
+            required_key(map, "proposalId")?;
+            required_key(map, "goalId")?;
+            required_u64(map, "baseRevision")?;
+            required_u64(map, "resultRevision")?;
+            required_u64(map, "previousRevision")?;
+            required_str(map, "decider")?;
+            required_str(map, "decidedAt")?;
+            string_array(map, "recorded")?;
+            string_array(map, "unaffected")?;
+            string_array(map, "continue")?;
+            string_array(map, "pause")?;
+            string_array(map, "keepOriginalOrder")?;
+            string_array(map, "resumeCondition")?;
+            validate_affected(map)?;
+            validate_preserved(as_object(required(map, "preserved")?)?)?;
+            required_str(map, "originalAcceptanceRef")?;
+            required_str(map, "onBack")?;
+            required_bool(map, "replayed")?;
+            match required(map, "acceptanceChange")? {
+                Value::Null => {}
+                other => validate_acceptance(as_object(other)?)?,
+            }
+            validate_goal_revision(as_object(required(map, "revision")?)?)
+        }
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_goal_workspace_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    for goal in required_array(map, "goals")? {
+        let goal = as_object(goal)?;
+        validate_goal_revision(goal)?;
+        for revision in required_array(goal, "revisions")? {
+            validate_goal_revision(as_object(revision)?)?;
+        }
+        for adjustment in required_array(goal, "adjustments")? {
+            let adjustment = as_object(adjustment)?;
+            required_str(adjustment, "kind")?;
+            required_key(adjustment, "goalId")?;
+            required_u64(adjustment, "baseRevision")?;
+            required_u64(adjustment, "resultRevision")?;
+            required_str(adjustment, "decider")?;
+            required_str(adjustment, "createdAt")?;
+            as_object(required(adjustment, "result")?)?;
+        }
+    }
+    Ok(())
+}
+
 /// How the adapter reaches the PA CLI.
 #[derive(Debug, Clone)]
 pub struct PaClientConfig {
@@ -831,9 +1258,9 @@ impl PaClient {
             return;
         };
         let message = if code.is_some() {
-            "pa cli read-only call failed"
+            "pa cli call failed"
         } else {
-            "pa cli read-only call completed"
+            "pa cli call completed"
         };
         let mut record = LogRecord::new(level, LogLayer::Proxy, op, correlation_id, message)
             .with_duration_ms(ms);
@@ -895,16 +1322,16 @@ impl PaClient {
         }
     }
 
-    async fn run_readonly(&self, op: PaReadOnlyOp) -> Result<Value, PaError> {
+    async fn run_logged(&self, op: &'static str, request: String) -> Result<Value, PaError> {
         let correlation_id = uuid::Uuid::new_v4().to_string();
         let started = Instant::now();
-        let result = self.run_readonly_inner(op).await;
+        let result = self.run_cli_request(op, request).await;
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match &result {
-            Ok(_) => self.log(LogLevel::Info, op.as_str(), &correlation_id, None, elapsed),
+            Ok(_) => self.log(LogLevel::Info, op, &correlation_id, None, elapsed),
             Err(error) => self.log(
                 LogLevel::Error,
-                op.as_str(),
+                op,
                 &correlation_id,
                 Some(error.code()),
                 elapsed,
@@ -913,13 +1340,27 @@ impl PaClient {
         result
     }
 
-    async fn run_readonly_inner(&self, op: PaReadOnlyOp) -> Result<Value, PaError> {
-        debug_assert!(PA_READ_ONLY_OPS.contains(&op.as_str()));
+    async fn run_readonly(&self, op: PaReadOnlyOp) -> Result<Value, PaError> {
+        self.run_logged(op.as_str(), op.to_request_json()).await
+    }
+
+    async fn run_goal_op(&self, op: &'static str, request: String) -> Result<Value, PaError> {
+        debug_assert!(
+            PA_READ_ONLY_OPS.contains(&op) || PA_GOAL_WRITE_OPS.contains(&op),
+            "unregistered PA goal op {op}"
+        );
+        self.run_logged(op, request).await
+    }
+
+    async fn run_cli_request(&self, op: &'static str, request: String) -> Result<Value, PaError> {
+        debug_assert!(
+            PA_READ_ONLY_OPS.contains(&op) || PA_GOAL_WRITE_OPS.contains(&op),
+            "unregistered PA op {op}"
+        );
         self.ensure_runtime().await?;
         if !self.config.cli_script.is_file() {
             return Err(PaError::CliScriptMissing);
         }
-        let request = op.to_request_json();
         if request.len() > PA_MAX_REQUEST_BYTES {
             return Err(PaError::RequestTooLarge);
         }
@@ -966,6 +1407,62 @@ impl PaClient {
     pub async fn projects(&self) -> Result<PaProjects, PaError> {
         let value = self.run_readonly(PaReadOnlyOp::Projects).await?;
         parse_projects(&value)
+    }
+
+    /// Read-only `goalWorkspace`: goals with append-only revisions and adjustments.
+    pub async fn goal_workspace(&self) -> Result<Value, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::GoalWorkspace).await?;
+        validate_goal_workspace_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
+    /// Read-only A1 draft. Never persists; only `goalReviseConfirm` writes.
+    pub async fn goal_draft(&self, request: &PaGoalDraftRequest) -> Result<Value, PaError> {
+        request.validate()?;
+        let value = self
+            .run_goal_op("goalDraft", request.to_request_json())
+            .await?;
+        validate_goal_draft_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
+    /// Explicit A1 confirmation write (`goalReviseConfirm`).
+    pub async fn goal_revise_confirm(
+        &self,
+        request: &PaGoalReviseConfirmRequest,
+    ) -> Result<Value, PaError> {
+        request.validate()?;
+        let value = self
+            .run_goal_op("goalReviseConfirm", request.to_request_json())
+            .await?;
+        validate_goal_revise_confirm_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
+    /// Read-only C1 preview. Never persists; only `goalProposalConfirm` writes.
+    pub async fn goal_proposal_preview(
+        &self,
+        request: &PaGoalProposalPreviewRequest,
+    ) -> Result<Value, PaError> {
+        request.validate()?;
+        let value = self
+            .run_goal_op("goalProposalPreview", request.to_request_json())
+            .await?;
+        validate_goal_proposal_preview_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
+    /// Explicit C1 confirmation write (`goalProposalConfirm`).
+    pub async fn goal_proposal_confirm(
+        &self,
+        request: &PaGoalProposalConfirmRequest,
+    ) -> Result<Value, PaError> {
+        request.validate()?;
+        let value = self
+            .run_goal_op("goalProposalConfirm", request.to_request_json())
+            .await?;
+        validate_goal_proposal_confirm_response(&value)?;
+        Ok(sanitize_json(&value))
     }
 }
 
@@ -1044,25 +1541,189 @@ mod tests {
     #[test]
     fn read_only_requests_only_ever_contain_whitelisted_ops() {
         let requests = [
-            PaReadOnlyOp::Brief.to_request_json(),
-            PaReadOnlyOp::History { after: 7 }.to_request_json(),
-            PaReadOnlyOp::Projects.to_request_json(),
+            (PaReadOnlyOp::Brief.to_request_json(), &["op"][..]),
+            (
+                PaReadOnlyOp::History { after: 7 }.to_request_json(),
+                &["op", "after"][..],
+            ),
+            (PaReadOnlyOp::Projects.to_request_json(), &["op"][..]),
+            (PaReadOnlyOp::GoalWorkspace.to_request_json(), &["op"][..]),
+            (
+                PaGoalDraftRequest {
+                    text: "再加一条限制：不要中断已经在制的任务".to_owned(),
+                    decider: "user-synthetic".to_owned(),
+                    goal_id: Some("goal-1".to_owned()),
+                }
+                .to_request_json(),
+                &["op", "text", "decider", "goalId"][..],
+            ),
+            (
+                PaGoalProposalPreviewRequest {
+                    goal_id: "goal-1".to_owned(),
+                    text: "本地影音优先，AD 串流等待新版 AD".to_owned(),
+                    decider: "user-synthetic".to_owned(),
+                    proposal_id: None,
+                    acceptance_change: None,
+                }
+                .to_request_json(),
+                &[
+                    "op",
+                    "goalId",
+                    "text",
+                    "decider",
+                    "proposalId",
+                    "acceptanceChange",
+                ][..],
+            ),
         ];
-        for request in requests {
+        for (request, allowed) in requests {
             let value: Value = serde_json::from_str(&request).expect("json");
             let map = value.as_object().expect("object");
             let op = map.get("op").and_then(Value::as_str).expect("op");
-            assert!(PA_READ_ONLY_OPS.contains(&op));
+            assert!(
+                PA_READ_ONLY_OPS.contains(&op),
+                "unexpected read-only op {op}"
+            );
+            assert!(!PA_GOAL_WRITE_OPS.contains(&op));
             for key in map.keys() {
                 assert!(
-                    matches!(key.as_str(), "op" | "after"),
-                    "unexpected request field {key}"
+                    allowed.contains(&key.as_str()),
+                    "unexpected request field {key} for {op}"
                 );
             }
         }
         assert_eq!(
             PaReadOnlyOp::History { after: 7 }.to_request_json(),
             "{\"after\":7,\"op\":\"history\"}"
+        );
+        for op in PA_GOAL_WRITE_OPS {
+            assert!(!PA_READ_ONLY_OPS.contains(&op));
+        }
+    }
+
+    #[test]
+    fn goal_write_requests_are_typed_and_carry_confirm_digest() {
+        let digest = "a".repeat(64);
+        let request = PaGoalReviseConfirmRequest {
+            goal_id: "goal-1".to_owned(),
+            text: "再加一条限制：不要中断已经在制的任务".to_owned(),
+            decider: "user-synthetic".to_owned(),
+            idempotency_key: "rev-1".to_owned(),
+            confirm_digest: digest.clone(),
+        };
+        request.validate().expect("valid request");
+        let value: Value = serde_json::from_str(&request.to_request_json()).expect("json");
+        assert_eq!(value["op"], "goalReviseConfirm");
+        assert_eq!(value["confirmDigest"], digest);
+        assert!(value.get("confirmToken").is_none());
+        assert!(PA_GOAL_WRITE_OPS.contains(&"goalReviseConfirm"));
+
+        let proposal = PaGoalProposalConfirmRequest {
+            goal_id: "goal-1".to_owned(),
+            text: "本地影音优先，AD 串流等待新版 AD".to_owned(),
+            decider: "user-synthetic".to_owned(),
+            idempotency_key: "dir-1".to_owned(),
+            confirm_digest: digest.clone(),
+            proposal_id: Some("prop-1".to_owned()),
+            acceptance_change: Some("新验收".to_owned()),
+        };
+        proposal.validate().expect("valid proposal");
+        let value: Value = serde_json::from_str(&proposal.to_request_json()).expect("json");
+        assert_eq!(value["op"], "goalProposalConfirm");
+        assert_eq!(value["confirmDigest"], digest);
+        assert_eq!(value["proposalId"], "prop-1");
+        assert_eq!(value["acceptanceChange"], "新验收");
+
+        let bad_key = PaGoalDraftRequest {
+            text: "x".to_owned(),
+            decider: "bad decider".to_owned(),
+            goal_id: None,
+        };
+        assert_eq!(bad_key.validate(), Err(PaError::RequestInvalid));
+        let empty_text = PaGoalDraftRequest {
+            text: "   ".to_owned(),
+            decider: "user-synthetic".to_owned(),
+            goal_id: None,
+        };
+        assert_eq!(empty_text.validate(), Err(PaError::RequestInvalid));
+        let bad_digest = PaGoalReviseConfirmRequest {
+            confirm_digest: "not-a-digest".to_owned(),
+            ..request
+        };
+        assert_eq!(bad_digest.validate(), Err(PaError::RequestInvalid));
+    }
+
+    #[test]
+    fn goal_response_validators_fail_closed_and_sanitize_output() {
+        let digest = "b".repeat(64);
+        let draft = json!({
+            "kind": "draft",
+            "goalId": "goal-1",
+            "baseRevision": 1,
+            "proposedRevision": 2,
+            "noChange": false,
+            "draft": {
+                "id": "goal-1",
+                "title": "Synthetic goal",
+                "owner": "owner-a",
+                "acceptance": "Acceptance",
+                "priority": 1,
+                "constraints": ["c1"],
+                "decider": "user-synthetic",
+                "source": "natural_language_draft"
+            },
+            "diff": {
+                "changedFields": ["constraints"],
+                "unchangedFields": ["title"],
+                "diffLines": ["constraints +1"],
+                "constraints": {
+                    "before": [],
+                    "after": ["c1"],
+                    "added": ["c1"],
+                    "removed": [],
+                    "changed": true
+                }
+            },
+            "diffLines": ["constraints +1"],
+            "confirmDigest": digest
+        });
+        validate_goal_draft_response(&draft).expect("valid draft");
+        let sanitized = sanitize_json(&draft);
+        assert_eq!(sanitized["confirmDigest"], digest);
+        assert!(validate_goal_draft_response(&sanitized).is_ok());
+
+        let mut redacted = draft.clone();
+        redacted["draft"]["auth_token"] = json!("synthetic-secret-token");
+        let sanitized = sanitize_json(&redacted);
+        assert_eq!(sanitized["draft"]["auth_token"], "REDACTED");
+        assert!(!sanitized.to_string().contains("synthetic-secret-token"));
+
+        let mut missing_digest = draft.clone();
+        missing_digest
+            .as_object_mut()
+            .expect("obj")
+            .remove("confirmDigest");
+        assert_eq!(
+            validate_goal_draft_response(&missing_digest),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_digest = draft.clone();
+        bad_digest["confirmDigest"] = json!("a".repeat(64).to_uppercase());
+        assert_eq!(
+            validate_goal_draft_response(&bad_digest),
+            Err(PaError::OutputMalformed)
+        );
+        assert_eq!(
+            validate_goal_workspace_response(&json!({ "goals": [{ "id": "goal-1" }] })),
+            Err(PaError::OutputMalformed)
+        );
+        assert_eq!(
+            validate_goal_proposal_preview_response(&json!({ "kind": "clarify" })),
+            Err(PaError::OutputMalformed)
+        );
+        assert_eq!(
+            validate_goal_proposal_confirm_response(&json!({ "kind": "recorded" })),
+            Err(PaError::OutputMalformed)
         );
     }
 
@@ -1082,6 +1743,7 @@ mod tests {
         );
         assert_eq!(PaError::CliScriptMissing.code(), "PA_CLI_SCRIPT_MISSING");
         assert_eq!(PaError::RequestTooLarge.code(), "PA_REQUEST_TOO_LARGE");
+        assert_eq!(PaError::RequestInvalid.code(), "PA_REQUEST_INVALID");
         assert_eq!(PaError::SpawnFailed.code(), "PA_CLI_SPAWN_FAILED");
         assert_eq!(PaError::ProcessFailed.code(), "PA_CLI_PROCESS_FAILED");
         assert_eq!(PaError::Timeout.code(), "PA_CLI_TIMEOUT");
@@ -1118,6 +1780,16 @@ mod tests {
         assert!(PaCliCode::from_whitelisted("invalid_or_unavailable").is_none());
         assert!(PaCliCode::from_whitelisted("").is_none());
         assert!(PaCliCode::from_whitelisted("rm -rf").is_none());
+        for code in [
+            "proposal_mismatch",
+            "idempotency_conflict",
+            "invalid_acceptance",
+        ] {
+            assert_eq!(
+                PaCliCode::from_whitelisted(code).map(|code| code.as_str()),
+                Some(code)
+            );
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use personal_hq_desktop_lib::logging::{Logger, MemorySink};
 use personal_hq_desktop_lib::pa_client::{
     parse_brief, parse_history, parse_projects, LeaseProjection, LeaseState, NodeVersion, PaClient,
-    PaClientConfig, PaError, PaReadOnlyOp, PA_READ_ONLY_OPS,
+    PaClientConfig, PaError, PaReadOnlyOp, PA_GOAL_WRITE_OPS, PA_READ_ONLY_OPS,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -406,13 +406,31 @@ async fn read_only_ops_are_the_only_requests_the_adapter_can_send() {
         PaReadOnlyOp::Brief,
         PaReadOnlyOp::History { after: 5 },
         PaReadOnlyOp::Projects,
+        PaReadOnlyOp::GoalWorkspace,
+        PaReadOnlyOp::GoalDraft,
+        PaReadOnlyOp::GoalProposalPreview,
     ]
     .iter()
     .map(PaReadOnlyOp::as_str)
     .collect();
     assert_eq!(seen, PA_READ_ONLY_OPS.to_vec());
     for op in PA_READ_ONLY_OPS {
-        assert!(matches!(op, "brief" | "history" | "projects"));
+        assert!(matches!(
+            op,
+            "brief"
+                | "history"
+                | "projects"
+                | "goalWorkspace"
+                | "goalDraft"
+                | "goalProposalPreview"
+        ));
+    }
+    assert_eq!(
+        PA_GOAL_WRITE_OPS,
+        ["goalReviseConfirm", "goalProposalConfirm"]
+    );
+    for write_op in PA_GOAL_WRITE_OPS {
+        assert!(!PA_READ_ONLY_OPS.contains(&write_op));
     }
 }
 

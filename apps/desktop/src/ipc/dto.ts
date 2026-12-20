@@ -123,6 +123,242 @@ export interface PaProjectsDto {
 }
 
 // ---------------------------------------------------------------------------
+// A1/C1 goal revisions + direction adjustment DTOs (`goal-adjustments.ts`)
+// ---------------------------------------------------------------------------
+
+/** Shared editable goal fields (PA `GoalFields`). */
+export interface PaGoalFieldsDto {
+  readonly title: string;
+  readonly owner: string;
+  readonly acceptance: string;
+  readonly priority: number;
+  readonly constraints: readonly string[];
+  readonly priorityNote?: string | null;
+}
+
+/** One append-only goal revision (`GoalRevision`). */
+export interface PaGoalRevisionDto extends PaGoalFieldsDto {
+  readonly id: string;
+  readonly revision: number;
+  readonly previousRevision: number | null;
+  readonly decider: string;
+  readonly source: string;
+  readonly recordedAt: string | null;
+}
+
+/** One recorded revision/direction adjustment (`goal_adjustments` row). */
+export interface PaGoalAdjustmentDto {
+  readonly kind: string;
+  readonly goalId: string;
+  readonly baseRevision: number;
+  readonly resultRevision: number;
+  readonly decider: string;
+  readonly createdAt: string;
+  readonly result: JsonValue;
+}
+
+/** Current goal plus its full append-only revision/adjustment history. */
+export interface PaGoalWorkspaceGoalDto extends PaGoalRevisionDto {
+  readonly revisions: readonly PaGoalRevisionDto[];
+  readonly adjustments: readonly PaGoalAdjustmentDto[];
+}
+
+/** `pa_goal_workspace`. */
+export interface PaGoalWorkspaceDto {
+  readonly goals: readonly PaGoalWorkspaceGoalDto[];
+}
+
+/** One field diff (`GoalFieldDiff`). */
+export interface PaGoalFieldDiffDto {
+  readonly before: string | number | readonly string[] | null;
+  readonly after: string | number | readonly string[] | null;
+  readonly changed: boolean;
+}
+
+/** Structured goal diff (`GoalDiff`). */
+export interface PaGoalDiffDto {
+  readonly title: PaGoalFieldDiffDto;
+  readonly owner: PaGoalFieldDiffDto;
+  readonly acceptance: PaGoalFieldDiffDto;
+  readonly priority: PaGoalFieldDiffDto;
+  readonly constraints: {
+    readonly before: readonly string[];
+    readonly after: readonly string[];
+    readonly added: readonly string[];
+    readonly removed: readonly string[];
+    readonly changed: boolean;
+  };
+  readonly priorityNote: PaGoalFieldDiffDto;
+  readonly changedFields: readonly string[];
+  readonly unchangedFields: readonly string[];
+  readonly diffLines: readonly string[];
+}
+
+/** Clarification response: one question, zero writes. */
+export interface PaGoalClarifyDto {
+  readonly kind: "clarify";
+  readonly question: string;
+  readonly missing: string;
+  readonly goalId?: string;
+  readonly candidates?: readonly { readonly id: string; readonly title: string }[];
+}
+
+/** A1 read-only draft (`kind: "draft"`). */
+export interface PaGoalDraftDto {
+  readonly kind: "draft";
+  readonly goalId: string;
+  readonly baseRevision: number;
+  readonly proposedRevision: number;
+  readonly noChange: boolean;
+  readonly draft: PaGoalFieldsDto & {
+    readonly id: string;
+    readonly decider: string;
+    readonly source: string;
+  };
+  readonly diff: PaGoalDiffDto;
+  readonly diffLines: readonly string[];
+  readonly confirmDigest: string;
+}
+
+/** `pa_goal_draft` result. */
+export type PaGoalDraftResultDto = PaGoalClarifyDto | PaGoalDraftDto;
+
+/** `pa_goal_revise_confirm` result (append-only confirmation). */
+export interface PaGoalReviseConfirmDto {
+  readonly kind: "revised" | "unchanged";
+  readonly goalId: string;
+  readonly revision: number;
+  readonly previousRevision: number;
+  readonly adjustmentId: string;
+  readonly decider: string;
+  readonly source: string;
+  readonly recordedAt: string;
+  readonly diff: PaGoalDiffDto;
+  readonly diffLines: readonly string[];
+  readonly revisionData?: PaGoalRevisionDto;
+  readonly draft?: PaGoalFieldsDto & {
+    readonly id: string;
+    readonly decider: string;
+    readonly source: string;
+  };
+  readonly replayed: boolean;
+}
+
+/** Acceptance comparison; original acceptance stays referenced. */
+export interface PaGoalProposalAcceptanceDto {
+  readonly original: string;
+  readonly proposed: string;
+  readonly originalRef: string;
+  readonly changed: boolean;
+}
+
+/** What a direction adjustment preserves. */
+export interface PaGoalProposalPreservedDto {
+  readonly core: string;
+  readonly items: readonly string[];
+  readonly originalAcceptance: string;
+  readonly originalAcceptanceRef: string;
+  readonly acceptance: PaGoalProposalAcceptanceDto;
+}
+
+/** One affected object in a C1 preview. */
+export interface PaGoalProposalAffectedDto {
+  readonly objectId: string;
+  readonly objectType: "goal" | "task";
+  readonly effect: "adjust" | "continue" | "pause";
+  readonly impact: string;
+}
+
+/** C1 read-only preview (`kind: "preview"`). */
+export interface PaGoalProposalPreviewDto {
+  readonly kind: "preview";
+  readonly proposalId: string;
+  readonly goalId: string;
+  readonly baseRevision: number;
+  readonly decider: string;
+  readonly text: string;
+  readonly continue: readonly string[];
+  readonly pause: readonly string[];
+  readonly keepOriginalOrder: readonly string[];
+  readonly resumeCondition: readonly string[];
+  readonly preserved: PaGoalProposalPreservedDto;
+  readonly affected: readonly PaGoalProposalAffectedDto[];
+  readonly unaffected: readonly string[];
+  readonly onBack: string;
+  readonly acceptanceChange: PaGoalProposalAcceptanceDto | null;
+  readonly proposed: PaGoalFieldsDto;
+  readonly noChange: boolean;
+  readonly confirmDigest: string;
+}
+
+/** `pa_goal_proposal_preview` result. */
+export type PaGoalProposalPreviewResultDto =
+  | PaGoalClarifyDto
+  | PaGoalProposalPreviewDto;
+
+/** `pa_goal_proposal_confirm` result (append-only confirmation). */
+export interface PaGoalProposalConfirmDto {
+  readonly kind: "recorded" | "unchanged";
+  readonly adjustmentId: string;
+  readonly proposalId: string;
+  readonly goalId: string;
+  readonly baseRevision: number;
+  readonly resultRevision: number;
+  readonly previousRevision: number;
+  readonly decider: string;
+  readonly decidedAt: string;
+  readonly recorded: readonly string[];
+  readonly affected: readonly PaGoalProposalAffectedDto[];
+  readonly unaffected: readonly string[];
+  readonly continue: readonly string[];
+  readonly pause: readonly string[];
+  readonly keepOriginalOrder: readonly string[];
+  readonly resumeCondition: readonly string[];
+  readonly preserved: PaGoalProposalPreservedDto;
+  readonly acceptanceChange: PaGoalProposalAcceptanceDto | null;
+  readonly originalAcceptanceRef: string;
+  readonly onBack: string;
+  readonly replayed: boolean;
+  readonly revision: PaGoalRevisionDto;
+}
+
+/** Arguments for `pa_goal_draft`. */
+export interface PaGoalDraftArgs {
+  readonly text: string;
+  readonly decider: string;
+  readonly goalId?: string | null;
+}
+
+/** Arguments for `pa_goal_revise_confirm`. */
+export interface PaGoalReviseConfirmArgs {
+  readonly goalId: string;
+  readonly text: string;
+  readonly decider: string;
+  readonly idempotencyKey: string;
+  readonly confirmDigest: string;
+}
+
+/** Arguments for `pa_goal_proposal_preview`. */
+export interface PaGoalProposalPreviewArgs {
+  readonly goalId: string;
+  readonly text: string;
+  readonly decider: string;
+  readonly proposalId?: string | null;
+  readonly acceptanceChange?: string | null;
+}
+
+/** Arguments for `pa_goal_proposal_confirm`. */
+export interface PaGoalProposalConfirmArgs {
+  readonly goalId: string;
+  readonly text: string;
+  readonly decider: string;
+  readonly idempotencyKey: string;
+  readonly confirmDigest: string;
+  readonly proposalId?: string | null;
+  readonly acceptanceChange?: string | null;
+}
+
+// ---------------------------------------------------------------------------
 // M2-04 read-only PA sync / reconciliation DTOs (`pa_sync.rs`)
 // ---------------------------------------------------------------------------
 

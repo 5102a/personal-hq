@@ -7,6 +7,15 @@ import type {
   FlowRunsResponseDto,
   FlowsResponseDto,
   PaBriefDto,
+  PaGoalDraftArgs,
+  PaGoalDraftResultDto,
+  PaGoalProposalConfirmArgs,
+  PaGoalProposalConfirmDto,
+  PaGoalProposalPreviewArgs,
+  PaGoalProposalPreviewResultDto,
+  PaGoalReviseConfirmArgs,
+  PaGoalReviseConfirmDto,
+  PaGoalWorkspaceDto,
   PaHistoryPageDto,
   PaProjectsDto,
   PaSyncStatusDto,
@@ -35,6 +44,11 @@ export const IPC_COMMAND_NAMES = [
   "pa_get_history",
   "pa_get_projects",
   "pa_get_sync_status",
+  "pa_goal_workspace",
+  "pa_goal_draft",
+  "pa_goal_revise_confirm",
+  "pa_goal_proposal_preview",
+  "pa_goal_proposal_confirm",
   "ad_probe_hub",
   "desktop_get_db_status",
   "sf_write_preflight",
@@ -65,6 +79,20 @@ export interface IpcCommandMap {
   pa_get_history: { args: { readonly after: number }; result: PaHistoryPageDto };
   pa_get_projects: { args: NoArgs; result: PaProjectsDto };
   pa_get_sync_status: { args: NoArgs; result: PaSyncStatusDto };
+  pa_goal_workspace: { args: NoArgs; result: PaGoalWorkspaceDto };
+  pa_goal_draft: { args: PaGoalDraftArgs; result: PaGoalDraftResultDto };
+  pa_goal_revise_confirm: {
+    args: PaGoalReviseConfirmArgs;
+    result: PaGoalReviseConfirmDto;
+  };
+  pa_goal_proposal_preview: {
+    args: PaGoalProposalPreviewArgs;
+    result: PaGoalProposalPreviewResultDto;
+  };
+  pa_goal_proposal_confirm: {
+    args: PaGoalProposalConfirmArgs;
+    result: PaGoalProposalConfirmDto;
+  };
   ad_probe_hub: { args: NoArgs; result: AdHubSummaryDto };
   desktop_get_db_status: { args: NoArgs; result: DesktopDbStatus };
   sf_write_preflight: { args: SfWritePreflightArgs; result: WritePreflightDto };
@@ -119,12 +147,14 @@ type UncoveredCommand = Exclude<IpcCommandName, keyof IpcCommandMap>;
 export const IPC_CONTRACT_IS_EXHAUSTIVE: UncoveredCommand extends never ? true : false = true;
 
 /**
- * M2-01 controlled write surface. Only these two commands can mutate SF state
- * (preflight itself only reads, plus SF's read-only reconcile dry-run; confirm
- * sends at most one write POST). The list is explicit so the renderer can
- * treat them differently from read-only commands.
+ * Explicit write/confirmation commands. SF preflight only reads (plus SF's
+ * read-only reconcile dry-run) and SF confirm sends at most one write POST;
+ * the PA confirmation commands are explicit, digest-gated append-only writes.
+ * PA workspace/draft/preview stay outside this list and never mutate.
  */
 export const MUTATION_IPC_COMMANDS: readonly IpcCommandName[] = [
   "sf_write_preflight",
   "sf_write_confirm",
+  "pa_goal_revise_confirm",
+  "pa_goal_proposal_confirm",
 ];

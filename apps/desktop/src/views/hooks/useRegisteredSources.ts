@@ -4,12 +4,14 @@ import {
   desktopGetDbStatus,
   desktopGetStatus,
   paGetBrief,
+  paGetGoalWorkspace,
   paGetProjects,
   paGetSyncStatus,
   type AdHubSummaryDto,
   type DesktopDbStatus,
   type DesktopSkeletonStatus,
   type PaBriefDto,
+  type PaGoalWorkspaceDto,
   type PaProjectsDto,
   type PaSyncStatusDto,
 } from "../../ipc";
@@ -62,6 +64,14 @@ export function usePaSyncStatusQuery(enabled: boolean): UseQueryResult<PaSyncSta
   return useQuery({
     queryKey: globalQueryKey("pa-sync-status"),
     queryFn: paGetSyncStatus,
+    enabled,
+  });
+}
+
+export function usePaGoalWorkspaceQuery(enabled: boolean): UseQueryResult<PaGoalWorkspaceDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-goal-workspace"),
+    queryFn: paGetGoalWorkspace,
     enabled,
   });
 }

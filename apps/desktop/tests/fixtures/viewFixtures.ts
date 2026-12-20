@@ -3,6 +3,7 @@ import type {
   DesktopDbStatus,
   DesktopSkeletonStatus,
   PaBriefDto,
+  PaGoalWorkspaceDto,
   PaProjectsDto,
   PaSyncStatusDto,
 } from "../../src/ipc";
@@ -83,6 +84,31 @@ export const PA_BRIEF: PaBriefDto = {
       observedAt: null,
       waitingFor: [],
       lease: { state: "unknown", epoch: null, holder: null, expiresAt: null, truncated: false },
+    },
+  ],
+};
+
+const PA_GOAL_REVISION_1 = {
+  id: "goal-1",
+  revision: 1,
+  previousRevision: null,
+  title: "Goal One",
+  owner: "owner-a",
+  acceptance: "Acceptance One",
+  priority: 1,
+  constraints: ["不得重发已受理任务"],
+  decider: "hq",
+  source: "goal_record",
+  recordedAt: "2026-01-01T00:00:00Z",
+} as const;
+
+export const PA_GOAL_WORKSPACE: PaGoalWorkspaceDto = {
+  goals: [
+    {
+      ...PA_GOAL_REVISION_1,
+      constraints: [...PA_GOAL_REVISION_1.constraints],
+      revisions: [{ ...PA_GOAL_REVISION_1, constraints: [...PA_GOAL_REVISION_1.constraints] }],
+      adjustments: [],
     },
   ],
 };

@@ -4,8 +4,16 @@ import { mkdirSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { PaScope } from "../../software-factory/dist/src/pa/protocol.js";
+import {
+  computeGoalDraft,
+  computeGoalProposal,
+  digestValue,
+  goalFieldsEqual,
+  type GoalDraftResult,
+  type GoalProposalPreviewResult,
+  type GoalRevision,
+} from "./goal-adjustments.ts";
 
-type Goal = { id: string; title: string; acceptance: string; priority: number };
 type Decision = { id: string; goalId: string; sourceRef: string; summary: string };
 export type SfLink = {
   system: "sf"; scope: PaScope; profileDigest?: string; requirementId: string; revision: number;
@@ -50,6 +58,61 @@ function tokenDigest(token: string) {
   return createHash("sha256").update(token).digest("hex");
 }
 
+function optionalKey(value: unknown): string | undefined {
+  return value === undefined || value === null ? undefined : key(value);
+}
+
+function optionalText(value: unknown): string | undefined {
+  return value === undefined || value === null ? undefined : text(value);
+}
+
+function parseConstraints(value: unknown): string[] {
+  if (value === undefined) return [];
+  check(Array.isArray(value) && value.length <= 64, "invalid_criteria");
+  const result: string[] = [];
+  for (const item of value) {
+    check(typeof item === "string" && item.trim().length > 0 && item.length <= 2048, "invalid_criteria");
+    const normalized = item.replace(/\s+/g, " ").trim();
+    check(!result.includes(normalized), "invalid_criteria");
+    result.push(normalized);
+  }
+  return result;
+}
+
+function normalizeLegacyGoal(
+  id: string,
+  raw: Record<string, unknown>,
+  recordedAt: string | null,
+): GoalRevision {
+  const priority =
+    typeof raw.priority === "number" && Number.isSafeInteger(raw.priority) ? raw.priority : 0;
+  const constraints = Array.isArray(raw.constraints)
+    ? [...new Set(
+        raw.constraints
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.replace(/\s+/g, " ").trim())
+          .filter(Boolean),
+      )]
+    : [];
+  const priorityNote =
+    typeof raw.priorityNote === "string" && raw.priorityNote.trim() ? raw.priorityNote : undefined;
+  return {
+    id,
+    revision: 1,
+    previousRevision: null,
+    title: typeof raw.title === "string" ? raw.title : "",
+    owner: typeof raw.owner === "string" && raw.owner.trim() ? raw.owner : "hq",
+    acceptance: typeof raw.acceptance === "string" ? raw.acceptance : "",
+    priority,
+    constraints,
+    ...(priorityNote ? { priorityNote } : {}),
+    decider: typeof raw.decider === "string" && raw.decider.trim() ? raw.decider : "hq",
+    source:
+      typeof raw.source === "string" && raw.source.trim() ? raw.source : "legacy_migration",
+    recordedAt: typeof raw.recordedAt === "string" ? raw.recordedAt : recordedAt,
+  };
+}
+
 // Only the latest observation is actionable. History preserves prior decisions and proof.
 export class Store {
   private db: DatabaseSync;
@@ -69,19 +132,58 @@ export class Store {
       this.db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL");
       this.transaction(() => {
         const version = this.db.prepare("PRAGMA user_version").get()!.user_version;
-        check(version === 0 || version === 1 || version === 2, "unsupported_database");
+        check(version === 0 || version === 1 || version === 2 || version === 3, "unsupported_database");
         if (!version) this.db.exec(`
           CREATE TABLE records(kind TEXT, id TEXT, original TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(kind,id));
           CREATE TABLE history(seq INTEGER PRIMARY KEY, kind TEXT, id TEXT, action TEXT,
             at TEXT NOT NULL, data TEXT NOT NULL);
         `);
-        if (version !== 2) this.db.exec(`
+        if (version < 2) this.db.exec(`
           -- Also invalidates four-value writes from v1 clients that already have the database open.
           ALTER TABLE records ADD COLUMN lease_epoch INTEGER NOT NULL DEFAULT 0;
           CREATE TABLE leases(task_id TEXT NOT NULL, epoch INTEGER NOT NULL, holder TEXT NOT NULL,
             expires_at INTEGER NOT NULL, digest TEXT NOT NULL UNIQUE, PRIMARY KEY(task_id,epoch));
           PRAGMA user_version=2;
         `);
+        if (version < 3) {
+          this.db.exec(`
+            CREATE TABLE goal_revisions(
+              goal_id TEXT NOT NULL, revision INTEGER NOT NULL, parent_revision INTEGER,
+              data TEXT NOT NULL, PRIMARY KEY(goal_id, revision)
+            );
+            CREATE TABLE goal_adjustments(
+              kind TEXT NOT NULL, goal_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+              request_digest TEXT NOT NULL, base_revision INTEGER NOT NULL,
+              result_revision INTEGER NOT NULL, decider TEXT NOT NULL, created_at TEXT NOT NULL,
+              data TEXT NOT NULL, PRIMARY KEY(kind, goal_id, idempotency_key)
+            );
+          `);
+          const goalRows = this.db
+            .prepare("SELECT id, data FROM records WHERE kind='goal' ORDER BY rowid")
+            .all();
+          for (const row of goalRows) {
+            const id = String(row.id);
+            const raw = JSON.parse(String(row.data)) as Record<string, unknown>;
+            const created = this.db
+              .prepare(
+                "SELECT at FROM history WHERE kind='goal' AND id=? AND action='created' ORDER BY seq LIMIT 1",
+              )
+              .get(id);
+            const recordedAt =
+              created && typeof created.at === "string" ? created.at : null;
+            const normalized = normalizeLegacyGoal(id, raw, recordedAt);
+            const data = JSON.stringify(normalized);
+            this.db
+              .prepare("UPDATE records SET original=?, data=? WHERE kind='goal' AND id=?")
+              .run(data, data, id);
+            this.db
+              .prepare(
+                "INSERT OR REPLACE INTO goal_revisions(goal_id, revision, parent_revision, data) VALUES (?,?,?,?)",
+              )
+              .run(id, 1, null, data);
+          }
+          this.db.exec("PRAGMA user_version=3");
+        }
       });
     } catch (error) { this.close(); throw error; }
   }
@@ -104,11 +206,397 @@ export class Store {
     return this.db.prepare("SELECT original,data FROM records WHERE kind=? AND id=?").get(kind, id);
   }
 
-  goal(id: string): Goal {
-    check(!this.#lease, "lease_invalid");
-    const row = this.row("goal", key(id));
+  private goalRevision(id: string): GoalRevision {
+    const row = this.row("goal", id);
     check(row, "unknown_goal");
-    return JSON.parse(String(row.data));
+    return JSON.parse(String(row.data)) as GoalRevision;
+  }
+
+  private goalList(): GoalRevision[] {
+    return this.db
+      .prepare("SELECT data FROM records WHERE kind='goal' ORDER BY rowid")
+      .all()
+      .map((row) => JSON.parse(String(row.data)) as GoalRevision);
+  }
+
+  private goalTasks(goalId: string): Task[] {
+    return this.db
+      .prepare("SELECT data FROM records WHERE kind='task' ORDER BY rowid")
+      .all()
+      .map((row) => JSON.parse(String(row.data)) as Task)
+      .filter((task) => task.goalId === goalId);
+  }
+
+  private insertGoalAdjustment(
+    kind: string,
+    goalId: string,
+    idempotencyKey: string,
+    requestDigest: string,
+    baseRevision: number,
+    resultRevision: number,
+    decider: string,
+    createdAt: string,
+    data: unknown,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO goal_adjustments(
+          kind, goal_id, idempotency_key, request_digest, base_revision,
+          result_revision, decider, created_at, data
+        ) VALUES (?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        kind,
+        goalId,
+        idempotencyKey,
+        requestDigest,
+        baseRevision,
+        resultRevision,
+        decider,
+        createdAt,
+        JSON.stringify(data),
+      );
+  }
+
+  private replayGoalAdjustment(
+    kind: string,
+    goalId: string,
+    idempotencyKey: string,
+    requestDigest: string,
+  ): Record<string, unknown> | undefined {
+    const existing = this.db
+      .prepare(
+        "SELECT request_digest, data FROM goal_adjustments WHERE kind=? AND goal_id=? AND idempotency_key=?",
+      )
+      .get(kind, goalId, idempotencyKey);
+    if (!existing) return undefined;
+    check(String(existing.request_digest) === requestDigest, "idempotency_conflict");
+    return { ...(JSON.parse(String(existing.data)) as Record<string, unknown>), replayed: true };
+  }
+
+  goal(id: string): GoalRevision {
+    check(!this.#lease, "lease_invalid");
+    return this.goalRevision(key(id));
+  }
+
+  goalWorkspace() {
+    check(!this.#lease, "lease_invalid");
+    return this.transaction(() => {
+      const goals = this.goalList();
+      return {
+        goals: goals.map((goal) => ({
+          ...goal,
+          revisions: this.db
+            .prepare("SELECT data FROM goal_revisions WHERE goal_id=? ORDER BY revision")
+            .all(goal.id)
+            .map((row) => JSON.parse(String(row.data)) as GoalRevision),
+          adjustments: this.db
+            .prepare(
+              `SELECT kind, goal_id, base_revision, result_revision, decider, created_at, data
+               FROM goal_adjustments WHERE goal_id=? ORDER BY rowid`,
+            )
+            .all(goal.id)
+            .map((row) => ({
+              kind: String(row.kind),
+              goalId: String(row.goal_id),
+              baseRevision: Number(row.base_revision),
+              resultRevision: Number(row.result_revision),
+              decider: String(row.decider),
+              createdAt: String(row.created_at),
+              result: JSON.parse(String(row.data)) as Record<string, unknown>,
+            })),
+        })),
+      };
+    }, false);
+  }
+
+  goalDraft(textInput: unknown, deciderInput: unknown = "user", goalIdInput?: unknown): GoalDraftResult {
+    check(!this.#lease, "lease_invalid");
+    const draftText = text(textInput);
+    const decider = key(deciderInput ?? "user");
+    const goalId = optionalKey(goalIdInput);
+    return this.transaction(
+      () =>
+        computeGoalDraft(this.goalList(), {
+          text: draftText,
+          decider,
+          ...(goalId ? { goalId } : {}),
+        }),
+      false,
+    );
+  }
+
+  goalReviseConfirm(input: {
+    goalId: unknown;
+    text: unknown;
+    decider: unknown;
+    idempotencyKey: unknown;
+    confirmDigest: unknown;
+  }) {
+    check(!this.#lease, "lease_invalid");
+    const goalId = key(input.goalId);
+    const draftText = text(input.text);
+    const decider = key(input.decider);
+    const idempotencyKey = key(input.idempotencyKey);
+    check(
+      typeof input.confirmDigest === "string" && /^[a-f0-9]{64}$/.test(input.confirmDigest),
+      "proposal_mismatch",
+    );
+    const confirmDigest = input.confirmDigest;
+    const requestDigest = digestValue(["goal_revision", goalId, draftText, decider, confirmDigest]);
+    return this.transaction(() => {
+      const current = this.goalRevision(goalId);
+      const replayed = this.replayGoalAdjustment(
+        "goal_revision",
+        goalId,
+        idempotencyKey,
+        requestDigest,
+      );
+      if (replayed) return replayed;
+      const draft = computeGoalDraft([current], { text: draftText, decider, goalId });
+      check(draft.kind === "draft" && draft.confirmDigest === confirmDigest, "proposal_mismatch");
+      const adjustmentId = `adj-${digestValue(["goal_revision", goalId, idempotencyKey]).slice(0, 16)}`;
+      const createdAt = new Date().toISOString();
+      if (draft.noChange) {
+        const stored = {
+          kind: "unchanged",
+          goalId,
+          revision: current.revision,
+          previousRevision: current.revision,
+          adjustmentId,
+          decider,
+          source: "natural_language_draft",
+          recordedAt: createdAt,
+          diff: draft.diff,
+          diffLines: draft.diffLines,
+        };
+        this.insertGoalAdjustment(
+          "goal_revision",
+          goalId,
+          idempotencyKey,
+          requestDigest,
+          current.revision,
+          current.revision,
+          decider,
+          createdAt,
+          stored,
+        );
+        return { ...stored, replayed: false };
+      }
+      const next: GoalRevision = {
+        id: goalId,
+        revision: current.revision + 1,
+        previousRevision: current.revision,
+        title: draft.draft.title,
+        owner: draft.draft.owner,
+        acceptance: draft.draft.acceptance,
+        priority: draft.draft.priority,
+        constraints: [...draft.draft.constraints],
+        ...(draft.draft.priorityNote ? { priorityNote: draft.draft.priorityNote } : {}),
+        decider,
+        source: "natural_language_draft",
+        recordedAt: createdAt,
+      };
+      this.db
+        .prepare(
+          "INSERT INTO goal_revisions(goal_id, revision, parent_revision, data) VALUES (?,?,?,?)",
+        )
+        .run(goalId, next.revision, current.revision, JSON.stringify(next));
+      this.save("goal", next, "revised", undefined, createdAt);
+      const stored = {
+        kind: "revised",
+        goalId,
+        revision: next.revision,
+        previousRevision: current.revision,
+        adjustmentId,
+        decider,
+        source: next.source,
+        recordedAt: createdAt,
+        diff: draft.diff,
+        diffLines: draft.diffLines,
+        revisionData: next,
+        draft: draft.draft,
+      };
+      this.insertGoalAdjustment(
+        "goal_revision",
+        goalId,
+        idempotencyKey,
+        requestDigest,
+        current.revision,
+        next.revision,
+        decider,
+        createdAt,
+        stored,
+      );
+      return { ...stored, replayed: false };
+    });
+  }
+
+  goalProposalPreview(input: {
+    goalId: unknown;
+    text: unknown;
+    decider: unknown;
+    proposalId?: unknown;
+    acceptanceChange?: unknown;
+  }): GoalProposalPreviewResult {
+    check(!this.#lease, "lease_invalid");
+    const goalId = key(input.goalId);
+    const proposalText = text(input.text);
+    const decider = key(input.decider);
+    const proposalId = optionalKey(input.proposalId);
+    const acceptanceChange = optionalText(input.acceptanceChange);
+    return this.transaction(() => {
+      const goal = this.goalRevision(goalId);
+      const tasks = this.goalTasks(goalId).map((task) => ({
+        id: task.id,
+        title: task.title,
+        status: task.status,
+      }));
+      return computeGoalProposal(goal, tasks, {
+        text: proposalText,
+        decider,
+        ...(proposalId ? { proposalId } : {}),
+        ...(acceptanceChange !== undefined ? { acceptanceChange } : {}),
+      });
+    }, false);
+  }
+
+  goalProposalConfirm(input: {
+    goalId: unknown;
+    text: unknown;
+    decider: unknown;
+    idempotencyKey: unknown;
+    confirmDigest: unknown;
+    proposalId?: unknown;
+    acceptanceChange?: unknown;
+  }) {
+    check(!this.#lease, "lease_invalid");
+    const goalId = key(input.goalId);
+    const proposalText = text(input.text);
+    const decider = key(input.decider);
+    const idempotencyKey = key(input.idempotencyKey);
+    check(
+      typeof input.confirmDigest === "string" && /^[a-f0-9]{64}$/.test(input.confirmDigest),
+      "proposal_mismatch",
+    );
+    const confirmDigest = input.confirmDigest;
+    const proposalId = optionalKey(input.proposalId);
+    const acceptanceChange = optionalText(input.acceptanceChange);
+    const requestDigest = digestValue([
+      "direction_adjustment",
+      goalId,
+      proposalText,
+      decider,
+      proposalId ?? null,
+      acceptanceChange ?? null,
+      confirmDigest,
+    ]);
+    return this.transaction(() => {
+      const current = this.goalRevision(goalId);
+      const replayed = this.replayGoalAdjustment(
+        "direction_adjustment",
+        goalId,
+        idempotencyKey,
+        requestDigest,
+      );
+      if (replayed) return replayed;
+      const tasks = this.goalTasks(goalId).map((task) => ({
+        id: task.id,
+        title: task.title,
+        status: task.status,
+      }));
+      const preview = computeGoalProposal(current, tasks, {
+        text: proposalText,
+        decider,
+        ...(proposalId ? { proposalId } : {}),
+        ...(acceptanceChange !== undefined ? { acceptanceChange } : {}),
+      });
+      check(
+        preview.kind === "preview" && preview.confirmDigest === confirmDigest,
+        "proposal_mismatch",
+      );
+      const adjustmentId = `adj-${digestValue(["direction_adjustment", goalId, idempotencyKey]).slice(0, 16)}`;
+      const createdAt = new Date().toISOString();
+      const baseRecord = {
+        adjustmentId,
+        proposalId: preview.proposalId,
+        goalId,
+        baseRevision: current.revision,
+        decider,
+        decidedAt: createdAt,
+        recorded: ["具体影响", `决定人 ${decider}`, "确认时间"],
+        affected: preview.affected,
+        unaffected: preview.unaffected,
+        continue: preview.continue,
+        pause: preview.pause,
+        keepOriginalOrder: preview.keepOriginalOrder,
+        resumeCondition: preview.resumeCondition,
+        preserved: preview.preserved,
+        acceptanceChange: preview.acceptanceChange,
+        originalAcceptanceRef: preview.preserved.originalAcceptanceRef,
+        onBack: preview.onBack,
+      };
+      if (preview.noChange) {
+        const stored = {
+          kind: "unchanged",
+          ...baseRecord,
+          resultRevision: current.revision,
+          previousRevision: current.revision,
+          revision: current,
+        };
+        this.insertGoalAdjustment(
+          "direction_adjustment",
+          goalId,
+          idempotencyKey,
+          requestDigest,
+          current.revision,
+          current.revision,
+          decider,
+          createdAt,
+          stored,
+        );
+        return { ...stored, replayed: false };
+      }
+      const next: GoalRevision = {
+        id: goalId,
+        revision: current.revision + 1,
+        previousRevision: current.revision,
+        title: preview.proposed.title,
+        owner: preview.proposed.owner,
+        acceptance: preview.proposed.acceptance,
+        priority: preview.proposed.priority,
+        constraints: [...preview.proposed.constraints],
+        ...(preview.proposed.priorityNote ? { priorityNote: preview.proposed.priorityNote } : {}),
+        decider,
+        source: "direction_adjustment",
+        recordedAt: createdAt,
+      };
+      this.db
+        .prepare(
+          "INSERT INTO goal_revisions(goal_id, revision, parent_revision, data) VALUES (?,?,?,?)",
+        )
+        .run(goalId, next.revision, current.revision, JSON.stringify(next));
+      this.save("goal", next, "direction_adjusted", undefined, createdAt);
+      const stored = {
+        kind: "recorded",
+        ...baseRecord,
+        resultRevision: next.revision,
+        previousRevision: current.revision,
+        revision: next,
+      };
+      this.insertGoalAdjustment(
+        "direction_adjustment",
+        goalId,
+        idempotencyKey,
+        requestDigest,
+        current.revision,
+        next.revision,
+        decider,
+        createdAt,
+        stored,
+      );
+      return { ...stored, replayed: false };
+    });
   }
 
   task(id: string): Task {
@@ -166,12 +654,18 @@ export class Store {
     });
   }
 
-  private save(kind: Kind, value: Goal | Decision | Task, action: string, lease?: LeaseInfo) {
+  private save(
+    kind: Kind,
+    value: GoalRevision | Decision | Task,
+    action: string,
+    lease?: LeaseInfo,
+    at = new Date().toISOString(),
+  ) {
     const data = JSON.stringify(value);
     this.db.prepare("INSERT INTO records(kind,id,original,data) VALUES (?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data")
       .run(kind, value.id, data, data);
     this.db.prepare("INSERT INTO history(kind,id,action,at,data) VALUES (?,?,?,?,?)")
-      .run(kind, value.id, action, new Date().toISOString(), lease ? JSON.stringify({ ...value, lease }) : data);
+      .run(kind, value.id, action, at, lease ? JSON.stringify({ ...value, lease }) : data);
     return value;
   }
 
@@ -180,29 +674,56 @@ export class Store {
     const { op } = input;
     const id = key(input.id);
     return this.transaction(() => {
-      let value: Goal | Task | Decision;
+      let value: Task | Decision;
       check(op === "goal" || op === "task" || op === "decision");
       if (op === "goal") {
-        fields(input, ["op", "id", "title", "priority", "acceptance"]);
+        fields(input, ["op", "id", "title", "priority", "acceptance", "owner", "constraints", "decider"]);
         const priority = input.priority ?? 0;
         check(typeof priority === "number" && Number.isSafeInteger(priority));
-        value = { id, title: text(input.title), acceptance: text(input.acceptance), priority };
-      } else {
-        const goalId = key(input.goalId);
-        check(this.row("goal", goalId), "unknown_goal");
-        if (op === "decision") {
-          fields(input, ["op", "id", "goalId", "sourceRef", "summary"]);
-          value = { id, goalId, sourceRef: key(input.sourceRef), summary: text(input.summary) };
-        } else {
-          fields(input, ["op", "id", "goalId", "owner", "title", "dependsOn"]);
-          const deps = input.dependsOn ?? [];
-          check(Array.isArray(deps) && new Set(deps).size === deps.length);
-          // Immutable edges must point to older tasks in this goal.
-          const dependsOn = deps.map(key);
-          for (const dep of dependsOn) check(dep !== id && this.task(dep).goalId === goalId, "invalid_dependency");
-          value = { id, goalId, title: text(input.title), owner: key(input.owner ?? "hq"),
-            dependsOn, version: 1, status: "ready", evidence: [] };
+        const owner = input.owner === undefined ? "hq" : key(input.owner);
+        const constraints = parseConstraints(input.constraints);
+        const decider = input.decider === undefined ? "hq" : key(input.decider);
+        const initial: GoalRevision = {
+          id,
+          revision: 1,
+          previousRevision: null,
+          title: text(input.title),
+          owner,
+          acceptance: text(input.acceptance),
+          priority,
+          constraints,
+          decider,
+          source: "goal_record",
+          recordedAt: new Date().toISOString(),
+        };
+        const priorGoal = this.row("goal", id);
+        if (!priorGoal) {
+          this.save("goal", initial, "created", undefined, initial.recordedAt ?? undefined);
+          this.db
+            .prepare(
+              "INSERT INTO goal_revisions(goal_id, revision, parent_revision, data) VALUES (?,?,?,?)",
+            )
+            .run(id, 1, null, JSON.stringify(initial));
+          return initial;
         }
+        const existing = JSON.parse(String(priorGoal.data)) as GoalRevision;
+        check(goalFieldsEqual(existing, initial), "id_conflict");
+        return existing;
+      }
+      const goalId = key(input.goalId);
+      check(this.row("goal", goalId), "unknown_goal");
+      if (op === "decision") {
+        fields(input, ["op", "id", "goalId", "sourceRef", "summary"]);
+        value = { id, goalId, sourceRef: key(input.sourceRef), summary: text(input.summary) };
+      } else {
+        fields(input, ["op", "id", "goalId", "owner", "title", "dependsOn"]);
+        const deps = input.dependsOn ?? [];
+        check(Array.isArray(deps) && new Set(deps).size === deps.length);
+        // Immutable edges must point to older tasks in this goal.
+        const dependsOn = deps.map(key);
+        for (const dep of dependsOn) check(dep !== id && this.task(dep).goalId === goalId, "invalid_dependency");
+        value = { id, goalId, title: text(input.title), owner: key(input.owner ?? "hq"),
+          dependsOn, version: 1, status: "ready", evidence: [] };
       }
       const prior = this.row(op, id);
       if (!prior) return this.save(op, value, "created");
@@ -259,7 +780,7 @@ export class Store {
       for (const t of tasks) {
         if (t.status === "completed" && t.dependsOn.every(id => completed.has(id))) completed.add(t.id);
       }
-      const goals = rows<Goal>("goal").sort((a, b) => b.priority - a.priority).map(goal => {
+      const goals = rows<GoalRevision>("goal").sort((a, b) => b.priority - a.priority).map(goal => {
         const children = tasks.filter(t => t.goalId === goal.id);
         const status = children.length && children.every(t => completed.has(t.id)) ? "review" : "open";
         return { ...goal, status };

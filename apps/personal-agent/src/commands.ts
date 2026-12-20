@@ -3,6 +3,49 @@ import { isAdTarget, readAdTask } from "./ad.ts";
 
 export async function execute(store: Store, input: Record<string, unknown>) {
   const { op } = input;
+  if (op === "goalDraft") {
+    fields(input, ["op", "text", "decider", "goalId"]);
+    return store.goalDraft(input.text, input.decider, input.goalId);
+  }
+  if (op === "goalReviseConfirm") {
+    fields(input, ["op", "goalId", "text", "decider", "idempotencyKey", "confirmDigest"]);
+    return store.goalReviseConfirm({
+      goalId: input.goalId,
+      text: input.text,
+      decider: input.decider,
+      idempotencyKey: input.idempotencyKey,
+      confirmDigest: input.confirmDigest,
+    });
+  }
+  if (op === "goalProposalPreview") {
+    fields(input, ["op", "goalId", "text", "decider", "proposalId", "acceptanceChange"]);
+    return store.goalProposalPreview({
+      goalId: input.goalId,
+      text: input.text,
+      decider: input.decider,
+      proposalId: input.proposalId,
+      acceptanceChange: input.acceptanceChange,
+    });
+  }
+  if (op === "goalProposalConfirm") {
+    fields(input, [
+      "op", "goalId", "text", "decider", "idempotencyKey", "confirmDigest",
+      "proposalId", "acceptanceChange",
+    ]);
+    return store.goalProposalConfirm({
+      goalId: input.goalId,
+      text: input.text,
+      decider: input.decider,
+      idempotencyKey: input.idempotencyKey,
+      confirmDigest: input.confirmDigest,
+      proposalId: input.proposalId,
+      acceptanceChange: input.acceptanceChange,
+    });
+  }
+  if (op === "goalWorkspace") {
+    fields(input, ["op"]);
+    return store.goalWorkspace();
+  }
   if (op === "projects") {
     fields(input, ["op"]);
     const { loadProjects, projectSummary } = await import("./projects.ts");
