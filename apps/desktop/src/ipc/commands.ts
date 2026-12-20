@@ -1,14 +1,21 @@
 import type {
   AdHubSummaryDto,
   BotCatalogDto,
+  CheckpointsResponseDto,
   DesktopDbStatus,
   DesktopSkeletonStatus,
+  FlowRunsResponseDto,
+  FlowsResponseDto,
   PaBriefDto,
   PaHistoryPageDto,
   PaProjectsDto,
   SfBotCatalogArgs,
   SfWriteConfirmArgs,
   SfWritePreflightArgs,
+  TraceReplayMode,
+  TraceStreamBatchDto,
+  TraceTimelineDto,
+  TracesResponseDto,
   WriteConfirmDto,
   WritePreflightDto,
 } from "./dto";
@@ -30,6 +37,12 @@ export const IPC_COMMAND_NAMES = [
   "desktop_get_db_status",
   "sf_write_preflight",
   "sf_write_confirm",
+  "sf_list_flows",
+  "sf_list_flow_runs",
+  "sf_list_checkpoints",
+  "sf_list_traces",
+  "sf_get_trace_timeline",
+  "sf_resume_trace_stream",
   "sf_bot_catalog",
 ] as const;
 
@@ -53,6 +66,44 @@ export interface IpcCommandMap {
   desktop_get_db_status: { args: NoArgs; result: DesktopDbStatus };
   sf_write_preflight: { args: SfWritePreflightArgs; result: WritePreflightDto };
   sf_write_confirm: { args: SfWriteConfirmArgs; result: WriteConfirmDto };
+  sf_list_flows: {
+    args: { readonly factoryId: string; readonly projectId: string };
+    result: FlowsResponseDto;
+  };
+  sf_list_flow_runs: {
+    args: { readonly factoryId: string; readonly projectId: string };
+    result: FlowRunsResponseDto;
+  };
+  sf_list_checkpoints: {
+    args: { readonly factoryId: string; readonly projectId: string };
+    result: CheckpointsResponseDto;
+  };
+  sf_list_traces: {
+    args: { readonly factoryId: string; readonly projectId: string };
+    result: TracesResponseDto;
+  };
+  sf_get_trace_timeline: {
+    args: {
+      readonly factoryId: string;
+      readonly projectId: string;
+      readonly runId: string;
+      readonly afterSeq: number | null;
+      readonly atSeq: number | null;
+      readonly mode: TraceReplayMode;
+    };
+    result: TraceTimelineDto;
+  };
+  sf_resume_trace_stream: {
+    args: {
+      readonly factoryId: string;
+      readonly projectId: string;
+      readonly runId: string;
+      readonly afterSeq: number;
+      readonly maxEvents: number | null;
+      readonly idleMs: number | null;
+    };
+    result: TraceStreamBatchDto;
+  };
   sf_bot_catalog: { args: SfBotCatalogArgs; result: BotCatalogDto };
 }
 

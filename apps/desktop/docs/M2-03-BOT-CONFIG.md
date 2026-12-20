@@ -131,7 +131,7 @@
 
 - Rust 单元测试（`src-tauri/src/bot_config.rs`，5 个）：标识符拒绝穿越/空白、SF 错误码映射、凭据/路径/rawYaml 剥离、Hub 离线与缺失目录诚实降级、共享契约夹具 `src/ipc/botConfigContract.json` 往返。
 - Rust 集成测试（`src-tauri/tests/bot_config_contract.rs`，10 个，脚本化回环 HTTP 服务驱动真实 `SfClient`）：固定 8 条 GET 路径与 Bearer 头、null 请求解析默认工厂、401 轮换凭据重试一次、二次 401 → `SF_AUTH_STALE`、工厂缺失/无默认/悬空默认 → `BOT_CONFIG_NOT_FOUND`、非法 `factoryId` 零请求、403/429/500/非 JSON/302 错误码、连接失败 → `SF_UNAVAILABLE`、`/agents` 失败降级不使目录失败、工厂配置结构异常 → `BOT_CONFIG_UPSTREAM`；并断言序列化目录不含任何秘密/路径/原始 YAML/隐藏字段。
-- `src-tauri/src/lib.rs` 测试：非主窗口调用 `sf_bot_catalog` 被拒绝（11 个命令数组）。
+- `src-tauri/src/lib.rs` 测试：非主窗口调用 `sf_bot_catalog` 被拒绝（合并 M2-02 后为 17 个命令数组，含 M2-01/M2-02/M2-03 全部命令）。
 - 前端纯模块测试（`tests/bot-config.test.ts`，18 个）：契约夹具 key 集；query key 工厂隔离且非项目作用域；编译优先级/并集/allow 后定义覆盖/来源追踪；WorkOrder 未知层；未选项目/流水线 gaps；角色未映射阶段不应用项目能力；预览零差异回执、静默模型切换阻断/确认/原因必填、role 级 effort 优先于 target 级、deny/forbidden 移除与 allow 放宽阻断、收窄允许、风险降级阻断/升级允许、凭据键/值阻断且不回显、畸形草稿/未知角色/非法 provider/model/effort/fallback/风险阻断、WorkOrder 警告、摘要幂等与键序无关、审计去重、SHA-256 已知向量、canonicalJson。
 - 前端组件测试（`tests/bot-config-panel.test.tsx`，7 个，jsdom）：仅调用 `desktop_get_status` + `sf_bot_catalog`、渲染角色卡/编译表/回执、DOM 无秘密/路径、权限放宽阻断+差异、重复记录审计去重、模型切换确认+原因+警告、凭据值不回显、WorkOrder 摘要未知层、跨项目切换重置草稿与审计、`BOT_CONFIG_NOT_FOUND` 错误码呈现、无 Tauri 运行时零 IPC 离线态。
 - 契约/既有测试更新：`src/ipc/botConfig.contract.test.ts`（3 个）；`client.test.ts` 增加 `sf_bot_catalog` 包装器用例；`bot-directory-view.test.tsx` 与 `tests/smoke/views-smoke.test.tsx` 路由增加 `sf_bot_catalog` 契约夹具。
@@ -145,13 +145,13 @@
 
 | 命令 | 退出码 | 结果 |
 |---|---|---|
-| `pnpm --dir apps/desktop install --frozen-lockfile` | 0 | 依赖安装完成（329 包，lockfile 校验通过） |
+| `pnpm --dir apps/desktop install --frozen-lockfile` | 0 | 依赖安装完成（`Already up to date`，lockfile 校验通过） |
 | `pnpm --dir apps/desktop run typecheck` | 0 | `tsc --noEmit` 通过 |
 | `pnpm --dir apps/desktop run lint` | 0 | `eslint .` 通过 |
-| `pnpm --dir apps/desktop run test` | 0 | 38 个测试文件通过 / 1 skipped；312 passed / 2 skipped（314） |
-| `pnpm --dir apps/desktop run build:web` | 0 | Vite 生产构建通过（116 modules） |
+| `pnpm --dir apps/desktop run test` | 0 | 合并 M2-02 后：40 个测试文件通过 / 1 skipped；331 passed / 2 skipped（333） |
+| `pnpm --dir apps/desktop run build:web` | 0 | Vite 生产构建通过（118 modules） |
 | `cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check` | 0 | Rust 格式检查通过 |
-| `RUST_TEST_THREADS=1 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` | 0 | 298 passed / 1 ignored（含 `bot_config` 5 个、`bot_config_contract` 10 个） |
+| `RUST_TEST_THREADS=1 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` | 0 | 合并 M2-02 后：315 passed / 1 ignored（含 `bot_config` 5 个、`bot_config_contract` 10 个、`sf_readonly_contract` 6 个） |
 | `git diff --check` | 0 | 无空白错误 |
 | `python -I -B scripts/check_pr.py` | 0 | 通过：`passed head=<sha> commits=<n> suites=2`（每次提交后在干净树复跑；覆盖分支/提交标题/diff 检查与 2 个离线套件） |
 | `python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance` | 0 | 开源卫生预检通过 |
