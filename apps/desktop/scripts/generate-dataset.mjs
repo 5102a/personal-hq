@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * Deterministic synthetic, read-only dataset generator for M1-07.
  *

@@ -1,12 +1,23 @@
-#!/usr/bin/env node
 /**
  * M1-07 cold-startup benchmark for the built Personal HQ desktop application.
  *
  * The benchmark starts the already-built release executable once per sample
  * with an isolated synthetic dataset (see `generate-dataset.mjs`), measures the
- * time from process creation until the main window is visible, its message loop
- * answers `WM_NULL`, and the renderer has executed its first host IPC call, and
- * writes a `desktop-bench/v1` JSON report.
+ * time from process creation until the app window exists and answers `WM_NULL`,
+ * and the renderer has executed its first host IPC call, and writes a
+ * `desktop-bench/v1` JSON report. Window visibility is recorded as evidence
+ * only and is never a readiness or pass condition.
+ *
+ * Visibility disclosure (host safety):
+ * - the current desktop host always creates a visible main window and
+ *   registers a tray icon on the user's desktop, so this script REFUSES to run
+ *   by default (exit code 3, no process is created);
+ * - an opt-in run requires `PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW=1` (or
+ *   `true`/`yes`/`on`) in the environment, which will show a visible
+ *   `Personal HQ` window and a tray icon on the desktop for the duration of
+ *   every sample;
+ * - `--require-windowless` additionally fails the run if any sample shows a
+ *   visible app window or adds a tray icon (expected to fail on this host).
  *
  * Safety properties:
  * - no screen capture, input injection, display-mode switch, HUD, or input lock;
@@ -16,20 +27,23 @@
  * - a failed probe aborts the run: no report is written, no fake pass.
  *
  * Usage:
- *   node scripts/bench-startup.mjs [--out <file>] [--ref Ref-Dev|Ref-Std]
+ *   PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW=1 node scripts/bench-startup.mjs
+ *                                  [--out <file>] [--ref Ref-Dev|Ref-Std]
  *                                  [--samples n] [--exe <path>] [--seed n]
  *                                  [--log-lines n] [--timeout-ms n]
  *                                  [--work-dir <dir>] [--keep-work-dir]
- *                                  [--allow-fewer-than-30]
+ *                                  [--allow-fewer-than-30] [--require-windowless]
  */
 
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readFileSync,
   readSync,
   renameSync,
   rmSync,
@@ -71,6 +85,24 @@ export const EXPECTED_PE = {
   subsystem: 2,
   dllCharacteristics: 0x8160,
 };
+export const VISIBLE_WINDOW_OPT_IN_ENV = "PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW";
+export const VISIBLE_WINDOW_OPT_IN_HINT =
+  `refusing to launch the desktop app: it always creates a visible main window and registers a tray icon on the user's desktop; set ${VISIBLE_WINDOW_OPT_IN_ENV}=1 to opt in explicitly`;
+
+/** True only when the explicit visible-window opt-in is set (explicit arg or env). */
+export function visibleWindowOptInAllowed(explicit) {
+  if (explicit === true) {
+    return true;
+  }
+  if (explicit === false) {
+    return false;
+  }
+  const raw = process.env[VISIBLE_WINDOW_OPT_IN_ENV];
+  if (typeof raw !== "string") {
+    return false;
+  }
+  return ["1", "true", "yes", "on"].includes(raw.trim().toLowerCase());
+}
 
 const SENSITIVE_PATTERNS = [
   /(?<![A-Za-z0-9])[A-Za-z]:[\\/]/,
@@ -144,7 +176,7 @@ export function readPeHeader(exePath) {
     }
     const machine = coff.readUInt16LE(4);
     const optionalSize = coff.readUInt16LE(20);
-    if (optionalSize < 70) {
+    if (optionalSize < 72) {
       throw new Error("optional header is too short");
     }
     const optional = Buffer.alloc(optionalSize);
@@ -159,6 +191,34 @@ export function readPeHeader(exePath) {
   } finally {
     closeSync(handle);
   }
+}
+
+/**
+ * Independent re-implementation of the summary statistics used only by the
+ * validator, so a bug in `computeStats` cannot validate itself.
+ */
+function recomputeStatsIndependently(values) {
+  const count = values.length;
+  const ordered = Array.from(values).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const median =
+    count % 2 === 1
+      ? ordered[(count - 1) / 2]
+      : (ordered[count / 2 - 1] + ordered[count / 2]) / 2;
+  const rank = Math.max(1, Math.ceil((95 * count) / 100)) - 1;
+  const p95 = ordered[Math.min(rank, count - 1)];
+  let total = 0;
+  for (const value of ordered) {
+    total += value;
+  }
+  const to3 = (value) => Math.round(value * 1000) / 1000;
+  return {
+    count,
+    minMs: to3(ordered[0]),
+    maxMs: to3(ordered[count - 1]),
+    medianMs: to3(median),
+    p95Ms: to3(p95),
+    meanMs: to3(total / count),
+  };
 }
 
 /**
@@ -221,6 +281,24 @@ export function validateBenchReport(report, options = {}) {
     if (sample.readyWindowTitle !== EXPECTED_WINDOW_TITLE) {
       fail(`samples[${index}].readyWindowTitle must be ${EXPECTED_WINDOW_TITLE}`);
     }
+    if (typeof sample.readyWindowClass !== "string" || sample.readyWindowClass === "") {
+      fail(`samples[${index}].readyWindowClass must be a non-empty string`);
+    }
+    if (typeof sample.readyWindowVisible !== "boolean") {
+      fail(`samples[${index}].readyWindowVisible must be a boolean`);
+    }
+    if (!Number.isInteger(sample.visibleAppWindows) || sample.visibleAppWindows < 0) {
+      fail(`samples[${index}].visibleAppWindows must be a non-negative integer`);
+    }
+    if (
+      sample.trayIconsAdded !== null &&
+      !Number.isInteger(sample.trayIconsAdded)
+    ) {
+      fail(`samples[${index}].trayIconsAdded must be an integer or null`);
+    }
+    if (typeof sample.trayCheckAvailable !== "boolean") {
+      fail(`samples[${index}].trayCheckAvailable must be a boolean`);
+    }
     if (sample.processAliveAtReady !== true) {
       fail(`samples[${index}].processAliveAtReady must be true`);
     }
@@ -244,11 +322,16 @@ export function validateBenchReport(report, options = {}) {
   const stats = report.stats;
   if (stats === null || typeof stats !== "object") {
     fail("stats must be an object");
-  } else if (samples.every((sample) => Number.isFinite(sample?.startupMs))) {
-    const expected = computeStats(samples.map((sample) => sample.startupMs));
+  } else if (
+    samples.length > 0 &&
+    samples.every((sample) => Number.isFinite(sample?.startupMs))
+  ) {
+    const expected = recomputeStatsIndependently(
+      samples.map((sample) => sample.startupMs),
+    );
     for (const key of ["count", "minMs", "maxMs", "medianMs", "p95Ms", "meanMs"]) {
       if (typeof stats[key] !== "number" || Math.abs(stats[key] - expected[key]) > 1e-6) {
-        fail(`stats.${key} must equal the recomputed value`);
+        fail(`stats.${key} must equal the independently recomputed value`);
       }
     }
     if (stats.p95Method !== "nearest-rank") {
@@ -320,6 +403,9 @@ export function validateBenchReport(report, options = {}) {
     if (!Number.isInteger(app.sizeBytes) || app.sizeBytes <= 0) {
       fail("app.sizeBytes must be a positive integer");
     }
+    if (typeof app.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(app.sha256)) {
+      fail("app.sha256 must be a sha256 hex digest of the measured executable");
+    }
     const pe = app.pe;
     if (pe === null || typeof pe !== "object") {
       fail("app.pe must be an object");
@@ -386,6 +472,43 @@ export function validateBenchReport(report, options = {}) {
     }
   }
 
+  const artifacts = report.userVisibleArtifacts;
+  if (artifacts === null || typeof artifacts !== "object") {
+    fail("userVisibleArtifacts must be an object");
+  } else {
+    if (artifacts.optInEnvVar !== VISIBLE_WINDOW_OPT_IN_ENV) {
+      fail(`userVisibleArtifacts.optInEnvVar must be ${VISIBLE_WINDOW_OPT_IN_ENV}`);
+    }
+    if (typeof artifacts.requireWindowless !== "boolean") {
+      fail("userVisibleArtifacts.requireWindowless must be a boolean");
+    }
+    for (const key of ["samplesWithVisibleWindow", "visibleAppWindowsObserved"]) {
+      if (!Number.isInteger(artifacts[key]) || artifacts[key] < 0) {
+        fail(`userVisibleArtifacts.${key} must be a non-negative integer`);
+      }
+    }
+    if (
+      artifacts.trayIconsAddedTotal !== null &&
+      !Number.isInteger(artifacts.trayIconsAddedTotal)
+    ) {
+      fail("userVisibleArtifacts.trayIconsAddedTotal must be an integer or null");
+    }
+    if (
+      !Number.isInteger(artifacts.trayCheckAvailableSamples) ||
+      artifacts.trayCheckAvailableSamples < 0
+    ) {
+      fail("userVisibleArtifacts.trayCheckAvailableSamples must be a non-negative integer");
+    }
+    if (artifacts.requireWindowless === true) {
+      if (artifacts.samplesWithVisibleWindow !== 0) {
+        fail("userVisibleArtifacts.samplesWithVisibleWindow must be 0 when requireWindowless is true");
+      }
+      if (artifacts.trayIconsAddedTotal !== 0) {
+        fail("userVisibleArtifacts.trayIconsAddedTotal must be 0 when requireWindowless is true");
+      }
+    }
+  }
+
   for (const pattern of findSensitiveStrings(report)) {
     fail(`report must not contain sensitive pattern ${pattern}`);
   }
@@ -421,12 +544,23 @@ function machineEnvironment() {
   };
 }
 
-/** Default probe: one hidden Python child per sample, JSON over stdio. */
+/**
+ * Default probe: one hidden Python child per sample, JSON over stdio.
+ *
+ * The runner refuses to spawn anything unless the visible-window opt-in is
+ * explicitly granted (`options.allowVisibleWindow === true` or the
+ * `PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW` env var), because an opt-in run
+ * shows a visible window and a tray icon on the user's desktop.
+ */
 export function createProbeRunner(options = {}) {
   const pythonPath = options.pythonPath ?? "python";
   const helperPath = options.helperPath ?? PROBE_HELPER;
   const graceMs = options.graceMs ?? 20000;
+  const allowVisibleWindow = options.allowVisibleWindow;
   return async function runProbe(config) {
+    if (!visibleWindowOptInAllowed(allowVisibleWindow)) {
+      throw new BenchError("visible-window-opt-in-required", VISIBLE_WINDOW_OPT_IN_HINT);
+    }
     const payload = JSON.stringify(config);
     const budget = (config.timeoutMs ?? 20000) + graceMs;
     return await new Promise((resolve, reject) => {
@@ -454,8 +588,9 @@ export function createProbeRunner(options = {}) {
       });
       child.on("close", () => {
         clearTimeout(timer);
+        let parsed;
         try {
-          resolve(JSON.parse(stdout));
+          parsed = JSON.parse(stdout);
         } catch {
           reject(
             new BenchError(
@@ -463,7 +598,20 @@ export function createProbeRunner(options = {}) {
               stderr.trim() || stdout.slice(0, 400) || "probe produced no JSON",
             ),
           );
+          return;
         }
+        if (parsed && parsed.refused === "visible-window-opt-in-required") {
+          reject(
+            new BenchError(
+              "visible-window-opt-in-required",
+              typeof parsed.error === "string"
+                ? parsed.error
+                : VISIBLE_WINDOW_OPT_IN_HINT,
+            ),
+          );
+          return;
+        }
+        resolve(parsed);
       });
       child.stdin.end(payload);
     });
@@ -482,14 +630,32 @@ function assertProbeResult(result, index) {
     );
   }
   const window = result.window;
-  if (window === null || typeof window !== "object" || window.visible !== true) {
-    throw new BenchError("probe-failed", `${label}: main window was not visible`);
+  if (window === null || typeof window !== "object") {
+    throw new BenchError("probe-failed", `${label}: probe returned no app window`);
+  }
+  if (typeof window.className !== "string" || window.className === "") {
+    throw new BenchError("probe-failed", `${label}: app window class missing`);
   }
   if (window.title !== EXPECTED_WINDOW_TITLE) {
     throw new BenchError("probe-failed", `${label}: unexpected window title`);
   }
+  if (result.windowResponsive !== true) {
+    throw new BenchError(
+      "probe-failed",
+      `${label}: app window did not answer the WM_NULL ping`,
+    );
+  }
   if (result.processAliveAtReady !== true) {
     throw new BenchError("probe-failed", `${label}: process was not alive at ready`);
+  }
+  if (
+    !Array.isArray(result.rendererIpcProcesses) ||
+    result.rendererIpcProcesses.length === 0
+  ) {
+    throw new BenchError(
+      "probe-failed",
+      `${label}: renderer host IPC process was not observed`,
+    );
   }
   for (const key of ["startupMs", "windowReadyMs", "rendererIpcReadyMs"]) {
     if (!Number.isFinite(result[key]) || result[key] <= 0) {
@@ -545,6 +711,10 @@ function relativeOrBaseName(target) {
  * throws `BenchError` otherwise; no report file is written on failure.
  */
 export async function runBench(options = {}) {
+  const usesDefaultProbe = options.probeRunner === undefined;
+  if (usesDefaultProbe && !visibleWindowOptInAllowed(options.allowVisibleWindow)) {
+    throw new BenchError("visible-window-opt-in-required", VISIBLE_WINDOW_OPT_IN_HINT);
+  }
   const exePath = path.resolve(options.exePath ?? path.join(DESKTOP_ROOT, DEFAULT_EXE_RELATIVE));
   const samples = options.samples ?? REQUIRED_SAMPLE_COUNT;
   const ref = options.ref ?? "Ref-Dev";
@@ -553,7 +723,10 @@ export async function runBench(options = {}) {
   const timeoutMs = options.timeoutMs ?? 20000;
   const allowFewer = options.allowFewerThanRequired === true;
   const keepWorkDir = options.keepWorkDir === true;
-  const probeRunner = options.probeRunner ?? createProbeRunner();
+  const requireWindowless = options.requireWindowless === true;
+  const probeRunner =
+    options.probeRunner ??
+    createProbeRunner({ allowVisibleWindow: options.allowVisibleWindow });
   const readPe = options.readPe ?? readPeHeader;
   let gitInfo = options.gitInfo;
   if (gitInfo === undefined) {
@@ -595,6 +768,9 @@ export async function runBench(options = {}) {
       `executable is not a Windows GUI-subsystem binary (subsystem=${pe.subsystem})`,
     );
   }
+  const exeSha256 =
+    options.exeSha256 ??
+    createHash("sha256").update(readFileSync(exePath)).digest("hex");
 
   const createdWorkDir = options.workDir === undefined;
   const workDir =
@@ -621,6 +797,32 @@ export async function runBench(options = {}) {
       });
       assertProbeResult(result, index);
       const tree = result.processTree ?? {};
+      const visibleAppWindows = Array.isArray(result.visibleAppWindows)
+        ? result.visibleAppWindows.length
+        : 0;
+      const tray = result.tray ?? { available: false, added: null };
+      const trayCheckAvailable = tray.available === true;
+      const trayIconsAdded = Number.isInteger(tray.added) ? tray.added : null;
+      if (requireWindowless) {
+        if (visibleAppWindows > 0 || result.window.visible === true) {
+          throw new BenchError(
+            "visible-window-observed",
+            `sample ${index}: a visible app window was observed while --require-windowless is set`,
+          );
+        }
+        if (!trayCheckAvailable) {
+          throw new BenchError(
+            "tray-check-unavailable",
+            `sample ${index}: notification-area check unavailable; cannot prove zero tray icons under --require-windowless`,
+          );
+        }
+        if (trayIconsAdded !== 0) {
+          throw new BenchError(
+            "tray-icon-observed",
+            `sample ${index}: ${trayIconsAdded} tray icon(s) were added while --require-windowless is set`,
+          );
+        }
+      }
       sampleRecords.push({
         index,
         startupMs: result.startupMs,
@@ -628,6 +830,11 @@ export async function runBench(options = {}) {
         rendererIpcReadyMs: result.rendererIpcReadyMs,
         readyWindowTitle: result.window.title,
         readyWindowClass: result.window.className,
+        readyWindowVisible: result.window.visible === true,
+        windowResponsive: result.windowResponsive === true,
+        visibleAppWindows,
+        trayIconsAdded,
+        trayCheckAvailable,
         processAliveAtReady: result.processAliveAtReady,
         descendantProcesses: Array.isArray(tree.descendantNames)
           ? tree.descendantNames
@@ -661,6 +868,7 @@ export async function runBench(options = {}) {
       app: {
         exeName: path.basename(exePath),
         sizeBytes: pe.size,
+        sha256: exeSha256,
         pe: {
           machine: pe.machine,
           magic: pe.magic,
@@ -669,12 +877,12 @@ export async function runBench(options = {}) {
         },
       },
       signal: {
-        name: "window-visible-responsive-and-renderer-ipc",
+        name: "window-created-responsive-and-renderer-ipc",
         description:
-          "Time from process creation until the main window is visible, answers a read-only WM_NULL ping, and the renderer has executed its first host IPC call (observed as a node.exe descendant spawned by the host read-only PA adapter).",
+          "Time from process creation until the app window exists and answers a read-only WM_NULL ping, and the renderer has executed its first host IPC call (observed as a node.exe descendant spawned by the host read-only PA adapter). Window visibility is recorded as evidence only and is not required.",
         measurementStart: "immediately before CreateProcess of the release executable",
         measurementEnd:
-          "main window visible and responsive AND first node.exe descendant observed",
+          "app window created and responsive AND first node.exe descendant observed",
         pollIntervalMs: 3,
         limitations: [
           "OS file cache and WebView2 component cache are not dropped, so this is a cold-process start, not a cold-boot start.",
@@ -682,6 +890,10 @@ export async function runBench(options = {}) {
           "It does not measure first meaningful paint, layout, frame pacing, or IPC payload latency.",
           "Each sample creates a fresh WebView2 user-data folder, so first-run profile initialization is included.",
           "Polling adds up to one poll interval of latency to every sample.",
+          "Main-window visibility and tray-icon registration are recorded as evidence only; they are never readiness or pass conditions.",
+          "The probe exits the app by posting WM_QUIT to its GUI thread, so a clean exit code is not a claim about the app's normal user-initiated exit path.",
+          "Zero-popup evidence is snapshot-based (pre-launch window/process baseline, ppid-chain tree snapshot at readiness, post-exit descendant wait); a short-lived helper that exits before the snapshot or is reparented is not detected, and tray-icon counting is best-effort and reported unavailable when the notification-area toolbar is not found.",
+          "An opt-in run shows a visible window and a tray icon on the desktop for the duration of every sample.",
         ],
       },
       dataset: {
@@ -700,6 +912,28 @@ export async function runBench(options = {}) {
         leftoverDescendantsAfterExit: 0,
         cleanExitSamples: sampleRecords.length,
         descendantProcessNames: descendantNames,
+      },
+      userVisibleArtifacts: {
+        optInEnvVar: VISIBLE_WINDOW_OPT_IN_ENV,
+        requireWindowless,
+        samplesWithVisibleWindow: sampleRecords.filter(
+          (sample) => sample.readyWindowVisible || sample.visibleAppWindows > 0,
+        ).length,
+        visibleAppWindowsObserved: sampleRecords.reduce(
+          (total, sample) => total + sample.visibleAppWindows,
+          0,
+        ),
+        trayIconsAddedTotal: (() => {
+          const known = sampleRecords
+            .map((sample) => sample.trayIconsAdded)
+            .filter((value) => value !== null);
+          return known.length === 0
+            ? null
+            : known.reduce((total, value) => total + value, 0);
+        })(),
+        trayCheckAvailableSamples: sampleRecords.filter(
+          (sample) => sample.trayCheckAvailable,
+        ).length,
       },
     };
 
@@ -776,6 +1010,9 @@ function parseArgs(argv) {
       case "--allow-fewer-than-30":
         options.allowFewerThanRequired = true;
         break;
+      case "--require-windowless":
+        options.requireWindowless = true;
+        break;
       default:
         throw new BenchError("invalid-arguments", `unknown argument: ${arg}`);
     }
@@ -799,6 +1036,9 @@ function buildCommandLine(options) {
   if (options.timeoutMs !== undefined) {
     parts.push("--timeout-ms", String(options.timeoutMs));
   }
+  if (options.requireWindowless === true) {
+    parts.push("--require-windowless");
+  }
   return parts.join(" ");
 }
 
@@ -819,6 +1059,7 @@ async function main(argv) {
         p95Ms: report.stats.p95Ms,
         minMs: report.stats.minMs,
         maxMs: report.stats.maxMs,
+        userVisibleArtifacts: report.userVisibleArtifacts,
         outPath,
       },
       null,
@@ -835,7 +1076,12 @@ if (invokedDirectly) {
   main(process.argv.slice(2)).catch((error) => {
     const code = error instanceof BenchError ? error.code : "unexpected";
     process.stderr.write(`bench-startup failed (${code}): ${error.message}\n`);
-    process.exitCode =
-      code === "missing-executable" || code === "invalid-arguments" ? 2 : 1;
+    if (code === "visible-window-opt-in-required") {
+      process.exitCode = 3;
+    } else if (code === "missing-executable" || code === "invalid-arguments") {
+      process.exitCode = 2;
+    } else {
+      process.exitCode = 1;
+    }
   });
 }

@@ -4,19 +4,28 @@ This helper is standard-library-only and never captures the screen, injects
 input, changes display modes, or touches other processes. It:
 
 1. parses the PE header (read-only) to confirm a GUI-subsystem binary;
-2. launches the executable with an isolated environment and measures the time
-   from process creation until the main window is visible, its message loop
-   answers `WM_NULL`, and the renderer has executed its first host IPC call
-   (observed read-only as a `node.exe` descendant spawned by the host's
-   read-only PA adapter);
-3. enumerates the process tree and top-level windows owned by that tree to
-   record console/popup windows and expected WebView2/PA children;
-4. asks the application's own GUI thread to exit (`WM_QUIT`) and verifies the
+2. **refuses to launch by default**: the current desktop host always creates a
+   visible main window and registers a tray icon on the user's desktop, so the
+   probe only launches when the explicit opt-in environment variable
+   `PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW` is set to a truthy value (`1`,
+   `true`, `yes`, `on`). Without it no process is created at all;
+3. with opt-in, launches the executable with an isolated environment and
+   measures the time from process creation until the app window exists and
+   answers a read-only `WM_NULL` ping and the renderer has executed its first
+   host IPC call (observed read-only as a `node.exe` descendant spawned by the
+   host's read-only PA adapter). **Window visibility is recorded as evidence
+   but is never a readiness or pass condition**;
+4. enumerates the process tree and top-level windows owned by that tree to
+   record console windows, newly created visible windows that are not the app's
+   own window, and expected WebView2/PA children; also records a best-effort
+   read-only notification-area count before and after the run;
+5. asks the application's own GUI thread to exit (`WM_QUIT`) and verifies the
    exit code and that no descendant processes remain.
 
 Usage:
     python -I -B win_probe.py launch < config.json
     python -I -B win_probe.py pe --exe <path>
+    python -I -B win_probe.py self-test
 """
 
 from __future__ import annotations
@@ -30,6 +39,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Mapping
 
 if os.name != "nt":
     raise SystemExit("desktop probe is Windows-only")
@@ -40,12 +50,16 @@ WM_CLOSE = 0x0010
 WM_QUIT = 0x0012
 SMTO_ABORTIFHUNG = 0x0002
 TH32CS_SNAPPROCESS = 0x00000002
+TB_BUTTONCOUNT = 0x0418
+OPT_IN_ENV = "PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW"
+OPT_IN_VALUES = {"1", "true", "yes", "on"}
 CONSOLE_WINDOW_CLASSES = {
     "ConsoleWindowClass",
     "CASCADIA_HOSTING_WINDOW_CLASS",
     "PseudoConsoleWindow",
 }
 INTERNAL_WINDOW_CLASSES = {"Tao Thread Event Target"}
+APP_WINDOW_CLASSES = {"Tauri Window"}
 CONSOLE_PROCESS_NAMES = {
     "conhost.exe",
     "cmd.exe",
@@ -54,6 +68,11 @@ CONSOLE_PROCESS_NAMES = {
     "windowsterminal.exe",
     "openconsole.exe",
 }
+OPT_IN_HINT = (
+    "refusing to launch the desktop app: it always creates a visible main "
+    "window and registers a tray icon on the user's desktop; set "
+    f"{OPT_IN_ENV}=1 to opt in explicitly"
+)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -76,6 +95,15 @@ user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetWindowTextW.restype = ctypes.c_int
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
 user32.IsWindowVisible.restype = wintypes.BOOL
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
+user32.FindWindowExW.argtypes = [
+    wintypes.HWND,
+    wintypes.HWND,
+    wintypes.LPCWSTR,
+    wintypes.LPCWSTR,
+]
+user32.FindWindowExW.restype = wintypes.HWND
 user32.SendMessageTimeoutW.argtypes = [
     wintypes.HWND,
     wintypes.UINT,
@@ -133,6 +161,111 @@ kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
 
 
+# --------------------------------------------------------------------------
+# Pure decision logic (covered by `self-test`; no OS side effects)
+# --------------------------------------------------------------------------
+
+
+def visible_window_opt_in(env: Mapping[str, str] | None = None) -> bool:
+    """True only when the explicit visible-window opt-in is set to a truthy value."""
+    source = os.environ if env is None else env
+    raw = source.get(OPT_IN_ENV)
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in OPT_IN_VALUES
+
+
+def readiness_satisfied(
+    window: dict[str, object] | None,
+    responsive: bool,
+    ipc_ready: bool,
+    require_ipc: bool,
+) -> bool:
+    """Readiness depends on window existence + responsiveness + renderer IPC.
+
+    Window visibility is deliberately absent: a hidden but created and
+    responsive window is ready, and a visible window is not required.
+    """
+    if window is None or not responsive:
+        return False
+    if require_ipc and not ipc_ready:
+        return False
+    return True
+
+
+def classify_windows(
+    windows: list[dict[str, object]],
+    visible_before_hwnds: set[int],
+    console_classes: set[str] | None = None,
+    internal_classes: set[str] | None = None,
+    app_classes: set[str] | None = None,
+) -> dict[str, list[dict[str, object]]]:
+    """Split observed windows into console / expected app / unexpected visible."""
+    console_set = CONSOLE_WINDOW_CLASSES if console_classes is None else console_classes
+    internal_set = INTERNAL_WINDOW_CLASSES if internal_classes is None else internal_classes
+    app_set = APP_WINDOW_CLASSES if app_classes is None else app_classes
+    before = {int(hwnd) for hwnd in visible_before_hwnds}
+    console = [window for window in windows if window["className"] in console_set]
+    visible_app = [
+        window
+        for window in windows
+        if window["visible"] and window["className"] in app_set
+    ]
+    new_visible = [
+        window
+        for window in windows
+        if window["visible"] and int(window["hwnd"]) not in before
+    ]
+    unexpected = [
+        window
+        for window in new_visible
+        if window["className"] not in app_set
+        and window["className"] not in internal_set
+    ]
+    return {
+        "consoleWindows": console,
+        "visibleAppWindows": visible_app,
+        "newVisibleWindows": new_visible,
+        "unexpectedVisibleWindows": unexpected,
+    }
+
+
+def probe_ok(evidence: Mapping[str, object]) -> bool:
+    """Pass condition; window visibility is never part of it."""
+    return bool(
+        evidence.get("processAliveAtReady") is True
+        and evidence.get("cleanExit") is True
+        and evidence.get("consoleWindowsCount", 1) == 0
+        and evidence.get("consoleChildProcessesCount", 1) == 0
+        and evidence.get("unexpectedVisibleWindowsCount", 1) == 0
+        and evidence.get("leftoverDescendantsCount", 1) == 0
+    )
+
+
+def tray_delta(before: Mapping[str, object], after: Mapping[str, object]) -> dict[str, object]:
+    """Read-only notification-area icon delta; `added` is None when unavailable."""
+    if before.get("available") is True and after.get("available") is True:
+        before_count = int(before["count"])
+        after_count = int(after["count"])
+        return {
+            "available": True,
+            "before": before_count,
+            "after": after_count,
+            "added": after_count - before_count,
+        }
+    return {
+        "available": False,
+        "before": before.get("count"),
+        "after": after.get("count"),
+        "added": None,
+    }
+
+
+# --------------------------------------------------------------------------
+# Read-only OS inspection
+# --------------------------------------------------------------------------
+
+
 def parse_pe_header(executable: Path) -> dict[str, int]:
     """Read only the PE/COFF/optional header fields needed for verification."""
     with executable.open("rb") as handle:
@@ -146,7 +279,7 @@ def parse_pe_header(executable: Path) -> dict[str, int]:
             raise ValueError("missing PE signature")
         machine = struct.unpack_from("<H", coff, 4)[0]
         optional_size = struct.unpack_from("<H", coff, 20)[0]
-        if optional_size < 70:
+        if optional_size < 72:
             raise ValueError("optional header is too short")
         optional = handle.read(optional_size)
     magic = struct.unpack_from("<H", optional, 0)[0]
@@ -226,13 +359,14 @@ def window_info(hwnd: int) -> dict[str, object]:
     }
 
 
-def list_top_level_windows(pids: set[int]) -> list[dict[str, object]]:
+def list_top_level_windows(pids: set[int] | None) -> list[dict[str, object]]:
+    """Enumerate top-level windows; `pids=None` returns every window."""
     windows: list[dict[str, object]] = []
 
     @EnumWindowsProc
     def callback(hwnd: int, _lparam: int) -> bool:
         info = window_info(hwnd)
-        if int(info["pid"]) in pids:
+        if pids is None or int(info["pid"]) in pids:
             windows.append(info)
         return True
 
@@ -263,6 +397,47 @@ def is_responsive(hwnd: int, timeout_ms: int = 250) -> bool:
     return bool(ok)
 
 
+def tray_toolbar_hwnd() -> int:
+    """Locate the notification-area toolbar (read-only lookup, no messages sent)."""
+    tray = user32.FindWindowW("Shell_TrayWnd", None)
+    if not tray:
+        return 0
+    notify = user32.FindWindowExW(tray, None, "TrayNotifyWnd", None)
+    if not notify:
+        return 0
+    pager = user32.FindWindowExW(notify, None, "SysPager", None)
+    if not pager:
+        return 0
+    return int(user32.FindWindowExW(pager, None, "ToolbarWindow32", None) or 0)
+
+
+def tray_icon_count() -> dict[str, object]:
+    """Read-only count of notification-area buttons via TB_BUTTONCOUNT.
+
+    Sends only a pointer-free read-only toolbar message to the shell toolbar
+    window with a 500 ms timeout; never writes memory or injects input. Returns
+    `available: false` when the taskbar layout does not expose this toolbar.
+    """
+    hwnd = tray_toolbar_hwnd()
+    if not hwnd:
+        return {
+            "available": False,
+            "count": None,
+            "error": "notification area toolbar not found",
+        }
+    result = ctypes.c_size_t(0)
+    ok = user32.SendMessageTimeoutW(
+        hwnd, TB_BUTTONCOUNT, 0, 0, SMTO_ABORTIFHUNG, 500, ctypes.byref(result)
+    )
+    if not ok:
+        return {
+            "available": False,
+            "count": None,
+            "error": f"TB_BUTTONCOUNT failed: {ctypes.get_last_error()}",
+        }
+    return {"available": True, "count": int(result.value), "error": None}
+
+
 def post_thread_message(thread_id: int, message: int) -> bool:
     return bool(user32.PostThreadMessageW(thread_id, message, 0, 0))
 
@@ -284,6 +459,12 @@ def elapsed_ms(start_ns: int) -> float:
 
 
 def launch(config: dict[str, object]) -> dict[str, object]:
+    if not visible_window_opt_in():
+        return {
+            "ok": False,
+            "refused": "visible-window-opt-in-required",
+            "error": OPT_IN_HINT,
+        }
     exe = Path(str(config["exe"]))
     if not exe.is_file():
         return {"ok": False, "error": "missing executable"}
@@ -299,6 +480,14 @@ def launch(config: dict[str, object]) -> dict[str, object]:
     env = os.environ.copy()
     for key, value in overrides.items():
         env[str(key)] = str(value)
+
+    visible_before = {
+        int(window["hwnd"])
+        for window in list_top_level_windows(None)
+        if window["visible"]
+    }
+    pids_before = {int(item["pid"]) for item in list_processes()}
+    tray_before = tray_icon_count()
 
     start_ns = time.perf_counter_ns()
     try:
@@ -319,9 +508,11 @@ def launch(config: dict[str, object]) -> dict[str, object]:
         "ok": False,
         "pid": pid,
         "exeName": exe.name,
+        "visibleWindowOptIn": True,
     }
     main_window: dict[str, object] | None = None
     main_hwnd = 0
+    window_responsive = False
     window_ready_ns: int | None = None
     ipc_ready_ns: int | None = None
     ipc_seen: list[dict[str, object]] = []
@@ -336,13 +527,18 @@ def launch(config: dict[str, object]) -> dict[str, object]:
                 return result
             if main_window is None:
                 for window in list_top_level_windows({pid}):
-                    if not window["visible"] or window["title"] != expected_title:
+                    is_app_window = (
+                        window["className"] in APP_WINDOW_CLASSES
+                        or window["title"] == expected_title
+                    )
+                    if not is_app_window:
                         continue
                     hwnd = int(window["hwnd"])
                     if is_responsive(hwnd):
                         window_ready_ns = time.perf_counter_ns()
                         main_window = window
                         main_hwnd = hwnd
+                        window_responsive = True
                         break
             elif require_ipc and ipc_ready_ns is None:
                 descendants = descendant_processes(pid, list_processes())
@@ -354,15 +550,20 @@ def launch(config: dict[str, object]) -> dict[str, object]:
                 if matched:
                     ipc_ready_ns = time.perf_counter_ns()
                     ipc_seen = matched
-            if main_window is not None and (
-                not require_ipc or ipc_ready_ns is not None
+            if readiness_satisfied(
+                main_window,
+                window_responsive,
+                ipc_ready_ns is not None,
+                require_ipc,
             ):
                 break
             time.sleep(0.003)
-        if main_window is None:
-            result["error"] = "timeout waiting for visible responsive main window"
+        if main_window is None or window_ready_ns is None:
+            result["error"] = "timeout waiting for a responsive app window"
             return result
-        if require_ipc and ipc_ready_ns is None:
+        if not readiness_satisfied(
+            main_window, window_responsive, ipc_ready_ns is not None, require_ipc
+        ):
             result["error"] = (
                 f"timeout waiting for renderer host IPC ({ipc_process} descendant)"
             )
@@ -386,6 +587,7 @@ def launch(config: dict[str, object]) -> dict[str, object]:
         )
         result["rendererIpcProcesses"] = ipc_seen
         result["window"] = main_window
+        result["windowResponsive"] = window_responsive
         result["childWindows"] = list_child_windows(main_hwnd)
         result["processAliveAtReady"] = proc.poll() is None
 
@@ -393,29 +595,26 @@ def launch(config: dict[str, object]) -> dict[str, object]:
         descendants = descendant_processes(pid, snapshot)
         tree_pids = {pid} | {int(item["pid"]) for item in descendants}
         windows = list_top_level_windows(tree_pids)
-        console_windows = [
-            window
-            for window in windows
-            if window["className"] in CONSOLE_WINDOW_CLASSES
-        ]
-        unexpected_visible = [
-            window
-            for window in windows
-            if window["visible"]
-            and int(window["hwnd"]) != main_hwnd
-            and window["className"] not in INTERNAL_WINDOW_CLASSES
-        ]
+        classified = classify_windows(windows, visible_before)
+        console_windows = classified["consoleWindows"]
+        unexpected_visible = classified["unexpectedVisibleWindows"]
+        visible_app = classified["visibleAppWindows"]
         console_children = [
             item
             for item in descendants
             if str(item["name"]).lower() in CONSOLE_PROCESS_NAMES
         ]
+        tray_after = tray_icon_count()
+        tray = tray_delta(tray_before, tray_after)
         result["windows"] = windows
         result["visibleTopLevelWindows"] = [
             window for window in windows if window["visible"]
         ]
+        result["visibleAppWindows"] = visible_app
+        result["newVisibleWindows"] = classified["newVisibleWindows"]
         result["unexpectedVisibleWindows"] = unexpected_visible
         result["consoleWindows"] = console_windows
+        result["tray"] = tray
         result["processTree"] = {
             "root": {"pid": pid, "name": exe.name},
             "descendants": descendants,
@@ -465,14 +664,22 @@ def launch(config: dict[str, object]) -> dict[str, object]:
                 break
             time.sleep(0.05)
         result["leftoverDescendants"] = leftover
-        ok = (
-            bool(main_window["visible"])
-            and bool(result["processAliveAtReady"])
-            and clean_exit
-            and not console_windows
-            and not console_children
-            and not unexpected_visible
-            and not leftover
+        # Evidence-only: processes that appeared during the run and are still
+        # alive after exit (catches orphans outside the ppid-chain snapshot).
+        result["postExitNewProcesses"] = [
+            {"pid": int(item["pid"]), "name": str(item["name"])}
+            for item in list_processes()
+            if int(item["pid"]) not in pids_before
+        ][:50]
+        ok = probe_ok(
+            {
+                "processAliveAtReady": result["processAliveAtReady"],
+                "cleanExit": clean_exit,
+                "consoleWindowsCount": len(console_windows),
+                "consoleChildProcessesCount": len(console_children),
+                "unexpectedVisibleWindowsCount": len(unexpected_visible),
+                "leftoverDescendantsCount": len(leftover),
+            }
         )
         result["ok"] = ok
         if not ok:
@@ -488,6 +695,136 @@ def launch(config: dict[str, object]) -> dict[str, object]:
                 proc.wait(timeout=5.0)
             except OSError:
                 pass
+
+
+def self_test() -> dict[str, object]:
+    """Pure-logic self-test; never launches a process or touches the desktop."""
+    failures: list[str] = []
+
+    def check(name: str, condition: bool) -> None:
+        if not condition:
+            failures.append(name)
+
+    check("opt-in: absent env refused", visible_window_opt_in({}) is False)
+    check("opt-in: '0' refused", visible_window_opt_in({OPT_IN_ENV: "0"}) is False)
+    check("opt-in: 'no' refused", visible_window_opt_in({OPT_IN_ENV: "no"}) is False)
+    check("opt-in: '1' allowed", visible_window_opt_in({OPT_IN_ENV: "1"}) is True)
+    check(
+        "opt-in: ' TRUE ' allowed",
+        visible_window_opt_in({OPT_IN_ENV: " TRUE "}) is True,
+    )
+
+    # Refusal must happen before any process is created.
+    original_popen = subprocess.Popen
+    spawn_attempts: list[object] = []
+
+    def forbidden_popen(*args: object, **kwargs: object) -> object:
+        spawn_attempts.append((args, kwargs))
+        raise AssertionError("Popen must not be called without opt-in")
+
+    saved = os.environ.pop(OPT_IN_ENV, None)
+    try:
+        subprocess.Popen = forbidden_popen  # type: ignore[assignment]
+        refusal = launch({"exe": "synthetic-missing.exe"})
+    finally:
+        subprocess.Popen = original_popen  # type: ignore[assignment]
+        if saved is not None:
+            os.environ[OPT_IN_ENV] = saved
+    check(
+        "refusal: refused code",
+        refusal.get("refused") == "visible-window-opt-in-required",
+    )
+    check("refusal: no spawn attempt", not spawn_attempts)
+
+    hidden = {
+        "hwnd": 1,
+        "className": "Tauri Window",
+        "title": "Personal HQ",
+        "visible": False,
+    }
+    visible = {**hidden, "visible": True}
+    check(
+        "readiness: hidden responsive window with ipc is ready",
+        readiness_satisfied(hidden, True, True, True) is True,
+    )
+    check(
+        "readiness: visible window without ipc is not ready",
+        readiness_satisfied(visible, True, False, True) is False,
+    )
+    check(
+        "readiness: unresponsive window is not ready",
+        readiness_satisfied(hidden, False, True, True) is False,
+    )
+    check(
+        "readiness: missing window is not ready",
+        readiness_satisfied(None, True, True, True) is False,
+    )
+
+    windows = [
+        {"hwnd": 1, "className": "Tauri Window", "title": "Personal HQ", "visible": True},
+        {"hwnd": 2, "className": "Tao Thread Event Target", "title": "", "visible": True},
+        {"hwnd": 3, "className": "ConsoleWindowClass", "title": "console", "visible": False},
+        {"hwnd": 4, "className": "SomePopup", "title": "popup", "visible": True},
+    ]
+    classified = classify_windows(windows, set())
+    check(
+        "classify: only unknown visible window is unexpected",
+        [w["hwnd"] for w in classified["unexpectedVisibleWindows"]] == [4],
+    )
+    check(
+        "classify: console window detected",
+        [w["hwnd"] for w in classified["consoleWindows"]] == [3],
+    )
+    check(
+        "classify: visible app windows recorded",
+        [w["hwnd"] for w in classified["visibleAppWindows"]] == [1],
+    )
+    check(
+        "classify: pre-existing visible window ignored",
+        classify_windows(windows, {4})["unexpectedVisibleWindows"] == [],
+    )
+
+    base = {
+        "processAliveAtReady": True,
+        "cleanExit": True,
+        "consoleWindowsCount": 0,
+        "consoleChildProcessesCount": 0,
+        "unexpectedVisibleWindowsCount": 0,
+        "leftoverDescendantsCount": 0,
+    }
+    check("probe_ok: hidden window is acceptable", probe_ok(base) is True)
+    check(
+        "probe_ok: console window fails",
+        probe_ok({**base, "consoleWindowsCount": 1}) is False,
+    )
+    check(
+        "probe_ok: unexpected visible window fails",
+        probe_ok({**base, "unexpectedVisibleWindowsCount": 1}) is False,
+    )
+    check(
+        "probe_ok: leftover descendants fail",
+        probe_ok({**base, "leftoverDescendantsCount": 1}) is False,
+    )
+    check(
+        "probe_ok: unclean exit fails",
+        probe_ok({**base, "cleanExit": False}) is False,
+    )
+    check(
+        "probe_ok: console child process fails",
+        probe_ok({**base, "consoleChildProcessesCount": 1}) is False,
+    )
+
+    check(
+        "tray: delta computed",
+        tray_delta({"available": True, "count": 5}, {"available": True, "count": 7})["added"]
+        == 2,
+    )
+    check(
+        "tray: unavailable yields None",
+        tray_delta({"available": False, "count": None}, {"available": True, "count": 7})["added"]
+        is None,
+    )
+    return {"ok": not failures, "failures": failures}
 
 
 def main(argv: list[str]) -> int:
@@ -506,6 +843,10 @@ def main(argv: list[str]) -> int:
             return 1
         print(json.dumps({"ok": True, "pe": header}, sort_keys=True))
         return 0
+    if mode == "self-test":
+        report = self_test()
+        print(json.dumps(report, sort_keys=True))
+        return 0 if report["ok"] else 1
     if mode == "launch":
         raw = sys.stdin.read()
         try:
@@ -518,6 +859,8 @@ def main(argv: list[str]) -> int:
             return 2
         result = launch(config)
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        if result.get("refused") == "visible-window-opt-in-required":
+            return 3
         return 0 if result.get("ok") else 1
     print(json.dumps({"ok": False, "error": f"unknown mode: {mode}"}))
     return 2

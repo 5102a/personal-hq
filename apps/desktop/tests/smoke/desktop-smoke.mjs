@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * M1-07 read-only end-to-end smoke for the built Personal HQ desktop app.
  *
@@ -8,23 +7,37 @@
  * read-only through OS process/window/PE inspection, asks the app's own GUI
  * thread to exit, and verifies:
  * - GUI-subsystem PE header (no console window allocation);
- * - main window visible and responsive; renderer executed its first host IPC;
+ * - app window created and responsive to a read-only WM_NULL ping; renderer
+ *   executed its first host IPC (visibility is recorded as evidence only);
  * - zero console windows, zero unexpected visible windows, zero console child
  *   processes (process-tree evidence included);
  * - clean exit with code 0 and zero leftover descendant processes;
  * - renderer constraints via the existing ESLint rules (no direct loopback
  *   fetch/WebSocket/EventSource, no `dangerouslySetInnerHTML`).
  *
+ * Visibility disclosure (host safety):
+ * - the current desktop host always creates a visible main window and
+ *   registers a tray icon on the user's desktop, so this script REFUSES to run
+ *   by default (exit code 3, no process is created);
+ * - an opt-in run requires `PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW=1` (or
+ *   `true`/`yes`/`on`) in the environment, which will show a visible
+ *   `Personal HQ` window and a tray icon on the desktop while the smoke runs;
+ * - `--require-windowless` additionally requires zero visible app windows and
+ *   zero tray icons added (fail-closed when the tray check is unavailable;
+ *   expected to fail on this host).
+ *
  * It never captures the screen, injects input, changes display modes, builds
  * or installs anything, or modifies the default GUI behavior.
  *
  * Usage:
- *   node tests/smoke/desktop-smoke.mjs [--out <file>] [--exe <path>]
+ *   PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW=1 node tests/smoke/desktop-smoke.mjs
+ *                                      [--out <file>] [--exe <path>]
  *                                      [--seed n] [--log-lines n]
  *                                      [--timeout-ms n] [--work-dir <dir>]
- *                                      [--keep-work-dir]
+ *                                      [--keep-work-dir] [--require-windowless]
  */
 
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -35,8 +48,11 @@ import {
   DESKTOP_ROOT,
   EXPECTED_PE,
   EXPECTED_WINDOW_TITLE,
+  VISIBLE_WINDOW_OPT_IN_ENV,
+  VISIBLE_WINDOW_OPT_IN_HINT,
   createProbeRunner,
   readPeHeader,
+  visibleWindowOptInAllowed,
 } from "../../scripts/bench-startup.mjs";
 import {
   DATASET_SCHEMA,
@@ -133,13 +149,20 @@ async function defaultLintRunner(desktopRoot) {
  * Probe/lint assertion failures are returned in the summary (`ok: false`).
  */
 export async function runDesktopSmoke(options = {}) {
+  const usesDefaultProbe = options.probeRunner === undefined;
+  if (usesDefaultProbe && !visibleWindowOptInAllowed(options.allowVisibleWindow)) {
+    throw new SmokeError("visible-window-opt-in-required", VISIBLE_WINDOW_OPT_IN_HINT);
+  }
   const exePath = path.resolve(
     options.exePath ?? path.join(DESKTOP_ROOT, DEFAULT_EXE_RELATIVE),
   );
   const seed = options.seed ?? DEFAULT_SEED;
   const logLines = options.logLines ?? DEFAULT_LOG_LINES;
   const timeoutMs = options.timeoutMs ?? 20000;
-  const probeRunner = options.probeRunner ?? createProbeRunner();
+  const requireWindowless = options.requireWindowless === true;
+  const probeRunner =
+    options.probeRunner ??
+    createProbeRunner({ allowVisibleWindow: options.allowVisibleWindow });
   const readPe = options.readPe ?? readPeHeader;
   const lintRunner = options.lintRunner ?? defaultLintRunner;
   const markupScanner = options.markupScanner ?? scanRendererMarkup;
@@ -152,6 +175,9 @@ export async function runDesktopSmoke(options = {}) {
     );
   }
   const pe = readPe(exePath);
+  const exeSha256 =
+    options.exeSha256 ??
+    createHash("sha256").update(readFileSync(exePath)).digest("hex");
   const peGuiSubsystem =
     pe.machine === EXPECTED_PE.machine &&
     pe.magic === EXPECTED_PE.magic &&
@@ -180,6 +206,13 @@ export async function runDesktopSmoke(options = {}) {
     const markup = markupScanner(DESKTOP_ROOT);
 
     const tree = probe.processTree ?? {};
+    const tray = probe.tray ?? { available: false, added: null };
+    const visibleAppWindows = Array.isArray(probe.visibleAppWindows)
+      ? probe.visibleAppWindows
+      : [];
+    const newVisibleWindows = Array.isArray(probe.newVisibleWindows)
+      ? probe.newVisibleWindows
+      : [];
     const checks = {
       peGuiSubsystem,
       rendererIpcObserved:
@@ -187,9 +220,11 @@ export async function runDesktopSmoke(options = {}) {
         Array.isArray(probe.rendererIpcProcesses) &&
         probe.rendererIpcProcesses.length > 0,
       processAliveAtReady: probe.processAliveAtReady === true,
-      mainWindowVisibleAndResponsive:
-        probe.window?.visible === true &&
-        probe.window?.title === EXPECTED_WINDOW_TITLE,
+      appWindowCreatedAndResponsive:
+        probe.window !== null &&
+        typeof probe.window === "object" &&
+        probe.window.title === EXPECTED_WINDOW_TITLE &&
+        probe.windowResponsive === true,
       zeroConsoleWindows:
         Array.isArray(probe.consoleWindows) && probe.consoleWindows.length === 0,
       zeroUnexpectedVisibleWindows:
@@ -207,12 +242,27 @@ export async function runDesktopSmoke(options = {}) {
       rendererNoRestrictedNetworkOrMarkup:
         rendererLint.restrictedSyntaxMessages === 0 && markup.occurrences === 0,
     };
+    if (requireWindowless) {
+      checks.zeroVisibleAppWindows =
+        visibleAppWindows.length === 0 && probe.window?.visible !== true;
+      checks.zeroTrayIconsAdded =
+        tray.available === true && tray.added === 0;
+    }
     const ok = probe.ok === true && Object.values(checks).every(Boolean);
     const summary = {
       schema: SMOKE_SCHEMA,
       ok,
       generatedAt: new Date().toISOString(),
       exeName: path.basename(exePath),
+      exeSha256,
+      requireWindowless,
+      userVisibleArtifacts: {
+        optInEnvVar: VISIBLE_WINDOW_OPT_IN_ENV,
+        visibleAppWindows: visibleAppWindows.length,
+        newVisibleWindows: newVisibleWindows.length,
+        trayCheckAvailable: tray.available === true,
+        trayIconsAdded: Number.isInteger(tray.added) ? tray.added : null,
+      },
       pe: {
         sizeBytes: pe.size,
         machine: pe.machine,
@@ -230,9 +280,14 @@ export async function runDesktopSmoke(options = {}) {
       windowReadyMs: probe.windowReadyMs ?? null,
       rendererIpcReadyMs: probe.rendererIpcReadyMs ?? null,
       window: probe.window ?? null,
+      windowResponsive: probe.windowResponsive === true,
       visibleTopLevelWindows: probe.visibleTopLevelWindows ?? [],
+      visibleAppWindows,
+      newVisibleWindows,
       consoleWindows: probe.consoleWindows ?? [],
       unexpectedVisibleWindows: probe.unexpectedVisibleWindows ?? [],
+      tray,
+      postExitNewProcesses: probe.postExitNewProcesses ?? [],
       processTree: {
         root: tree.root ?? null,
         descendantNames: tree.descendantNames ?? [],
@@ -300,6 +355,9 @@ function parseArgs(argv) {
       case "--keep-work-dir":
         options.keepWorkDir = true;
         break;
+      case "--require-windowless":
+        options.requireWindowless = true;
+        break;
       default:
         throw new SmokeError("invalid-arguments", `unknown argument: ${arg}`);
     }
@@ -319,7 +377,12 @@ if (invokedDirectly) {
   } catch (error) {
     const code = error instanceof SmokeError ? error.code : "unexpected";
     process.stderr.write(`desktop-smoke failed (${code}): ${error.message}\n`);
-    process.exitCode =
-      code === "missing-executable" || code === "invalid-arguments" ? 2 : 1;
+    if (code === "visible-window-opt-in-required") {
+      process.exitCode = 3;
+    } else if (code === "missing-executable" || code === "invalid-arguments") {
+      process.exitCode = 2;
+    } else {
+      process.exitCode = 1;
+    }
   }
 }

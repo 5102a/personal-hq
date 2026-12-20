@@ -10,6 +10,7 @@ import {
   REQUIRED_SAMPLE_COUNT,
   REF_LABELS,
   computeStats,
+  createProbeRunner,
   findSensitiveStrings,
   runBench,
   validateBenchReport,
@@ -51,19 +52,24 @@ function makeFakeExe(): string {
 }
 
 function probeResult(startupMs: number, overrides: Record<string, unknown> = {}) {
+  const window = {
+    hwnd: 1,
+    pid: 2,
+    className: "Tauri Window",
+    title: "Personal HQ",
+    visible: true,
+  };
   return {
     ok: true,
     startupMs,
     windowReadyMs: Math.min(startupMs, 120),
     rendererIpcReadyMs: startupMs,
     rendererIpcProcesses: [{ pid: 4, ppid: 2, name: "node.exe" }],
-    window: {
-      hwnd: 1,
-      pid: 2,
-      className: "Tauri Window",
-      title: "Personal HQ",
-      visible: true,
-    },
+    window,
+    windowResponsive: true,
+    visibleAppWindows: [window],
+    newVisibleWindows: [window],
+    tray: { available: true, before: 5, after: 6, added: 1 },
     processAliveAtReady: true,
     consoleWindows: [],
     unexpectedVisibleWindows: [],
@@ -80,6 +86,33 @@ function probeResult(startupMs: number, overrides: Record<string, unknown> = {})
     leftoverDescendants: [],
     ...overrides,
   };
+}
+
+function hiddenProbeResult(startupMs: number, overrides: Record<string, unknown> = {}) {
+  const window = {
+    hwnd: 1,
+    pid: 2,
+    className: "Tauri Window",
+    title: "Personal HQ",
+    visible: false,
+  };
+  return probeResult(startupMs, {
+    window,
+    visibleAppWindows: [],
+    newVisibleWindows: [],
+    tray: { available: true, before: 5, after: 5, added: 0 },
+    ...overrides,
+  });
+}
+
+function envWithoutOptIn(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW;
+  return env;
+}
+
+function envWithOptIn(): NodeJS.ProcessEnv {
+  return { ...envWithoutOptIn(), PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW: "1" };
 }
 
 async function runWithFakeProbe(
@@ -189,6 +222,17 @@ describe("validateBenchReport", () => {
         ...copy,
         app: { ...(copy.app as object), pe: { subsystem: 3 } },
       }),
+      (copy: Record<string, unknown>) => ({
+        ...copy,
+        app: { ...(copy.app as object), sha256: "not-a-digest" },
+      }),
+      (copy: Record<string, unknown>) => ({
+        ...copy,
+        userVisibleArtifacts: {
+          ...(copy.userVisibleArtifacts as object),
+          requireWindowless: true,
+        },
+      }),
       (copy: Record<string, unknown>) => ({ ...copy, command: "" }),
     ];
     for (const mutate of broken) {
@@ -257,12 +301,127 @@ describe("runBench with a fake probe", () => {
     expect(REQUIRED_SAMPLE_COUNT).toBe(30);
   });
 
+  it("records visibility and tray evidence in userVisibleArtifacts", async () => {
+    const { report } = await runWithFakeProbe();
+    expect(report.userVisibleArtifacts).toEqual({
+      optInEnvVar: "PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW",
+      requireWindowless: false,
+      samplesWithVisibleWindow: 3,
+      visibleAppWindowsObserved: 3,
+      trayIconsAddedTotal: 3,
+      trayCheckAvailableSamples: 3,
+    });
+    expect(report.app.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(report.samples[0].readyWindowVisible).toBe(true);
+    expect(report.samples[0].windowResponsive).toBe(true);
+  });
+
+  it("accepts a hidden app window: visibility is evidence, not a pass condition", async () => {
+    const workDir = makeTempDir();
+    const outPath = path.join(workDir, "report.json");
+    const { report } = await runBench({
+      exePath: makeFakeExe(),
+      samples: 2,
+      allowFewerThanRequired: true,
+      workDir,
+      outPath,
+      readPe: () => FAKE_PE,
+      gitInfo: GIT_INFO,
+      environment: ENVIRONMENT,
+      logLines: 50,
+      probeRunner: async () => hiddenProbeResult(400),
+    });
+    expect(report.samples.every((sample: { readyWindowVisible: boolean }) => sample.readyWindowVisible === false)).toBe(true);
+    expect(report.userVisibleArtifacts.samplesWithVisibleWindow).toBe(0);
+    expect(report.userVisibleArtifacts.trayIconsAddedTotal).toBe(0);
+    expect(validateBenchReport(report, { minimumSamples: 1 }).ok).toBe(true);
+  });
+
+  it("fails when --require-windowless sees a visible window or a tray icon", async () => {
+    const base = {
+      samples: 2,
+      allowFewerThanRequired: true,
+      requireWindowless: true,
+      readPe: () => FAKE_PE,
+      gitInfo: GIT_INFO,
+      environment: ENVIRONMENT,
+      logLines: 50,
+    };
+    await expect(
+      runBench({
+        ...base,
+        exePath: makeFakeExe(),
+        workDir: makeTempDir(),
+        outPath: path.join(makeTempDir(), "report.json"),
+        probeRunner: async () => probeResult(400),
+      }),
+    ).rejects.toMatchObject({ code: "visible-window-observed" });
+    await expect(
+      runBench({
+        ...base,
+        exePath: makeFakeExe(),
+        workDir: makeTempDir(),
+        outPath: path.join(makeTempDir(), "report.json"),
+        probeRunner: async () =>
+          hiddenProbeResult(400, { tray: { available: true, before: 5, after: 6, added: 1 } }),
+      }),
+    ).rejects.toMatchObject({ code: "tray-icon-observed" });
+    await expect(
+      runBench({
+        ...base,
+        exePath: makeFakeExe(),
+        workDir: makeTempDir(),
+        outPath: path.join(makeTempDir(), "report.json"),
+        probeRunner: async () =>
+          hiddenProbeResult(400, { tray: { available: false, before: null, after: null, added: null } }),
+      }),
+    ).rejects.toMatchObject({ code: "tray-check-unavailable" });
+    const { report } = await runBench({
+      ...base,
+      exePath: makeFakeExe(),
+      workDir: makeTempDir(),
+      outPath: path.join(makeTempDir(), "report.json"),
+      probeRunner: async () => hiddenProbeResult(400),
+    });
+    expect(report.userVisibleArtifacts.requireWindowless).toBe(true);
+    expect(validateBenchReport(report, { minimumSamples: 1 }).ok).toBe(true);
+  });
+
+  it("refuses to run without a probe runner unless the visible-window opt-in is set", async () => {
+    const saved = process.env.PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW;
+    delete process.env.PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW;
+    try {
+      await expect(
+        runBench({
+          exePath: makeFakeExe(),
+          samples: 30,
+          readPe: () => FAKE_PE,
+          gitInfo: GIT_INFO,
+          environment: ENVIRONMENT,
+        }),
+      ).rejects.toMatchObject({ code: "visible-window-opt-in-required" });
+      const runner = createProbeRunner();
+      await expect(runner({ exe: "x", timeoutMs: 100 })).rejects.toMatchObject({
+        code: "visible-window-opt-in-required",
+      });
+    } finally {
+      if (saved === undefined) {
+        delete process.env.PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW;
+      } else {
+        process.env.PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW = saved;
+      }
+    }
+  });
+
   it("writes no report when the probe observes a console window or a leftover process", async () => {
     const failingProbes: Array<Record<string, unknown>> = [
       { consoleWindows: [{ hwnd: 9, className: "ConsoleWindowClass" }] },
+      { unexpectedVisibleWindows: [{ hwnd: 9, className: "SomePopup" }] },
       { leftoverDescendants: [{ pid: 5, name: "node.exe" }] },
       { shutdown: { cleanExit: false, exitCode: 101 } },
       { processAliveAtReady: false },
+      { windowResponsive: false },
+      { rendererIpcProcesses: [] },
     ];
     for (const probeOverrides of failingProbes) {
       const workDir = makeTempDir();
@@ -303,7 +462,20 @@ describe("runBench with a fake probe", () => {
 });
 
 describe("bench CLI", () => {
-  it("exits 2 without writing a report when the executable is missing", () => {
+  it("refuses to run by default (exit 3) without creating a report or launching anything", () => {
+    const outPath = path.join(makeTempDir(), "report.json");
+    const result = spawnSync(
+      process.execPath,
+      [BENCH_SCRIPT, "--exe", makeFakeExe(), "--out", outPath],
+      { encoding: "utf8", windowsHide: true, env: envWithoutOptIn() },
+    );
+    expect(result.status).toBe(3);
+    expect(result.stderr).toMatch(/visible-window-opt-in-required/);
+    expect(result.stderr).toMatch(/PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW/);
+    expect(existsSync(outPath)).toBe(false);
+  });
+
+  it("exits 2 without writing a report when the executable is missing (opt-in set)", () => {
     const outPath = path.join(makeTempDir(), "report.json");
     const result = spawnSync(
       process.execPath,
@@ -314,18 +486,18 @@ describe("bench CLI", () => {
         "--out",
         outPath,
       ],
-      { encoding: "utf8", windowsHide: true },
+      { encoding: "utf8", windowsHide: true, env: envWithOptIn() },
     );
     expect(result.status).toBe(2);
     expect(result.stderr).toMatch(/build it first/);
     expect(existsSync(outPath)).toBe(false);
   });
 
-  it("rejects fewer than 30 samples without the harness flag", () => {
+  it("rejects fewer than 30 samples without the harness flag (opt-in set)", () => {
     const result = spawnSync(
       process.execPath,
       [BENCH_SCRIPT, "--exe", makeFakeExe(), "--samples", "3"],
-      { encoding: "utf8", windowsHide: true },
+      { encoding: "utf8", windowsHide: true, env: envWithOptIn() },
     );
     expect(result.status).toBe(2);
     expect(result.stderr).toMatch(/at least 30/);

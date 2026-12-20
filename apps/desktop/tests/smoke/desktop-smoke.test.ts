@@ -36,25 +36,29 @@ function makeFakeExe(): string {
 }
 
 function probeResult(overrides: Record<string, unknown> = {}) {
+  const window = {
+    hwnd: 1,
+    pid: 2,
+    className: "Tauri Window",
+    title: "Personal HQ",
+    visible: true,
+  };
   return {
     ok: true,
     startupMs: 512.5,
     windowReadyMs: 180.25,
     rendererIpcReadyMs: 512.5,
     rendererIpcProcesses: [{ pid: 4, ppid: 2, name: "node.exe" }],
-    window: {
-      hwnd: 1,
-      pid: 2,
-      className: "Tauri Window",
-      title: "Personal HQ",
-      visible: true,
-    },
+    window,
+    windowResponsive: true,
+    visibleAppWindows: [window],
+    newVisibleWindows: [window],
+    tray: { available: true, before: 5, after: 6, added: 1 },
+    postExitNewProcesses: [],
     processAliveAtReady: true,
     consoleWindows: [],
     unexpectedVisibleWindows: [],
-    visibleTopLevelWindows: [
-      { hwnd: 1, className: "Tauri Window", title: "Personal HQ", visible: true },
-    ],
+    visibleTopLevelWindows: [window],
     processTree: {
       root: { pid: 2, name: "personal-hq-desktop.exe" },
       descendants: [
@@ -107,6 +111,16 @@ describe("runDesktopSmoke", () => {
     expect(summary.ok).toBe(true);
     expect(Object.values(summary.checks).every(Boolean)).toBe(true);
     expect(summary.checks.peGuiSubsystem).toBe(true);
+    expect(summary.checks.appWindowCreatedAndResponsive).toBe(true);
+    expect(summary.windowResponsive).toBe(true);
+    expect(summary.userVisibleArtifacts).toEqual({
+      optInEnvVar: "PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW",
+      visibleAppWindows: 1,
+      newVisibleWindows: 1,
+      trayCheckAvailable: true,
+      trayIconsAdded: 1,
+    });
+    expect(summary.exeSha256).toMatch(/^[0-9a-f]{64}$/);
     expect(summary.startupMs).toBe(512.5);
     expect(summary.processTree.descendantNames).toEqual(["msedgewebview2.exe", "node.exe"]);
     expect(summary.shutdown).toMatchObject({ cleanExit: true, exitCode: 0 });
@@ -170,28 +184,128 @@ describe("runDesktopSmoke", () => {
     expect(peRun.summary.checks.peGuiSubsystem).toBe(false);
   });
 
-  it("fails with a build hint when the executable is missing", async () => {
+  it("accepts a hidden app window: visibility is evidence, not a pass condition", async () => {
+    const hiddenWindow = {
+      hwnd: 1,
+      pid: 2,
+      className: "Tauri Window",
+      title: "Personal HQ",
+      visible: false,
+    };
+    const { summary } = await runSmoke({}, {
+      window: hiddenWindow,
+      visibleAppWindows: [],
+      newVisibleWindows: [],
+      visibleTopLevelWindows: [],
+      tray: { available: true, before: 5, after: 5, added: 0 },
+    });
+    expect(summary.ok).toBe(true);
+    expect(summary.checks.appWindowCreatedAndResponsive).toBe(true);
+    expect(summary.userVisibleArtifacts.visibleAppWindows).toBe(0);
+  });
+
+  it("adds windowless pass conditions only when --require-windowless is requested", async () => {
+    const visibleRun = await runSmoke({ requireWindowless: true });
+    expect(visibleRun.summary.ok).toBe(false);
+    expect(visibleRun.summary.checks.zeroVisibleAppWindows).toBe(false);
+    expect(visibleRun.summary.checks.zeroTrayIconsAdded).toBe(false);
+
+    const hiddenWindow = {
+      hwnd: 1,
+      pid: 2,
+      className: "Tauri Window",
+      title: "Personal HQ",
+      visible: false,
+    };
+    const hiddenRun = await runSmoke({ requireWindowless: true }, {
+      window: hiddenWindow,
+      visibleAppWindows: [],
+      newVisibleWindows: [],
+      visibleTopLevelWindows: [],
+      tray: { available: true, before: 5, after: 5, added: 0 },
+    });
+    expect(hiddenRun.summary.ok).toBe(true);
+    expect(hiddenRun.summary.checks.zeroVisibleAppWindows).toBe(true);
+    expect(hiddenRun.summary.checks.zeroTrayIconsAdded).toBe(true);
+
+    const unavailableTrayRun = await runSmoke({ requireWindowless: true }, {
+      window: hiddenWindow,
+      visibleAppWindows: [],
+      newVisibleWindows: [],
+      visibleTopLevelWindows: [],
+      tray: { available: false, before: null, after: null, added: null },
+    });
+    expect(unavailableTrayRun.summary.ok).toBe(false);
+    expect(unavailableTrayRun.summary.checks.zeroTrayIconsAdded).toBe(false);
+  });
+
+  it("fails with a build hint when the executable is missing (injected probe)", async () => {
     await expect(
-      runDesktopSmoke({ exePath: path.join(os.tmpdir(), "phq-missing-executable.exe") }),
+      runDesktopSmoke({
+        exePath: path.join(os.tmpdir(), "phq-missing-executable.exe"),
+        probeRunner: async () => probeResult(),
+      }),
     ).rejects.toMatchObject({ code: "missing-executable" });
+  });
+
+  it("refuses to run without a probe runner unless the visible-window opt-in is set", async () => {
+    const saved = process.env.PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW;
+    delete process.env.PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW;
+    try {
+      await expect(
+        runDesktopSmoke({
+          exePath: makeFakeExe(),
+          lintRunner: async () => CLEAN_LINT,
+          markupScanner: () => CLEAN_MARKUP,
+        }),
+      ).rejects.toMatchObject({ code: "visible-window-opt-in-required" });
+    } finally {
+      if (saved === undefined) {
+        delete process.env.PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW;
+      } else {
+        process.env.PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW = saved;
+      }
+    }
   });
 });
 
+function envWithoutOptIn(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW;
+  return env;
+}
+
+function envWithOptIn(): NodeJS.ProcessEnv {
+  return { ...envWithoutOptIn(), PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW: "1" };
+}
+
 describe("smoke CLI", () => {
-  it("exits 2 without launching anything when the executable is missing", () => {
+  it("refuses to run by default (exit 3) without launching anything", () => {
+    const result = spawnSync(
+      process.execPath,
+      [SMOKE_SCRIPT, "--exe", makeFakeExe()],
+      { encoding: "utf8", windowsHide: true, env: envWithoutOptIn() },
+    );
+    expect(result.status).toBe(3);
+    expect(result.stderr).toMatch(/visible-window-opt-in-required/);
+    expect(result.stderr).toMatch(/PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW/);
+  });
+
+  it("exits 2 without launching anything when the executable is missing (opt-in set)", () => {
     const result = spawnSync(
       process.execPath,
       [SMOKE_SCRIPT, "--exe", path.join(os.tmpdir(), "phq-missing-executable.exe")],
-      { encoding: "utf8", windowsHide: true },
+      { encoding: "utf8", windowsHide: true, env: envWithOptIn() },
     );
     expect(result.status).toBe(2);
     expect(result.stderr).toMatch(/build it first/);
   });
 
-  it("rejects unknown arguments", () => {
+  it("rejects unknown arguments (opt-in set)", () => {
     const result = spawnSync(process.execPath, [SMOKE_SCRIPT, "--nope"], {
       encoding: "utf8",
       windowsHide: true,
+      env: envWithOptIn(),
     });
     expect(result.status).toBe(2);
     expect(result.stderr).toMatch(/unknown argument/);
