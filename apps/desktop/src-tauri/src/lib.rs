@@ -1248,7 +1248,19 @@ mod tests {
             .as_str()
             .expect("app.security.csp must be a string");
         assert_eq!(csp, STRICT_CSP);
-        assert_eq!(value["bundle"]["active"].as_bool(), Some(false));
+        // M2-06 enables only the unsigned-dev Windows NSIS user-level bundle.
+        assert_eq!(value["bundle"]["active"].as_bool(), Some(true));
+        assert_eq!(value["bundle"]["targets"], serde_json::json!(["nsis"]));
+        assert_eq!(
+            value["bundle"]["windows"]["nsis"]["installMode"].as_str(),
+            Some("currentUser")
+        );
+        assert_eq!(
+            value["bundle"]["createUpdaterArtifacts"].as_bool(),
+            Some(false)
+        );
+        assert!(value["bundle"]["signCommand"].is_null());
+        assert!(value["bundle"]["windows"]["certificateThumbprint"].is_null());
     }
 
     fn host_paths_fixture(root: &Path) -> HostPaths {

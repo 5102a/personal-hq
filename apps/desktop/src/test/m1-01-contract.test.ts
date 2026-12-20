@@ -9,7 +9,19 @@ const STRICT_CSP =
 
 interface TauriConfig {
   productName?: string;
-  bundle?: { active?: boolean; targets?: string[] };
+  bundle?: {
+    active?: boolean;
+    targets?: string[];
+    createUpdaterArtifacts?: boolean;
+    signCommand?: unknown;
+    windows?: {
+      certificateThumbprint?: string;
+      digestAlgorithm?: string;
+      signCommand?: unknown;
+      timestampUrl?: string;
+      nsis?: { installMode?: string };
+    };
+  };
   app?: {
     security?: {
       csp?: string;
@@ -59,14 +71,33 @@ function listRendererFiles(): string[] {
 }
 
 describe("M1-01 desktop skeleton contract", () => {
-  it("keeps the strict CSP and disables installer bundling in Tauri config", () => {
+  it("keeps the strict CSP and enables only the unsigned-dev NSIS bundle", () => {
     const config = JSON.parse(read("src-tauri/tauri.conf.json")) as TauriConfig;
 
     expect(config.productName).toBe("Personal HQ");
     expect(config.app?.security?.csp).toBe(STRICT_CSP);
     expect(config.app?.security?.capabilities).toEqual(["default"]);
-    expect(config.bundle?.active).toBe(false);
-    expect(config.bundle?.targets).toEqual([]);
+    expect(config.bundle?.active).toBe(true);
+    expect(config.bundle?.targets).toEqual(["nsis"]);
+    expect(config.bundle?.createUpdaterArtifacts).toBe(false);
+    expect(config.bundle?.windows?.nsis?.installMode).toBe("currentUser");
+    expect(config.bundle?.signCommand).toBeUndefined();
+    expect(config.bundle?.windows?.certificateThumbprint).toBeUndefined();
+    expect(config.bundle?.windows?.digestAlgorithm).toBeUndefined();
+    expect(config.bundle?.windows?.signCommand).toBeUndefined();
+    expect(config.bundle?.windows?.timestampUrl).toBeUndefined();
+  });
+
+  it("keeps the M2-06 bundle:win script and ignored evidence directory", () => {
+    const packageJson = JSON.parse(read("package.json")) as {
+      scripts?: Record<string, string>;
+    };
+    const gitignore = read(".gitignore");
+
+    expect(packageJson.scripts?.["bundle:win"]).toBe(
+      "node scripts/package-win.mjs",
+    );
+    expect(gitignore).toContain("dist-bundle/");
   });
 
   it("keeps the M1-01 capability allow-list minimal", () => {
