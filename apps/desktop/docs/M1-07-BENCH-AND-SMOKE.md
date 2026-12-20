@@ -112,7 +112,7 @@ node apps/desktop/tests/smoke/desktop-smoke.mjs --out <仓库外路径>/smoke.js
 
 - 标签 `Ref-Dev`，N=30，`meetsRequiredSampleCount=true`
 - `medianMs=530.95`、`p95Ms=695.423`、`minMs=384.687`、`maxMs=703.58`、`meanMs=539.701`（`p95Method=nearest-rank`）
-- 报告 `git` 字段：`branch=feat/desktop-m1-07-bench-smoke`、`dirty=false`；`head` 为本切片代码提交（`4e2bb6ce31`），其后仅追加本节数值回填的文档提交
+- 报告 `git` 字段：`branch=feat/desktop-m1-07-bench-smoke`、`dirty=false`；`head` 为本切片代码提交（`4e2bb6ce31`），其后仅追加文档数值回填与测试夹具卫生修正提交
 - 环境：Windows 10.0.26300 x64、Node v24.19.0、13th Gen Intel(R) Core(TM) i9-13900K（32 逻辑核）、95.747 GiB 内存
 - 30 个样本全部 `cleanExit=true`、`exitCode=0`、控制台窗口 0、意外可见窗口 0、控制台子进程 0、残留后代 0
 - 冒烟单次运行：`ok=true`，11 项检查全部通过（PE GUI 子系统、渲染层 IPC、进程存活、窗口可见且响应、零控制台窗口、零意外窗口、零控制台子进程、干净退出、零残留后代、ESLint 干净、渲染层无受限网络/标记）
