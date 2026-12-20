@@ -188,7 +188,7 @@ export function summarizeSoakSamples(samples, intervalSeconds) {
       sampleCount: tail.length,
       slopeMbPerHour: round3(slopeMbPerHour),
       netGrowthMb: round3(netGrowthMb),
-      monotonicNonDecreasing: isMonotonicLeak(tail, 0.5),
+      monotonicLeak: isMonotonicLeak(tail, 0.5),
     },
   };
 }
@@ -228,8 +228,8 @@ export function evaluateSoakVerdict(summary, options = {}) {
         `tail slope ${summary.tail.slopeMbPerHour}MB/h exceeds ${thresholds.kr23MonotonicLeakMaxSlopeMbPerHour}MB/h`,
       );
     }
-    if (summary.tail.monotonicNonDecreasing) {
-      violations.push("tail working set is monotonically increasing (leak signature)");
+    if (summary.tail.monotonicLeak) {
+      violations.push("tail working set exhibits monotonic leak growth");
     }
   }
   return { state: violations.length === 0 ? VERDICT_PASS : VERDICT_FAIL, violations };
@@ -244,22 +244,52 @@ export function analyzeSoakReport(report) {
   const anomalies = samples
     .filter((sample) => sample?.anomaly !== null && sample?.anomaly !== undefined)
     .map((sample) => `${sample.index}: ${sample.anomaly}`);
-  const plannedSamples = report?.duration?.plannedSamples;
-  if (Number.isInteger(plannedSamples) && samples.length < plannedSamples) {
-    anomalies.push(`captured ${samples.length} of ${plannedSamples} planned samples (root process exited or interrupted)`);
+  let expectedPlannedSamples = report?.duration?.plannedSamples;
+  if (typeof report?.duration?.requested === "string" && Number.isInteger(interval) && interval >= 1) {
+    try {
+      const derivedPlanned = Math.max(
+        1,
+        Math.floor(parseDurationMs(report.duration.requested) / (interval * 1000)),
+      );
+      expectedPlannedSamples = Math.max(
+        Number.isInteger(expectedPlannedSamples) ? expectedPlannedSamples : 0,
+        derivedPlanned,
+      );
+    } catch {
+      // invalid requested duration is already captured by validateSoakReport
+    }
   }
+  if (Number.isInteger(expectedPlannedSamples) && samples.length < expectedPlannedSamples) {
+    anomalies.push(
+      `captured ${samples.length} of ${expectedPlannedSamples} planned samples (root process exited or interrupted)`,
+    );
+  }
+  // Derive effective duration from sample timestamps so tampering `duration.executedMs`
+  // downward cannot bypass the >=8h leak gate.
+  const lastAtMs =
+    samples.length > 0 && Number.isFinite(samples[samples.length - 1]?.atMs)
+      ? samples[samples.length - 1].atMs
+      : 0;
+  const reportedExecutedMs = Number.isFinite(report?.duration?.executedMs)
+    ? report.duration.executedMs
+    : 0;
+  const effectiveDurationMs = Math.max(reportedExecutedMs, lastAtMs);
   const verdict = evaluateSoakVerdict(summary, {
-    durationMs: report?.duration?.executedMs ?? 0,
+    durationMs: effectiveDurationMs,
     anomalies,
   });
   const sensitive = findSensitiveStrings(report);
-  const verdictMatches =
-    report?.verdict?.state === verdict.state &&
-    Array.isArray(report?.verdict?.violations) &&
-    report.verdict.violations.length === verdict.violations.length;
+  const verdictMatches = JSON.stringify(verdict) === JSON.stringify(report?.verdict ?? null);
+  const errors = [
+    ...validation.errors,
+    ...sensitive.map((pattern) => `sensitive pattern: ${pattern}`),
+  ];
+  if (!verdictMatches) {
+    errors.push("reported verdict does not match independently recomputed verdict");
+  }
   return {
-    ok: validation.ok && sensitive.length === 0,
-    errors: [...validation.errors, ...sensitive.map((pattern) => `sensitive pattern: ${pattern}`)],
+    ok: validation.ok && sensitive.length === 0 && verdictMatches,
+    errors,
     recomputedSummary: summary,
     recomputedVerdict: verdict,
     reportedVerdict: report?.verdict ?? null,

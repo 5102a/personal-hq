@@ -119,15 +119,12 @@ export function computePercentileStats(values) {
   }
   const sorted = [...values].sort((left, right) => left - right);
   const count = sorted.length;
-  const middle = Math.floor(count / 2);
-  const median =
-    count % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
   const sum = sorted.reduce((total, value) => total + value, 0);
   return {
     count,
     minMs: round3(sorted[0]),
     maxMs: round3(sorted[count - 1]),
-    p50Ms: round3(median),
+    p50Ms: round3(nearestRankPercentile(sorted, 0.5)),
     p95Ms: round3(nearestRankPercentile(sorted, 0.95)),
     p99Ms: round3(nearestRankPercentile(sorted, 0.99)),
     meanMs: round3(sum / count),
@@ -146,10 +143,6 @@ export function recomputePercentileStatsIndependently(values) {
     const rank = Math.max(1, Math.ceil((fraction * 100 * count) / 100));
     return ordered[Math.min(rank, count) - 1];
   };
-  const median =
-    count % 2 === 1
-      ? ordered[(count - 1) / 2]
-      : (ordered[count / 2 - 1] + ordered[count / 2]) / 2;
   let total = 0;
   for (const value of ordered) {
     total += value;
@@ -159,7 +152,7 @@ export function recomputePercentileStatsIndependently(values) {
     count,
     minMs: to3(ordered[0]),
     maxMs: to3(ordered[count - 1]),
-    p50Ms: to3(median),
+    p50Ms: to3(pick(0.5)),
     p95Ms: to3(pick(0.95)),
     p99Ms: to3(pick(0.99)),
     meanMs: to3(total / count),
@@ -455,6 +448,18 @@ function checkCommonHeader(report, fail) {
   }
 }
 
+function checkFrozenThresholds(thresholds, prefix, fail) {
+  if (thresholds === null || typeof thresholds !== "object" || Array.isArray(thresholds)) {
+    fail(`${prefix} must be an object matching frozen THRESHOLDS`);
+    return;
+  }
+  for (const [key, expected] of Object.entries(THRESHOLDS)) {
+    if (thresholds[key] !== expected) {
+      fail(`${prefix}.${key} must equal frozen value ${expected}`);
+    }
+  }
+}
+
 /**
  * Validate a render report. Returns `{ ok, errors }`; never throws so callers
  * and tests can see every problem at once.
@@ -469,6 +474,15 @@ export function validateRenderReport(report, options = {}) {
   checkCommonHeader(report, fail);
   if (report.kind !== SUITE_KIND_RENDER) {
     fail(`kind must be ${SUITE_KIND_RENDER}`);
+  }
+  if (report.preregistered !== null && typeof report.preregistered === "object") {
+    if (report.preregistered.renderTimeoutMs !== PREREGISTERED.renderTimeoutMs) {
+      fail(`preregistered.renderTimeoutMs must equal frozen ${PREREGISTERED.renderTimeoutMs}`);
+    }
+    if (report.preregistered.longTaskMs !== PREREGISTERED.longTaskMs) {
+      fail(`preregistered.longTaskMs must equal frozen ${PREREGISTERED.longTaskMs}`);
+    }
+    checkFrozenThresholds(report.preregistered.thresholds, "preregistered.thresholds", fail);
   }
   if (report.measurement?.level !== RENDER_MEASUREMENT_LEVEL) {
     fail(`measurement.level must be ${RENDER_MEASUREMENT_LEVEL}`);
@@ -518,9 +532,13 @@ export function validateRenderReport(report, options = {}) {
     if (samples.length < minimumRuns) {
       fail(`scenarios[${id}] must contain at least ${minimumRuns} samples`);
     }
+    let allLongTasksValid = true;
+    let allMissedValid = true;
     samples.forEach((sample, index) => {
       if (sample === null || typeof sample !== "object") {
         fail(`scenarios[${id}].samples[${index}] must be an object`);
+        allLongTasksValid = false;
+        allMissedValid = false;
         return;
       }
       if (sample.index !== index + 1) {
@@ -537,6 +555,11 @@ export function validateRenderReport(report, options = {}) {
       }
       if (!Number.isInteger(sample.missedRenders) || sample.missedRenders < 0) {
         fail(`scenarios[${id}].samples[${index}].missedRenders must be a non-negative integer`);
+        allMissedValid = false;
+      }
+      if (!Number.isInteger(sample.longTasks) || sample.longTasks < 0) {
+        fail(`scenarios[${id}].samples[${index}].longTasks must be a non-negative integer`);
+        allLongTasksValid = false;
       }
       if (
         sample.ok === false &&
@@ -570,6 +593,18 @@ export function validateRenderReport(report, options = {}) {
     const failedCount = samples.filter((sample) => sample?.ok !== true).length;
     if (scenario.failedCount !== failedCount) {
       fail(`scenarios[${id}].failedCount must equal the number of failed samples`);
+    }
+    if (allLongTasksValid) {
+      const longTaskCount = samples.reduce((total, sample) => total + sample.longTasks, 0);
+      if (scenario.longTaskCount !== longTaskCount) {
+        fail(`scenarios[${id}].longTaskCount must equal the sum of sample longTasks`);
+      }
+    }
+    if (allMissedValid) {
+      const missedRenderCount = samples.reduce((total, sample) => total + sample.missedRenders, 0);
+      if (scenario.missedRenderCount !== missedRenderCount) {
+        fail(`scenarios[${id}].missedRenderCount must equal the sum of sample missedRenders`);
+      }
     }
   }
 
@@ -608,6 +643,10 @@ function recomputeSoakSummaryIndependently(samples, intervalSeconds) {
   const sortedCpuSingle = Array.from(cpuSingle).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const cpuTotal = cpuSource.map((sample) => sample.cpuTotalPercent ?? 0);
   const sortedCpuTotal = Array.from(cpuTotal).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const handles = samples.map((sample) => sample.handles);
+  const sortedHandles = Array.from(handles).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const threads = samples.map((sample) => sample.threads);
+  const sortedThreads = Array.from(threads).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const tailCount = Math.max(2, Math.floor(samples.length / 5));
   const tail = ws.slice(Math.max(0, samples.length - tailCount));
   const slopeMbPerHour = linearSlope(tail) * (3600 / intervalSeconds);
@@ -633,11 +672,21 @@ function recomputeSoakSummaryIndependently(samples, intervalSeconds) {
       p95Percent: round3(rank(sortedCpuTotal, 0.95)),
       peakPercent: round3(sortedCpuTotal[sortedCpuTotal.length - 1]),
     },
+    handles: {
+      p50: rank(sortedHandles, 0.5),
+      p95: rank(sortedHandles, 0.95),
+      peak: sortedHandles[sortedHandles.length - 1],
+    },
+    threads: {
+      p50: rank(sortedThreads, 0.5),
+      p95: rank(sortedThreads, 0.95),
+      peak: sortedThreads[sortedThreads.length - 1],
+    },
     tail: {
       sampleCount: tail.length,
       slopeMbPerHour: round3(slopeMbPerHour),
       netGrowthMb: round3(netGrowthMb),
-      monotonicNonDecreasing: isMonotonicLeak(tail, 0.5),
+      monotonicLeak: isMonotonicLeak(tail, 0.5),
     },
   };
 }
@@ -653,6 +702,9 @@ export function validateSoakReport(report) {
   if (report.kind !== SUITE_KIND_SOAK) {
     fail(`kind must be ${SUITE_KIND_SOAK}`);
   }
+  if (report.preregistered !== null && typeof report.preregistered === "object") {
+    checkFrozenThresholds(report.preregistered.thresholds, "preregistered.thresholds", fail);
+  }
   const target = report.target;
   if (target === null || typeof target !== "object") {
     fail("target must be an object");
@@ -666,11 +718,24 @@ export function validateSoakReport(report) {
   }
   const sampler = report.sampler;
   let validSamples = false;
+  let allTimestampsValid = false;
   if (sampler === null || typeof sampler !== "object") {
     fail("sampler must be an object");
   } else {
-    if (!Number.isInteger(sampler.intervalSeconds) || sampler.intervalSeconds < 1) {
-      fail("sampler.intervalSeconds must be a positive integer");
+    if (
+      !Number.isInteger(sampler.intervalSeconds) ||
+      sampler.intervalSeconds < PREREGISTERED.soakMinIntervalSeconds ||
+      sampler.intervalSeconds > PREREGISTERED.soakMaxIntervalSeconds
+    ) {
+      fail(
+        `sampler.intervalSeconds must be an integer between ${PREREGISTERED.soakMinIntervalSeconds} and ${PREREGISTERED.soakMaxIntervalSeconds}`,
+      );
+    } else if (
+      report.preregistered !== null &&
+      typeof report.preregistered === "object" &&
+      report.preregistered.intervalSeconds !== sampler.intervalSeconds
+    ) {
+      fail("preregistered.intervalSeconds must match sampler.intervalSeconds");
     }
     if (!Number.isInteger(sampler.sampleCount) || sampler.sampleCount < 1) {
       fail("sampler.sampleCount must be a positive integer");
@@ -679,14 +744,35 @@ export function validateSoakReport(report) {
       fail("sampler.samples must be an array whose length equals sampleCount");
     } else {
       let allNumeric = sampler.samples.length > 0;
+      let timestampsOk = sampler.samples.length > 0;
       sampler.samples.forEach((sample, index) => {
         if (sample === null || typeof sample !== "object") {
           fail(`sampler.samples[${index}] must be an object`);
           allNumeric = false;
+          timestampsOk = false;
           return;
         }
         if (sample.index !== index + 1) {
           fail(`sampler.samples[${index}].index must be ${index + 1}`);
+        }
+        if (!Number.isFinite(sample.atMs) || sample.atMs < 0) {
+          fail(`sampler.samples[${index}].atMs must be a non-negative number`);
+          timestampsOk = false;
+        }
+        if (!Number.isFinite(sample.wallMs) || sample.wallMs < 0) {
+          fail(`sampler.samples[${index}].wallMs must be a non-negative number`);
+          timestampsOk = false;
+        } else if (index === 0 && sample.wallMs !== 0) {
+          fail("sampler.samples[0].wallMs must be 0");
+          timestampsOk = false;
+        } else if (
+          index > 0 &&
+          timestampsOk &&
+          sample.anomaly === null &&
+          Math.abs(sample.atMs - (sampler.samples[index - 1].atMs + sample.wallMs)) > 1
+        ) {
+          fail(`sampler.samples[${index}].atMs must match previous atMs + wallMs`);
+          timestampsOk = false;
         }
         if (!Number.isFinite(sample.workingSetMb) || sample.workingSetMb <= 0) {
           fail(`sampler.samples[${index}].workingSetMb must be a positive number`);
@@ -702,9 +788,11 @@ export function validateSoakReport(report) {
         }
         if (!Number.isInteger(sample.handles) || sample.handles < 0) {
           fail(`sampler.samples[${index}].handles must be a non-negative integer`);
+          allNumeric = false;
         }
         if (!Number.isInteger(sample.threads) || sample.threads < 0) {
           fail(`sampler.samples[${index}].threads must be a non-negative integer`);
+          allNumeric = false;
         }
         if (!Number.isInteger(sample.processCount) || sample.processCount < 1) {
           fail(`sampler.samples[${index}].processCount must be a positive integer`);
@@ -713,7 +801,68 @@ export function validateSoakReport(report) {
           fail(`sampler.samples[${index}].anomaly must be null or a non-empty string`);
         }
       });
+      allTimestampsValid = timestampsOk;
       validSamples = allNumeric && Number.isInteger(sampler.intervalSeconds) && sampler.intervalSeconds >= 1;
+    }
+  }
+  const duration = report.duration;
+  if (duration === null || typeof duration !== "object" || Array.isArray(duration)) {
+    fail("duration must be an object");
+  } else {
+    let parsedRequestedMs = null;
+    if (!isNonEmptyString(duration.requested)) {
+      fail("duration.requested must be a non-empty string");
+    } else {
+      try {
+        parsedRequestedMs = parseDurationMs(duration.requested);
+      } catch {
+        fail(`duration.requested is invalid: ${duration.requested}`);
+      }
+    }
+    if (!Number.isFinite(duration.requestedMs) || duration.requestedMs <= 0) {
+      fail("duration.requestedMs must be a positive number");
+    } else if (parsedRequestedMs !== null && duration.requestedMs !== parsedRequestedMs) {
+      fail(`duration.requestedMs must match parsed duration.requested (${parsedRequestedMs})`);
+    }
+    if (!Number.isInteger(duration.plannedSamples) || duration.plannedSamples < 1) {
+      fail("duration.plannedSamples must be a positive integer");
+    } else if (
+      parsedRequestedMs !== null &&
+      Number.isInteger(sampler?.intervalSeconds) &&
+      sampler.intervalSeconds >= 1
+    ) {
+      const expectedPlanned = Math.max(
+        1,
+        Math.floor(parsedRequestedMs / (sampler.intervalSeconds * 1000)),
+      );
+      if (duration.plannedSamples !== expectedPlanned) {
+        fail(`duration.plannedSamples must equal ${expectedPlanned}`);
+      }
+      if (
+        report.preregistered !== null &&
+        typeof report.preregistered === "object" &&
+        report.preregistered.runs !== expectedPlanned
+      ) {
+        fail(`preregistered.runs must equal duration.plannedSamples (${expectedPlanned})`);
+      }
+    }
+    if (!Number.isFinite(duration.executedMs) || duration.executedMs < 0) {
+      fail("duration.executedMs must be a non-negative number");
+    } else if (allTimestampsValid && Array.isArray(sampler?.samples) && sampler.samples.length > 0) {
+      const lastAtMs = sampler.samples[sampler.samples.length - 1].atMs;
+      const maxOverheadMs = Math.max(
+        60_000,
+        (sampler.intervalSeconds ?? PREREGISTERED.soakIntervalSeconds) *
+          1000 *
+          PREREGISTERED.soakClockGapFactor,
+      );
+      if (duration.executedMs < lastAtMs) {
+        fail(`duration.executedMs (${duration.executedMs}) must be >= last sample atMs (${lastAtMs})`);
+      } else if (duration.executedMs > lastAtMs + maxOverheadMs) {
+        fail(
+          `duration.executedMs (${duration.executedMs}) exceeds last sample atMs (${lastAtMs}) by more than ${maxOverheadMs}ms`,
+        );
+      }
     }
   }
   const summary = report.summary;
@@ -744,13 +893,21 @@ export function validateSoakReport(report) {
           fail(`summary.cpuTotal.${key} must equal the independently recomputed value`);
         }
       }
+      for (const key of ["p50", "p95", "peak"]) {
+        if (summary.handles?.[key] !== expected.handles[key]) {
+          fail(`summary.handles.${key} must equal the independently recomputed value`);
+        }
+        if (summary.threads?.[key] !== expected.threads[key]) {
+          fail(`summary.threads.${key} must equal the independently recomputed value`);
+        }
+      }
       if (
         summary.tail?.sampleCount !== expected.tail.sampleCount ||
         typeof summary.tail?.slopeMbPerHour !== "number" ||
         Math.abs(summary.tail.slopeMbPerHour - expected.tail.slopeMbPerHour) > 1e-6 ||
         typeof summary.tail?.netGrowthMb !== "number" ||
         Math.abs(summary.tail.netGrowthMb - expected.tail.netGrowthMb) > 1e-6 ||
-        summary.tail?.monotonicNonDecreasing !== expected.tail.monotonicNonDecreasing
+        summary.tail?.monotonicLeak !== expected.tail.monotonicLeak
       ) {
         fail("summary.tail must equal the independently recomputed value");
       }

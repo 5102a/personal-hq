@@ -102,13 +102,14 @@ function makeReport(scenarios, runs = PREREGISTERED.runs) {
 }
 
 describe("bench-suite statistics", () => {
-  it("uses nearest-rank percentiles and matches the independent recomputation", () => {
+  it("uses nearest-rank percentiles for P50/P95/P99 and matches independent recomputation", () => {
     const values = [5, 1, 4, 2, 3, 9, 7, 6, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
     const stats = computePercentileStats(values);
     expect(stats.count).toBe(20);
     expect(stats.minMs).toBe(1);
     expect(stats.maxMs).toBe(20);
-    expect(stats.p50Ms).toBe(10.5);
+    // nearest-rank P50 over 20 values is rank ceil(0.5 * 20) = 10th value (10), not two-middle mean 10.5
+    expect(stats.p50Ms).toBe(10);
     expect(stats.p95Ms).toBe(19);
     expect(stats.p99Ms).toBe(20);
     expect(stats.percentileMethod).toBe("nearest-rank");
@@ -116,11 +117,12 @@ describe("bench-suite statistics", () => {
       count: 20,
       minMs: 1,
       maxMs: 20,
-      p50Ms: 10.5,
+      p50Ms: 10,
       p95Ms: 19,
       p99Ms: 20,
       meanMs: 10.5,
     });
+    expect(computePercentileStats([5, 1, 4, 2, 3]).p50Ms).toBe(3);
   });
 
   it("rejects empty and non-finite samples instead of silently dropping them", () => {
@@ -154,6 +156,24 @@ describe("bench-suite verdict", () => {
     expect(verdict.state).toBe(VERDICT_INSUFFICIENT);
     expect(verdict.violations.join(" ")).toContain("pre-registered minimum");
     expect(evaluateVerdict([]).state).toBe(VERDICT_INSUFFICIENT);
+  });
+
+  it("fails when long-task sample share exceeds kr22LongTaskShareMax even if P95 is fast", () => {
+    const withinBudget = makeSamples(20, () => 10);
+    withinBudget[0] = { ...withinBudget[0], longTasks: 1 }; // 1/20 = 0.05 <= 0.05
+    expect(evaluateVerdict([scenario("scroll-50k-logs", withinBudget)]).state).toBe(VERDICT_PASS);
+
+    const overBudget = makeSamples(20, () => 10);
+    overBudget[0] = { ...overBudget[0], longTasks: 1 };
+    overBudget[1] = { ...overBudget[1], longTasks: 2 }; // 2/20 = 0.10 > 0.05
+    const verdict = evaluateVerdict([scenario("scroll-50k-logs", overBudget)]);
+    expect(verdict.state).toBe(VERDICT_FAIL);
+    expect(verdict.violations.join(" ")).toContain("long task");
+    expect(verdict.violations.join(" ")).toContain(String(THRESHOLDS.kr22LongTaskShareMax));
+    const report = makeReport([{ id: "scroll-50k-logs", description: "d", samples: overBudget }]);
+    expect(report.scenarios[0].longTaskCount).toBe(3);
+    expect(report.verdict.state).toBe(VERDICT_FAIL);
+    expect(validateRenderReport(report).ok).toBe(true);
   });
 
   it("counts failed, censored and missed-render samples as violations", () => {
@@ -209,6 +229,52 @@ describe("bench-render report", () => {
       dataset: { ...report.dataset, counts: { ...report.dataset.counts, traceEvents: 100 } },
     };
     expect(validateRenderReport(wrongCounts).ok).toBe(false);
+
+    const wrongTimeout = {
+      ...report,
+      preregistered: { ...report.preregistered, renderTimeoutMs: 99999 },
+    };
+    expect(validateRenderReport(wrongTimeout).ok).toBe(false);
+
+    const wrongLongTaskMs = {
+      ...report,
+      preregistered: { ...report.preregistered, longTaskMs: 100 },
+    };
+    expect(validateRenderReport(wrongLongTaskMs).ok).toBe(false);
+
+    const wrongThresholds = {
+      ...report,
+      preregistered: {
+        ...report.preregistered,
+        thresholds: { ...report.preregistered.thresholds, kr22ViewSwitchP95Ms: 999999 },
+      },
+    };
+    expect(validateRenderReport(wrongThresholds).ok).toBe(false);
+
+    const badSampleLongTasks = {
+      ...report,
+      scenarios: [
+        {
+          ...report.scenarios[0],
+          samples: report.scenarios[0].samples.map((sample, index) =>
+            index === 0 ? { ...sample, longTasks: "many" } : sample,
+          ),
+        },
+      ],
+    };
+    expect(validateRenderReport(badSampleLongTasks).ok).toBe(false);
+
+    const tamperedLongTaskCount = {
+      ...report,
+      scenarios: [{ ...report.scenarios[0], longTaskCount: 5 }],
+    };
+    expect(validateRenderReport(tamperedLongTaskCount).ok).toBe(false);
+
+    const tamperedMissedCount = {
+      ...report,
+      scenarios: [{ ...report.scenarios[0], missedRenderCount: 3 }],
+    };
+    expect(validateRenderReport(tamperedMissedCount).ok).toBe(false);
   });
 
   it("always carries the Ref-Dev provisional markers and the component-level disclosure", () => {
@@ -241,7 +307,7 @@ describe("bench-render report", () => {
     expect(validateRenderReport(report).ok).toBe(true);
   });
 
-  it("analyze recomputes the verdict without writing anything", () => {
+  it("analyze recomputes the verdict without writing anything and sets ok=false on verdict mismatch", () => {
     const report = makeReport([
       { id: "open-bot-directory", description: "d", samples: makeSamples(20, () => 12) },
     ]);
@@ -249,6 +315,15 @@ describe("bench-render report", () => {
     expect(analysis.ok).toBe(true);
     expect(analysis.recomputedVerdict.state).toBe(VERDICT_PASS);
     expect(analysis.verdictMatches).toBe(true);
+
+    const mismatched = {
+      ...report,
+      verdict: { state: VERDICT_FAIL, violations: ["forged"], checked: ["open-bot-directory"] },
+    };
+    const badAnalysis = analyzeRenderReport(mismatched);
+    expect(badAnalysis.verdictMatches).toBe(false);
+    expect(badAnalysis.ok).toBe(false);
+    expect(badAnalysis.errors.join(" ")).toContain("verdict");
   });
 
   it("CLI --analyze enforces exit codes for pass (0), fail/insufficient/mismatch (1) and bad args (2)", () => {

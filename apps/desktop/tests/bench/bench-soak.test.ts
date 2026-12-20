@@ -280,7 +280,7 @@ describe("bench:soak verdict", () => {
     },
     cpuSingleCore: { meanPercent: cpuPercent, p50Percent: cpuPercent, p95Percent: cpuPercent, peakPercent: cpuPercent },
     cpuTotal: { meanPercent: cpuPercent / 8, p50Percent: cpuPercent / 8, p95Percent: cpuPercent / 8, peakPercent: cpuPercent / 8 },
-    tail: { sampleCount: 2, slopeMbPerHour: 0, netGrowthMb: 0, monotonicNonDecreasing: false },
+    tail: { sampleCount: 2, slopeMbPerHour: 0, netGrowthMb: 0, monotonicLeak: false },
   });
 
   it("passes inside the frozen provisional thresholds", () => {
@@ -299,7 +299,7 @@ describe("bench:soak verdict", () => {
   it("only gates the leak criterion on runs of 8h or longer", () => {
     const leaking = {
       ...summary(200, 0.2),
-      tail: { sampleCount: 2, slopeMbPerHour: 5, netGrowthMb: 10, monotonicNonDecreasing: true },
+      tail: { sampleCount: 2, slopeMbPerHour: 5, netGrowthMb: 10, monotonicLeak: true },
     };
     expect(evaluateSoakVerdict(leaking, { durationMs: 1_800_000 }).state).toBe(VERDICT_PASS);
     expect(evaluateSoakVerdict(leaking, { durationMs: 28_800_000 }).state).toBe(VERDICT_FAIL);
@@ -333,12 +333,12 @@ describe("bench:soak verdict", () => {
     expect(result.threads.peak).toBe(29);
     expect(result.tail.sampleCount).toBe(2);
     expect(result.tail.slopeMbPerHour).toBeGreaterThan(0);
-    expect(result.tail.monotonicNonDecreasing).toBe(true);
+    expect(result.tail.monotonicLeak).toBe(true);
   });
 });
 
 describe("bench:soak analyze", () => {
-  it("recomputes the summary and verdict read-only and catches tampered summaries", async () => {
+  it("recomputes the summary and verdict read-only and catches tampered summaries, handles/threads, duration and verdict text", async () => {
     const out = path.join(makeTempDir(), "soak.json");
     const harness = makeHarness();
     const { report } = await runBenchSoak({
@@ -366,6 +366,78 @@ describe("bench:soak analyze", () => {
     };
     expect(validateSoakReport(tampered).ok).toBe(false);
     expect(analyzeSoakReport(tampered).ok).toBe(false);
+
+    const tamperedHandles = {
+      ...report,
+      summary: {
+        ...report.summary,
+        handles: { ...report.summary.handles, peak: 999999 },
+      },
+    };
+    expect(validateSoakReport(tamperedHandles).ok).toBe(false);
+
+    const tamperedThreads = {
+      ...report,
+      summary: {
+        ...report.summary,
+        threads: { ...report.summary.threads, peak: 999999 },
+      },
+    };
+    expect(validateSoakReport(tamperedThreads).ok).toBe(false);
+
+    const tamperedThresholds = {
+      ...report,
+      preregistered: {
+        ...report.preregistered,
+        thresholds: { ...report.preregistered.thresholds, kr23IdleMemoryP95Mb: 99999 },
+      },
+    };
+    expect(validateSoakReport(tamperedThresholds).ok).toBe(false);
+
+    // P2-2: tampering duration.executedMs downward cannot bypass the >=8h leak gate
+    const leakingSamples = report.sampler.samples.map((sample, index) => ({
+      ...sample,
+      atMs: index === 0 ? 5000 : index * 3_600_000,
+      wallMs: index === 0 ? 0 : index === 1 ? 3_595_000 : 3_600_000,
+      workingSetMb: 100 + index * 2,
+    }));
+    const leakingReport = {
+      ...report,
+      duration: { ...report.duration, executedMs: 60_000 },
+      sampler: { ...report.sampler, samples: leakingSamples },
+      summary: summarizeSoakSamples(leakingSamples, report.sampler.intervalSeconds),
+      verdict: { state: VERDICT_PASS, violations: [] },
+    };
+    const leakValidation = validateSoakReport(leakingReport);
+    expect(leakValidation.ok).toBe(false);
+    expect(leakValidation.errors.join(" ")).toContain("duration.executedMs");
+    const leakAnalysis = analyzeSoakReport(leakingReport);
+    expect(leakAnalysis.ok).toBe(false);
+    expect(leakAnalysis.recomputedVerdict.state).toBe(VERDICT_FAIL);
+    expect(leakAnalysis.verdictMatches).toBe(false);
+
+    // P2-2: verdictMatches compares full violation text, not just length
+    const highMemHarness = makeHarness({ workingSetBytes: 500 * 1024 * 1024 });
+    const highMemOut = path.join(makeTempDir(), "high-mem.json");
+    const { report: highMemReport } = await runBenchSoak({
+      target: "self",
+      duration: "1m",
+      out: highMemOut,
+      sampleTree: highMemHarness.sampleTree,
+      sleep: highMemHarness.sleep,
+      now: highMemHarness.now,
+      git: GIT,
+      environment: ENVIRONMENT,
+    });
+    expect(highMemReport.verdict.state).toBe(VERDICT_FAIL);
+    expect(highMemReport.verdict.violations).toHaveLength(1);
+    const alteredTextReport = {
+      ...highMemReport,
+      verdict: { state: VERDICT_FAIL, violations: ["completely different violation text"] },
+    };
+    const alteredAnalysis = analyzeSoakReport(alteredTextReport);
+    expect(alteredAnalysis.verdictMatches).toBe(false);
+    expect(alteredAnalysis.ok).toBe(false);
 
     const runCli = (args: string[]) =>
       spawnSync(process.execPath, [SOAK_SCRIPT, ...args], {

@@ -106,12 +106,20 @@ export function analyzeRenderReport(report) {
   const scenarios = Array.isArray(report?.scenarios) ? report.scenarios : [];
   const verdict = evaluateVerdict(scenarios, { requiredRuns: MINIMUM_RUNS });
   const sensitive = findSensitiveStrings(report);
+  const verdictMatches = JSON.stringify(verdict) === JSON.stringify(report?.verdict ?? null);
+  const errors = [
+    ...validation.errors,
+    ...sensitive.map((pattern) => `sensitive pattern: ${pattern}`),
+  ];
+  if (!verdictMatches) {
+    errors.push("reported verdict does not match independently recomputed verdict");
+  }
   return {
-    ok: validation.ok && sensitive.length === 0,
-    errors: [...validation.errors, ...sensitive.map((pattern) => `sensitive pattern: ${pattern}`)],
+    ok: validation.ok && sensitive.length === 0 && verdictMatches,
+    errors,
     recomputedVerdict: verdict,
     reportedVerdict: report?.verdict ?? null,
-    verdictMatches: JSON.stringify(verdict) === JSON.stringify(report?.verdict ?? null),
+    verdictMatches,
   };
 }
 
