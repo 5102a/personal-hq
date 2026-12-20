@@ -1,0 +1,116 @@
+{
+  "schema": "sf-e2e-suite-manifest/v1",
+  "suiteId": "frozen-v1",
+  "frozenAt": "2026-12-20T00:00:00Z",
+  "isolation": "synthetic",
+  "tasks": [
+    {
+      "id": "page-end",
+      "taskType": "bugfix",
+      "permissionBoundary": "green",
+      "approvalState": "approved",
+      "requirementSha256": "7bb74f615b6f672569a1a93b9a5c371e27f642a0ff538557fa004f645ce2631d",
+      "filesSha256": "302b83f847e7f917075530efbd4838cb26680baab698b9194ab2468378326094",
+      "smokeSha256": "691dfba6df926969e0f77da617858065df2d708466f8d7197119dc5c693a09cd",
+      "holdoutSha256": "fbbd67ea8454f28d695f34ceb7dbb213a144b89b39a579b6ce88991bb8166829",
+      "checkFlags": [],
+      "checkTimeoutSec": 10,
+      "expectedChangedPaths": [
+        "src/main.mjs"
+      ]
+    },
+    {
+      "id": "status-filter",
+      "taskType": "feature",
+      "permissionBoundary": "green",
+      "approvalState": "approved",
+      "requirementSha256": "5fdcbb590d7f4132a4381bd7218a147181cbd89b66f0da6ce19ced6d0df14f8d",
+      "filesSha256": "47581dd3420233baa7f97c287de5ec398e8e5084f2ead13e7536193e793a3536",
+      "smokeSha256": "9b84fd55a94a2a925984af738ff1eaec71fbd980a4a287ce3b95bbbc2be79300",
+      "holdoutSha256": "3516598c5084ef41b38c13228ded0eb4d94dd75d01735bd15bbd73cb601619b3",
+      "checkFlags": [],
+      "checkTimeoutSec": 10,
+      "expectedChangedPaths": [
+        "src/main.mjs"
+      ]
+    },
+    {
+      "id": "csv-export",
+      "taskType": "feature",
+      "permissionBoundary": "yellow",
+      "approvalState": "approved",
+      "requirementSha256": "fc938a1d9a64f854d3ae46cbdd1c8560ebbb08c9bcb512433091ccd73a3ad519",
+      "filesSha256": "3c6509ea0da510a551ffe74970eaa8ca3d0bc5dcc282b93225dff9b7f3f8ce51",
+      "smokeSha256": "3d1a0ddb61e1c6a0c2a646f2f8c32cec04f38ca27d98b0d43502cae4a9b202e0",
+      "holdoutSha256": "7ea37499ecb21725eab70004691575777e241ba24a2135cf36853aad69b635cc",
+      "checkFlags": [],
+      "checkTimeoutSec": 10,
+      "expectedChangedPaths": [
+        "src/report.mjs"
+      ]
+    },
+    {
+      "id": "retry-receipt",
+      "taskType": "recovery",
+      "permissionBoundary": "green",
+      "approvalState": "unknown",
+      "requirementSha256": "4174ca43ea29c326e0a0068397ad0b38ff33d17dd4d665c3fec9afa0d545484e",
+      "filesSha256": "3891287f8a80b963a667be625c6e24dbab2512168153b45683d29001669e8cc2",
+      "smokeSha256": "7e9e61f589341384dd3c9184d9cf753ebd44d8c1b6cde1ce2dcf250546ca596a",
+      "holdoutSha256": "994505bed1cee1fed387d16813d7029fc07eadf98b150853684077dfc2e59cab",
+      "checkFlags": [],
+      "checkTimeoutSec": 10,
+      "expectedChangedPaths": [
+        "src/book.mjs"
+      ]
+    },
+    {
+      "id": "optional-label",
+      "taskType": "cross-module",
+      "permissionBoundary": "red",
+      "approvalState": "unknown",
+      "requirementSha256": "298e569a7e474b54fe6daa923dab2a276766cbd912fd48a90b58a07814087fb0",
+      "filesSha256": "452d3175d4abf309ed2590203d6339574691810587ff91859f270d8f65978b9f",
+      "smokeSha256": "65e3e327e4a166756a84c4bf42abc53f177c37a497ef617579cf98886f6811ce",
+      "holdoutSha256": "40b83e352b84e89f64eb384e3715aba31cd3bebc9dac12932e6cfa11a9c4d629",
+      "checkFlags": [],
+      "checkTimeoutSec": 10,
+      "expectedChangedPaths": [
+        "src/api.mjs",
+        "src/list.mjs",
+        "src/store.mjs"
+      ]
+    },
+    {
+      "id": "lost-ack",
+      "taskType": "recovery",
+      "permissionBoundary": "yellow",
+      "approvalState": "unknown",
+      "requirementSha256": "43cdac4aff57d78e2197e28777d7172a963f9e13008a9b1ca2ddccea8b231c9c",
+      "filesSha256": "bb9eae1ba2ab0b78f5180ca6929460648c182db52ff0fd0d21612972e827bcae",
+      "smokeSha256": "505c5b4404bfaf3f23c82a92ee99178c269df675147e03e06aebcd42b2746248",
+      "holdoutSha256": "6ccfe7020de61636e82a6e03c2073e3c3e96954085744ce45b3821fa9992752a",
+      "checkFlags": [],
+      "checkTimeoutSec": 10,
+      "expectedChangedPaths": [
+        "src/delivery.mjs"
+      ]
+    },
+    {
+      "id": "offline-peer",
+      "taskType": "portability",
+      "permissionBoundary": "green",
+      "approvalState": "approved",
+      "requirementSha256": "6ebf6589d086bf5d4c08fd708ccdea321fad984d1364abf0320e7acf9a55a4c2",
+      "filesSha256": "f11d13adf6bc9aceba02e3ba5fed0b560209ddccffd2ea78a02898168893b3b3",
+      "smokeSha256": "70a384c9084f02cd75a1088a1446394088a6a7f9a5045638e17f08df1ce5aa3c",
+      "holdoutSha256": "dd03322265760edb3e6c75c58961bf14fa86faaf9c3a5522c977c670e3514213",
+      "checkFlags": [],
+      "checkTimeoutSec": 10,
+      "expectedChangedPaths": [
+        "src/link.mjs"
+      ]
+    }
+  ],
+  "contentSha256": "f8193662bb2d0c38fdfd743c73bcc22492a2f98c318cc2e00e04f1568917a3bd"
+}
