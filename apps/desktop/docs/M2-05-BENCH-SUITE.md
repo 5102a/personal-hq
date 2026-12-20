@@ -168,36 +168,43 @@ python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --r
 
 ## 9. 首轮实测结果（Ref-Dev，provisional）
 
-运行信息：`git.head = ad41a3ac8c989980c7aaff051b62bb674daf949e`，`git.branch = feat/m2-05-bench-suite`，
-`git.dirty = false`，`runs = 20`，`generatedAt = 2026-12-20T04:06:10.226Z`。
-**主机污染披露**：运行前后本机为用户日常负载（`\\Processor(_Total)\\% Processor Time` 采样约 52%），
-另有其他会话的构建活动；因此该基线只作 Ref-Dev provisional，不作任何正式口径。
+运行信息：`git.head = 95f6d840a5cc288bf364445e30003b7b2cc16e2b`，`git.branch = feat/m2-05-bench-suite`，
+`git.dirty = false`，`runs = 20`，`generatedAt = 2026-12-20T05:43:26.341Z`，
+`dataset.digest = 3d05c9cf4843dae0b87745f26bffd044f39615a8745cd3936360a3312cef7b99`。
+运行前主机健康采样：`PhysFree = 44.65 GB`（≥ 10 GB）、`CommitFree = 18.94 GB`（≥ 15 GB）、
+`CPU = 8.3%`（< 85%）。尽管如此，本机仍为开发主机（Ref-Dev），不作任何正式 Ref-Std 口径。
 
 | 场景 | P50 (ms) | P95 (ms) | P99 (ms) | 长任务数 | 漏渲染 | 失败 |
 |---|---|---|---|---|---|---|
-| `open-bot-directory` | 3.63 | 5.202 | 21.092 | 0 | 0 | 0 |
-| `switch-factory` | 4.613 | 6.796 | 7.017 | 0 | 0 | 0 |
-| `filter-workorders` | 11.349 | 20.845 | 21.546 | 0 | 0 | 0 |
-| `open-trace` | 1803.507 | **2138.73** | 2581.643 | 20 | 0 | 0 |
-| `stream-10hz` | 496.552 | **524.797** | 551.808 | 42 | 0 | 0 |
-| `scroll-50k-logs` | 102.279 | 157.448 | 161.469 | 0 | 0 | 0 |
+| `open-bot-directory` | 2.425 | 3.746 | 19.101 | 0 | 0 | 0 |
+| `switch-factory` | 3.62 | 4.921 | 5.336 | 0 | 0 | 0 |
+| `filter-workorders` | 4.608 | 9.043 | 9.542 | 0 | 0 | 0 |
+| `open-trace` | 786.296 | **1533.065** | 2749.975 | 20 | 0 | 0 |
+| `stream-10hz` | 184.034 | **293.615** | 365.712 | 12 | 0 | 0 |
+| `scroll-50k-logs` | 43.599 | 83.539 | 90.892 | 0 | 0 | 0 |
 
 判定：`verdict.state = fail`，4 条违例（**如实报告，未放宽任何阈值**）：
 
-1. `open-trace`：P95 2138.73 ms > 200 ms；
+1. `open-trace`：P95 1533.065 ms > 200 ms；
 2. `open-trace`：20/20 样本含 >50 ms 长任务（占比 100% > 5%）；
-3. `stream-10hz`：P95 524.797 ms > 200 ms；
-4. `stream-10hz`：15/20 样本含 >50 ms 长任务（占比 75% > 5%）。
+3. `stream-10hz`：P95 293.615 ms > 200 ms；
+4. `stream-10hz`：7/20 样本含 >50 ms 长任务（占比 35% > 5%）。
 
 根因（组件级观测，非正式结论）：生产 `TraceListView` 对 `snapshot.events` 全量 `map` 渲染，
 未使用 `VirtualList`；`stream-10hz` 每次追加都触发该列表全量重渲染。
 
-`--analyze` 只读复算与报告一致（`ok: true`，`verdictMatches: true`，退出码 1）。
+`--analyze` 只读复算与报告一致（`ok: true`，`errors: []`，`verdictMatches: true`，退出码 1）。
 
-soak 采样器自检（`--target self --duration 1m --interval 5`，**不是应用基线**）：
-12 个样本，Working Set P50 158.824 MB / P95 159.688 MB / 峰值 159.688 MB，
-单核归一 CPU 平均 0.369% / P95 4.595%，`verdict = pass`。
-**桌面应用 30m 真实曲线仍为 unknown（见 §7 第 1 条）。**
+soak 采样器自检（`--target self --duration 1m --interval 5`，`generatedAt = 2026-12-20T05:44:49.001Z`，
+**不是应用基线**）：12 个样本（`processCount = 1`，最小 CPU 样本 `0%`，无负值），
+Working Set P50 66.387 MB / P95 67.129 MB / 峰值 67.129 MB / 净增长 +0.004 MB；
+单核归一 CPU 平均 0.632% / P95 3.228%，总核归一 CPU 平均 0.02% / P95 0.101%；
+句柄 P50/P95/峰值 187/187/187，线程 P50/P95/峰值 10/13/13；
+尾部 `monotonicNonDecreasing = false`，`verdict = pass`；`--analyze` 复算一致（`ok: true`，`verdictMatches: true`，退出码 0）。
+默认拒绝路径（无 opt-in）：退出码 `3`，未创建进程、未写报告。
+`bench:gateway` 委派说明：退出码 `0`，指向 `apps/software-factory/scripts/gateway-bench.mjs`（PR #75）。
+
+**桌面应用 30m 真实曲线仍为 unknown（见 §7 第 1 条）**，排期建议：待另立切片实现隐藏窗口启动或申请 Windows Sandbox 隔离环境后，避开 AAP 安静窗口（2026-12-21 01:30–02:45 CST）与 KR3.2 soak 启动窗口（03:00 CST），并在主机满足 CommitFree ≥ 15 GB / PhysFree ≥ 10 GB / CPU < 85% 时执行。
 
 证据目录（仓库外，绝对路径不入库，详见交付回执）：`personal-hq-evidence/m2-05/`
 下的 `m2-05-render-refdev.json` 与 `m2-05-soak-self-sampler-check.json`。
