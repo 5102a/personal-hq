@@ -36,10 +36,10 @@ export type IpcErrorKind =
 
 /**
  * `host`: emitted by the current Rust host (`lib.rs` / `pa_client.rs` /
- * `ad_probe.rs` / `desktop_db.rs`).
+ * `ad_probe.rs` / `desktop_db.rs` / `sf_client.rs` / `write_ops.rs`).
  * `reserved`: unified code from `ARCHITECTURE.md` §3.8 that the host does not
- * emit yet (SF proxy and stream surfaces land with M1-06); mapped ahead so the
- * UI cannot invent its own wording later.
+ * emit yet (stream surfaces land later); mapped ahead so the UI cannot invent
+ * its own wording later.
  * `renderer`: derived locally, see `RENDERER_ERROR_CODES`.
  */
 export type IpcErrorSource = "host" | "reserved" | "renderer" | "unknown";
@@ -326,28 +326,100 @@ const ERROR_SPECS: Readonly<Record<string, ErrorSpec>> = {
     allowsManualRetry: false,
   },
 
-  // --- Reserved unified codes (`ARCHITECTURE.md` §3.8) ---------------------
+  // --- SF transport + M2-01 controlled writes (`sf_client.rs`, `write_ops.rs`) --
   SF_UNAVAILABLE: {
     kind: "offline",
-    source: "reserved",
+    source: "host",
     title: "SF 守护进程未运行或端口失联",
-    detail: "顶部常驻只读离线横幅；保留上次缓存快照并标记「过期/只读」。宿主当前尚未发出此错误码。",
+    detail: "顶部常驻只读离线横幅；保留上次缓存快照并标记「过期/只读」。写请求结果未知，不自动重放。",
     allowsManualRetry: true,
   },
   SF_AUTH_STALE: {
     kind: "degraded",
-    source: "reserved",
+    source: "host",
     title: "SF 令牌失效",
-    detail: "宿主重读 `daemon.json` 并仅重试 1 次只读请求；写请求不自动重放。宿主当前尚未发出此错误码。",
+    detail: "宿主重读 `daemon.json` 并仅重试 1 次只读请求；写请求不自动重放，结果未知时先对账。",
     allowsManualRetry: true,
   },
   RECONCILE_REQUIRED: {
     kind: "blocked",
-    source: "reserved",
+    source: "host",
     title: "需要先对账",
-    detail: "显式阻断「重派/覆盖」，仅暴露预检快照与人工确认收尾。宿主当前尚未发出此错误码。",
+    detail: "会话健康状态为 `needs_reconciliation` / `unconfirmed`：本地阻断审批、恢复与取消，先执行对账预检与确认。",
     allowsManualRetry: false,
   },
+  WRITE_OPS_INVALID_REQUEST: {
+    kind: "blocked",
+    source: "host",
+    title: "写请求被阻断：参数非法",
+    detail: "会话/工厂/项目标识、动作、摘要或 `grantRef` 形态不符合契约；宿主在发出任何写请求前拒绝。",
+    allowsManualRetry: false,
+  },
+  WRITE_OPS_APPROVAL_BASIS_REQUIRED: {
+    kind: "blocked",
+    source: "host",
+    title: "写请求被阻断：缺少审批依据",
+    detail: "批准与拒绝必须填写非空审批依据；宿主未发出任何写请求。",
+    allowsManualRetry: false,
+  },
+  WRITE_OPS_GRANT_REF_REQUIRED: {
+    kind: "blocked",
+    source: "host",
+    title: "写请求被阻断：严格模式缺少 grantRef",
+    detail: "会话为严格审批模式，批准/拒绝必须携带 64 位小写十六进制 `grantRef`；宿主未发出任何写请求。",
+    allowsManualRetry: false,
+  },
+  WRITE_OPS_NOT_ACTIONABLE: {
+    kind: "blocked",
+    source: "host",
+    title: "写请求被阻断：当前状态不可执行",
+    detail: "会话状态、等待原因或待处理动作不满足该写动作的前置条件；宿主未发出任何写请求。",
+    allowsManualRetry: false,
+  },
+  WRITE_OPS_CONFLICT: {
+    kind: "blocked",
+    source: "host",
+    title: "写请求冲突：预检快照已过期",
+    detail: "预检摘要或修订号与 SF 最新快照不一致，或 SF 报告过期/冲突；不自动重放，请重新预检。",
+    allowsManualRetry: false,
+  },
+  WRITE_OPS_BLOCKED: {
+    kind: "blocked",
+    source: "host",
+    title: "写请求被阻断：目标地址不被允许",
+    detail: "SF 地址或路径未通过回环/重定向守卫；宿主 fail-closed 拒绝，不发出写请求。",
+    allowsManualRetry: false,
+  },
+  WRITE_OPS_FORBIDDEN: {
+    kind: "blocked",
+    source: "host",
+    title: "写请求被拒绝：SF 权限不足",
+    detail: "SF 守护进程拒绝了该写请求（HTTP 403）；未产生写入效果。",
+    allowsManualRetry: false,
+  },
+  WRITE_OPS_NOT_FOUND: {
+    kind: "unavailable",
+    source: "host",
+    title: "写请求目标不存在",
+    detail: "SF 返回 HTTP 404：会话或工厂不存在，或已被清理。",
+    allowsManualRetry: false,
+  },
+  WRITE_OPS_RATE_LIMITED: {
+    kind: "degraded",
+    source: "host",
+    title: "写请求被限流",
+    detail: "SF 返回 HTTP 429；未自动重试，请稍后重新预检后再确认。",
+    allowsManualRetry: false,
+  },
+  WRITE_OPS_UPSTREAM: {
+    kind: "degraded",
+    source: "host",
+    title: "写请求结果未知：SF 上游错误",
+    detail: "SF 返回 5xx 或无法解析的响应；绝不自动重放，请刷新快照或对账后再决定。",
+    allowsManualRetry: false,
+  },
+
+  // --- Reserved unified codes (`ARCHITECTURE.md` §3.8) ---------------------
   STREAM_GAP: {
     kind: "gap",
     source: "reserved",
