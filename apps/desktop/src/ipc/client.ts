@@ -1,0 +1,99 @@
+import { invoke } from "@tauri-apps/api/core";
+import type { IpcCommandMap, IpcCommandName } from "./commands";
+import type {
+  AdHubSummaryDto,
+  DesktopDbStatus,
+  DesktopSkeletonStatus,
+  PaBriefDto,
+  PaHistoryPageDto,
+  PaProjectsDto,
+} from "./dto";
+import {
+  hostUnavailableView,
+  presentIpcError,
+  toIpcErrorView,
+  type IpcErrorPresentation,
+  type IpcErrorView,
+} from "./errors";
+
+/**
+ * Typed IPC client for the read-only surface registered by M1-04b.
+ *
+ * - Every failure becomes a `DesktopIpcError` carrying a normalized
+ *   `IpcErrorView`; the renderer never sees a raw rejection.
+ * - Without a Tauri runtime the call fails closed with
+ *   `RENDERER_HOST_UNAVAILABLE` instead of returning fabricated offline data.
+ * - No `fetch` / `WebSocket` / `EventSource`: loopback access stays in Rust.
+ */
+export class DesktopIpcError extends Error {
+  readonly view: IpcErrorView;
+
+  constructor(view: IpcErrorView) {
+    super(`desktop ipc error: ${view.code}`);
+    this.name = "DesktopIpcError";
+    this.view = view;
+  }
+}
+
+export function isDesktopIpcError(error: unknown): error is DesktopIpcError {
+  return error instanceof DesktopIpcError;
+}
+
+/** Presentation for any thrown value; unknown shapes stay `unknown`. */
+export function describeIpcError(error: unknown): IpcErrorPresentation {
+  return presentIpcError(isDesktopIpcError(error) ? error.view : toIpcErrorView(error));
+}
+
+export function hasTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function invokeCommand<K extends IpcCommandName>(
+  name: K,
+  args: IpcCommandMap[K]["args"],
+): Promise<IpcCommandMap[K]["result"]> {
+  if (!hasTauriRuntime()) {
+    throw new DesktopIpcError(hostUnavailableView());
+  }
+  try {
+    // No-argument commands are invoked with a single argument so the host sees
+    // no payload at all (same shape as the M1-01 skeleton calls).
+    return args === undefined
+      ? await invoke<IpcCommandMap[K]["result"]>(name)
+      : await invoke<IpcCommandMap[K]["result"]>(name, args as Record<string, unknown>);
+  } catch (rejection: unknown) {
+    throw new DesktopIpcError(toIpcErrorView(rejection));
+  }
+}
+
+export function desktopGetStatus(): Promise<DesktopSkeletonStatus> {
+  return invokeCommand("desktop_get_status", undefined);
+}
+
+export function desktopWindowHide(): Promise<void> {
+  return invokeCommand("desktop_window_hide", undefined);
+}
+
+export function desktopAppQuit(): Promise<void> {
+  return invokeCommand("desktop_app_quit", undefined);
+}
+
+export function paGetBrief(): Promise<PaBriefDto> {
+  return invokeCommand("pa_get_brief", undefined);
+}
+
+export function paGetHistory(after: number): Promise<PaHistoryPageDto> {
+  return invokeCommand("pa_get_history", { after });
+}
+
+export function paGetProjects(): Promise<PaProjectsDto> {
+  return invokeCommand("pa_get_projects", undefined);
+}
+
+export function adProbeHub(): Promise<AdHubSummaryDto> {
+  return invokeCommand("ad_probe_hub", undefined);
+}
+
+export function desktopGetDbStatus(): Promise<DesktopDbStatus> {
+  return invokeCommand("desktop_get_db_status", undefined);
+}

@@ -1,17 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
+import { hasTauriRuntime } from "./client";
+import type { DesktopSkeletonStatus } from "./dto";
 
-export interface DesktopSkeletonStatus {
-  appName: string;
-  version: string;
-  stage: string;
-  transportMode: string;
-  sfStatus: string;
-  paStatus: string;
-  adHubStatus: string;
-  routingObserverStatus: string;
-  trayConfigured: boolean;
-  cspConfigured: boolean;
-}
+// M1-01 surface still consumed by `src/App.tsx`; it keeps its "return the
+// offline DTO" semantics, while the DTO type and runtime probe are shared with
+// the M1-05 contract layer instead of being declared twice.
+export type { DesktopSkeletonStatus };
 
 export const OFFLINE_SKELETON_STATUS: DesktopSkeletonStatus = {
   appName: "Personal HQ",
@@ -25,10 +19,6 @@ export const OFFLINE_SKELETON_STATUS: DesktopSkeletonStatus = {
   trayConfigured: false,
   cspConfigured: false,
 };
-
-function hasTauriRuntime(): boolean {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
 
 export async function getDesktopStatus(): Promise<{
   status: DesktopSkeletonStatus;
