@@ -153,7 +153,7 @@
 | `cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check` | 0 | Rust 格式检查通过 |
 | `RUST_TEST_THREADS=1 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` | 0 | 298 passed / 1 ignored（含 `bot_config` 5 个、`bot_config_contract` 10 个） |
 | `git diff --check` | 0 | 无空白错误 |
-| `python -I -B scripts/check_pr.py` | 0 | `passed head=a73effc5a1 commits=1 suites=2`（干净树/分支/提交标题/diff 检查与 2 个离线套件） |
+| `python -I -B scripts/check_pr.py` | 0 | 通过：`passed head=<sha> commits=<n> suites=2`（每次提交后在干净树复跑；覆盖分支/提交标题/diff 检查与 2 个离线套件） |
 | `python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance` | 0 | 开源卫生预检通过 |
 
 ## 6. 已知缺口与未验证项
