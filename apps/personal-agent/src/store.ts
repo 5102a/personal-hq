@@ -13,8 +13,20 @@ import {
   type GoalProposalPreviewResult,
   type GoalRevision,
 } from "./goal-adjustments.ts";
+import {
+  deriveOperatingView,
+  type BusinessArtifact,
+  type BusinessBlocker,
+  type BusinessDecision,
+  type BusinessFocus,
+  type BusinessKeyResult,
+  type BusinessProject,
+  type BusinessSource,
+  type BusinessTask,
+  type OperatingView,
+} from "./business.ts";
 
-type Decision = { id: string; goalId: string; sourceRef: string; summary: string };
+type Decision = BusinessDecision;
 export type SfLink = {
   system: "sf"; scope: PaScope; profileDigest?: string; requirementId: string; revision: number;
   intent: Record<string, unknown>; idempotencyKey: string;
@@ -25,16 +37,30 @@ export type LocalLink = {
   system: "acp" | "aap"; operationId: string; planDigest: string; cancellation?: true;
   receipt?: import("./adapter.ts").Outcome;
 };
-export type Task = {
-  id: string; goalId: string; title: string; owner: string; dependsOn: string[];
-  version: number; status: string; delegation?: SfLink | AdLink | LocalLink;
-  evidence: unknown[]; exception?: string; observedAt?: string;
+export type Task = BusinessTask & {
+  delegation?: SfLink | AdLink | LocalLink;
 };
 type Observation = Partial<Pick<Task, "status" | "delegation" | "exception" | "evidence" | "observedAt">>;
 type Lease = { id: string; epoch: number; token: string };
 type LeaseInfo = { epoch: number; holder: string; expiresAt: number };
 type LeaseProof = { id: string; epoch: number; digest: string };
-type Kind = "goal" | "task" | "decision";
+type BusinessRecord =
+  | BusinessProject
+  | BusinessKeyResult
+  | BusinessArtifact
+  | BusinessSource
+  | BusinessFocus
+  | BusinessBlocker;
+type Kind =
+  | "goal"
+  | "task"
+  | "decision"
+  | "project"
+  | "keyResult"
+  | "artifact"
+  | "source"
+  | "focusDelivery"
+  | "blocker";
 
 export function check(ok: unknown, reason = "invalid_input"): asserts ok {
   if (!ok) throw new Error(reason);
@@ -64,6 +90,36 @@ function optionalKey(value: unknown): string | undefined {
 
 function optionalText(value: unknown): string | undefined {
   return value === undefined || value === null ? undefined : text(value);
+}
+
+function optionalBool(value: unknown, fallback = false): boolean {
+  if (value === undefined || value === null) return fallback;
+  check(typeof value === "boolean");
+  return value;
+}
+
+function parseKeys(value: unknown, reason: string, allowDuplicates = false): string[] {
+  if (value === undefined) return [];
+  check(Array.isArray(value) && value.length <= 64, reason);
+  const keys = value.map(key);
+  if (!allowDuplicates) check(new Set(keys).size === keys.length, reason);
+  return keys;
+}
+
+function parseTextList(value: unknown, reason: string): string[] {
+  check(Array.isArray(value) && value.length <= 64, reason);
+  return value.map((item) => text(item));
+}
+
+function timestamp(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  const valueText = text(value);
+  check(
+    valueText.length <= 64 &&
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(valueText) &&
+      !Number.isNaN(Date.parse(valueText)),
+  );
+  return valueText;
 }
 
 function parseConstraints(value: unknown): string[] {
@@ -656,7 +712,7 @@ export class Store {
 
   private save(
     kind: Kind,
-    value: GoalRevision | Decision | Task,
+    value: GoalRevision | Decision | Task | BusinessRecord,
     action: string,
     lease?: LeaseInfo,
     at = new Date().toISOString(),
@@ -674,8 +730,6 @@ export class Store {
     const { op } = input;
     const id = key(input.id);
     return this.transaction(() => {
-      let value: Task | Decision;
-      check(op === "goal" || op === "task" || op === "decision");
       if (op === "goal") {
         fields(input, ["op", "id", "title", "priority", "acceptance", "owner", "constraints", "decider"]);
         const priority = input.priority ?? 0;
@@ -710,26 +764,222 @@ export class Store {
         check(goalFieldsEqual(existing, initial), "id_conflict");
         return existing;
       }
-      const goalId = key(input.goalId);
-      check(this.row("goal", goalId), "unknown_goal");
+
+      const saveNew = (kind: Kind, recordValue: Task | Decision | BusinessRecord) => {
+        const prior = this.row(kind, id);
+        if (!prior) return this.save(kind, recordValue, "created");
+        check(isDeepStrictEqual(JSON.parse(String(prior.original)), recordValue), "id_conflict");
+        return JSON.parse(String(prior.data));
+      };
+
+      if (op === "project") {
+        fields(input, ["op", "id", "goalId", "title", "owner", "synthetic"]);
+        const goalId = key(input.goalId);
+        check(this.row("goal", goalId), "unknown_goal");
+        return saveNew("project", {
+          id,
+          goalId,
+          title: text(input.title),
+          owner: input.owner === undefined ? "hq" : key(input.owner),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "keyResult") {
+        fields(input, ["op", "id", "projectId", "title", "acceptanceItem", "synthetic"]);
+        const projectId = key(input.projectId);
+        check(this.row("project", projectId), "unknown_project");
+        return saveNew("keyResult", {
+          id,
+          projectId,
+          title: text(input.title),
+          acceptanceItem: text(input.acceptanceItem),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "artifact") {
+        fields(input, ["op", "id", "taskId", "kind", "referencedBy", "synthetic"]);
+        const taskId = key(input.taskId);
+        check(this.row("task", taskId), "unknown_task");
+        const referencedBy = parseKeys(input.referencedBy, "unknown_task", true);
+        for (const referencedTask of referencedBy) {
+          check(this.row("task", referencedTask), "unknown_task");
+        }
+        return saveNew("artifact", {
+          id,
+          taskId,
+          kind: key(input.kind),
+          referencedBy,
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "source") {
+        fields(input, ["op", "id", "label", "kind", "state", "lastCheckedAt", "goalId", "synthetic"]);
+        check(["fresh", "stale", "unreachable"].includes(input.state as string));
+        const goalId = optionalKey(input.goalId);
+        if (goalId) check(this.row("goal", goalId), "unknown_goal");
+        return saveNew("source", {
+          id,
+          label: text(input.label),
+          kind: key(input.kind),
+          state: input.state as BusinessSource["state"],
+          lastCheckedAt: timestamp(input.lastCheckedAt),
+          ...(goalId ? { goalId } : {}),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "focusDelivery") {
+        fields(input, [
+          "op", "id", "goalId", "taskId", "title", "owner", "progressEvidence",
+          "nextStep", "sourceRef", "synthetic",
+        ]);
+        const goalId = key(input.goalId);
+        check(this.row("goal", goalId), "unknown_goal");
+        const taskId = optionalKey(input.taskId);
+        if (taskId) {
+          check(this.task(taskId).goalId === goalId, "invalid_dependency");
+        }
+        return saveNew("focusDelivery", {
+          id,
+          goalId,
+          ...(taskId ? { taskId } : {}),
+          title: text(input.title),
+          owner: key(input.owner),
+          progressEvidence: parseTextList(input.progressEvidence, "invalid_input"),
+          nextStep: text(input.nextStep),
+          sourceRef: key(input.sourceRef),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "blocker") {
+        fields(input, [
+          "op", "id", "goalId", "title", "blocks", "owner", "sourceRef", "synthetic",
+        ]);
+        const goalId = key(input.goalId);
+        check(this.row("goal", goalId), "unknown_goal");
+        const blocks = key(input.blocks);
+        check(this.task(blocks).goalId === goalId, "invalid_dependency");
+        return saveNew("blocker", {
+          id,
+          goalId,
+          title: text(input.title),
+          blocks,
+          owner: key(input.owner),
+          sourceRef: key(input.sourceRef),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "unassignedTask") {
+        fields(input, ["op", "id", "title", "owner", "dependsOn", "projectId", "synthetic"]);
+        const projectId = optionalKey(input.projectId);
+        if (projectId) check(this.row("project", projectId), "unknown_project");
+        const dependsOn = parseKeys(input.dependsOn, "invalid_dependency");
+        for (const dep of dependsOn) {
+          const parent = this.task(dep);
+          check(
+            dep !== id &&
+              parent.goalId === null &&
+              (parent.projectId ?? null) === (projectId ?? null),
+            "invalid_dependency",
+          );
+        }
+        const value: Task = {
+          id,
+          goalId: null,
+          title: text(input.title),
+          owner: key(input.owner ?? "hq"),
+          dependsOn,
+          version: 1,
+          status: "ready",
+          evidence: [],
+          ...(projectId ? { projectId } : {}),
+          ...(input.synthetic !== undefined ? { synthetic: optionalBool(input.synthetic) } : {}),
+        };
+        return saveNew("task", value);
+      }
       if (op === "decision") {
-        fields(input, ["op", "id", "goalId", "sourceRef", "summary"]);
-        value = { id, goalId, sourceRef: key(input.sourceRef), summary: text(input.summary) };
-      } else {
-        fields(input, ["op", "id", "goalId", "owner", "title", "dependsOn"]);
+        const goalId = key(input.goalId);
+        check(this.row("goal", goalId), "unknown_goal");
+        fields(input, ["op", "id", "goalId", "sourceRef", "summary", "synthetic"]);
+        return saveNew("decision", {
+          id,
+          goalId,
+          sourceRef: key(input.sourceRef),
+          summary: text(input.summary),
+          ...(input.synthetic !== undefined ? { synthetic: optionalBool(input.synthetic) } : {}),
+        });
+      }
+      if (op === "task") {
+        const goalId = key(input.goalId);
+        check(this.row("goal", goalId), "unknown_goal");
+        fields(input, [
+          "op", "id", "goalId", "owner", "title", "dependsOn", "projectId",
+          "keyResultId", "artifactRefs", "synthetic",
+        ]);
         const deps = input.dependsOn ?? [];
         check(Array.isArray(deps) && new Set(deps).size === deps.length);
         // Immutable edges must point to older tasks in this goal.
         const dependsOn = deps.map(key);
         for (const dep of dependsOn) check(dep !== id && this.task(dep).goalId === goalId, "invalid_dependency");
-        value = { id, goalId, title: text(input.title), owner: key(input.owner ?? "hq"),
-          dependsOn, version: 1, status: "ready", evidence: [] };
+        const projectId = optionalKey(input.projectId);
+        if (projectId) {
+          const projectRow = this.row("project", projectId);
+          check(projectRow, "unknown_project");
+          check(
+            (JSON.parse(String(projectRow.data)) as BusinessProject).goalId === goalId,
+            "invalid_project",
+          );
+        }
+        const keyResultId = optionalKey(input.keyResultId);
+        if (keyResultId) {
+          check(projectId, "invalid_dependency");
+          const keyResultRow = this.row("keyResult", keyResultId);
+          check(keyResultRow, "invalid_dependency");
+          check(
+            (JSON.parse(String(keyResultRow.data)) as BusinessKeyResult).projectId === projectId,
+            "invalid_dependency",
+          );
+        }
+        const artifactRefs = parseKeys(input.artifactRefs, "invalid_dependency", true);
+        const value: Task = {
+          id,
+          goalId,
+          title: text(input.title),
+          owner: key(input.owner ?? "hq"),
+          dependsOn,
+          version: 1,
+          status: "ready",
+          evidence: [],
+          ...(projectId ? { projectId } : {}),
+          ...(keyResultId ? { keyResultId } : {}),
+          ...(artifactRefs.length > 0 ? { artifactRefs } : {}),
+          ...(input.synthetic !== undefined ? { synthetic: optionalBool(input.synthetic) } : {}),
+        };
+        return saveNew("task", value);
       }
-      const prior = this.row(op, id);
-      if (!prior) return this.save(op, value, "created");
-      check(isDeepStrictEqual(JSON.parse(String(prior.original)), value), "id_conflict");
-      return JSON.parse(String(prior.data));
+      check(false);
     });
+  }
+
+  operatingView(): OperatingView {
+    check(!this.#lease, "lease_invalid");
+    return this.transaction(() => {
+      const rows = <T>(kind: Kind): T[] =>
+        this.db
+          .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid")
+          .all(kind)
+          .map((row) => JSON.parse(String(row.data)) as T);
+      return deriveOperatingView({
+        goals: rows<GoalRevision>("goal"),
+        decisions: rows<BusinessDecision>("decision"),
+        tasks: rows<Task>("task"),
+        projects: rows<BusinessProject>("project"),
+        keyResults: rows<BusinessKeyResult>("keyResult"),
+        artifacts: rows<BusinessArtifact>("artifact"),
+        sources: rows<BusinessSource>("source"),
+        focusDeliveries: rows<BusinessFocus>("focusDelivery"),
+        blockers: rows<BusinessBlocker>("blocker"),
+      });
+    }, false);
   }
 
   history(after: number) {

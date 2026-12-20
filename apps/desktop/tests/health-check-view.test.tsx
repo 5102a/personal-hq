@@ -5,7 +5,14 @@ import { describeIpcError, hostUnavailableView, presentIpcError } from "../src/i
 import { createDesktopQueryClient } from "../src/store/queryClient";
 import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "../src/store/workbenchStore";
 import HealthCheckSection, { HealthCheckView, type HealthDependency } from "../src/views/HealthCheckView";
-import { AD_HUB, DB_STATUS, HOST_STATUS, PA_BRIEF, PA_PROJECTS } from "./fixtures/viewFixtures";
+import {
+  AD_HUB,
+  DB_STATUS,
+  HOST_STATUS,
+  PA_BRIEF,
+  PA_OPERATING_VIEW,
+  PA_PROJECTS,
+} from "./fixtures/viewFixtures";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 
@@ -26,6 +33,7 @@ function installHost(overrides: Readonly<Record<string, () => unknown>> = {}): v
   const routes: Readonly<Record<string, unknown>> = {
     desktop_get_status: HOST_STATUS,
     pa_get_brief: PA_BRIEF,
+    pa_get_operating_view: PA_OPERATING_VIEW,
     pa_get_projects: PA_PROJECTS,
     ad_probe_hub: AD_HUB,
     desktop_get_db_status: DB_STATUS,

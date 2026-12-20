@@ -4,6 +4,7 @@ import type {
   CheckpointsResponseDto,
   FlowRunsResponseDto,
   FlowsResponseDto,
+  PaOperatingViewDto,
   PaProjectsDto,
 } from "../ipc";
 import type { ScopeSelector } from "../store/queryKeys";
@@ -12,7 +13,12 @@ import { gateOnHost, type ViewState } from "./data/state";
 import type { PipelineSummary } from "./data/types";
 import { formatUnknown, formatUnknownList } from "./format";
 import { useSelectedScope } from "./hooks/useSelectedScope";
-import { useHostConnection, usePaProjectsQuery } from "./hooks/useRegisteredSources";
+import {
+  useHostConnection,
+  usePaOperatingViewQuery,
+  usePaProjectsQuery,
+} from "./hooks/useRegisteredSources";
+import { OperatingTreeCard } from "./OperatingPanels";
 import {
   useCheckpointsViewState,
   useFlowRunsViewState,
@@ -33,6 +39,8 @@ export interface ProjectsViewProps {
   readonly onRetryFlows?: () => void;
   readonly onRetryFlowRuns?: () => void;
   readonly onRetryCheckpoints?: () => void;
+  readonly operatingState?: ViewState<PaOperatingViewDto>;
+  readonly onRetryOperating?: () => void;
 }
 
 function CheckpointStageCell({
@@ -70,9 +78,14 @@ export function ProjectsView({
   onRetryFlows,
   onRetryFlowRuns,
   onRetryCheckpoints,
+  operatingState,
+  onRetryOperating,
 }: ProjectsViewProps) {
   return (
     <div className="hq-view" data-testid="projects-view">
+      {operatingState !== undefined && (
+        <OperatingTreeCard state={operatingState} onRetry={onRetryOperating} />
+      )}
       <section className="hq-wb-card" data-testid="projects-catalog-card">
         <h3 className="hq-wb-card-title">项目列表</h3>
         {projectsState.status === "ok" ? (
@@ -296,6 +309,7 @@ export function ProjectsView({
 export default function ProjectsSection() {
   const host = useHostConnection();
   const projectsQuery = usePaProjectsQuery(host.connected);
+  const operatingQuery = usePaOperatingViewQuery(host.connected);
   const scope = useSelectedScope();
   const selectProject = useWorkbenchStore((state) => state.selectProject);
   const pipelines = usePipelinesViewState(scope);
@@ -303,6 +317,7 @@ export default function ProjectsSection() {
   const flowRuns = useFlowRunsViewState(scope);
   const checkpoints = useCheckpointsViewState(scope);
   const projectsState = gateOnHost(host.state, projectsQuery);
+  const operatingState = gateOnHost(host.state, operatingQuery);
 
   return (
     <ProjectsView
@@ -318,6 +333,8 @@ export default function ProjectsSection() {
       onRetryFlowRuns={flowRuns.retry}
       checkpointsState={checkpoints.state}
       onRetryCheckpoints={checkpoints.retry}
+      operatingState={operatingState}
+      onRetryOperating={() => void operatingQuery.refetch()}
     />
   );
 }

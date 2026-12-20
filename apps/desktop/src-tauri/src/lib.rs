@@ -445,7 +445,7 @@ impl From<pa_client::PaDecision> for PaDecisionDto {
 #[serde(rename_all = "camelCase")]
 pub struct PaTaskDto {
     pub id: String,
-    pub goal_id: String,
+    pub goal_id: Option<String>,
     pub title: String,
     pub owner: String,
     pub depends_on: Vec<String>,
@@ -463,7 +463,7 @@ impl From<pa_client::PaTask> for PaTaskDto {
     fn from(task: pa_client::PaTask) -> Self {
         Self {
             id: sanitize_text(&task.id),
-            goal_id: sanitize_text(&task.goal_id),
+            goal_id: sanitize_optional_text(task.goal_id),
             title: sanitize_text(&task.title),
             owner: sanitize_text(&task.owner),
             depends_on: sanitize_string_list(task.depends_on),
@@ -678,6 +678,18 @@ async fn pa_goal_workspace(
     let client = host.pa_client();
     client
         .goal_workspace()
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
+async fn pa_get_operating_view(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .operating_view()
         .await
         .map_err(IpcCommandError::from_pa)
 }
@@ -1088,6 +1100,8 @@ macro_rules! registered_ipc_handler {
             pa_get_brief,
             pa_get_history,
             pa_get_projects,
+            // KR1.5 read-only operating home + goal tree (B1/B2).
+            pa_get_operating_view,
             // M2-04 read-only PA sync reconciliation snapshot.
             pa_get_sync_status,
             // A1/C1 goal revisions + direction adjustment: draft/preview/workspace
@@ -2055,13 +2069,14 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 23] = [
+        let commands: [(&str, serde_json::Value); 24] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
             ("pa_get_brief", json!({})),
             ("pa_get_history", json!({"after": 0})),
             ("pa_get_projects", json!({})),
+            ("pa_get_operating_view", json!({})),
             ("pa_get_sync_status", json!({})),
             ("pa_goal_workspace", json!({})),
             (
@@ -2587,6 +2602,75 @@ exit /b !PHQ_EXIT_CODE!\r\n";
                     .expect("stdin")
                     .trim(),
                 "{\"op\":\"goalWorkspace\"}"
+            );
+
+            let answer = |extra: Value| {
+                let mut answer = json!({
+                    "status": "unknown",
+                    "sourceRefs": [],
+                    "sources": []
+                });
+                for (key, value) in extra.as_object().expect("object") {
+                    answer
+                        .as_object_mut()
+                        .expect("object")
+                        .insert(key.clone(), value.clone());
+                }
+                answer
+            };
+            let operating = json!({
+                "schema": "pa-operating-view/v1",
+                "origin": "unknown",
+                "home": {
+                    "origin": "unknown",
+                    "currentGoal": answer(json!({
+                        "goalId": null,
+                        "title": "Bearer synthetic-operating-secret",
+                        "owner": null
+                    })),
+                    "progressEvidence": answer(json!({ "items": [] })),
+                    "blocker": answer(json!({
+                        "blockerId": null, "title": null, "blocks": null, "owner": null
+                    })),
+                    "nextStep": answer(json!({ "text": null })),
+                    "owner": answer(json!({ "owners": [] })),
+                    "pendingDecision": answer(json!({
+                        "decisionId": null, "title": null, "sourceRef": null
+                    })),
+                    "staleSources": []
+                },
+                "tree": {
+                    "origin": "unknown",
+                    "goals": [],
+                    "unassignedTasks": [],
+                    "associations": {
+                        "strategy": "project_scoped_stable_id",
+                        "unique": [],
+                        "duplicateReferences": 0
+                    },
+                    "exceptions": [],
+                    "counts": {
+                        "goals": 0, "projects": 0, "keyResults": 0, "acceptanceItems": 0,
+                        "tasks": 0, "artifacts": 0, "unassigned": 0,
+                        "uniqueAssociations": 0, "duplicateReferences": 0
+                    }
+                }
+            });
+            std::fs::write(root.join("stdout.txt"), operating.to_string()).expect("operating view");
+            let operating_view =
+                invoke_ipc(&window, "pa_get_operating_view", json!({})).expect("operating view");
+            assert_eq!(operating_view["schema"], "pa-operating-view/v1");
+            assert!(
+                !operating_view
+                    .to_string()
+                    .contains("synthetic-operating-secret"),
+                "operating view secrets must be redacted at the IPC boundary"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                "{\"op\":\"operatingView\"}"
             );
 
             let digest = "a".repeat(64);

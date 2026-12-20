@@ -69,7 +69,7 @@ export interface PaDecisionDto {
 /** `PaTaskDto`. */
 export interface PaTaskDto {
   readonly id: string;
-  readonly goalId: string;
+  readonly goalId: string | null;
   readonly title: string;
   readonly owner: string;
   readonly dependsOn: readonly string[];
@@ -166,6 +166,191 @@ export interface PaGoalWorkspaceGoalDto extends PaGoalRevisionDto {
 /** `pa_goal_workspace`. */
 export interface PaGoalWorkspaceDto {
   readonly goals: readonly PaGoalWorkspaceGoalDto[];
+}
+
+// ---------------------------------------------------------------------------
+// KR1.5 read-only operating home + goal/OKR tree (`pa_get_operating_view`)
+// ---------------------------------------------------------------------------
+
+export type PaOperatingOriginDto = "synthetic" | "real" | "mixed" | "unknown";
+export type PaOperatingAnswerStatusDto = "known" | "stale" | "unknown";
+export type PaOperatingSourceStateDto = "fresh" | "stale" | "unreachable" | "unknown";
+
+export interface PaOperatingSourceSnapshotDto {
+  readonly id: string;
+  readonly found: boolean;
+  readonly label: string | null;
+  readonly kind: string | null;
+  readonly goalId: string | null;
+  readonly state: PaOperatingSourceStateDto;
+  readonly lastCheckedAt: string | null;
+  readonly synthetic: boolean | null;
+  readonly origin: "synthetic" | "real" | "unknown";
+}
+
+interface PaOperatingAnswerBaseDto {
+  readonly status: PaOperatingAnswerStatusDto;
+  readonly sourceRefs: readonly string[];
+  readonly sources: readonly PaOperatingSourceSnapshotDto[];
+}
+
+export interface PaOperatingHomeDto {
+  readonly origin: PaOperatingOriginDto;
+  readonly currentGoal: PaOperatingAnswerBaseDto & {
+    readonly goalId: string | null;
+    readonly title: string | null;
+    readonly owner: string | null;
+  };
+  readonly progressEvidence: PaOperatingAnswerBaseDto & {
+    readonly items: readonly string[];
+  };
+  readonly blocker: PaOperatingAnswerBaseDto & {
+    readonly blockerId: string | null;
+    readonly title: string | null;
+    readonly blocks: string | null;
+    readonly owner: string | null;
+  };
+  readonly nextStep: PaOperatingAnswerBaseDto & { readonly text: string | null };
+  readonly owner: PaOperatingAnswerBaseDto & {
+    readonly owners: readonly {
+      readonly owner: string;
+      readonly roles: readonly string[];
+      readonly sourceRefs: readonly string[];
+    }[];
+  };
+  readonly pendingDecision: PaOperatingAnswerBaseDto & {
+    readonly decisionId: string | null;
+    readonly title: string | null;
+    readonly sourceRef: string | null;
+  };
+  readonly staleSources: readonly PaOperatingSourceSnapshotDto[];
+}
+
+export interface PaOperatingTaskArtifactDto {
+  readonly id: string;
+  readonly kind: string;
+  readonly identity: string;
+  readonly synthetic: boolean;
+}
+
+export interface PaOperatingTreeTaskDto {
+  readonly identity: string;
+  readonly id: string;
+  readonly title: string;
+  readonly owner: string;
+  readonly status: string;
+  readonly goalId: string | null;
+  readonly projectId: string | null;
+  readonly keyResultId: string | null;
+  readonly dependsOn: readonly string[];
+  readonly artifactRefs: readonly string[];
+  readonly artifacts: readonly PaOperatingTaskArtifactDto[];
+  readonly synthetic: boolean;
+}
+
+export interface PaOperatingAcceptanceDto {
+  readonly id: string;
+  readonly title: string;
+  readonly keyResultId: string;
+  readonly tasks: readonly PaOperatingTreeTaskDto[];
+}
+
+export interface PaOperatingKeyResultDto {
+  readonly id: string;
+  readonly title: string;
+  readonly projectId: string;
+  readonly acceptance: PaOperatingAcceptanceDto;
+  readonly synthetic: boolean;
+}
+
+export interface PaOperatingProjectDto {
+  readonly identity: string;
+  readonly id: string;
+  readonly goalId: string;
+  readonly title: string;
+  readonly owner: string;
+  readonly keyResults: readonly PaOperatingKeyResultDto[];
+  readonly unlinkedTasks: readonly PaOperatingTreeTaskDto[];
+  readonly synthetic: boolean;
+}
+
+export interface PaOperatingGoalDto {
+  readonly id: string;
+  readonly title: string;
+  readonly owner: string;
+  readonly priority: number;
+  readonly revision: number;
+  readonly projects: readonly PaOperatingProjectDto[];
+  readonly unlinkedTasks: readonly PaOperatingTreeTaskDto[];
+}
+
+export interface PaOperatingUnassignedTaskDto extends PaOperatingTreeTaskDto {
+  readonly reason: "unassigned_goal";
+}
+
+export interface PaOperatingAssociationDto {
+  readonly identity: string;
+  readonly projectId: string | null;
+  readonly taskId: string;
+  readonly artifactId: string;
+  readonly occurrences: number;
+}
+
+export type PaOperatingExceptionKindDto =
+  | "unassigned_task"
+  | "duplicate_reference"
+  | "cross_project_same_title"
+  | "missing_artifact"
+  | "missing_task"
+  | "task_unknown_goal"
+  | "task_unknown_project"
+  | "task_unknown_key_result"
+  | "task_project_mismatch"
+  | "project_unknown_goal"
+  | "key_result_unknown_project";
+
+export interface PaOperatingExceptionDto {
+  readonly kind: PaOperatingExceptionKindDto;
+  readonly identity: string;
+  readonly message: string;
+  readonly taskId: string | null;
+  readonly artifactId: string | null;
+  readonly projectId: string | null;
+  readonly title: string | null;
+  readonly occurrences: number | null;
+  readonly identities: readonly string[];
+}
+
+export interface PaOperatingCountsDto {
+  readonly goals: number;
+  readonly projects: number;
+  readonly keyResults: number;
+  readonly acceptanceItems: number;
+  readonly tasks: number;
+  readonly artifacts: number;
+  readonly unassigned: number;
+  readonly uniqueAssociations: number;
+  readonly duplicateReferences: number;
+}
+
+export interface PaOperatingTreeDto {
+  readonly origin: PaOperatingOriginDto;
+  readonly goals: readonly PaOperatingGoalDto[];
+  readonly unassignedTasks: readonly PaOperatingUnassignedTaskDto[];
+  readonly associations: {
+    readonly strategy: "project_scoped_stable_id";
+    readonly unique: readonly PaOperatingAssociationDto[];
+    readonly duplicateReferences: number;
+  };
+  readonly exceptions: readonly PaOperatingExceptionDto[];
+  readonly counts: PaOperatingCountsDto;
+}
+
+export interface PaOperatingViewDto {
+  readonly schema: "pa-operating-view/v1";
+  readonly origin: PaOperatingOriginDto;
+  readonly home: PaOperatingHomeDto;
+  readonly tree: PaOperatingTreeDto;
 }
 
 /** One field diff (`GoalFieldDiff`). */
@@ -368,7 +553,7 @@ export type PaSyncReconciliationState = "reconciled" | "pending" | "unknown" | "
 /** `PaSyncTaskDto` — one task joined with bounded history lease evidence. */
 export interface PaSyncTaskDto {
   readonly taskId: string;
-  readonly goalId: string;
+  readonly goalId: string | null;
   readonly title: string;
   readonly owner: string;
   readonly status: string;

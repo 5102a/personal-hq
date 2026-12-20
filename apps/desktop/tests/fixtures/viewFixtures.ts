@@ -4,6 +4,7 @@ import type {
   DesktopSkeletonStatus,
   PaBriefDto,
   PaGoalWorkspaceDto,
+  PaOperatingViewDto,
   PaProjectsDto,
   PaSyncStatusDto,
 } from "../../src/ipc";
@@ -59,6 +60,321 @@ export const PA_PROJECTS: PaProjectsDto = {
       checks: [],
     },
   ],
+};
+
+const SYNTHETIC_FOCUS_SOURCE = {
+  id: "synthetic-focus-001",
+  found: true,
+  label: "离线测试回执",
+  kind: "test_receipt_synthetic",
+  goalId: "goal-1",
+  state: "fresh" as const,
+  lastCheckedAt: "2026-12-20T09:00:00Z",
+  synthetic: true,
+  origin: "synthetic" as const,
+};
+
+const SYNTHETIC_BLOCKER_SOURCE = {
+  id: "synthetic-blocker-001",
+  found: true,
+  label: "SDK 兼容清单",
+  kind: "sdk_matrix_synthetic",
+  goalId: "goal-1",
+  state: "fresh" as const,
+  lastCheckedAt: "2026-12-20T09:10:00Z",
+  synthetic: true,
+  origin: "synthetic" as const,
+};
+
+const SYNTHETIC_DECISION_SOURCE = {
+  id: "synthetic-decision-001",
+  found: true,
+  label: "待决定事项记录",
+  kind: "decision_note_synthetic",
+  goalId: "goal-1",
+  state: "fresh" as const,
+  lastCheckedAt: "2026-12-20T09:20:00Z",
+  synthetic: true,
+  origin: "synthetic" as const,
+};
+
+const SYNTHETIC_DEVICE_FARM_SOURCE = {
+  id: "synthetic-device-farm",
+  found: true,
+  label: "设备农场",
+  kind: "device_farm_synthetic",
+  goalId: null,
+  state: "stale" as const,
+  lastCheckedAt: "2026-12-20T08:00:00Z",
+  synthetic: true,
+  origin: "synthetic" as const,
+};
+
+const GOAL_RECORD_SOURCE = {
+  id: "goal-record:goal-1",
+  found: true,
+  label: "PA 目标记录",
+  kind: "goal_record",
+  goalId: "goal-1",
+  state: "fresh" as const,
+  lastCheckedAt: "2026-12-20T08:30:00Z",
+  synthetic: null,
+  origin: "unknown" as const,
+};
+
+const OPERATING_TASK_BASE = {
+  owner: "spatial-device-worker-synthetic",
+  status: "ready",
+  goalId: "goal-1",
+  projectId: "spatial-workbench-synthetic",
+  keyResultId: "kr-local-av",
+  dependsOn: [],
+  artifactRefs: [],
+  artifacts: [],
+  synthetic: true,
+} as const;
+
+export const PA_OPERATING_VIEW: PaOperatingViewDto = {
+  schema: "pa-operating-view/v1",
+  origin: "synthetic",
+  home: {
+    origin: "synthetic",
+    currentGoal: {
+      status: "known",
+      sourceRefs: ["synthetic-focus-001", "goal-record:goal-1"],
+      sources: [SYNTHETIC_FOCUS_SOURCE, GOAL_RECORD_SOURCE],
+      goalId: "goal-1",
+      title: "Spatial Workbench 支持跨设备观看",
+      owner: "spatial-lead-synthetic",
+    },
+    progressEvidence: {
+      status: "known",
+      sourceRefs: ["synthetic-focus-001"],
+      sources: [SYNTHETIC_FOCUS_SOURCE],
+      items: ["离线测试通过（合成回执）", "真机验证待执行"],
+    },
+    blocker: {
+      status: "known",
+      sourceRefs: ["synthetic-blocker-001"],
+      sources: [SYNTHETIC_BLOCKER_SOURCE],
+      blockerId: "blocker-ad-sdk",
+      title: "新版 AD SDK 尚未就绪",
+      blocks: "ad-stream-wait-new-sdk",
+      owner: "spatial-lead-synthetic",
+    },
+    nextStep: {
+      status: "known",
+      sourceRefs: ["synthetic-focus-001"],
+      sources: [SYNTHETIC_FOCUS_SOURCE],
+      text: "继续 PICO 本地影音，AD 串流保持等待",
+    },
+    owner: {
+      status: "known",
+      sourceRefs: ["synthetic-focus-001", "synthetic-blocker-001", "goal-record:goal-1"],
+      sources: [SYNTHETIC_FOCUS_SOURCE, SYNTHETIC_BLOCKER_SOURCE, GOAL_RECORD_SOURCE],
+      owners: [
+        {
+          owner: "spatial-device-worker-synthetic",
+          roles: ["重点交付"],
+          sourceRefs: ["synthetic-focus-001"],
+        },
+        {
+          owner: "spatial-lead-synthetic",
+          roles: ["阻塞", "目标"],
+          sourceRefs: ["synthetic-blocker-001", "goal-record:goal-1"],
+        },
+      ],
+    },
+    pendingDecision: {
+      status: "known",
+      sourceRefs: ["synthetic-decision-001"],
+      sources: [SYNTHETIC_DECISION_SOURCE],
+      decisionId: "decision-ad-stream",
+      title: "是否允许 AD 串流降级到旧版协议",
+      sourceRef: "synthetic-decision-001",
+    },
+    staleSources: [SYNTHETIC_DEVICE_FARM_SOURCE],
+  },
+  tree: {
+    origin: "synthetic",
+    goals: [
+      {
+        id: "goal-1",
+        title: "Spatial Workbench 支持跨设备观看",
+        owner: "spatial-lead-synthetic",
+        priority: 10,
+        revision: 1,
+        projects: [
+          {
+            identity: "project:spatial-workbench-synthetic",
+            id: "spatial-workbench-synthetic",
+            goalId: "goal-1",
+            title: "Spatial Workbench 项目",
+            owner: "spatial-lead-synthetic",
+            synthetic: true,
+            keyResults: [
+              {
+                id: "kr-local-av",
+                title: "PICO 本地影音可用",
+                projectId: "spatial-workbench-synthetic",
+                synthetic: true,
+                acceptance: {
+                  id: "spatial-workbench-synthetic:kr-local-av:acceptance",
+                  title: "PICO 本地影音可在真机播放",
+                  keyResultId: "kr-local-av",
+                  tasks: [
+                    {
+                      ...OPERATING_TASK_BASE,
+                      identity: "project:spatial-workbench-synthetic:task:pico-local-av",
+                      id: "pico-local-av",
+                      title: "PICO 本地影音播放",
+                      artifactRefs: ["candidate-pico-local-av-v1"],
+                      artifacts: [
+                        {
+                          id: "candidate-pico-local-av-v1",
+                          kind: "apk-synthetic",
+                          identity: "artifact:candidate-pico-local-av-v1",
+                          synthetic: true,
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+              {
+                id: "kr-ad-stream",
+                title: "AD 串流可接入",
+                projectId: "spatial-workbench-synthetic",
+                synthetic: true,
+                acceptance: {
+                  id: "spatial-workbench-synthetic:kr-ad-stream:acceptance",
+                  title: "AD 串流在新版 SDK 下接入",
+                  keyResultId: "kr-ad-stream",
+                  tasks: [
+                    {
+                      ...OPERATING_TASK_BASE,
+                      identity: "project:spatial-workbench-synthetic:task:ad-stream-wait-new-sdk",
+                      id: "ad-stream-wait-new-sdk",
+                      title: "AD 串流接入",
+                      keyResultId: "kr-ad-stream",
+                      owner: "spatial-lead-synthetic",
+                    },
+                  ],
+                },
+              },
+            ],
+            unlinkedTasks: [
+              {
+                ...OPERATING_TASK_BASE,
+                identity: "project:spatial-workbench-synthetic:task:task-av",
+                id: "task-av",
+                title: "本地影音播放",
+                keyResultId: null,
+                owner: "worker-a-synthetic",
+              },
+            ],
+          },
+          {
+            identity: "project:other-project-synthetic",
+            id: "other-project-synthetic",
+            goalId: "goal-1",
+            title: "其他项目（合成）",
+            owner: "other-owner-synthetic",
+            synthetic: true,
+            keyResults: [],
+            unlinkedTasks: [
+              {
+                ...OPERATING_TASK_BASE,
+                identity: "project:other-project-synthetic:task:task-av-other",
+                id: "task-av-other",
+                title: "本地影音播放",
+                projectId: "other-project-synthetic",
+                keyResultId: null,
+                owner: "worker-b-synthetic",
+              },
+            ],
+          },
+        ],
+        unlinkedTasks: [],
+      },
+    ],
+    unassignedTasks: [
+      {
+        ...OPERATING_TASK_BASE,
+        identity: "unassigned:none:task:unassigned-hotfix-synthetic",
+        id: "unassigned-hotfix-synthetic",
+        title: "无归属临时修复",
+        goalId: null,
+        projectId: null,
+        keyResultId: null,
+        owner: "hq",
+        reason: "unassigned_goal",
+      },
+    ],
+    associations: {
+      strategy: "project_scoped_stable_id",
+      unique: [
+        {
+          identity: "association:project:spatial-workbench-synthetic:pico-local-av:candidate-pico-local-av-v1",
+          projectId: "spatial-workbench-synthetic",
+          taskId: "pico-local-av",
+          artifactId: "candidate-pico-local-av-v1",
+          occurrences: 2,
+        },
+      ],
+      duplicateReferences: 1,
+    },
+    exceptions: [
+      {
+        kind: "cross_project_same_title",
+        identity: "cross-project-same-title:本地影音播放",
+        message: "相同标题的任务出现在 2 个不同项目/作用域，按稳定身份分别保留，不合并",
+        taskId: null,
+        artifactId: null,
+        projectId: null,
+        title: "本地影音播放",
+        occurrences: null,
+        identities: [
+          "project:spatial-workbench-synthetic:task:task-av",
+          "project:other-project-synthetic:task:task-av-other",
+        ],
+      },
+      {
+        kind: "duplicate_reference",
+        identity:
+          "duplicate-reference:spatial-workbench-synthetic:pico-local-av:candidate-pico-local-av-v1",
+        message: "任务 pico-local-av 对产物 candidate-pico-local-av-v1 的引用重复 2 次，只计一次唯一关联",
+        taskId: "pico-local-av",
+        artifactId: "candidate-pico-local-av-v1",
+        projectId: "spatial-workbench-synthetic",
+        title: null,
+        occurrences: 2,
+        identities: ["project:spatial-workbench-synthetic:task:pico-local-av"],
+      },
+      {
+        kind: "unassigned_task",
+        identity: "unassigned-task:unassigned-hotfix-synthetic",
+        message: "任务 unassigned-hotfix-synthetic 没有归属目标，已列入待归属清单",
+        taskId: "unassigned-hotfix-synthetic",
+        artifactId: null,
+        projectId: null,
+        title: "无归属临时修复",
+        occurrences: null,
+        identities: ["unassigned:none:task:unassigned-hotfix-synthetic"],
+      },
+    ],
+    counts: {
+      goals: 1,
+      projects: 2,
+      keyResults: 2,
+      acceptanceItems: 2,
+      tasks: 5,
+      artifacts: 1,
+      unassigned: 1,
+      uniqueAssociations: 1,
+      duplicateReferences: 1,
+    },
+  },
 };
 
 export const PA_BRIEF: PaBriefDto = {

@@ -64,7 +64,7 @@ pub const RECONCILIATION_ACTIONS: [&str; 9] = [
 #[serde(rename_all = "camelCase")]
 pub struct PaSyncTaskDto {
     pub task_id: String,
-    pub goal_id: String,
+    pub goal_id: Option<String>,
     pub title: String,
     pub owner: String,
     pub status: String,
@@ -388,7 +388,7 @@ fn derive_task(
 
     PaSyncTaskDto {
         task_id: sanitize_text(&task.id),
-        goal_id: sanitize_text(&task.goal_id),
+        goal_id: task.goal_id.as_deref().map(sanitize_text),
         title: sanitize_text(&task.title),
         owner: sanitize_text(&task.owner),
         status,
@@ -434,7 +434,7 @@ mod tests {
     fn task(id: &str, status: &str, evidence: Vec<Value>) -> PaTask {
         PaTask {
             id: id.to_owned(),
-            goal_id: "g1".to_owned(),
+            goal_id: Some("g1".to_owned()),
             title: format!("title {id}"),
             owner: "codex".to_owned(),
             depends_on: Vec::new(),

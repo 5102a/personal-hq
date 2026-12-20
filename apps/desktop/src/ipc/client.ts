@@ -19,6 +19,7 @@ import type {
   PaGoalReviseConfirmDto,
   PaGoalWorkspaceDto,
   PaHistoryPageDto,
+  PaOperatingViewDto,
   PaProjectsDto,
   PaSyncStatusDto,
   SfWriteConfirmArgs,
@@ -111,6 +112,11 @@ export function paGetHistory(after: number): Promise<PaHistoryPageDto> {
 
 export function paGetProjects(): Promise<PaProjectsDto> {
   return invokeCommand("pa_get_projects", undefined);
+}
+
+/** KR1.5 read-only operating home (B1) and goal/OKR tree (B2). */
+export function paGetOperatingView(): Promise<PaOperatingViewDto> {
+  return invokeCommand("pa_get_operating_view", undefined);
 }
 
 /**

@@ -19,6 +19,7 @@ import {
   DB_STATUS,
   HOST_STATUS,
   PA_BRIEF,
+  PA_OPERATING_VIEW,
   PA_PROJECTS,
 } from "./fixtures/viewFixtures";
 
@@ -32,6 +33,7 @@ const ROUTES: Readonly<Record<string, unknown>> = {
   desktop_app_quit: undefined,
   pa_get_brief: PA_BRIEF,
   pa_get_history: { entries: [], pageLimitReached: false, nextAfter: null },
+  pa_get_operating_view: PA_OPERATING_VIEW,
   pa_get_projects: PA_PROJECTS,
   ad_probe_hub: AD_HUB,
   desktop_get_db_status: DB_STATUS,
@@ -41,8 +43,12 @@ function enableTauriRuntime(): void {
   (window as unknown as { __TAURI_INTERNALS__?: Record<string, never> }).__TAURI_INTERNALS__ = {};
 }
 
-function installHost(): void {
+function installHost(overrides: Readonly<Record<string, () => unknown>> = {}): void {
   invokeMock.mockImplementation((command: string) => {
+    const override = overrides[command];
+    if (override !== undefined) {
+      return Promise.resolve(override());
+    }
     const value = ROUTES[command];
     return value === undefined && command !== "desktop_window_hide" && command !== "desktop_app_quit"
       ? Promise.reject(new Error(`unexpected command: ${command}`))
@@ -234,5 +240,107 @@ describe("ProjectsSection cross-project isolation", () => {
       ),
     );
     expect(screen.queryByTestId("pipelines-table")).not.toBeInTheDocument();
+  });
+});
+
+describe("ProjectsSection KR1.5 goal tree (B2)", () => {
+  it("renders goal→project→KR→acceptance→task→artifact, unassigned tasks and exception list", async () => {
+    enableTauriRuntime();
+    installHost();
+    renderWorkbench();
+
+    fireEvent.click(screen.getByRole("button", { name: /项目与流水线/ }));
+    const card = await screen.findByTestId("projects-operating-tree");
+    await waitFor(() =>
+      expect(screen.getByTestId("operating-goal-goal-1")).toHaveTextContent(
+        "Spatial Workbench 支持跨设备观看",
+      ),
+    );
+
+    expect(card).toHaveTextContent("数据来源：合成夹具（synthetic）");
+    expect(card).toHaveTextContent("待归属 1");
+    expect(card).toHaveTextContent("重复引用 1");
+    expect(screen.getByTestId("operating-project-spatial-workbench-synthetic")).toHaveTextContent(
+      "Spatial Workbench 项目",
+    );
+    expect(screen.getByTestId("operating-key-result-kr-local-av")).toHaveTextContent(
+      "PICO 本地影音可用",
+    );
+    expect(
+      screen.getByTestId("operating-acceptance-spatial-workbench-synthetic:kr-local-av:acceptance"),
+    ).toHaveTextContent("PICO 本地影音可在真机播放");
+    expect(
+      screen.getByTestId(
+        "operating-task-project:spatial-workbench-synthetic:task:pico-local-av",
+      ),
+    ).toHaveTextContent("PICO 本地影音播放");
+    expect(
+      screen.getByTestId("operating-artifact-artifact:candidate-pico-local-av-v1"),
+    ).toHaveTextContent("apk-synthetic");
+    expect(
+      screen.getByTestId("operating-key-result-kr-ad-stream"),
+    ).toHaveTextContent("AD 串流在新版 SDK 下接入");
+
+    expect(screen.getByTestId("operating-unassigned-unassigned-hotfix-synthetic")).toHaveTextContent(
+      "无归属临时修复",
+    );
+    expect(screen.getByTestId("operating-unassigned-unassigned-hotfix-synthetic")).toHaveTextContent(
+      "reason=unassigned_goal",
+    );
+    const duplicate = screen.getByTestId(
+      "operating-exception-duplicate_reference-duplicate-reference:spatial-workbench-synthetic:pico-local-av:candidate-pico-local-av-v1",
+    );
+    expect(duplicate).toHaveTextContent("只计一次唯一关联");
+    expect(duplicate).toHaveTextContent("出现次数=2");
+    expect(screen.getByTestId("operating-associations")).toHaveTextContent("唯一关联 1 条");
+    expect(screen.getByTestId("operating-associations")).toHaveTextContent("重复引用 1 次");
+    expect(
+      screen.getByTestId(
+        "operating-exception-unassigned_task-unassigned-task:unassigned-hotfix-synthetic",
+      ),
+    ).toHaveTextContent("没有归属目标");
+  });
+
+  it("keeps same-title tasks in different projects distinct and lists the cross-project exception", async () => {
+    enableTauriRuntime();
+    installHost();
+    renderWorkbench();
+
+    fireEvent.click(screen.getByRole("button", { name: /项目与流水线/ }));
+    await screen.findByTestId("operating-goal-goal-1");
+    const spatialTask = screen.getByTestId(
+      "operating-task-project:spatial-workbench-synthetic:task:task-av",
+    );
+    const otherTask = screen.getByTestId(
+      "operating-task-project:other-project-synthetic:task:task-av-other",
+    );
+    expect(spatialTask).toHaveTextContent("本地影音播放");
+    expect(otherTask).toHaveTextContent("本地影音播放");
+    expect(spatialTask).toHaveTextContent("worker-a-synthetic");
+    expect(otherTask).toHaveTextContent("worker-b-synthetic");
+    const exception = screen.getByTestId(
+      "operating-exception-cross_project_same_title-cross-project-same-title:本地影音播放",
+    );
+    expect(exception).toHaveTextContent("不合并");
+    expect(exception).toHaveTextContent(
+      "project:spatial-workbench-synthetic:task:task-av",
+    );
+    expect(exception).toHaveTextContent(
+      "project:other-project-synthetic:task:task-av-other",
+    );
+  });
+
+  it("shows a fail-closed error state instead of an empty or fabricated tree", async () => {
+    enableTauriRuntime();
+    installHost({
+      pa_get_operating_view: () => Promise.reject({ code: "PA_NODE_NOT_FOUND" }),
+    });
+    renderWorkbench();
+
+    fireEvent.click(screen.getByRole("button", { name: /项目与流水线/ }));
+    const error = await screen.findByTestId("operating-tree-state-error");
+    expect(error).toHaveTextContent("PA_NODE_NOT_FOUND");
+    expect(screen.queryByTestId("operating-tree-goals")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("operating-unassigned-empty")).not.toBeInTheDocument();
   });
 });

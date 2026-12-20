@@ -409,6 +409,7 @@ async fn read_only_ops_are_the_only_requests_the_adapter_can_send() {
         PaReadOnlyOp::GoalWorkspace,
         PaReadOnlyOp::GoalDraft,
         PaReadOnlyOp::GoalProposalPreview,
+        PaReadOnlyOp::OperatingView,
     ]
     .iter()
     .map(PaReadOnlyOp::as_str)
@@ -423,6 +424,7 @@ async fn read_only_ops_are_the_only_requests_the_adapter_can_send() {
                 | "goalWorkspace"
                 | "goalDraft"
                 | "goalProposalPreview"
+                | "operatingView"
         ));
     }
     assert_eq!(

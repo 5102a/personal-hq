@@ -17,6 +17,7 @@ import type {
   PaGoalReviseConfirmDto,
   PaGoalWorkspaceDto,
   PaHistoryPageDto,
+  PaOperatingViewDto,
   PaProjectsDto,
   PaSyncStatusDto,
   SfBotCatalogArgs,
@@ -43,6 +44,7 @@ export const IPC_COMMAND_NAMES = [
   "pa_get_brief",
   "pa_get_history",
   "pa_get_projects",
+  "pa_get_operating_view",
   "pa_get_sync_status",
   "pa_goal_workspace",
   "pa_goal_draft",
@@ -78,6 +80,7 @@ export interface IpcCommandMap {
   pa_get_brief: { args: NoArgs; result: PaBriefDto };
   pa_get_history: { args: { readonly after: number }; result: PaHistoryPageDto };
   pa_get_projects: { args: NoArgs; result: PaProjectsDto };
+  pa_get_operating_view: { args: NoArgs; result: PaOperatingViewDto };
   pa_get_sync_status: { args: NoArgs; result: PaSyncStatusDto };
   pa_goal_workspace: { args: NoArgs; result: PaGoalWorkspaceDto };
   pa_goal_draft: { args: PaGoalDraftArgs; result: PaGoalDraftResultDto };

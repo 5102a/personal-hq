@@ -5,6 +5,7 @@ import {
   desktopGetStatus,
   paGetBrief,
   paGetGoalWorkspace,
+  paGetOperatingView,
   paGetProjects,
   paGetSyncStatus,
   type AdHubSummaryDto,
@@ -12,6 +13,7 @@ import {
   type DesktopSkeletonStatus,
   type PaBriefDto,
   type PaGoalWorkspaceDto,
+  type PaOperatingViewDto,
   type PaProjectsDto,
   type PaSyncStatusDto,
 } from "../../ipc";
@@ -56,6 +58,14 @@ export function usePaProjectsQuery(enabled: boolean): UseQueryResult<PaProjectsD
   return useQuery({
     queryKey: globalQueryKey("pa-projects"),
     queryFn: paGetProjects,
+    enabled,
+  });
+}
+
+export function usePaOperatingViewQuery(enabled: boolean): UseQueryResult<PaOperatingViewDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-operating-view"),
+    queryFn: paGetOperatingView,
     enabled,
   });
 }

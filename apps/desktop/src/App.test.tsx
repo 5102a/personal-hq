@@ -9,6 +9,7 @@ import {
   type DesktopDbStatus,
   type DesktopSkeletonStatus,
   type PaBriefDto,
+  type PaOperatingViewDto,
   type PaProjectsDto,
 } from "./ipc";
 import { createDesktopQueryClient } from "./store/queryClient";
@@ -54,6 +55,65 @@ const PROJECTS: PaProjectsDto = {
   ],
 };
 
+const OPERATING_VIEW: PaOperatingViewDto = {
+  schema: "pa-operating-view/v1",
+  origin: "unknown",
+  home: {
+    origin: "unknown",
+    currentGoal: {
+      status: "unknown",
+      sourceRefs: [],
+      sources: [],
+      goalId: null,
+      title: null,
+      owner: null,
+    },
+    progressEvidence: { status: "unknown", sourceRefs: [], sources: [], items: [] },
+    blocker: {
+      status: "unknown",
+      sourceRefs: [],
+      sources: [],
+      blockerId: null,
+      title: null,
+      blocks: null,
+      owner: null,
+    },
+    nextStep: { status: "unknown", sourceRefs: [], sources: [], text: null },
+    owner: { status: "unknown", sourceRefs: [], sources: [], owners: [] },
+    pendingDecision: {
+      status: "unknown",
+      sourceRefs: [],
+      sources: [],
+      decisionId: null,
+      title: null,
+      sourceRef: null,
+    },
+    staleSources: [],
+  },
+  tree: {
+    origin: "unknown",
+    goals: [],
+    unassignedTasks: [],
+    associations: {
+      strategy: "project_scoped_stable_id",
+      unique: [],
+      duplicateReferences: 0,
+    },
+    exceptions: [],
+    counts: {
+      goals: 0,
+      projects: 0,
+      keyResults: 0,
+      acceptanceItems: 0,
+      tasks: 0,
+      artifacts: 0,
+      unassigned: 0,
+      uniqueAssociations: 0,
+      duplicateReferences: 0,
+    },
+  },
+};
+
 const AD_HUB: AdHubSummaryDto = {
   baseUrl: "http://127.0.0.1:8765",
   endpointId: "ep-1",
@@ -69,6 +129,7 @@ const ROUTES: Readonly<Record<string, unknown>> = {
   desktop_app_quit: undefined,
   pa_get_brief: BRIEF,
   pa_get_history: { entries: [], pageLimitReached: false, nextAfter: null },
+  pa_get_operating_view: OPERATING_VIEW,
   pa_get_projects: PROJECTS,
   ad_probe_hub: AD_HUB,
   desktop_get_db_status: DB_STATUS,
@@ -271,6 +332,7 @@ describe("Personal HQ desktop renderer wiring", () => {
       new Set([
         "desktop_get_status",
         "pa_get_brief",
+        "pa_get_operating_view",
         "pa_get_projects",
         "ad_probe_hub",
         "desktop_get_db_status",

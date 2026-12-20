@@ -47,13 +47,14 @@ pub const PA_DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const PA_HISTORY_PAGE_LIMIT: usize = 100;
 /// The complete set of read-only/preview ops this adapter may send.
 /// Anything else outside [`PA_GOAL_WRITE_OPS`] is rejected.
-pub const PA_READ_ONLY_OPS: [&str; 6] = [
+pub const PA_READ_ONLY_OPS: [&str; 7] = [
     "brief",
     "history",
     "projects",
     "goalWorkspace",
     "goalDraft",
     "goalProposalPreview",
+    "operatingView",
 ];
 
 /// The only explicit PA confirmation writes this adapter may send. They are
@@ -311,6 +312,8 @@ pub enum PaReadOnlyOp {
     GoalDraft,
     /// `{"op":"goalProposalPreview"}` — read-only direction adjustment preview.
     GoalProposalPreview,
+    /// `{"op":"operatingView"}` — read-only B1 operating home + B2 goal tree.
+    OperatingView,
 }
 
 impl PaReadOnlyOp {
@@ -322,6 +325,7 @@ impl PaReadOnlyOp {
             Self::GoalWorkspace => "goalWorkspace",
             Self::GoalDraft => "goalDraft",
             Self::GoalProposalPreview => "goalProposalPreview",
+            Self::OperatingView => "operatingView",
         }
     }
 
@@ -334,6 +338,7 @@ impl PaReadOnlyOp {
             Self::GoalWorkspace => json!({ "op": "goalWorkspace" }).to_string(),
             Self::GoalDraft => json!({ "op": "goalDraft" }).to_string(),
             Self::GoalProposalPreview => json!({ "op": "goalProposalPreview" }).to_string(),
+            Self::OperatingView => json!({ "op": "operatingView" }).to_string(),
         }
     }
 }
@@ -644,7 +649,7 @@ pub struct PaDecision {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaTask {
     pub id: String,
-    pub goal_id: String,
+    pub goal_id: Option<String>,
     pub title: String,
     pub owner: String,
     pub depends_on: Vec<String>,
@@ -807,7 +812,11 @@ fn parse_task(value: &Value) -> Result<PaTask, PaError> {
     let map = as_object(value)?;
     Ok(PaTask {
         id: required_key(map, "id")?,
-        goal_id: required_key(map, "goalId")?,
+        goal_id: match required(map, "goalId")? {
+            Value::Null => None,
+            Value::String(value) if is_valid_key(value) => Some(value.clone()),
+            _ => return Err(malformed()),
+        },
         title: required_str(map, "title")?,
         owner: required_key(map, "owner")?,
         depends_on: key_array(map, "dependsOn")?,
@@ -1157,6 +1166,230 @@ fn validate_goal_workspace_response(value: &Value) -> Result<(), PaError> {
     Ok(())
 }
 
+fn validate_operating_origin(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required_str(map, key)?.as_str() {
+        "synthetic" | "real" | "mixed" | "unknown" => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_nullable_str(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required(map, key)? {
+        Value::Null | Value::String(_) => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_nullable_bool(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required(map, key)? {
+        Value::Null | Value::Bool(_) => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_nullable_u64(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required(map, key)? {
+        Value::Null => Ok(()),
+        value if value.as_u64().is_some() => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_operating_source_snapshot(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    required_str(map, "id")?;
+    required_bool(map, "found")?;
+    validate_nullable_str(map, "label")?;
+    validate_nullable_str(map, "kind")?;
+    validate_nullable_str(map, "goalId")?;
+    match required_str(map, "state")?.as_str() {
+        "fresh" | "stale" | "unreachable" | "unknown" => {}
+        _ => return Err(malformed()),
+    }
+    validate_nullable_str(map, "lastCheckedAt")?;
+    validate_nullable_bool(map, "synthetic")?;
+    validate_operating_origin(map, "origin")
+}
+
+fn validate_operating_answer_base(map: &Map<String, Value>) -> Result<(), PaError> {
+    match required_str(map, "status")?.as_str() {
+        "known" | "stale" | "unknown" => {}
+        _ => return Err(malformed()),
+    }
+    string_array(map, "sourceRefs")?;
+    for snapshot in required_array(map, "sources")? {
+        validate_operating_source_snapshot(snapshot)?;
+    }
+    Ok(())
+}
+
+fn validate_operating_home(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    validate_operating_origin(map, "origin")?;
+
+    let current_goal = as_object(required(map, "currentGoal")?)?;
+    validate_operating_answer_base(current_goal)?;
+    validate_nullable_str(current_goal, "goalId")?;
+    validate_nullable_str(current_goal, "title")?;
+    validate_nullable_str(current_goal, "owner")?;
+
+    let progress = as_object(required(map, "progressEvidence")?)?;
+    validate_operating_answer_base(progress)?;
+    string_array(progress, "items")?;
+
+    let blocker = as_object(required(map, "blocker")?)?;
+    validate_operating_answer_base(blocker)?;
+    validate_nullable_str(blocker, "blockerId")?;
+    validate_nullable_str(blocker, "title")?;
+    validate_nullable_str(blocker, "blocks")?;
+    validate_nullable_str(blocker, "owner")?;
+
+    let next_step = as_object(required(map, "nextStep")?)?;
+    validate_operating_answer_base(next_step)?;
+    validate_nullable_str(next_step, "text")?;
+
+    let owner = as_object(required(map, "owner")?)?;
+    validate_operating_answer_base(owner)?;
+    for entry in required_array(owner, "owners")? {
+        let entry = as_object(entry)?;
+        required_str(entry, "owner")?;
+        string_array(entry, "roles")?;
+        string_array(entry, "sourceRefs")?;
+    }
+
+    let decision = as_object(required(map, "pendingDecision")?)?;
+    validate_operating_answer_base(decision)?;
+    validate_nullable_str(decision, "decisionId")?;
+    validate_nullable_str(decision, "title")?;
+    validate_nullable_str(decision, "sourceRef")?;
+
+    for stale in required_array(map, "staleSources")? {
+        validate_operating_source_snapshot(stale)?;
+    }
+    Ok(())
+}
+
+fn validate_operating_task(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    required_str(map, "identity")?;
+    required_str(map, "id")?;
+    required_str(map, "title")?;
+    required_str(map, "owner")?;
+    required_str(map, "status")?;
+    validate_nullable_str(map, "goalId")?;
+    validate_nullable_str(map, "projectId")?;
+    validate_nullable_str(map, "keyResultId")?;
+    string_array(map, "dependsOn")?;
+    string_array(map, "artifactRefs")?;
+    for artifact in required_array(map, "artifacts")? {
+        let artifact = as_object(artifact)?;
+        required_str(artifact, "id")?;
+        required_str(artifact, "kind")?;
+        required_str(artifact, "identity")?;
+        required_bool(artifact, "synthetic")?;
+    }
+    required_bool(map, "synthetic")?;
+    Ok(())
+}
+
+fn validate_operating_tree(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    validate_operating_origin(map, "origin")?;
+    for goal in required_array(map, "goals")? {
+        let goal = as_object(goal)?;
+        required_str(goal, "id")?;
+        required_str(goal, "title")?;
+        required_str(goal, "owner")?;
+        required_i64(goal, "priority")?;
+        required_u64(goal, "revision")?;
+        for project in required_array(goal, "projects")? {
+            let project = as_object(project)?;
+            required_str(project, "identity")?;
+            required_str(project, "id")?;
+            required_str(project, "goalId")?;
+            required_str(project, "title")?;
+            required_str(project, "owner")?;
+            required_bool(project, "synthetic")?;
+            for key_result in required_array(project, "keyResults")? {
+                let key_result = as_object(key_result)?;
+                required_str(key_result, "id")?;
+                required_str(key_result, "title")?;
+                required_str(key_result, "projectId")?;
+                required_bool(key_result, "synthetic")?;
+                let acceptance = as_object(required(key_result, "acceptance")?)?;
+                required_str(acceptance, "id")?;
+                required_str(acceptance, "title")?;
+                required_str(acceptance, "keyResultId")?;
+                for task in required_array(acceptance, "tasks")? {
+                    validate_operating_task(task)?;
+                }
+            }
+            for task in required_array(project, "unlinkedTasks")? {
+                validate_operating_task(task)?;
+            }
+        }
+        for task in required_array(goal, "unlinkedTasks")? {
+            validate_operating_task(task)?;
+        }
+    }
+    for task in required_array(map, "unassignedTasks")? {
+        validate_operating_task(task)?;
+        let task = as_object(task)?;
+        if required_str(task, "reason")? != "unassigned_goal" {
+            return Err(malformed());
+        }
+    }
+    let associations = as_object(required(map, "associations")?)?;
+    required_str(associations, "strategy")?;
+    for association in required_array(associations, "unique")? {
+        let association = as_object(association)?;
+        required_str(association, "identity")?;
+        validate_nullable_str(association, "projectId")?;
+        required_str(association, "taskId")?;
+        required_str(association, "artifactId")?;
+        required_u64(association, "occurrences")?;
+    }
+    required_u64(associations, "duplicateReferences")?;
+    for exception in required_array(map, "exceptions")? {
+        let exception = as_object(exception)?;
+        required_str(exception, "kind")?;
+        required_str(exception, "identity")?;
+        required_str(exception, "message")?;
+        validate_nullable_str(exception, "taskId")?;
+        validate_nullable_str(exception, "artifactId")?;
+        validate_nullable_str(exception, "projectId")?;
+        validate_nullable_str(exception, "title")?;
+        validate_nullable_u64(exception, "occurrences")?;
+        string_array(exception, "identities")?;
+    }
+    let counts = as_object(required(map, "counts")?)?;
+    for key in [
+        "goals",
+        "projects",
+        "keyResults",
+        "acceptanceItems",
+        "tasks",
+        "artifacts",
+        "unassigned",
+        "uniqueAssociations",
+        "duplicateReferences",
+    ] {
+        required_u64(counts, key)?;
+    }
+    Ok(())
+}
+
+fn validate_operating_view_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    if required_str(map, "schema")? != "pa-operating-view/v1" {
+        return Err(malformed());
+    }
+    validate_operating_origin(map, "origin")?;
+    validate_operating_home(required(map, "home")?)?;
+    validate_operating_tree(required(map, "tree")?)?;
+    Ok(())
+}
+
 /// How the adapter reaches the PA CLI.
 #[derive(Debug, Clone)]
 pub struct PaClientConfig {
@@ -1445,6 +1678,13 @@ impl PaClient {
         Ok(sanitize_json(&value))
     }
 
+    /// Read-only `operatingView`: B1 operating home and B2 goal tree.
+    pub async fn operating_view(&self) -> Result<Value, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::OperatingView).await?;
+        validate_operating_view_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
     /// Read-only A1 draft. Never persists; only `goalReviseConfirm` writes.
     pub async fn goal_draft(&self, request: &PaGoalDraftRequest) -> Result<Value, PaError> {
         request.validate()?;
@@ -1577,6 +1817,7 @@ mod tests {
             ),
             (PaReadOnlyOp::Projects.to_request_json(), &["op"][..]),
             (PaReadOnlyOp::GoalWorkspace.to_request_json(), &["op"][..]),
+            (PaReadOnlyOp::OperatingView.to_request_json(), &["op"][..]),
             (
                 PaGoalDraftRequest {
                     text: "再加一条限制：不要中断已经在制的任务".to_owned(),
@@ -2197,5 +2438,192 @@ mod tests {
                 .await,
             Err(PaError::RequestInvalid)
         );
+    }
+
+    #[test]
+    fn task_goal_id_may_be_null_for_unassigned_tasks() {
+        let task = |goal_id: Value| {
+            json!({
+                "id": "t1", "goalId": goal_id, "title": "无归属任务", "owner": "hq",
+                "dependsOn": [], "version": 1, "status": "ready",
+                "evidence": [], "waitingFor": []
+            })
+        };
+        let unassigned = parse_task(&task(Value::Null)).expect("null goalId is allowed");
+        assert_eq!(unassigned.goal_id, None);
+        let assigned = parse_task(&task(json!("g1"))).expect("string goalId is allowed");
+        assert_eq!(assigned.goal_id.as_deref(), Some("g1"));
+        for malformed in [json!("_bad"), json!(7), json!([]), json!({})] {
+            assert_eq!(
+                parse_task(&task(malformed.clone())),
+                Err(PaError::OutputMalformed),
+                "goalId {malformed:?} must fail closed"
+            );
+        }
+        let mut missing = task(json!("g1"));
+        missing.as_object_mut().expect("object").remove("goalId");
+        assert_eq!(parse_task(&missing), Err(PaError::OutputMalformed));
+    }
+
+    fn operating_view_fixture() -> Value {
+        let empty_answer = |extra: Value| {
+            let mut answer = json!({
+                "status": "unknown",
+                "sourceRefs": [],
+                "sources": []
+            });
+            for (key, value) in extra.as_object().expect("object") {
+                answer
+                    .as_object_mut()
+                    .expect("object")
+                    .insert(key.clone(), value.clone());
+            }
+            answer
+        };
+        json!({
+            "schema": "pa-operating-view/v1",
+            "origin": "synthetic",
+            "home": {
+                "origin": "unknown",
+                "currentGoal": empty_answer(json!({ "goalId": null, "title": null, "owner": null })),
+                "progressEvidence": empty_answer(json!({ "items": [] })),
+                "blocker": empty_answer(json!({ "blockerId": null, "title": null, "blocks": null, "owner": null })),
+                "nextStep": empty_answer(json!({ "text": null })),
+                "owner": empty_answer(json!({ "owners": [] })),
+                "pendingDecision": empty_answer(json!({ "decisionId": null, "title": null, "sourceRef": null })),
+                "staleSources": [{
+                    "id": "synthetic-device-farm", "found": true, "label": "设备农场",
+                    "kind": "device_farm_synthetic", "goalId": null, "state": "stale",
+                    "lastCheckedAt": "2026-12-20T08:00:00Z", "synthetic": true, "origin": "synthetic"
+                }]
+            },
+            "tree": {
+                "origin": "synthetic",
+                "goals": [],
+                "unassignedTasks": [{
+                    "identity": "unassigned:none:task:t1", "id": "t1", "title": "任务",
+                    "owner": "hq", "status": "ready", "goalId": null, "projectId": null,
+                    "keyResultId": null, "dependsOn": [], "artifactRefs": [],
+                    "artifacts": [], "synthetic": true, "reason": "unassigned_goal"
+                }],
+                "associations": {
+                    "strategy": "project_scoped_stable_id",
+                    "unique": [{
+                        "identity": "association:project:p:t:artifact:a",
+                        "projectId": "p", "taskId": "t", "artifactId": "a", "occurrences": 2
+                    }],
+                    "duplicateReferences": 1
+                },
+                "exceptions": [{
+                    "kind": "duplicate_reference", "identity": "duplicate-reference:p:t:a",
+                    "message": "重复引用", "taskId": "t", "artifactId": "a",
+                    "projectId": "p", "title": null, "occurrences": 2, "identities": []
+                }],
+                "counts": {
+                    "goals": 0, "projects": 0, "keyResults": 0, "acceptanceItems": 0,
+                    "tasks": 1, "artifacts": 1, "unassigned": 1,
+                    "uniqueAssociations": 1, "duplicateReferences": 1
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn operating_view_validator_accepts_documented_shape_and_fails_closed() {
+        let valid = operating_view_fixture();
+        validate_operating_view_response(&valid).expect("valid operating view");
+        let sanitized = sanitize_json(&valid);
+        validate_operating_view_response(&sanitized).expect("sanitized operating view");
+
+        for (path, mutate) in [
+            ("schema", "schema"),
+            ("origin", "origin"),
+            ("home", "home"),
+            ("tree", "tree"),
+        ] {
+            let mut broken = valid.clone();
+            let map = broken.as_object_mut().expect("object");
+            match path {
+                "schema" => {
+                    map.insert("schema".to_owned(), json!("pa-operating-view/v2"));
+                }
+                "origin" => {
+                    map.insert("origin".to_owned(), json!("unknown-origin"));
+                }
+                "home" => {
+                    map.insert("home".to_owned(), json!([]));
+                }
+                _ => {
+                    map.insert("tree".to_owned(), json!({}));
+                }
+            }
+            assert_eq!(
+                validate_operating_view_response(&broken),
+                Err(PaError::OutputMalformed),
+                "mutated {mutate} must fail closed"
+            );
+        }
+
+        for (label, pointer, replacement) in [
+            ("home origin", "/home/origin", json!("invalid")),
+            (
+                "answer status",
+                "/home/currentGoal/status",
+                json!("unknownish"),
+            ),
+            ("source shape", "/home/staleSources/0/found", json!("yes")),
+            ("nullable goalId", "/home/currentGoal/goalId", json!(3)),
+            (
+                "progress items",
+                "/home/progressEvidence/items",
+                json!("item"),
+            ),
+            ("owner entries", "/home/owner/owners", json!({})),
+            (
+                "unassigned reason",
+                "/tree/unassignedTasks/0/reason",
+                json!("other"),
+            ),
+            (
+                "unassigned task status",
+                "/tree/unassignedTasks/0/status",
+                json!(null),
+            ),
+            (
+                "association type",
+                "/tree/associations/unique/0/occurrences",
+                json!("2"),
+            ),
+            (
+                "exception identity",
+                "/tree/exceptions/0/identities",
+                json!("t"),
+            ),
+            ("counts value", "/tree/counts/tasks", json!("1")),
+            (
+                "counts missing",
+                "/tree/counts/duplicateReferences",
+                Value::Null,
+            ),
+        ] {
+            let mut broken = valid.clone();
+            let target = broken
+                .pointer_mut(pointer)
+                .unwrap_or_else(|| panic!("pointer {pointer} exists"));
+            *target = replacement;
+            if label == "counts missing" {
+                broken
+                    .pointer_mut("/tree/counts")
+                    .expect("counts")
+                    .as_object_mut()
+                    .expect("counts object")
+                    .remove("duplicateReferences");
+            }
+            assert_eq!(
+                validate_operating_view_response(&broken),
+                Err(PaError::OutputMalformed),
+                "mutated {label} must fail closed"
+            );
+        }
     }
 }

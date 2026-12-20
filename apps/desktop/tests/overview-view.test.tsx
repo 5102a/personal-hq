@@ -5,7 +5,7 @@ import { describeIpcError, presentIpcError, hostUnavailableView, RENDERER_ERROR_
 import { createDesktopQueryClient } from "../src/store/queryClient";
 import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "../src/store/workbenchStore";
 import OverviewSection, { OverviewView, type ReachabilityItem } from "../src/views/OverviewView";
-import { HOST_STATUS } from "./fixtures/viewFixtures";
+import { HOST_STATUS, PA_OPERATING_VIEW } from "./fixtures/viewFixtures";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 
@@ -24,6 +24,7 @@ function installHost(overrides: Readonly<Record<string, () => unknown>> = {}): v
   const routes: Readonly<Record<string, unknown>> = {
     desktop_get_status: HOST_STATUS,
     pa_get_brief: { sequence: 1, goals: [], decisions: [], tasks: [] },
+    pa_get_operating_view: PA_OPERATING_VIEW,
     pa_get_projects: { projects: [] },
     ad_probe_hub: {
       baseUrl: "http://127.0.0.1:8765",
@@ -162,5 +163,178 @@ describe("OverviewSection", () => {
     );
     expect(screen.getByTestId("overview-error-desktop.sqlite")).toHaveTextContent("fail-closed");
     expect(screen.getByTestId("overview-reach-sf")).toHaveTextContent("ok");
+  });
+});
+
+describe("OverviewSection KR1.5 operating home (B1)", () => {
+  it("renders the five operating answers with clickable sources, stale lastCheckedAt and synthetic provenance", async () => {
+    enableTauriRuntime();
+    installHost();
+    const client = createDesktopQueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <OverviewSection />
+      </QueryClientProvider>,
+    );
+
+    const card = await screen.findByTestId("overview-operating-home");
+    await waitFor(() =>
+      expect(screen.getByTestId("operating-home-current-goal-value")).toHaveTextContent(
+        "Spatial Workbench 支持跨设备观看",
+      ),
+    );
+    expect(card).toHaveTextContent("数据来源：合成夹具（synthetic）");
+    expect(card).toHaveTextContent("已核对（known）");
+    expect(screen.getByTestId("operating-home-progress-items")).toHaveTextContent(
+      "离线测试通过（合成回执）",
+    );
+    expect(screen.getByTestId("operating-home-progress-items")).toHaveTextContent(
+      "真机验证待执行",
+    );
+    expect(screen.getByTestId("operating-home-blocker-value")).toHaveTextContent(
+      "新版 AD SDK 尚未就绪",
+    );
+    expect(screen.getByTestId("operating-home-blocker-value")).toHaveTextContent(
+      "blocks=ad-stream-wait-new-sdk",
+    );
+    expect(screen.getByTestId("operating-home-next-step-value")).toHaveTextContent(
+      "继续 PICO 本地影音，AD 串流保持等待",
+    );
+    expect(screen.getByTestId("operating-home-pending-decision-value")).toHaveTextContent(
+      "是否允许 AD 串流降级到旧版协议",
+    );
+    expect(screen.getByTestId("operating-home-owner-value")).toHaveTextContent(
+      "spatial-device-worker-synthetic",
+    );
+    expect(screen.getByTestId("operating-home-owner-value")).toHaveTextContent(
+      "spatial-lead-synthetic",
+    );
+
+    const stale = screen.getByTestId("operating-stale-source-synthetic-device-farm");
+    expect(stale).toHaveTextContent("state=stale");
+    expect(stale).toHaveTextContent("2026-12-20T08:00:00Z");
+    expect(stale).toHaveTextContent("合成夹具（synthetic）");
+
+    fireEvent.click(screen.getByTestId("operating-decision-source-link"));
+    const detail = screen.getByTestId("operating-source-detail");
+    expect(detail).toHaveTextContent("synthetic-decision-001");
+    expect(detail).toHaveTextContent("待决定事项记录");
+    expect(detail).toHaveTextContent("state=fresh");
+    expect(detail).toHaveTextContent("2026-12-20T09:20:00Z");
+  });
+
+  it("renders fail-closed unknown answers when sources are missing or unreachable", async () => {
+    enableTauriRuntime();
+    const unknownView = structuredClone(PA_OPERATING_VIEW);
+    const missingSource = {
+      id: "missing-source-ref",
+      found: false,
+      label: null,
+      kind: null,
+      goalId: null,
+      state: "unknown" as const,
+      lastCheckedAt: null,
+      synthetic: null,
+      origin: "unknown" as const,
+    };
+    unknownView.origin = "unknown";
+    unknownView.home.origin = "unknown";
+    unknownView.home.currentGoal = {
+      status: "unknown",
+      sourceRefs: ["missing-source-ref"],
+      sources: [missingSource],
+      goalId: null,
+      title: null,
+      owner: null,
+    };
+    unknownView.home.progressEvidence = {
+      status: "unknown",
+      sourceRefs: ["missing-source-ref"],
+      sources: [missingSource],
+      items: [],
+    };
+    unknownView.home.blocker = {
+      status: "unknown",
+      sourceRefs: ["missing-source-ref"],
+      sources: [missingSource],
+      blockerId: null,
+      title: null,
+      blocks: null,
+      owner: null,
+    };
+    unknownView.home.nextStep = {
+      status: "unknown",
+      sourceRefs: ["missing-source-ref"],
+      sources: [missingSource],
+      text: null,
+    };
+    unknownView.home.owner = {
+      status: "unknown",
+      sourceRefs: ["missing-source-ref"],
+      sources: [missingSource],
+      owners: [],
+    };
+    unknownView.home.pendingDecision = {
+      status: "unknown",
+      sourceRefs: ["missing-source-ref"],
+      sources: [missingSource],
+      decisionId: null,
+      title: null,
+      sourceRef: null,
+    };
+    unknownView.home.staleSources = [];
+    installHost({ pa_get_operating_view: () => unknownView });
+    const client = createDesktopQueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <OverviewSection />
+      </QueryClientProvider>,
+    );
+
+    const card = await screen.findByTestId("overview-operating-home");
+    await waitFor(() =>
+      expect(screen.getByTestId("operating-home-current-goal-value")).toHaveTextContent(
+        "unknown（待核对）",
+      ),
+    );
+    expect(card).toHaveTextContent("数据来源：未知（unknown）");
+    expect(screen.getByTestId("operating-home-current-goal-value")).not.toHaveTextContent(
+      "Spatial Workbench 支持跨设备观看",
+    );
+    expect(screen.getByTestId("operating-home-progress-value")).toHaveTextContent("unknown（待核对）");
+    expect(screen.getByTestId("operating-home-blocker-value")).toHaveTextContent("unknown（待核对）");
+    expect(screen.getByTestId("operating-home-next-step-value")).toHaveTextContent("unknown（待核对）");
+    expect(screen.getByTestId("operating-home-owner-value")).toHaveTextContent("unknown（待核对）");
+    expect(screen.getByTestId("operating-home-pending-decision-value")).toHaveTextContent(
+      "unknown（待核对）",
+    );
+    const missingLinks = screen.getAllByTestId("operating-source-link-missing-source-ref");
+    expect(missingLinks.length).toBeGreaterThan(0);
+    expect(missingLinks[0]).toHaveTextContent("（未找到）");
+    expect(screen.getByTestId("operating-stale-sources-empty")).toBeInTheDocument();
+  });
+
+  it("surfaces an operating view query failure without fabricating answers", async () => {
+    enableTauriRuntime();
+    installHost({
+      pa_get_operating_view: () => Promise.reject({ code: "PA_NODE_NOT_FOUND" }),
+    });
+    const client = createDesktopQueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <OverviewSection />
+      </QueryClientProvider>,
+    );
+
+    const card = await screen.findByTestId("overview-operating-home");
+    expect(await screen.findByTestId("operating-home-state-error")).toHaveTextContent(
+      "PA_NODE_NOT_FOUND",
+    );
+    expect(card).not.toHaveTextContent("Spatial Workbench 支持跨设备观看");
+    await waitFor(() =>
+      expect(screen.getByTestId("overview-error-PA 经营首页与目标树")).toHaveTextContent(
+        "PA_NODE_NOT_FOUND",
+      ),
+    );
   });
 });

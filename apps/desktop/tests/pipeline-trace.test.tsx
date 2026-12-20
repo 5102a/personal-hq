@@ -26,6 +26,7 @@ import {
   DB_STATUS,
   HOST_STATUS,
   PA_BRIEF,
+  PA_OPERATING_VIEW,
   PA_PROJECTS,
 } from "./fixtures/viewFixtures";
 
@@ -388,6 +389,8 @@ function installSfRoutes(
         return Promise.resolve(PA_BRIEF);
       case "pa_get_projects":
         return Promise.resolve(PA_PROJECTS);
+      case "pa_get_operating_view":
+        return Promise.resolve(PA_OPERATING_VIEW);
       case "pa_get_history":
         return Promise.resolve({ entries: [], pageLimitReached: false, nextAfter: null });
       case "ad_probe_hub":

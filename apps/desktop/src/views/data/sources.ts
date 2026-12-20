@@ -57,7 +57,7 @@ export interface ViewSources {
 }
 
 const REGISTERED_COMMANDS_NOTE =
-  "当前 Tauri 宿主仅注册只读命令 desktop_get_status / pa_get_brief / pa_get_history / pa_get_projects / pa_get_sync_status / pa_goal_workspace / pa_goal_draft / pa_goal_proposal_preview / ad_probe_hub / desktop_get_db_status，以及 M2-01 受控写命令 sf_write_preflight / sf_write_confirm 与 PA 显式确认命令 pa_goal_revise_confirm / pa_goal_proposal_confirm；";
+  "当前 Tauri 宿主仅注册只读命令 desktop_get_status / pa_get_brief / pa_get_history / pa_get_operating_view / pa_get_projects / pa_get_sync_status / pa_goal_workspace / pa_goal_draft / pa_goal_proposal_preview / ad_probe_hub / desktop_get_db_status，以及 M2-01 受控写命令 sf_write_preflight / sf_write_confirm 与 PA 显式确认命令 pa_goal_revise_confirm / pa_goal_proposal_confirm；";
 
 export const UNAVAILABLE_REASONS = {
   pipelines: `${REGISTERED_COMMANDS_NOTE}SF 流水线只读代理尚未注册，流水线数据源 unavailable，不展示假数据。`,
