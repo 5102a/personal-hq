@@ -46,6 +46,7 @@ const RISK_RANK: Readonly<Record<RiskLevel, number>> = {
 };
 
 const MODEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
+const IDENTIFIER_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 /** Query key for the factory-level Bot catalog (distinct per factory). */
 export function botCatalogQueryKey(factoryId: string | null): DesktopQueryKey {
@@ -825,6 +826,22 @@ function containsSecretValue(value: string): boolean {
   return SECRET_VALUE_PATTERNS.some((pattern) => pattern.test(value));
 }
 
+function keyForPath(key: string): string {
+  return containsSecretValue(key) ? "[redacted]" : key;
+}
+
+/** Only whitelist-valid, non-secret identifiers may be echoed in receipts/audit events. */
+function identifierForReceipt(value: string | null): string | null {
+  if (value === null) {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || containsSecretValue(trimmed)) {
+    return null;
+  }
+  return IDENTIFIER_PATTERN.test(trimmed) ? trimmed : null;
+}
+
 function scanDraftSecrets(
   value: unknown,
   path: string,
@@ -851,7 +868,20 @@ function scanDraftSecrets(
     return;
   }
   for (const [key, nested] of Object.entries(value)) {
-    const nestedPath = path.length === 0 ? key : `${path}.${key}`;
+    const safeKey = keyForPath(key);
+    const nestedPath = path.length === 0 ? safeKey : `${path}.${safeKey}`;
+    if (containsSecretValue(key)) {
+      if (!seenPaths.has(nestedPath)) {
+        seenPaths.add(nestedPath);
+        issues.push({
+          code: "CREDENTIAL_VALUE_FORBIDDEN",
+          severity: "error",
+          path: nestedPath,
+          message: "草稿包含疑似凭据/令牌值；已阻断且不会回显该值。",
+        });
+      }
+      continue;
+    }
     if (isCredentialLikeKey(key) && !seenPaths.has(nestedPath)) {
       seenPaths.add(nestedPath);
       issues.push({
@@ -918,8 +948,8 @@ function validateDraftStructure(
   };
 
   for (const key of Object.keys(draft)) {
-    if (!TOP_LEVEL_KEYS.has(key) && !isCredentialLikeKey(key)) {
-      addIssue("UNSUPPORTED_FIELD", key, `不支持的草稿字段：${key}`);
+    if (!TOP_LEVEL_KEYS.has(key) && !isCredentialLikeKey(key) && !containsSecretValue(key)) {
+      addIssue("UNSUPPORTED_FIELD", keyForPath(key), "草稿包含不支持的字段。");
     }
   }
 
@@ -951,8 +981,8 @@ function validateDraftStructure(
   }
 
   for (const key of Object.keys(changesRaw)) {
-    if (!CHANGE_KEYS.has(key) && !isCredentialLikeKey(key)) {
-      addIssue("UNSUPPORTED_FIELD", `changes.${key}`, `不支持的变更字段：${key}`);
+    if (!CHANGE_KEYS.has(key) && !isCredentialLikeKey(key) && !containsSecretValue(key)) {
+      addIssue("UNSUPPORTED_FIELD", `changes.${keyForPath(key)}`, "草稿包含不支持的变更字段。");
     }
   }
 
@@ -966,8 +996,8 @@ function validateDraftStructure(
       return;
     }
     for (const key of Object.keys(value)) {
-      if (!TARGET_KEYS.has(key) && !isCredentialLikeKey(key)) {
-        addIssue("UNSUPPORTED_FIELD", `${path}.${key}`, `不支持的目标字段：${key}`);
+      if (!TARGET_KEYS.has(key) && !isCredentialLikeKey(key) && !containsSecretValue(key)) {
+        addIssue("UNSUPPORTED_FIELD", `${path}.${keyForPath(key)}`, "目标包含不支持的字段。");
       }
     }
     const provider = value["provider"];
@@ -994,7 +1024,7 @@ function validateDraftStructure(
         addIssue(
           "INVALID_REASONING_EFFORT",
           `${path}.reasoningEffort`,
-          `不支持的 reasoningEffort：${effort.trim()}`,
+          "reasoningEffort 不在允许集合内（none|minimal|low|medium|high|xhigh|max|auto）。",
         );
       }
     }
@@ -1045,7 +1075,7 @@ function validateDraftStructure(
       addIssue(
         "INVALID_REASONING_EFFORT",
         "changes.reasoningEffort",
-        `不支持的 reasoningEffort：${effort.trim()}`,
+        "reasoningEffort 不在允许集合内（none|minimal|low|medium|high|xhigh|max|auto）。",
       );
     }
   }
@@ -1057,11 +1087,13 @@ function validateDraftStructure(
     } else {
       for (const [key, value] of Object.entries(capabilities)) {
         if (!CAPABILITY_KEYS.has(key) && !isCredentialLikeKey(key)) {
-          addIssue(
-            "UNSUPPORTED_FIELD",
-            `changes.capabilities.${key}`,
-            `不支持的权限字段：${key}`,
-          );
+          if (!containsSecretValue(key)) {
+            addIssue(
+              "UNSUPPORTED_FIELD",
+              `changes.capabilities.${keyForPath(key)}`,
+              "权限对象包含不支持的字段。",
+            );
+          }
           continue;
         }
         if (!CAPABILITY_KEYS.has(key)) {
@@ -1343,7 +1375,7 @@ function validateMonotonicity(
     addError(
       "FORBIDDEN_PATHS_WIDENED",
       "changes.forbiddenPaths",
-      `禁止移除继承的 forbiddenPaths：${removedForbidden.join(", ")}`,
+      "禁止移除继承基线中的 forbiddenPaths。",
     );
   }
 
@@ -1360,7 +1392,7 @@ function validateMonotonicity(
         addError(
           "PERMISSION_BOUNDARY_WIDENED",
           `changes.capabilities.${field}`,
-          `禁止移除继承的 ${field}：${removed.join(", ")}`,
+          `禁止移除继承基线中的 ${field}。`,
         );
       }
     }
@@ -1375,9 +1407,17 @@ function validateMonotonicity(
           addError(
             "PERMISSION_BOUNDARY_WIDENED",
             `changes.capabilities.${field}`,
-            `继承基线未声明 ${field}（unknown），草稿新增条目被阻断：${proposedList.join(", ")}`,
+            `继承基线未声明 ${field}（unknown），草稿不允许新增条目。`,
           );
         }
+        continue;
+      }
+      if (baselineList.length > 0 && (proposedList === null || proposedList.length === 0)) {
+        addError(
+          "PERMISSION_BOUNDARY_WIDENED",
+          `changes.capabilities.${field}`,
+          `禁止清空或置空继承基线中的 ${field} 允许列表。`,
+        );
         continue;
       }
       const baselineSet = new Set(baselineList);
@@ -1386,7 +1426,7 @@ function validateMonotonicity(
         addError(
           "PERMISSION_BOUNDARY_WIDENED",
           `changes.capabilities.${field}`,
-          `禁止在 ${field} 中新增继承基线之外的条目：${extras.join(", ")}`,
+          `禁止在 ${field} 中新增继承基线之外的条目。`,
         );
       }
     }
@@ -1397,7 +1437,7 @@ function validateMonotonicity(
         addError(
           "PERMISSION_BOUNDARY_WIDENED",
           "changes.capabilities.skills",
-          `禁止新增继承基线之外的 skills：${extras.join(", ")}`,
+          "禁止新增继承基线之外的 skills。",
         );
       }
     }
@@ -1411,7 +1451,7 @@ function validateMonotonicity(
         addError(
           "ALLOWED_PATHS_WIDENED",
           "changes.allowedPaths",
-          `继承基线未声明 allowedPaths（unknown），草稿新增条目被阻断：${proposedList.join(", ")}`,
+          "继承基线未声明 allowedPaths（unknown），草稿不允许新增条目。",
         );
       }
     } else {
@@ -1421,24 +1461,38 @@ function validateMonotonicity(
         addError(
           "ALLOWED_PATHS_WIDENED",
           "changes.allowedPaths",
-          `禁止新增继承基线之外的 allowedPaths：${extras.join(", ")}`,
+          "禁止新增继承基线之外的 allowedPaths。",
         );
       }
     }
   }
 
-  if (
-    changes?.riskLevel !== undefined &&
-    baseline.riskLevel !== null &&
-    isValidRiskLevel(baseline.riskLevel) &&
-    isValidRiskLevel(proposed.riskLevel ?? "")
-  ) {
-    if (RISK_RANK[proposed.riskLevel as RiskLevel] < RISK_RANK[baseline.riskLevel]) {
-      addError(
-        "RISK_LEVEL_DOWNGRADED",
-        "changes.riskLevel",
-        `禁止降低风险级别：${baseline.riskLevel} -> ${proposed.riskLevel}`,
-      );
+  if (changes?.riskLevel !== undefined) {
+    const proposedRisk = proposed.riskLevel ?? "";
+    const baselineRisk = baseline.riskLevel;
+    if (isValidRiskLevel(proposedRisk)) {
+      if (baselineRisk === null || !isValidRiskLevel(baselineRisk)) {
+        if (proposedRisk === "green") {
+          addError(
+            "RISK_LEVEL_DOWNGRADED",
+            "changes.riskLevel",
+            "继承基线未声明 riskLevel（unknown），保守阻断将草稿设为 green。",
+          );
+        } else {
+          issues.push({
+            code: "RISK_LEVEL_BASELINE_UNKNOWN",
+            severity: "warning",
+            path: "changes.riskLevel",
+            message: "继承基线未声明 riskLevel（unknown），无法证明草稿未降级，已给出保守提示。",
+          });
+        }
+      } else if (RISK_RANK[proposedRisk] < RISK_RANK[baselineRisk]) {
+        addError(
+          "RISK_LEVEL_DOWNGRADED",
+          "changes.riskLevel",
+          `禁止降低风险级别：${baselineRisk} -> ${proposedRisk}`,
+        );
+      }
     }
   }
 
@@ -1751,32 +1805,38 @@ export function previewBotConfig(
   const issues: BotConfigValidationIssue[] = [];
   const validated = validateDraftStructure(rawDraft, issues);
 
-  const roleName =
+  const rawRoleName =
     isRecord(rawDraft) && typeof rawDraft["roleName"] === "string"
       ? rawDraft["roleName"].trim()
       : "unknown";
-  const context: BotConfigContext = {
+  const roleName = identifierForReceipt(rawRoleName) ?? "unknown";
+  const rawContext: BotConfigContext = {
     projectId: isRecord(rawDraft) ? normalizeContextValue(rawDraft["projectId"]) : null,
     pipelineId: isRecord(rawDraft) ? normalizeContextValue(rawDraft["pipelineId"]) : null,
     workOrderId: isRecord(rawDraft) ? normalizeContextValue(rawDraft["workOrderId"]) : null,
   };
+  const context: BotConfigContext = {
+    projectId: identifierForReceipt(rawContext.projectId),
+    pipelineId: identifierForReceipt(rawContext.pipelineId),
+    workOrderId: identifierForReceipt(rawContext.workOrderId),
+  };
 
   const baseline =
-    validated !== null && roleName !== "unknown"
+    validated !== null && rawRoleName !== "unknown"
       ? compileBotRole(catalog, {
-          roleName,
+          roleName: rawRoleName,
           projectId: context.projectId,
           pipelineId: context.pipelineId,
           workOrderId: context.workOrderId,
         })
       : null;
 
-  if (validated !== null && baseline === null && roleName !== "unknown") {
+  if (validated !== null && baseline === null && rawRoleName !== "unknown") {
     issues.push({
       code: "ROLE_NOT_FOUND",
       severity: "error",
       path: "roleName",
-      message: `工厂目录中不存在角色：${roleName}`,
+      message: "工厂目录中不存在所选角色。",
     });
   }
 

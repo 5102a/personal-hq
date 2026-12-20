@@ -192,6 +192,54 @@ describe("BotConfigPanel", () => {
     expect(screen.getByTestId("bot-preview-writes")).toHaveTextContent("false");
   });
 
+  it("blocks clearing an inherited allow-list textarea", async () => {
+    enableTauriRuntime();
+    installHost();
+    renderPanel();
+    await screen.findByTestId("bot-config-content");
+    const toolsAllow = await screen.findByTestId("bot-draft-cap-toolsAllow");
+    expect(toolsAllow).toHaveValue("read_file");
+
+    fireEvent.change(toolsAllow, { target: { value: "" } });
+    expect(screen.getByTestId("bot-blocker-PERMISSION_BOUNDARY_WIDENED")).toBeInTheDocument();
+    expect(screen.getByTestId("bot-preview-allowed")).toHaveTextContent("false");
+    expect(screen.getByTestId("bot-preview-error-codes")).toHaveTextContent(
+      "PERMISSION_BOUNDARY_WIDENED",
+    );
+  });
+
+  it("does not echo effort credentials from any draft input into blockers or receipt", async () => {
+    enableTauriRuntime();
+    installHost();
+    renderPanel();
+    await screen.findByTestId("bot-config-content");
+    const secret = "sk-synthetic-1234";
+    const assertNoEcho = (): void => {
+      expect(screen.getByTestId("bot-blocker-CREDENTIAL_VALUE_FORBIDDEN")).toBeInTheDocument();
+      expect(screen.getByTestId("bot-blocker-INVALID_REASONING_EFFORT")).toBeInTheDocument();
+      expect(screen.getByTestId("bot-blockers")).not.toHaveTextContent(secret);
+      expect(screen.getByTestId("bot-diff-preview")).not.toHaveTextContent(secret);
+      expect(screen.getByTestId("bot-preview-receipt")).not.toHaveTextContent(secret);
+      expect(screen.getByTestId("bot-preview-allowed")).toHaveTextContent("false");
+    };
+
+    const primaryEffort = await screen.findByTestId("bot-draft-primary-effort");
+    fireEvent.change(primaryEffort, { target: { value: secret } });
+    assertNoEcho();
+    fireEvent.change(primaryEffort, { target: { value: "high" } });
+    expect(screen.getByTestId("bot-blockers-empty")).toBeInTheDocument();
+
+    const effortOverride = screen.getByTestId("bot-draft-effort-override");
+    fireEvent.change(effortOverride, { target: { value: secret } });
+    assertNoEcho();
+    fireEvent.change(effortOverride, { target: { value: "" } });
+    expect(screen.getByTestId("bot-blockers-empty")).toBeInTheDocument();
+
+    const fallback = screen.getByTestId("bot-draft-fallback");
+    fireEvent.change(fallback, { target: { value: `mock-local||${secret}` } });
+    assertNoEcho();
+  });
+
   it("shows the WorkOrder layer as unknown while surfacing summary risk", async () => {
     enableTauriRuntime();
     installHost();

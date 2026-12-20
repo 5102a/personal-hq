@@ -376,7 +376,7 @@ function DraftEditor({
           onChange={(event) => onChange({ ...form, effortOverride: event.target.value })}
         />
         <label className="hq-write-label" htmlFor="bot-draft-risk-level">
-          riskLevel（留空不改）
+          riskLevel（留空不改；基线未知时设 green 会被阻断）
         </label>
         <select
           id="bot-draft-risk-level"
@@ -407,13 +407,13 @@ function DraftEditor({
       />
       {(
         [
-          ["toolsAllow", "tools.allow（每行一条；清空表示 null）"],
+          ["toolsAllow", "tools.allow（每行一条；清空表示 null，基线非空时按放宽阻断）"],
           ["toolsDeny", "tools.deny（每行一条）"],
-          ["mcpAllow", "mcpServers.allow（每行一条；清空表示 null）"],
+          ["mcpAllow", "mcpServers.allow（每行一条；清空表示 null，基线非空时按放宽阻断）"],
           ["mcpDeny", "mcpServers.deny（每行一条）"],
           ["skills", "skills（每行一条）"],
-          ["readDirs", "directories.read（每行一条；清空表示 null）"],
-          ["writeDirs", "directories.write（每行一条；清空表示 null）"],
+          ["readDirs", "directories.read（每行一条；清空表示 null，基线非空时按放宽阻断）"],
+          ["writeDirs", "directories.write（每行一条；清空表示 null，基线非空时按放宽阻断）"],
           ["denyDirs", "directories.deny（每行一条）"],
         ] as const
       ).map(([field, label]) => (

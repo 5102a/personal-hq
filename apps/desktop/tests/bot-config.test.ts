@@ -414,6 +414,9 @@ describe("previewBotConfig validation, diff and deterministic receipt", () => {
       before: [".env*", "holdout/**"],
       after: [".env*"],
     });
+    expect(
+      forbiddenRemoval.errors.find((issue) => issue.code === "FORBIDDEN_PATHS_WIDENED")?.message,
+    ).not.toContain("holdout/**");
 
     const allowWiden = previewBotConfig(
       CATALOG,
@@ -428,6 +431,9 @@ describe("previewBotConfig validation, diff and deterministic receipt", () => {
       before: ["read_file"],
       after: ["read_file", "write_file"],
     });
+    expect(
+      allowWiden.errors.find((issue) => issue.code === "PERMISSION_BOUNDARY_WIDENED")?.message,
+    ).not.toContain("write_file");
 
     // Baseline allow list is null (unknown) -> any non-empty addition is blocked.
     const mcpAllowWiden = previewBotConfig(
@@ -455,13 +461,12 @@ describe("previewBotConfig validation, diff and deterministic receipt", () => {
       "PERMISSION_BOUNDARY_WIDENED",
     );
 
-    // Narrowing (removing allow entries / adding deny entries) stays allowed.
+    // Narrowing (adding deny entries / removing forbidden entries) stays allowed.
     const narrowed = previewBotConfig(
       CATALOG,
       baseDraft({
         changes: {
           capabilities: {
-            toolsAllow: [],
             toolsDeny: ["edit", "shell_write", "network"],
             mcpDeny: ["acp", "filesystem"],
             denyDirs: [".env*", "secrets/**"],
@@ -473,11 +478,48 @@ describe("previewBotConfig validation, diff and deterministic receipt", () => {
     );
     expect(narrowed.allowed).toBe(true);
     expect(narrowed.errors).toEqual([]);
-    expect(narrowed.diff.find((entry) => entry.path === "capabilities.toolsAllow")).toMatchObject({
-      kind: "changed",
-      before: ["read_file"],
-      after: [],
+    expect(
+      narrowed.diff.find((entry) => entry.path === "capabilities.toolsAllow"),
+    ).toBeUndefined();
+  });
+
+  it("blocks clearing inherited allow/read/write lists via null or []", () => {
+    const catalog = cloneCatalog();
+    const projectCaps = catalog.projects[0]?.capabilities;
+    expect(projectCaps).not.toBeNull();
+    if (projectCaps === null || projectCaps === undefined) {
+      return;
+    }
+    projectCaps.toolsAllow = ["read_file"];
+    projectCaps.mcpAllow = ["acp"];
+    projectCaps.readDirs = ["docs/**"];
+    projectCaps.writeDirs = ["docs/**"];
+
+    const baseline = compileBotRole(catalog, {
+      roleName: "planner",
+      projectId: "project-alpha",
+      pipelineId: "pipeline-alpha",
     });
+    expect(baseline?.capabilities).toMatchObject({
+      toolsAllow: ["read_file"],
+      mcpAllow: ["acp"],
+      readDirs: ["docs/**"],
+      writeDirs: ["docs/**"],
+    });
+
+    for (const field of ["toolsAllow", "mcpAllow", "readDirs", "writeDirs"] as const) {
+      for (const list of [null, []] as const) {
+        const preview = previewBotConfig(catalog, baseDraft({
+          changes: {
+            capabilities: { [field]: list },
+          } as unknown as BotConfigDraft["changes"],
+        }));
+        expect(preview.allowed).toBe(false);
+        expect(preview.errors.map((issue) => issue.code)).toContain(
+          "PERMISSION_BOUNDARY_WIDENED",
+        );
+      }
+    }
   });
 
   it("blocks risk downgrades and allows risk upgrades", () => {
@@ -495,6 +537,31 @@ describe("previewBotConfig validation, diff and deterministic receipt", () => {
       before: "yellow",
       after: "red",
     });
+
+    // Unknown baseline risk: setting green is conservatively blocked, while
+    // non-green risk levels carry an explicit warning.
+    const unknownRiskCatalog = cloneCatalog();
+    if (unknownRiskCatalog.projects[0] !== undefined) {
+      unknownRiskCatalog.projects[0].riskLevel = null;
+    }
+    unknownRiskCatalog.workOrders = [];
+    const greenFromUnknown = previewBotConfig(
+      unknownRiskCatalog,
+      baseDraft({ changes: { riskLevel: "green" } }),
+    );
+    expect(greenFromUnknown.allowed).toBe(false);
+    expect(greenFromUnknown.errors.map((issue) => issue.code)).toContain(
+      "RISK_LEVEL_DOWNGRADED",
+    );
+
+    const yellowFromUnknown = previewBotConfig(
+      unknownRiskCatalog,
+      baseDraft({ changes: { riskLevel: "yellow" } }),
+    );
+    expect(yellowFromUnknown.allowed).toBe(true);
+    expect(yellowFromUnknown.warnings.map((issue) => issue.code)).toContain(
+      "RISK_LEVEL_BASELINE_UNKNOWN",
+    );
   });
 
   it("blocks credentials by key and by value without echoing the secret", () => {
@@ -508,6 +575,9 @@ describe("previewBotConfig validation, diff and deterministic receipt", () => {
     expect(byKey.proposed).toBeNull();
     expect(byKey.diff).toEqual([]);
     expect(JSON.stringify(byKey)).not.toContain(secret);
+    expect(byKey.errors.find((issue) => issue.code === "CREDENTIAL_FIELD_FORBIDDEN")?.message).not.toContain(
+      "apiKey",
+    );
 
     const byValue = previewBotConfig(
       CATALOG,
@@ -531,6 +601,69 @@ describe("previewBotConfig validation, diff and deterministic receipt", () => {
     expect(inReason.allowed).toBe(false);
     expect(inReason.errors.map((issue) => issue.code)).toContain("CREDENTIAL_VALUE_FORBIDDEN");
     expect(JSON.stringify(inReason)).not.toContain("leaked-token-value");
+  });
+
+  it("does not echo user input in INVALID_REASONING_EFFORT across all three channels", () => {
+    const secret = "sk-synthetic-1234";
+    const drafts: readonly BotConfigDraft[] = [
+      baseDraft({ changes: { reasoningEffort: secret } }),
+      baseDraft({ changes: { primary: { provider: "local-agy", reasoningEffort: secret } } }),
+      baseDraft({
+        changes: {
+          fallback: [{ provider: "mock-local", model: null, reasoningEffort: secret }],
+        },
+      }),
+    ];
+    for (const draft of drafts) {
+      const preview = previewBotConfig(CATALOG, draft);
+      expect(preview.allowed).toBe(false);
+      const codes = preview.errors.map((issue) => issue.code);
+      expect(codes).toContain("CREDENTIAL_VALUE_FORBIDDEN");
+      expect(codes).toContain("INVALID_REASONING_EFFORT");
+      expect(JSON.stringify(preview)).not.toContain(secret);
+    }
+  });
+
+  it("echoes roleName/context only when identifier whitelist passes and never leaks secrets", () => {
+    const secretRoleName = "sk-synthetic-role-1234";
+    const secretRole = previewBotConfig(CATALOG, baseDraft({ roleName: secretRoleName }));
+    expect(secretRole.allowed).toBe(false);
+    expect(secretRole.errors.map((issue) => issue.code)).toContain("ROLE_NOT_FOUND");
+    expect(JSON.stringify(secretRole)).not.toContain(secretRoleName);
+    expect(secretRole.receipt.roleName).toBe("unknown");
+    expect(secretRole.receipt.auditEvent.roleName).toBe("unknown");
+
+    const secretContext = previewBotConfig(
+      CATALOG,
+      baseDraft({
+        projectId: "Bearer leaked-context",
+        pipelineId: "sk-synthetic-ctx-1234",
+        workOrderId: "bad id with spaces",
+      }),
+    );
+    expect(JSON.stringify(secretContext)).not.toContain("Bearer");
+    expect(JSON.stringify(secretContext)).not.toContain("sk-synthetic-ctx-1234");
+    expect(JSON.stringify(secretContext)).not.toContain("bad id with spaces");
+    expect(secretContext.receipt.context).toEqual({
+      projectId: null,
+      pipelineId: null,
+      workOrderId: null,
+    });
+    expect(secretContext.receipt.roleName).toBe("planner");
+    expect(secretContext.receipt.auditEvent.roleName).toBe("planner");
+
+    const ghost = previewBotConfig(CATALOG, baseDraft({ roleName: "ghost" }));
+    expect(ghost.receipt.roleName).toBe("ghost");
+    expect(
+      ghost.errors.find((issue) => issue.code === "ROLE_NOT_FOUND")?.message,
+    ).not.toContain("ghost");
+
+    const valid = previewBotConfig(CATALOG, baseDraft());
+    expect(valid.receipt.context).toEqual({
+      projectId: "project-alpha",
+      pipelineId: "pipeline-alpha",
+      workOrderId: null,
+    });
   });
 
   it("rejects malformed drafts and unknown roles with stable codes", () => {
@@ -557,6 +690,9 @@ describe("previewBotConfig validation, diff and deterministic receipt", () => {
     expect(invalidEffort.errors.map((issue) => issue.code)).toContain(
       "INVALID_REASONING_EFFORT",
     );
+    expect(
+      invalidEffort.errors.find((issue) => issue.code === "INVALID_REASONING_EFFORT")?.message,
+    ).not.toContain("turbo");
 
     const invalidProvider = previewBotConfig(
       CATALOG,
