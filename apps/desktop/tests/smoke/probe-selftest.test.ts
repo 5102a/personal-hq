@@ -61,7 +61,8 @@ describe("win_probe self-test", () => {
   });
 
   it("fails when a mutated copy re-requires window visibility for readiness", () => {
-    const source = readFileSync(PROBE_HELPER, "utf8");
+    // Normalize CRLF first: a checkout with core.autocrlf=true has CRLF here.
+    const source = readFileSync(PROBE_HELPER, "utf8").replace(/\r\n/g, "\n");
     const original = "    if window is None or not responsive:\n        return False";
     expect(source).toContain(original);
     const mutated = source.replace(
