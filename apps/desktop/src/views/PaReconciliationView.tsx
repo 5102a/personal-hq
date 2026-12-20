@@ -1,24 +1,37 @@
 import { StatePanel } from "../components/StatePanel";
-import type { PaBriefDto, PaProjectsDto } from "../ipc";
+import type { PaBriefDto, PaProjectsDto, PaSyncStatusDto } from "../ipc";
 import { gateOnHost, type ViewState } from "./data/state";
 import { formatBooleanUnknown, formatUnknown, formatUnknownList } from "./format";
-import { useHostConnection, usePaBriefQuery, usePaProjectsQuery } from "./hooks/useRegisteredSources";
+import {
+  useHostConnection,
+  usePaBriefQuery,
+  usePaProjectsQuery,
+  usePaSyncStatusQuery,
+} from "./hooks/useRegisteredSources";
+import { describeSyncGap, readSyncSnapshot, reconciliationLabel } from "./paSyncModel";
 
 export interface PaReconciliationViewProps {
   readonly briefState: ViewState<PaBriefDto>;
   readonly projectsState: ViewState<PaProjectsDto>;
+  readonly syncStatusState?: ViewState<PaSyncStatusDto>;
   readonly onRetryBrief?: () => void;
   readonly onRetryProjects?: () => void;
+  readonly onRetrySyncStatus?: () => void;
 }
 
 export function PaReconciliationView({
   briefState,
   projectsState,
+  syncStatusState,
   onRetryBrief,
   onRetryProjects,
+  onRetrySyncStatus,
 }: PaReconciliationViewProps) {
   return (
     <div className="hq-view" data-testid="pa-reconciliation-view">
+      {syncStatusState !== undefined && (
+        <PaSyncStatusCard state={syncStatusState} onRetry={onRetrySyncStatus} />
+      )}
       <section className="hq-wb-card" data-testid="pa-projects-card">
         <h3 className="hq-wb-card-title">PA 项目</h3>
         {projectsState.status === "ok" ? (
@@ -193,19 +206,203 @@ export function PaReconciliationView({
   );
 }
 
+function PaSyncStatusCard({
+  state,
+  onRetry,
+}: {
+  readonly state: ViewState<PaSyncStatusDto>;
+  readonly onRetry?: () => void;
+}) {
+  const snapshot = state.status === "ok" ? readSyncSnapshot(state.data) : null;
+  return (
+    <section className="hq-wb-card" data-testid="pa-sync-card">
+      <h3 className="hq-wb-card-title">PA 同步与对账状态</h3>
+      <p className="hq-wb-muted" data-testid="pa-sync-source-note">
+        只读派生自 PA CLI brief 与最新 history 窗口；不含写命令、daemon 启动或 HTTP
+        探测，PA CLI 未提供 daemon health 端点。
+      </p>
+      {snapshot !== null ? (
+        <>
+          <dl className="hq-wb-kv" data-testid="pa-sync-summary">
+            <div>
+              <dt>sequence</dt>
+              <dd>{formatUnknown(snapshot.sequence)}</dd>
+            </div>
+            <div>
+              <dt>history after</dt>
+              <dd>{formatUnknown(snapshot.historyAfterSeq)}</dd>
+            </div>
+            <div>
+              <dt>history 窗口完整</dt>
+              <dd>{formatBooleanUnknown(snapshot.historyWindowComplete)}</dd>
+            </div>
+            <div>
+              <dt>history 条目数</dt>
+              <dd>{formatUnknown(snapshot.historyEntryCount)}</dd>
+            </div>
+            <div>
+              <dt>brief 相对 history 过期</dt>
+              <dd>{formatBooleanUnknown(snapshot.briefStale)}</dd>
+            </div>
+            <div>
+              <dt>完整性缺口</dt>
+              <dd data-testid="pa-sync-gaps">
+                {snapshot.gaps.length === 0
+                  ? "无"
+                  : snapshot.gaps.map((gap) => describeSyncGap(gap)).join("；")}
+              </dd>
+            </div>
+          </dl>
+
+          <dl className="hq-wb-kv" data-testid="pa-sync-counts">
+            <div>
+              <dt>已对账 reconciled</dt>
+              <dd>{formatUnknown(snapshot.counts.reconciled)}</dd>
+            </div>
+            <div>
+              <dt>待对账 pending</dt>
+              <dd>{formatUnknown(snapshot.counts.pending)}</dd>
+            </div>
+            <div>
+              <dt>unknown</dt>
+              <dd>{formatUnknown(snapshot.counts.unknown)}</dd>
+            </div>
+            <div>
+              <dt>失败/取消 failed</dt>
+              <dd>{formatUnknown(snapshot.counts.failed)}</dd>
+            </div>
+          </dl>
+
+          {snapshot.tasks.length === 0 ? (
+            <p className="hq-wb-muted" data-testid="pa-sync-tasks-empty">
+              暂无 PA 同步任务。
+            </p>
+          ) : (
+            <div data-testid="pa-sync-tasks">
+              {snapshot.tasks.map((task, index) => (
+                <article
+                  key={`${task.taskId}-${index}`}
+                  className="hq-wb-card"
+                  data-testid={`pa-sync-task-${task.taskId}`}
+                >
+                  <h4 className="hq-wb-card-title">{formatUnknown(task.taskId)}</h4>
+                  <dl className="hq-wb-kv">
+                    <div>
+                      <dt>标题</dt>
+                      <dd>{formatUnknown(task.title)}</dd>
+                    </div>
+                    <div data-testid={`pa-sync-task-${task.taskId}-reconciliation`}>
+                      <dt>对账状态</dt>
+                      <dd>
+                        {task.reconciliation}（{reconciliationLabel(task.reconciliation)}）
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>对账原因</dt>
+                      <dd>{formatUnknown(task.reconciliationReason)}</dd>
+                    </div>
+                    <div>
+                      <dt>status</dt>
+                      <dd>{formatUnknown(task.status)}</dd>
+                    </div>
+                    <div>
+                      <dt>委托系统</dt>
+                      <dd>{formatUnknown(task.delegationSystem)}</dd>
+                    </div>
+                    <div>
+                      <dt>委托作用域</dt>
+                      <dd>
+                        {task.delegationFactoryId === null &&
+                        task.delegationProjectId === null
+                          ? "unknown"
+                          : `${formatUnknown(task.delegationFactoryId)} / ${formatUnknown(task.delegationProjectId)}`}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>exception</dt>
+                      <dd>{formatUnknown(task.exception)}</dd>
+                    </div>
+                    <div>
+                      <dt>observedAt</dt>
+                      <dd>{formatUnknown(task.observedAt)}</dd>
+                    </div>
+                    <div>
+                      <dt>waitingFor</dt>
+                      <dd>{formatUnknownList(task.waitingFor)}</dd>
+                    </div>
+                    <div data-testid={`pa-sync-task-${task.taskId}-lease`}>
+                      <dt>租约 state</dt>
+                      <dd>{task.leaseState}</dd>
+                    </div>
+                    <div>
+                      <dt>租约 epoch</dt>
+                      <dd>{formatUnknown(task.leaseEpoch)}</dd>
+                    </div>
+                    <div>
+                      <dt>租约 holder</dt>
+                      <dd>{formatUnknown(task.leaseHolder)}</dd>
+                    </div>
+                    <div>
+                      <dt>租约 expiresAt</dt>
+                      <dd>{formatUnknown(task.leaseExpiresAt)}</dd>
+                    </div>
+                    <div>
+                      <dt>租约 truncated</dt>
+                      <dd>{formatBooleanUnknown(task.leaseTruncated)}</dd>
+                    </div>
+                    <div>
+                      <dt>最近 history seq</dt>
+                      <dd>{formatUnknown(task.latestHistorySeq)}</dd>
+                    </div>
+                  </dl>
+                </article>
+              ))}
+            </div>
+          )}
+
+          {snapshot.records.length === 0 ? (
+            <p className="hq-wb-muted" data-testid="pa-sync-records-empty">
+              最近窗口内暂无对账相关历史记录。
+            </p>
+          ) : (
+            <ul className="hq-view-list" data-testid="pa-sync-records">
+              {snapshot.records.map((record, index) => (
+                <li
+                  key={`${record.seq ?? "unknown"}-${index}`}
+                  data-testid={`pa-sync-record-${record.seq ?? "unknown"}`}
+                >
+                  #{formatUnknown(record.seq)} · {formatUnknown(record.action)} ·{" "}
+                  {formatUnknown(record.taskId)} · {formatUnknown(record.kind)} ·{" "}
+                  {formatUnknown(record.at)}
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      ) : (
+        <StatePanel testId="pa-sync-state" state={state} onRetry={onRetry} />
+      )}
+    </section>
+  );
+}
+
 export default function PaReconciliationSection() {
   const host = useHostConnection();
   const briefQuery = usePaBriefQuery(host.connected);
   const projectsQuery = usePaProjectsQuery(host.connected);
+  const syncStatusQuery = usePaSyncStatusQuery(host.connected);
   const briefState = gateOnHost(host.state, briefQuery);
   const projectsState = gateOnHost(host.state, projectsQuery);
+  const syncStatusState = gateOnHost(host.state, syncStatusQuery);
 
   return (
     <PaReconciliationView
       briefState={briefState}
       projectsState={projectsState}
+      syncStatusState={syncStatusState}
       onRetryBrief={() => void briefQuery.refetch()}
       onRetryProjects={() => void projectsQuery.refetch()}
+      onRetrySyncStatus={() => void syncStatusQuery.refetch()}
     />
   );
 }

@@ -20,6 +20,7 @@ import {
   HOST_STATUS,
   PA_BRIEF,
   PA_PROJECTS,
+  PA_SYNC_STATUS,
   createFixtureViewSources,
   makeBot,
 } from "../fixtures/viewFixtures";
@@ -33,6 +34,7 @@ const ROUTES: Readonly<Record<string, unknown>> = {
   desktop_get_db_status: DB_STATUS,
   pa_get_brief: PA_BRIEF,
   pa_get_projects: PA_PROJECTS,
+  pa_get_sync_status: PA_SYNC_STATUS,
   pa_get_history: { entries: [], pageLimitReached: false, nextAfter: null },
   ad_probe_hub: AD_HUB,
   sf_bot_catalog: (contractFixture as unknown as { catalog: unknown }).catalog,

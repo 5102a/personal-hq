@@ -13,6 +13,17 @@ describe("workbench store", () => {
     expect(state.selectedProjectId).toBeNull();
     expect(state.sidebarCollapsed).toBe(false);
     expect(state.inspectorOpen).toBe(true);
+    expect(state.notificationsOpen).toBe(false);
+  });
+
+  it("opens, toggles and closes the renderer notification drawer", () => {
+    useWorkbenchStore.getState().toggleNotifications();
+    expect(useWorkbenchStore.getState().notificationsOpen).toBe(true);
+    useWorkbenchStore.getState().toggleNotifications();
+    expect(useWorkbenchStore.getState().notificationsOpen).toBe(false);
+    useWorkbenchStore.getState().toggleNotifications();
+    useWorkbenchStore.getState().closeNotifications();
+    expect(useWorkbenchStore.getState().notificationsOpen).toBe(false);
   });
 
   it("switches the active section", () => {

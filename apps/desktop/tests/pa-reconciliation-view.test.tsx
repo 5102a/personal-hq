@@ -5,7 +5,7 @@ import { describeIpcError, hostUnavailableView, presentIpcError, type PaBriefDto
 import { createDesktopQueryClient } from "../src/store/queryClient";
 import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "../src/store/workbenchStore";
 import PaReconciliationSection, { PaReconciliationView } from "../src/views/PaReconciliationView";
-import { PA_BRIEF, PA_PROJECTS } from "./fixtures/viewFixtures";
+import { PA_BRIEF, PA_PROJECTS, PA_SYNC_STATUS } from "./fixtures/viewFixtures";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 
@@ -37,6 +37,8 @@ function installHost(): void {
         return Promise.resolve(PA_BRIEF);
       case "pa_get_projects":
         return Promise.resolve(PA_PROJECTS);
+      case "pa_get_sync_status":
+        return Promise.resolve(PA_SYNC_STATUS);
       default:
         return Promise.reject(new Error(`unexpected command: ${command}`));
     }
@@ -164,5 +166,9 @@ describe("PaReconciliationSection with registered IPC commands", () => {
     await waitFor(() =>
       expect(screen.getByTestId("pa-brief-summary")).toHaveTextContent("sequence"),
     );
+    expect(await screen.findByTestId("pa-sync-card")).toBeInTheDocument();
+    expect(screen.getByTestId("pa-sync-task-task-a-reconciliation")).toHaveTextContent("pending");
+    expect(screen.getByTestId("pa-sync-task-task-b-lease")).toHaveTextContent("known");
+    expect(screen.getByTestId("pa-sync-counts")).toHaveTextContent("failed");
   });
 });

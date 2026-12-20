@@ -50,6 +50,9 @@ pub mod write_ops;
 // M2-02 read-only Software Factory composition/Trace projection surface.
 pub mod sf_readonly;
 
+// M2-04 read-only PA sync / reconciliation projection (brief + one history window).
+pub mod pa_sync;
+
 /// Strict Content Security Policy matching ARCHITECTURE.md section 3.6.
 pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; frame-src 'none'; object-src 'none'";
 
@@ -667,6 +670,19 @@ async fn pa_get_projects(
         .map_err(IpcCommandError::from_pa)
 }
 
+/// M2-04 read-only reconciliation snapshot derived from PA `brief` plus one
+/// bounded `history` window. No write op, daemon start or HTTP call is issued.
+#[tauri::command]
+async fn pa_get_sync_status(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<pa_sync::PaSyncStatusDto, IpcCommandError> {
+    let client = host.pa_client();
+    pa_sync::sync_status(&client)
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
 #[tauri::command]
 fn ad_probe_hub(
     _guard: MainWindowGuard,
@@ -968,6 +984,8 @@ macro_rules! registered_ipc_handler {
             pa_get_brief,
             pa_get_history,
             pa_get_projects,
+            // M2-04 read-only PA sync reconciliation snapshot.
+            pa_get_sync_status,
             ad_probe_hub,
             desktop_get_db_status,
             // M2-01 controlled write surface: two-step preflight + confirm.
@@ -1926,13 +1944,14 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 17] = [
+        let commands: [(&str, serde_json::Value); 18] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
             ("pa_get_brief", json!({})),
             ("pa_get_history", json!({"after": 0})),
             ("pa_get_projects", json!({})),
+            ("pa_get_sync_status", json!({})),
             ("ad_probe_hub", json!({})),
             ("desktop_get_db_status", json!({})),
             (
@@ -2273,6 +2292,13 @@ if \"%~1\"==\"--version\" (\r\n\
 more > \"%~dp0stdin.txt\"\r\n\
 if exist \"%~dp0exitcode.txt\" set /p PHQ_EXIT_CODE=<\"%~dp0exitcode.txt\"\r\n\
 if not defined PHQ_EXIT_CODE set PHQ_EXIT_CODE=0\r\n\
+if exist \"%~dp0history.txt\" (\r\n\
+  findstr /c:\"history\" \"%~dp0stdin.txt\" >nul\r\n\
+  if not errorlevel 1 (\r\n\
+    type \"%~dp0history.txt\"\r\n\
+    exit /b !PHQ_EXIT_CODE!\r\n\
+  )\r\n\
+)\r\n\
 if exist \"%~dp0stdout.txt\" type \"%~dp0stdout.txt\"\r\n\
 exit /b !PHQ_EXIT_CODE!\r\n";
 
@@ -2483,6 +2509,71 @@ exit /b !PHQ_EXIT_CODE!\r\n";
             }
             assert_eq!(history["entries"][0]["id"], "REDACTED");
 
+            // M2-04: the reconciliation command reads only brief + history,
+            // joins the latest window cursor, and sanitizes every field.
+            let sync_brief = json!({
+                "sequence": 5,
+                "goals": [],
+                "decisions": [],
+                "tasks": [{
+                    "id": "sync-task",
+                    "goalId": "g1",
+                    "title": format!("sync task {windows_path}"),
+                    "owner": hex_token,
+                    "dependsOn": [],
+                    "version": 2,
+                    "status": "completed",
+                    "delegation": {
+                        "system": "sf",
+                        "scope": {"factoryId": "factory-a", "projectId": "proj-a"},
+                        "token": "synthetic-sync-delegation-token"
+                    },
+                    "evidence": [{"note": "proof"}],
+                    "observedAt": email,
+                    "waitingFor": []
+                }]
+            });
+            let sync_history = json!({
+                "entries": [
+                    {"seq": 4, "kind": "task", "id": "sync-task", "at": email, "action": "transfer",
+                     "data": {"lease": {"epoch": 3, "holder": format!("holder {email}"), "expiresAt": 99}}},
+                    {"seq": 5, "kind": "task", "id": "sync-task", "at": email, "action": "sync",
+                     "data": {"token": "synthetic-sync-history-token"}}
+                ]
+            });
+            std::fs::write(root.join("stdout.txt"), sync_brief.to_string())
+                .expect("sync brief stdout");
+            std::fs::write(root.join("history.txt"), sync_history.to_string())
+                .expect("sync history stdout");
+            let sync = invoke_ipc(&window, "pa_get_sync_status", json!({})).expect("sync status");
+            for secret in [
+                hex_token,
+                "synthetic-sync-delegation-token",
+                "synthetic-sync-history-token",
+                "alice",
+                email,
+            ] {
+                assert!(
+                    !sync.to_string().contains(secret),
+                    "leaked {secret:?} in {sync}"
+                );
+            }
+            assert_eq!(sync["sequence"], 5);
+            assert_eq!(sync["historyAfterSeq"], 0);
+            assert_eq!(sync["historyWindowComplete"], true);
+            assert_eq!(sync["counts"]["reconciled"], 1);
+            assert_eq!(sync["tasks"][0]["leaseState"], "known");
+            assert_eq!(sync["tasks"][0]["leaseEpoch"], 3);
+            assert_eq!(sync["tasks"][0]["reconciliation"], "reconciled");
+            assert_eq!(sync["tasks"][0]["delegationFactoryId"], "factory-a");
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                pa_client::PaReadOnlyOp::History { after: 0 }.to_request_json()
+            );
+            std::fs::remove_file(root.join("history.txt")).expect("remove history fixture");
+
             let projects_document = json!({
                 "projects": [{
                     "id": hex_token,
@@ -2505,6 +2596,30 @@ exit /b !PHQ_EXIT_CODE!\r\n";
             assert_eq!(projects["projects"][0]["factoryId"], "REDACTED");
             assert_eq!(projects["projects"][0]["baseSha"], "REDACTED");
             assert_eq!(projects["projects"][0]["checks"][1], "REDACTED");
+
+            // M2-04: the new command is read-only and rejects malformed PA
+            // output with the existing PA error contract (no new error code).
+            let malformed_brief = json!({
+                "sequence": 1,
+                "goals": [],
+                "decisions": [],
+                "tasks": [{
+                    "id": "bad key with space",
+                    "goalId": "g1",
+                    "title": "t",
+                    "owner": "hq",
+                    "dependsOn": [],
+                    "version": 1,
+                    "status": "ready",
+                    "evidence": [],
+                    "waitingFor": []
+                }]
+            });
+            std::fs::write(root.join("stdout.txt"), malformed_brief.to_string())
+                .expect("malformed sync stdout");
+            let sync_error = invoke_ipc(&window, "pa_get_sync_status", json!({}))
+                .expect_err("malformed brief must fail closed");
+            assert_eq!(sync_error, json!({"code": "PA_OUTPUT_MALFORMED"}));
 
             // Defense in depth: a key field outside the PA `key()` contract is
             // rejected before any DTO is built.

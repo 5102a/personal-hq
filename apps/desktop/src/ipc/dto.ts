@@ -122,6 +122,67 @@ export interface PaProjectsDto {
   readonly projects: readonly PaProjectDto[];
 }
 
+// ---------------------------------------------------------------------------
+// M2-04 read-only PA sync / reconciliation DTOs (`pa_sync.rs`)
+// ---------------------------------------------------------------------------
+
+/** Derived reconciliation classification; host never guesses beyond these. */
+export type PaSyncReconciliationState = "reconciled" | "pending" | "unknown" | "failed";
+
+/** `PaSyncTaskDto` — one task joined with bounded history lease evidence. */
+export interface PaSyncTaskDto {
+  readonly taskId: string;
+  readonly goalId: string;
+  readonly title: string;
+  readonly owner: string;
+  readonly status: string;
+  readonly version: number;
+  readonly delegationSystem: string | null;
+  readonly delegationFactoryId: string | null;
+  readonly delegationProjectId: string | null;
+  readonly exception: string | null;
+  readonly observedAt: string | null;
+  readonly waitingFor: readonly string[];
+  readonly leaseState: PaLeaseState;
+  readonly leaseEpoch: number | null;
+  readonly leaseHolder: string | null;
+  readonly leaseExpiresAt: number | null;
+  readonly leaseTruncated: boolean;
+  readonly reconciliation: PaSyncReconciliationState;
+  readonly reconciliationReason: string;
+  readonly latestHistorySeq: number | null;
+}
+
+/** `PaReconciliationRecordDto` — recent reconciliation-related history entry. */
+export interface PaReconciliationRecordDto {
+  readonly seq: number;
+  readonly kind: string;
+  readonly taskId: string;
+  readonly at: string;
+  readonly action: string;
+}
+
+/** `PaSyncCountsDto` — counts over every task in the snapshot. */
+export interface PaSyncCountsDto {
+  readonly reconciled: number;
+  readonly pending: number;
+  readonly unknown: number;
+  readonly failed: number;
+}
+
+/** `PaSyncStatusDto` — `pa_get_sync_status` (brief + newest history window). */
+export interface PaSyncStatusDto {
+  readonly sequence: number;
+  readonly historyAfterSeq: number;
+  readonly historyWindowComplete: boolean;
+  readonly historyEntryCount: number;
+  readonly briefStale: boolean;
+  readonly gaps: readonly string[];
+  readonly tasks: readonly PaSyncTaskDto[];
+  readonly reconciliationRecords: readonly PaReconciliationRecordDto[];
+  readonly counts: PaSyncCountsDto;
+}
+
 /** `AdHubSummaryDto` — `ad_probe_hub`; never carries the descriptor token. */
 export interface AdHubSummaryDto {
   readonly baseUrl: string;

@@ -11,6 +11,7 @@ import type {
   PaBriefDto,
   PaHistoryPageDto,
   PaProjectsDto,
+  PaSyncStatusDto,
   SfWriteConfirmArgs,
   SfWritePreflightArgs,
   TraceReplayMode,
@@ -101,6 +102,14 @@ export function paGetHistory(after: number): Promise<PaHistoryPageDto> {
 
 export function paGetProjects(): Promise<PaProjectsDto> {
   return invokeCommand("pa_get_projects", undefined);
+}
+
+/**
+ * M2-04 read-only PA sync reconciliation snapshot. Composed on the host from
+ * `brief` plus one bounded `history` window; no write op or daemon start.
+ */
+export function paGetSyncStatus(): Promise<PaSyncStatusDto> {
+  return invokeCommand("pa_get_sync_status", undefined);
 }
 
 export function adProbeHub(): Promise<AdHubSummaryDto> {

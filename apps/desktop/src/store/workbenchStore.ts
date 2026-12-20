@@ -21,16 +21,25 @@ export interface WorkbenchState {
   readonly selectedProjectId: string | null;
   readonly sidebarCollapsed: boolean;
   readonly inspectorOpen: boolean;
+  readonly notificationsOpen: boolean;
   readonly setActiveSection: (id: NavSectionId) => void;
   readonly selectProject: (factoryId: string, projectId: string) => void;
   readonly clearProject: () => void;
   readonly toggleSidebar: () => void;
   readonly toggleInspector: () => void;
+  readonly toggleNotifications: () => void;
+  readonly closeNotifications: () => void;
 }
 
 type WorkbenchData = Omit<
   WorkbenchState,
-  "setActiveSection" | "selectProject" | "clearProject" | "toggleSidebar" | "toggleInspector"
+  | "setActiveSection"
+  | "selectProject"
+  | "clearProject"
+  | "toggleSidebar"
+  | "toggleInspector"
+  | "toggleNotifications"
+  | "closeNotifications"
 >;
 
 export const INITIAL_WORKBENCH_STATE: WorkbenchData = {
@@ -39,6 +48,7 @@ export const INITIAL_WORKBENCH_STATE: WorkbenchData = {
   selectedProjectId: null,
   sidebarCollapsed: false,
   inspectorOpen: true,
+  notificationsOpen: false,
 };
 
 export const useWorkbenchStore = create<WorkbenchState>()((set) => ({
@@ -49,6 +59,9 @@ export const useWorkbenchStore = create<WorkbenchState>()((set) => ({
   clearProject: () => set({ selectedFactoryId: null, selectedProjectId: null }),
   toggleSidebar: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
   toggleInspector: () => set((state) => ({ inspectorOpen: !state.inspectorOpen })),
+  toggleNotifications: () =>
+    set((state) => ({ notificationsOpen: !state.notificationsOpen })),
+  closeNotifications: () => set({ notificationsOpen: false }),
 }));
 
 /**
