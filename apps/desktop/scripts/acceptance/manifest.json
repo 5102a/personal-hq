@@ -1,0 +1,63 @@
+{
+  "schema": "sf-holdout-manifest/v1",
+  "manifestId": "desktop-product-acceptance-v1",
+  "frozenAt": "2026-12-20T14:25:19.490Z",
+  "isolation": "synthetic",
+  "cases": [
+    {
+      "id": "startup-health",
+      "taskType": "product",
+      "complexity": "standard",
+      "smokeSha256": "8072d4da6c3d2fb91889f5c4c26689632a5e218dff2fbdec92a3875135a896d6",
+      "holdoutSha256": "235f1d11d72cf0302a05eec7c843b28a881acedc3007ae99200abad3ee9dc0ba",
+      "checkFlags": [],
+      "checkTimeoutSec": 60
+    },
+    {
+      "id": "workbench-views",
+      "taskType": "product",
+      "complexity": "standard",
+      "smokeSha256": "8796a793297a5c03fca205fa3055859f502b1f0f03a02ce93e8a26428d352986",
+      "holdoutSha256": "db5090370fbd50de1e239482e5bb121c503659f022ac5b8f5d45e31978fb3efa",
+      "checkFlags": [],
+      "checkTimeoutSec": 60
+    },
+    {
+      "id": "bot-config-preview",
+      "taskType": "product",
+      "complexity": "standard",
+      "smokeSha256": "c70b595f3af5927e4ae53b689bc501d2bbd28a2019ca4b2a39c49b5a088b81b8",
+      "holdoutSha256": "6ec8a933c07b720dc7de68a3eb33053b854d2be6d1d76f949c90ef58ddb489c1",
+      "checkFlags": [],
+      "checkTimeoutSec": 60
+    },
+    {
+      "id": "pipeline-trace",
+      "taskType": "product",
+      "complexity": "standard",
+      "smokeSha256": "7b455cb3f62a1fe80963b063db852fa80ac5a940c38912a8a9f924be81cc59ca",
+      "holdoutSha256": "aa11f2807bd6291915a01663479f98621dec91ff005d165a0c0362c1c6e33ac2",
+      "checkFlags": [],
+      "checkTimeoutSec": 60
+    },
+    {
+      "id": "write-ops-failclosed",
+      "taskType": "product",
+      "complexity": "standard",
+      "smokeSha256": "08805cc431e4e7fe70edc64631909cc2b098823c9eb76b1c374f00d6ae3c58e2",
+      "holdoutSha256": "9e1f0e7f97593707730b0ec80f20278c8bc420d3115a8a6f487cadf9fd7cafa8",
+      "checkFlags": [],
+      "checkTimeoutSec": 60
+    },
+    {
+      "id": "pa-sync-notify",
+      "taskType": "product",
+      "complexity": "standard",
+      "smokeSha256": "d126ff7a3d72776bcafd05408507d8d7ab1df882b2808a298f260236f3e57c5b",
+      "holdoutSha256": "b341ecc8da93fe3feb4ccdeb0a30031f6ce8a72108b2f7cc4e87b281d333681b",
+      "checkFlags": [],
+      "checkTimeoutSec": 60
+    }
+  ],
+  "contentSha256": "3d02652ea89762c8029d2fda2dcd1bd40890618895db336bc9ea5103b4a1411b"
+}
