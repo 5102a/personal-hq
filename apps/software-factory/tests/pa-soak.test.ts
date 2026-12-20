@@ -34,6 +34,7 @@ test("smoke reads the same in-flight sample across restarts without certifying 7
   assert.equal(report.status, "passed");
   assert.equal(report.mode, "smoke");
   assert.equal(report.qualified72h, false);
+  assert.equal(report.error, undefined);
   assert.ok(report.observedMs >= 1000);
   assert.ok(report.rounds >= 2);
   const rows = fs.readFileSync(path.join(out, "rounds.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
@@ -44,6 +45,7 @@ test("smoke reads the same in-flight sample across restarts without certifying 7
     assert.equal(row.anchor.status, "running");
     assert.equal(row.round, i + 1);
     assert.equal(row.requirementId, "probe-" + (i + 1));
+    assert.ok(row.owner === "first" || row.owner === "second", "concurrent claim has exactly one winner");
     assert.equal(row.attemptsBeforeReplay, 1);
     assert.equal(row.redelivered, false);
     assert.equal(row.exception, "needs_reconciliation");
