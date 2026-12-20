@@ -228,10 +228,70 @@ jobs:
       - name: Run Personal Agent Python tests
         run: python -I -B -m unittest discover -s apps/personal-agent/tests -p "test_*.py"
 
+  desktop:
+    name: Desktop (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: "apps/desktop/pnpm-lock.yaml"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: stable
+          components: rustfmt
+
+      - name: Cache Cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm --dir apps/desktop run typecheck
+
+      - name: Lint
+        run: pnpm --dir apps/desktop run lint
+
+      - name: Run web unit tests
+        run: pnpm --dir apps/desktop run test
+
+      - name: Build web bundle
+        run: pnpm --dir apps/desktop run build:web
+
+      - name: Check Rust formatting
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt --all -- --check
+
+      - name: Run Rust tests
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
   ci-complete:
     name: CI Complete
     if: always()
-    needs: [repo-governance, software-factory, personal-agent]
+    needs: [repo-governance, software-factory, personal-agent, desktop]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -240,11 +300,13 @@ jobs:
           GOV_RESULT: ${{ needs.repo-governance.result }}
           SF_RESULT: ${{ needs.software-factory.result }}
           PA_RESULT: ${{ needs.personal-agent.result }}
+          DESKTOP_RESULT: ${{ needs.desktop.result }}
         run: |
           echo "repo-governance=$GOV_RESULT"
           echo "software-factory=$SF_RESULT"
           echo "personal-agent=$PA_RESULT"
-          if [ "$GOV_RESULT" != "success" ] || [ "$SF_RESULT" != "success" ] || [ "$PA_RESULT" != "success" ]; then
+          echo "desktop=$DESKTOP_RESULT"
+          if [ "$GOV_RESULT" != "success" ] || [ "$SF_RESULT" != "success" ] || [ "$PA_RESULT" != "success" ] || [ "$DESKTOP_RESULT" != "success" ]; then
             echo "One or more required CI jobs failed."
             exit 1
           fi
