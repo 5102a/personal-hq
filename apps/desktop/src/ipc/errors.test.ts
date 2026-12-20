@@ -112,10 +112,29 @@ describe("presentIpcError", () => {
   });
 
   it("marks reserved §3.8 codes as reserved instead of host-emitted", () => {
-    const presentation = presentIpcError(toIpcErrorView({ code: "SF_UNAVAILABLE" }));
-    expect(presentation.kind).toBe("offline");
+    const presentation = presentIpcError(toIpcErrorView({ code: "RECONCILE_REQUIRED" }));
+    expect(presentation.kind).toBe("blocked");
     expect(presentation.source).toBe("reserved");
     expect(presentation.detail).toContain("宿主当前尚未发出此错误码");
+  });
+
+  it("presents SF read-only proxy codes as host-emitted with honest kinds", () => {
+    const expectations: readonly (readonly [string, string])[] = [
+      ["SF_UNAVAILABLE", "offline"],
+      ["SF_AUTH_STALE", "degraded"],
+      ["SF_BLOCKED", "blocked"],
+      ["SF_NOT_FOUND", "unavailable"],
+      ["SF_UPSTREAM", "degraded"],
+      ["SF_PROTOCOL", "degraded"],
+      ["STREAM_GAP", "gap"],
+    ];
+    for (const [code, kind] of expectations) {
+      const presentation = presentIpcError(toIpcErrorView({ code }));
+      expect(presentation.known, code).toBe(true);
+      expect(presentation.source, code).toBe("host");
+      expect(presentation.kind, code).toBe(kind);
+      expect(presentation.detail, code).not.toContain("宿主当前尚未发出此错误码");
+    }
   });
 
   it("reports an unregistered code as unknown instead of guessing", () => {

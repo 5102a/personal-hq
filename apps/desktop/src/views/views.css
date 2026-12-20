@@ -121,3 +121,52 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* M2-02: read-only pipeline/trace replay panels */
+.hq-wb-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 8px;
+}
+
+[data-testid="trace-replay-panel"] {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+[data-testid="trace-replay-anomaly"],
+[data-testid="trace-replay-truncated"],
+[data-testid="trace-gap-unknown-panel"] {
+  border: 1px solid var(--border, #263654);
+  border-radius: 4px;
+  padding: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+[data-testid="trace-replay-truncated"],
+[data-testid="trace-gap-unknown-panel"] {
+  border-color: #b45309;
+  background: rgba(180, 83, 9, 0.12);
+}
+
+[data-testid="trace-reassignment-row"][data-redacted="true"] {
+  color: var(--text-muted, #94a3b8);
+  font-style: italic;
+}
+
+[data-testid="trace-run-selector"] .hq-view-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-left: 0;
+  list-style: none;
+}
+
+[data-testid="flow-runs-list"] li,
+[data-testid="flow-run-nodes"] li {
+  margin-bottom: 4px;
+  overflow-wrap: anywhere;
+}

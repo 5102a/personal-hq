@@ -326,33 +326,67 @@ const ERROR_SPECS: Readonly<Record<string, ErrorSpec>> = {
     allowsManualRetry: false,
   },
 
-  // --- Reserved unified codes (`ARCHITECTURE.md` §3.8) ---------------------
+  // --- SF read-only proxy (`sf_client.rs`, `sf_readonly.rs`) --------------
   SF_UNAVAILABLE: {
     kind: "offline",
-    source: "reserved",
+    source: "host",
     title: "SF 守护进程未运行或端口失联",
-    detail: "顶部常驻只读离线横幅；保留上次缓存快照并标记「过期/只读」。宿主当前尚未发出此错误码。",
+    detail:
+      "顶部常驻只读离线横幅；保留上次缓存快照并标记「过期/只读」。SF 只读请求按失败关闭处理，不伪造数据。",
     allowsManualRetry: true,
   },
   SF_AUTH_STALE: {
     kind: "degraded",
-    source: "reserved",
+    source: "host",
     title: "SF 令牌失效",
-    detail: "宿主重读 `daemon.json` 并仅重试 1 次只读请求；写请求不自动重放。宿主当前尚未发出此错误码。",
+    detail:
+      "宿主重读 `daemon.json` 并仅重试 1 次只读 GET；仍为 401 时失败关闭，写请求不自动重放。",
     allowsManualRetry: true,
   },
+  SF_BLOCKED: {
+    kind: "blocked",
+    source: "host",
+    title: "SF 只读请求被阻断",
+    detail:
+      "请求被宿主边界拒绝（非法标识符/游标、非回环地址、重定向或 403/409）；不重放、不做兼容猜测。",
+    allowsManualRetry: false,
+  },
+  SF_NOT_FOUND: {
+    kind: "unavailable",
+    source: "host",
+    title: "SF 资源不存在",
+    detail: "目标项目、流水线或运行在 SF 中不存在；界面如实显示 unavailable，不伪造回退数据。",
+    allowsManualRetry: true,
+  },
+  SF_UPSTREAM: {
+    kind: "degraded",
+    source: "host",
+    title: "SF 上游错误",
+    detail: "SF 返回 429/5xx 或 HTTP 失败；结果不可信，缺失字段一律显示 unknown。",
+    allowsManualRetry: true,
+  },
+  SF_PROTOCOL: {
+    kind: "degraded",
+    source: "host",
+    title: "SF 响应不符合契约",
+    detail: "SF 返回了无法解析或缺少必需段的 JSON/SSE 载荷；宿主 fail-closed，不推断字段。",
+    allowsManualRetry: true,
+  },
+  STREAM_GAP: {
+    kind: "gap",
+    source: "host",
+    title: "事件流存在缺口",
+    detail:
+      "缺口区间标黄并以 `afterSeq` 补读；未补齐区间一律显示 unknown。宿主从 SSE 缓冲/断线缺口显式上报。",
+    allowsManualRetry: false,
+  },
+
+  // --- Reserved unified codes (`ARCHITECTURE.md` §3.8) ---------------------
   RECONCILE_REQUIRED: {
     kind: "blocked",
     source: "reserved",
     title: "需要先对账",
     detail: "显式阻断「重派/覆盖」，仅暴露预检快照与人工确认收尾。宿主当前尚未发出此错误码。",
-    allowsManualRetry: false,
-  },
-  STREAM_GAP: {
-    kind: "gap",
-    source: "reserved",
-    title: "事件流存在缺口",
-    detail: "缺口区间标黄并以 `afterSeq` 补读；未补齐区间一律显示 unknown。宿主当前尚未发出此错误码。",
     allowsManualRetry: false,
   },
   MODEL_DRIFT: {

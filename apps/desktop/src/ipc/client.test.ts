@@ -11,6 +11,12 @@ import {
   paGetBrief,
   paGetHistory,
   paGetProjects,
+  sfGetTraceTimeline,
+  sfListCheckpoints,
+  sfListFlowRuns,
+  sfListFlows,
+  sfListTraces,
+  sfResumeTraceStream,
 } from "./client";
 import { RENDERER_ERROR_CODES } from "./errors";
 
@@ -30,7 +36,47 @@ const COMMAND_WRAPPERS: readonly (readonly [string, () => Promise<unknown>])[] =
   ["pa_get_projects", paGetProjects],
   ["ad_probe_hub", adProbeHub],
   ["desktop_get_db_status", desktopGetDbStatus],
+  ["sf_list_flows", async () => sfListFlows("factory-a", "proj-a")],
+  ["sf_list_flow_runs", async () => sfListFlowRuns("factory-a", "proj-a")],
+  ["sf_list_checkpoints", async () => sfListCheckpoints("factory-a", "proj-a")],
+  ["sf_list_traces", async () => sfListTraces("factory-a", "proj-a")],
+  [
+    "sf_get_trace_timeline",
+    async () => sfGetTraceTimeline("factory-a", "proj-a", "run-1"),
+  ],
+  [
+    "sf_resume_trace_stream",
+    async () => sfResumeTraceStream("factory-a", "proj-a", "run-1", 7),
+  ],
 ];
+
+const COMMAND_ARGS: Readonly<Record<string, readonly unknown[] | undefined>> = {
+  pa_get_history: [{ after: 0 }],
+  sf_list_flows: [{ factoryId: "factory-a", projectId: "proj-a" }],
+  sf_list_flow_runs: [{ factoryId: "factory-a", projectId: "proj-a" }],
+  sf_list_checkpoints: [{ factoryId: "factory-a", projectId: "proj-a" }],
+  sf_list_traces: [{ factoryId: "factory-a", projectId: "proj-a" }],
+  sf_get_trace_timeline: [
+    {
+      factoryId: "factory-a",
+      projectId: "proj-a",
+      runId: "run-1",
+      afterSeq: null,
+      atSeq: null,
+      mode: "first_anomaly",
+    },
+  ],
+  sf_resume_trace_stream: [
+    {
+      factoryId: "factory-a",
+      projectId: "proj-a",
+      runId: "run-1",
+      afterSeq: 7,
+      maxEvents: null,
+      idleMs: null,
+    },
+  ],
+};
 
 function enableTauriRuntime(): void {
   (window as unknown as { __TAURI_INTERNALS__?: Record<string, never> }).__TAURI_INTERNALS__ = {};
@@ -72,7 +118,7 @@ describe("typed IPC client with a Tauri runtime", () => {
     for (const [name, call] of COMMAND_WRAPPERS) {
       mockedInvoke.mockResolvedValueOnce(undefined);
       await call();
-      expect(mockedInvoke).toHaveBeenLastCalledWith(name, ...(name === "pa_get_history" ? [{ after: 0 }] : []));
+      expect(mockedInvoke).toHaveBeenLastCalledWith(name, ...(COMMAND_ARGS[name] ?? []));
     }
     expect(mockedInvoke).toHaveBeenCalledTimes(COMMAND_WRAPPERS.length);
   });

@@ -41,6 +41,9 @@ pub mod ad_probe;
 pub mod desktop_db;
 pub mod pa_client;
 
+// M2-02 read-only Software Factory composition/Trace projection surface.
+pub mod sf_readonly;
+
 /// Strict Content Security Policy matching ARCHITECTURE.md section 3.6.
 pub const STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost; frame-src 'none'; object-src 'none'";
 
@@ -299,6 +302,10 @@ impl IpcCommandError {
             },
             other => Self::from_code(other.code()),
         }
+    }
+
+    fn from_sf_view(error: sf_readonly::SfViewError) -> Self {
+        Self::from_code(error.code())
     }
 }
 
@@ -639,6 +646,110 @@ fn ad_probe_hub(
         .map_err(|error| IpcCommandError::from_code(error.code()))
 }
 
+// ---------------------------------------------------------------------------
+// M2-02: read-only SF composition pipeline and Trace replay surface
+// ---------------------------------------------------------------------------
+
+fn sf_readonly_client() -> sf_client::SfClient {
+    sf_client::SfClient::new(sf_client::SfClientConfig::from_daemon_descriptor())
+}
+
+#[tauri::command]
+async fn sf_list_flows(
+    _guard: MainWindowGuard,
+    factory_id: String,
+    project_id: String,
+) -> Result<sf_readonly::FlowsResponseDto, IpcCommandError> {
+    let client = sf_readonly_client();
+    sf_readonly::list_flows(&client, &factory_id, &project_id)
+        .await
+        .map_err(IpcCommandError::from_sf_view)
+}
+
+#[tauri::command]
+async fn sf_list_flow_runs(
+    _guard: MainWindowGuard,
+    factory_id: String,
+    project_id: String,
+) -> Result<sf_readonly::FlowRunsResponseDto, IpcCommandError> {
+    let client = sf_readonly_client();
+    sf_readonly::list_flow_runs(&client, &factory_id, &project_id)
+        .await
+        .map_err(IpcCommandError::from_sf_view)
+}
+
+#[tauri::command]
+async fn sf_list_checkpoints(
+    _guard: MainWindowGuard,
+    factory_id: String,
+    project_id: String,
+) -> Result<sf_readonly::CheckpointsResponseDto, IpcCommandError> {
+    let client = sf_readonly_client();
+    sf_readonly::list_checkpoints(&client, &factory_id, &project_id)
+        .await
+        .map_err(IpcCommandError::from_sf_view)
+}
+
+#[tauri::command]
+async fn sf_list_traces(
+    _guard: MainWindowGuard,
+    factory_id: String,
+    project_id: String,
+) -> Result<sf_readonly::TracesResponseDto, IpcCommandError> {
+    let client = sf_readonly_client();
+    sf_readonly::list_traces(&client, &factory_id, &project_id)
+        .await
+        .map_err(IpcCommandError::from_sf_view)
+}
+
+#[tauri::command]
+async fn sf_get_trace_timeline(
+    _guard: MainWindowGuard,
+    factory_id: String,
+    project_id: String,
+    run_id: String,
+    after_seq: Option<u64>,
+    at_seq: Option<u64>,
+    mode: String,
+) -> Result<sf_readonly::TraceTimelineDto, IpcCommandError> {
+    let client = sf_readonly_client();
+    sf_readonly::get_trace_timeline(
+        &client,
+        &factory_id,
+        &project_id,
+        &run_id,
+        after_seq,
+        at_seq,
+        &mode,
+    )
+    .await
+    .map_err(IpcCommandError::from_sf_view)
+}
+
+#[tauri::command]
+async fn sf_resume_trace_stream(
+    _guard: MainWindowGuard,
+    factory_id: String,
+    project_id: String,
+    run_id: String,
+    after_seq: u64,
+    max_events: Option<u32>,
+    idle_ms: Option<u64>,
+) -> Result<sf_readonly::TraceStreamBatchDto, IpcCommandError> {
+    let client = sf_readonly_client();
+    sf_readonly::resume_trace_stream(
+        &client,
+        &factory_id,
+        &project_id,
+        &run_id,
+        after_seq,
+        max_events,
+        idle_ms,
+    )
+    .await
+    .map_err(IpcCommandError::from_sf_view)
+}
+
 #[tauri::command]
 fn desktop_get_db_status(
     _guard: MainWindowGuard,
@@ -755,6 +866,13 @@ macro_rules! registered_ipc_handler {
             pa_get_projects,
             ad_probe_hub,
             desktop_get_db_status,
+            // M2-02 read-only SF composition pipeline and Trace replay surface.
+            sf_list_flows,
+            sf_list_flow_runs,
+            sf_list_checkpoints,
+            sf_list_traces,
+            sf_get_trace_timeline,
+            sf_resume_trace_stream,
         ]
     };
 }
@@ -1698,7 +1816,7 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 8] = [
+        let commands: [(&str, serde_json::Value); 14] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
@@ -1707,6 +1825,44 @@ mod tests {
             ("pa_get_projects", json!({})),
             ("ad_probe_hub", json!({})),
             ("desktop_get_db_status", json!({})),
+            (
+                "sf_list_flows",
+                json!({"factoryId": "factory-a", "projectId": "proj-a"}),
+            ),
+            (
+                "sf_list_flow_runs",
+                json!({"factoryId": "factory-a", "projectId": "proj-a"}),
+            ),
+            (
+                "sf_list_checkpoints",
+                json!({"factoryId": "factory-a", "projectId": "proj-a"}),
+            ),
+            (
+                "sf_list_traces",
+                json!({"factoryId": "factory-a", "projectId": "proj-a"}),
+            ),
+            (
+                "sf_get_trace_timeline",
+                json!({
+                    "factoryId": "factory-a",
+                    "projectId": "proj-a",
+                    "runId": "run-1",
+                    "afterSeq": null,
+                    "atSeq": null,
+                    "mode": "first_anomaly"
+                }),
+            ),
+            (
+                "sf_resume_trace_stream",
+                json!({
+                    "factoryId": "factory-a",
+                    "projectId": "proj-a",
+                    "runId": "run-1",
+                    "afterSeq": 0,
+                    "maxEvents": 10,
+                    "idleMs": 100
+                }),
+            ),
         ];
         for (command, payload) in commands {
             assert_eq!(

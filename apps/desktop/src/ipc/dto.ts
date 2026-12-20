@@ -147,3 +147,295 @@ export interface IpcCommandError {
   readonly foundVersion?: number;
   readonly supportedVersion?: number;
 }
+
+// ---------------------------------------------------------------------------
+// M2-02 read-only SF composition pipeline and Trace replay DTOs
+// ---------------------------------------------------------------------------
+
+/** `FlowSummaryDto` (Rust `sf_readonly.rs`). Null fields render as `unknown`. */
+export interface FlowSummaryDto {
+  readonly refId: string | null;
+  readonly digest: string | null;
+  readonly apiVersion: string | null;
+  readonly kind: string | null;
+  readonly id: string | null;
+  readonly revision: number | null;
+  readonly level: string | null;
+  readonly nodeCount: number | null;
+  readonly referencedBy: readonly string[];
+  readonly expiresAt: string | null;
+}
+
+/** `FlowsResponseDto` — `sf_list_flows`. */
+export interface FlowsResponseDto {
+  readonly flows: readonly FlowSummaryDto[];
+  readonly retriedAfterRefresh: boolean;
+}
+
+/** `FlowGapDto`. */
+export interface FlowGapDto {
+  readonly code: string | null;
+  readonly owner: string | null;
+  readonly nextAction: string | null;
+  readonly nodePath: string | null;
+  readonly input: string | null;
+}
+
+/** `FlowIssueDto`. */
+export interface FlowIssueDto {
+  readonly code: string | null;
+  readonly owner: string | null;
+  readonly nextAction: string | null;
+  readonly observed: string | null;
+  readonly expected: string | null;
+}
+
+/** `FlowNodeSummaryDto`. */
+export interface FlowNodeSummaryDto {
+  readonly nodePath: string | null;
+  readonly status: string | null;
+  readonly attemptCount: number;
+  readonly lastAttemptStatus: string | null;
+  readonly lastAttemptAt: string | null;
+  readonly issue: FlowIssueDto | null;
+  readonly blockedBy: readonly string[];
+  readonly rootCauseIds: readonly string[];
+  readonly validity: string | null;
+  readonly skipReason: string | null;
+}
+
+/** `FlowOutcomesDto`. */
+export interface FlowOutcomesDto {
+  readonly local: string | null;
+  readonly delivery: string | null;
+  readonly live: string | null;
+}
+
+/** `FlowRunSummaryDto`. */
+export interface FlowRunSummaryDto {
+  readonly factoryId: string | null;
+  readonly projectId: string | null;
+  readonly rootRunId: string | null;
+  readonly status: string | null;
+  readonly revision: number | null;
+  readonly previousRunId: string | null;
+  readonly goal: string | null;
+  readonly requirementId: string | null;
+  readonly specId: string | null;
+  readonly planDigest: string | null;
+  readonly riskLevel: string | null;
+  readonly createdAt: string | null;
+  readonly updatedAt: string | null;
+  readonly activeMs: number | null;
+  readonly maxActiveMs: number | null;
+  readonly deadlineAt: string | null;
+  readonly cancelRequested: boolean | null;
+  readonly interventionCount: number | null;
+  readonly outcomes: FlowOutcomesDto;
+  readonly nodes: readonly FlowNodeSummaryDto[];
+  readonly planGaps: readonly FlowGapDto[];
+}
+
+/** `FlowRunsResponseDto` — `sf_list_flow_runs`. */
+export interface FlowRunsResponseDto {
+  readonly runs: readonly FlowRunSummaryDto[];
+  readonly retriedAfterRefresh: boolean;
+}
+
+/** `CheckpointStageViewDto`. */
+export interface CheckpointStageViewDto {
+  readonly stage: string | null;
+  readonly requestId: string | null;
+  readonly subjectDigest: string | null;
+  readonly status: string | null;
+  readonly summary: string | null;
+  readonly requestedAt: string | null;
+  readonly expiresAt: string | null;
+  readonly decidedAt: string | null;
+  readonly completedAt: string | null;
+  readonly invalidatedAt: string | null;
+}
+
+/** `CheckpointStagesDto`; `null` means SF did not report the stage. */
+export interface CheckpointStagesDto {
+  readonly development: CheckpointStageViewDto | null;
+  readonly merge: CheckpointStageViewDto | null;
+  readonly release: CheckpointStageViewDto | null;
+}
+
+/** `CheckpointExceptionDto`. */
+export interface CheckpointExceptionDto {
+  readonly reason: string | null;
+  readonly nodes: readonly string[];
+}
+
+/** `CheckpointSummaryDto`. */
+export interface CheckpointSummaryDto {
+  readonly factoryId: string | null;
+  readonly projectId: string | null;
+  readonly requirementId: string | null;
+  readonly cycleId: string | null;
+  readonly revision: number | null;
+  readonly interventionCount: number | null;
+  readonly additionalInterventions: number | null;
+  readonly stages: CheckpointStagesDto;
+  readonly exceptions: readonly CheckpointExceptionDto[];
+}
+
+/** `CheckpointsResponseDto` — `sf_list_checkpoints`. */
+export interface CheckpointsResponseDto {
+  readonly checkpoints: readonly CheckpointSummaryDto[];
+  readonly retriedAfterRefresh: boolean;
+}
+
+/** `TraceSeqRangeDto`. */
+export interface TraceSeqRangeDto {
+  readonly from: number;
+  readonly to: number;
+}
+
+/** `TraceCoverageDto`. */
+export interface TraceCoverageDto {
+  readonly legacy: boolean;
+  readonly gaps: readonly TraceSeqRangeDto[];
+  readonly issues: readonly string[];
+  readonly pending: number;
+  readonly lastSeq: number;
+  readonly complete: boolean;
+}
+
+/** `TraceSummaryDto`. */
+export interface TraceSummaryDto {
+  readonly runId: string | null;
+  readonly traceId: string | null;
+  readonly factoryId: string | null;
+  readonly projectId: string | null;
+  readonly specId: string | null;
+  readonly requirementId: string | null;
+  readonly pipelineId: string | null;
+  readonly workflowVersion: string | null;
+  readonly previousRunId: string | null;
+  readonly startedAt: string | null;
+  readonly updatedAt: string | null;
+  readonly status: string | null;
+  readonly local: string | null;
+  readonly delivery: string | null;
+  readonly live: string | null;
+  readonly stopReason: string | null;
+  readonly coverage: TraceCoverageDto | null;
+}
+
+/** `TraceEventDto`; `type` maps to Rust `event_type`. */
+export interface TraceEventDto {
+  readonly seq: number;
+  readonly eventId: string | null;
+  readonly traceId: string | null;
+  readonly runId: string | null;
+  readonly ts: string | null;
+  readonly occurredAt: string | null;
+  readonly source: string | null;
+  readonly kind: string | null;
+  readonly type: string | null;
+  readonly status: string | null;
+  readonly spanId: string | null;
+  readonly parentSpanId: string | null;
+  readonly previousSpanId: string | null;
+  readonly nodeId: string | null;
+  readonly stage: string | null;
+  readonly role: string | null;
+  readonly attempt: number | null;
+  readonly providerId: string | null;
+  readonly model: string | null;
+  readonly tool: string | null;
+  readonly taskId: string | null;
+  readonly reason: string | null;
+  readonly links: readonly string[];
+  readonly evidenceRefs: readonly string[];
+  readonly durationMs: number | null;
+}
+
+/** `TraceAnomalyDto`. */
+export interface TraceAnomalyDto {
+  readonly seq: number;
+  readonly origin: string;
+  readonly kind: string | null;
+  readonly type: string | null;
+  readonly status: string | null;
+  readonly spanId: string | null;
+  readonly nodeId: string | null;
+  readonly stage: string | null;
+  readonly role: string | null;
+  readonly attempt: number | null;
+  readonly providerId: string | null;
+  readonly model: string | null;
+  readonly tool: string | null;
+  readonly taskId: string | null;
+  readonly reason: string | null;
+  readonly source: string | null;
+}
+
+/** `TraceReassignmentDto`; `redacted` hides post-anomaly attempt details. */
+export interface TraceReassignmentDto {
+  readonly atSeq: number;
+  readonly kind: "retry" | "provider_switch" | "model_switch" | "attempt_increment" | string;
+  readonly redacted: boolean;
+  readonly spanId: string | null;
+  readonly previousSpanId: string | null;
+  readonly fromProviderId: string | null;
+  readonly toProviderId: string | null;
+  readonly fromModel: string | null;
+  readonly toModel: string | null;
+  readonly fromAttempt: number | null;
+  readonly toAttempt: number | null;
+  readonly reason: string | null;
+}
+
+/** Trace replay mode: locate the first anomaly or return a live slice. */
+export type TraceReplayMode = "first_anomaly" | "live";
+
+/** `TraceReplayDto`. */
+export interface TraceReplayDto {
+  readonly mode: TraceReplayMode;
+  readonly firstAnomaly: TraceAnomalyDto | null;
+  readonly reassignments: readonly TraceReassignmentDto[];
+  readonly truncated: boolean;
+  readonly truncatedAfterSeq: number | null;
+  readonly truncatedEventCount: number;
+}
+
+/** `TraceTimelineDto` — `sf_get_trace_timeline`. */
+export interface TraceTimelineDto {
+  readonly summary: TraceSummaryDto;
+  readonly coverage: TraceCoverageDto;
+  readonly events: readonly TraceEventDto[];
+  readonly replay: TraceReplayDto;
+  readonly retriedAfterRefresh: boolean;
+}
+
+/** `TracesResponseDto` — `sf_list_traces`. */
+export interface TracesResponseDto {
+  readonly traces: readonly TraceSummaryDto[];
+  readonly retriedAfterRefresh: boolean;
+}
+
+/** `StreamGapDto` mirrored from Rust `StreamGap` for resume batches. */
+export interface TraceStreamGapDto {
+  readonly kind: "stream_gap";
+  readonly fromSeq: number | null;
+  readonly toSeq: number | null;
+  readonly lastContinuousSeq: number | null;
+  readonly observedSeq: number | null;
+  readonly resumeAfterSeq: number | null;
+  readonly reason: string;
+}
+
+/** `TraceStreamBatchDto` — `sf_resume_trace_stream`. */
+export interface TraceStreamBatchDto {
+  readonly events: readonly TraceEventDto[];
+  readonly gaps: readonly TraceStreamGapDto[];
+  readonly coverage: TraceCoverageDto | null;
+  readonly nextAfterSeq: number;
+  readonly closed: boolean;
+  readonly truncated: boolean;
+  readonly retriedAfterRefresh: boolean;
+}

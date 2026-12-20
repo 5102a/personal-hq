@@ -2,11 +2,18 @@ import { invoke } from "@tauri-apps/api/core";
 import type { IpcCommandMap, IpcCommandName } from "./commands";
 import type {
   AdHubSummaryDto,
+  CheckpointsResponseDto,
   DesktopDbStatus,
   DesktopSkeletonStatus,
+  FlowRunsResponseDto,
+  FlowsResponseDto,
   PaBriefDto,
   PaHistoryPageDto,
   PaProjectsDto,
+  TraceReplayMode,
+  TraceStreamBatchDto,
+  TraceTimelineDto,
+  TracesResponseDto,
 } from "./dto";
 import {
   hostUnavailableView,
@@ -96,4 +103,67 @@ export function adProbeHub(): Promise<AdHubSummaryDto> {
 
 export function desktopGetDbStatus(): Promise<DesktopDbStatus> {
   return invokeCommand("desktop_get_db_status", undefined);
+}
+
+export function sfListFlows(factoryId: string, projectId: string): Promise<FlowsResponseDto> {
+  return invokeCommand("sf_list_flows", { factoryId, projectId });
+}
+
+export function sfListFlowRuns(factoryId: string, projectId: string): Promise<FlowRunsResponseDto> {
+  return invokeCommand("sf_list_flow_runs", { factoryId, projectId });
+}
+
+export function sfListCheckpoints(
+  factoryId: string,
+  projectId: string,
+): Promise<CheckpointsResponseDto> {
+  return invokeCommand("sf_list_checkpoints", { factoryId, projectId });
+}
+
+export function sfListTraces(factoryId: string, projectId: string): Promise<TracesResponseDto> {
+  return invokeCommand("sf_list_traces", { factoryId, projectId });
+}
+
+export interface TraceTimelineOptions {
+  readonly afterSeq?: number | null;
+  readonly atSeq?: number | null;
+  readonly mode?: TraceReplayMode;
+}
+
+export function sfGetTraceTimeline(
+  factoryId: string,
+  projectId: string,
+  runId: string,
+  options: TraceTimelineOptions = {},
+): Promise<TraceTimelineDto> {
+  return invokeCommand("sf_get_trace_timeline", {
+    factoryId,
+    projectId,
+    runId,
+    afterSeq: options.afterSeq ?? null,
+    atSeq: options.atSeq ?? null,
+    mode: options.mode ?? "first_anomaly",
+  });
+}
+
+export interface TraceStreamOptions {
+  readonly maxEvents?: number;
+  readonly idleMs?: number;
+}
+
+export function sfResumeTraceStream(
+  factoryId: string,
+  projectId: string,
+  runId: string,
+  afterSeq: number,
+  options: TraceStreamOptions = {},
+): Promise<TraceStreamBatchDto> {
+  return invokeCommand("sf_resume_trace_stream", {
+    factoryId,
+    projectId,
+    runId,
+    afterSeq,
+    maxEvents: options.maxEvents ?? null,
+    idleMs: options.idleMs ?? null,
+  });
 }
