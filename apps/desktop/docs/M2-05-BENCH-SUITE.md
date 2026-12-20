@@ -1,0 +1,168 @@
+# M2-05 基准套件：`bench:render` / `bench:soak` / `bench:gateway`（Ref-Dev，provisional）
+
+> 本切片交付的是 **Ref-Dev provisional 基线与门禁**，不是正式 Ref-Std 结果。
+> 每份报告都带 `profile: "ref-dev"`、`provisional: true`、`notFormalRefStd: true`，
+> **不得**据此宣称 KR2 正式达标。
+
+## 1. 范围
+
+| 脚本 | 作用 | 本切片是否实跑 |
+|---|---|---|
+| `scripts/bench-render.mjs` | 组件级合成渲染基准（6 个预注册交互 × ≥20 次独立运行） | 是 |
+| `scripts/bench-soak.mjs` | 进程树资源采样（Working Set / CPU / 句柄 / 线程） | 仅 `--target self` 采样器自检；**桌面应用 30m 真实曲线未执行（unknown）** |
+| `scripts/bench-gateway.mjs` | 委派说明，指向 SF 侧网关基准 | 仅打印，不实现统计 |
+| `scripts/bench-suite.mjs` | 三脚本共享契约：schema、冻结参数、统计、阈值、校验 | — |
+
+不做什么：
+
+- 不新建第二个网关基准（SF 侧 PR #75 已有 `apps/software-factory/scripts/gateway-bench.mjs`）。
+- 不修改生产 `DEFAULT_VIEW_SOURCES`（生产仍全部 `available: false`），bench fixture 只经
+  `tests/bench/benchSources.ts` 的 `createBenchViewSources()` 注入。
+- 不改 `src-tauri/tauri.conf.json`、`Cargo.toml`、`scripts/package-*`、`src-tauri/src/**`。
+- 不在本机启用 Windows Sandbox、不重启主机、不弹可见窗口、不截屏、不注入输入。
+
+## 2. 冻结参数（先于测量冻结）
+
+数据集 `S-Standard`（`scripts/bench-suite.mjs` 的 `S_STANDARD` 与
+`tests/bench/benchSources.ts` 的 `BENCH_S_STANDARD` 保持一致）：
+
+| 参数 | 冻结值 |
+|---|---|
+| seed | `20261219` |
+| Bot | 12（计划区间 8–16） |
+| 项目 | 50 |
+| WorkOrder（会话） | 500 |
+| Trace 事件 | 10000 |
+| 日志行 | 50000 |
+
+预注册测量参数（`PREREGISTERED`）：
+
+| 参数 | 冻结值 |
+|---|---|
+| 每场景独立运行次数 | 20 |
+| 单样本超时（censored 上限） | 5000 ms |
+| 长任务阈值 | 50 ms |
+| 流式增量 | 10 次/秒 × 10 次追加 |
+| 日志滚动步数 | 20 |
+| soak 采样间隔 | 5 s（允许 5–10 s） |
+| soak 时钟缺口判定 | > 3 × 间隔 |
+
+provisional 阈值（`THRESHOLDS`，CLI 无法覆盖）：
+
+| 指标 | 阈值 |
+|---|---|
+| KR2.2 场景 P95 | ≤ 200 ms |
+| KR2.2 长任务样本占比 | ≤ 5% |
+| KR2.3 空闲常驻总内存 P95 | ≤ 400 MB |
+| KR2.3 稳态 CPU 平均（单核归一） | ≤ 1% |
+| KR2.3 尾部斜率（仅 ≥8h 判定） | ≤ 0.5 MB/h 且非单调不减 |
+
+统计口径：P50/P95/P99 均为 nearest-rank；**失败与超时样本不剔除**，以预注册超时值
+censored 计入分布，并单独计入 `failedCount` 与违例。
+
+## 3. 场景与口径
+
+| 场景 id | 测量内容 | 备注 |
+|---|---|---|
+| `open-bot-directory` | 挂载 Bot 目录（12 行） | 单步 |
+| `switch-factory` | 切换工厂/项目作用域后的重渲染 | 测量重渲染段 |
+| `filter-workorders` | 500 → 作用域子集的列表重渲染 | **代理**：生产 UI 目前没有 WorkOrder 筛选控件（`src/views/**` 无 filter 输入），本场景测的是「按作用域过滤后的列表重渲染」，不是真实筛选交互 |
+| `open-trace` | 打开 Trace 并渲染全部 10000 条事件 | 生产 `TraceListView` 未虚拟化（全量 `map`），这是已知实现事实 |
+| `stream-10hz` | 10 次/秒 × 10 次事件追加 | 样本时长 = 10 次追加总和；长任务按单次追加计 |
+| `scroll-50k-logs` | 50000 行虚拟列表 20 次滚动 | 样本时长 = 20 步总和；长任务按单步计 |
+
+**测量层级披露**：`measurement.level = "component-jsdom"`，
+`measurement.frameTimingAvailable = false`，`measurement.droppedFrames = null`。
+即：**组件级合成渲染，非真实 WebView2 帧时序**；jsdom 没有合成器与帧时钟，掉帧不可观测，
+如实置 `null`，不做任何换算或估算。
+
+## 4. 命令
+
+```bash
+# 渲染基准（证据必须写到仓库外）
+node apps/desktop/scripts/bench-render.mjs --out <仓库外路径>/m2-05-render.json --runs 20
+
+# 只读独立复算（不写任何文件）
+node apps/desktop/scripts/bench-render.mjs --analyze <仓库外路径>/m2-05-render.json
+
+# soak 采样器自检（不启动桌面应用）
+node apps/desktop/scripts/bench-soak.mjs --target self --duration 2m --out <仓库外路径>/m2-05-soak-self.json
+
+# soak 默认拒绝（exit 3，不创建进程、不写报告）
+node apps/desktop/scripts/bench-soak.mjs
+
+# 真实 30m 冒烟（需 M1-07 既有可见窗口 opt-in，会在用户桌面弹窗）
+PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW=1 node apps/desktop/scripts/bench-soak.mjs --duration 30m --out <仓库外路径>
+
+# 网关基准委派说明
+node apps/desktop/scripts/bench-gateway.mjs
+pnpm --dir apps/software-factory run bench:gateway   # 真正实现在 SF 侧（PR #75）
+```
+
+退出码：0 = provisional 阈值达标；1 = 阈值不达标或报告校验失败；2 = 参数/环境错误；
+3 = 默认 opt-in 门禁拒绝（不创建进程、不写报告）。
+
+`--duration` 支持 `30m`（本切片冒烟）、`8h`、`72h`；后两者仅保留参数与文档，本切片未实跑。
+
+## 5. 契约与证据
+
+- 三脚本输出 `desktop-bench/v1` JSON（与 M1-07 `bench-startup.mjs` 同一 schema 字符串），
+  含 `gitSha`、`git{head,branch,dirty}`、`profile`、`provisional`、`notFormalRefStd`、
+  环境指纹、`preregistered`、原始样本、统计与 `verdict`。
+- 证据只写仓库外目录：`--out` 指向 git 工作树内会被拒绝（`assertNotInsideGitWorktree`）。
+- 报告自校验：`validateRenderReport` / `validateSoakReport` 用**独立实现**重算统计，
+  并用 `findSensitiveStrings` 拒绝个人路径/私网地址/邮箱形状。
+- `--analyze` 只读复算，不写文件。
+
+## 6. 与 KR2.1–KR2.4 的对应关系
+
+| KR | 本切片覆盖 | 状态 |
+|---|---|---|
+| KR2.1 | — | 未覆盖（本切片不含启动基准，M1-07 `bench:startup` 已有） |
+| KR2.2 核心视图切换 P95 ≤ 200 ms、>50ms 长任务受控 | `bench:render` 6 场景 + 阈值判定 | Ref-Dev provisional，**未达阈值的场景如实判 fail** |
+| KR2.3 空闲常驻内存 P95 ≤ 400 MB、稳态 CPU ≤ 1%、72h 无泄漏 | `bench:soak` 采样器 + 判定 | 采样器已验证；**桌面应用真实曲线 unknown** |
+| KR2.4 网关基准 | 委派 SF（PR #75） | 桌面侧不重复实现 |
+
+## 7. 未验证项与缺口（如实记录）
+
+1. **桌面应用 30m soak 真实曲线：未执行（unknown）。** 真实进程只能在 M1-07 既有 opt-in
+   门禁下启动，而该门禁意味着在用户桌面弹出可见窗口与托盘图标，违反本切片红线。
+   需要隔离环境（例如 Windows Sandbox）才能在不打扰用户桌面的前提下取真实曲线。
+2. **Windows Sandbox 可用性：unknown。** 只读执行
+   `Get-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM`
+   在本机返回 COM 异常（需要提权），未启用、未重启主机、未进一步探测。
+3. **无真实帧时序**：掉帧不可观测（`droppedFrames: null`），KR2.2 的帧率口径无法在本切片判定。
+4. **GC 指标未实现**：采样器只取 Working Set / CPU / 句柄 / 线程；GC 需宿主侧埋点。
+5. **筛选交互不存在**：生产 UI 无 WorkOrder 筛选控件，`filter-workorders` 是作用域过滤代理。
+6. **8h / 72h 未实跑**：仅保留参数、判定分支与文档。
+7. **`--target self` 报告不是应用基线**：它只验证采样器本身，报告内 `target.kind = "self"`。
+
+## 8. 门禁与 CI
+
+本切片新增的基准**不进 CI 必跑门禁**：`tests/bench/render-bench.test.tsx` 仅在
+`PERSONAL_HQ_M2_05_BENCH=1` 且 `PERSONAL_HQ_M2_05_RAW_OUT` 非空时才执行，
+否则在 `pnpm run test` 中被 skip；`tests/bench/bench-suite.test.ts` 与
+`tests/bench/bench-soak.test.ts` 是轻量单测，随 `pnpm run test` 常跑。
+
+本地门禁命令（实跑结果见回执）：
+
+```bash
+pnpm --dir apps/desktop install --frozen-lockfile
+pnpm --dir apps/desktop run typecheck
+pnpm --dir apps/desktop run lint
+pnpm --dir apps/desktop run test
+pnpm --dir apps/desktop run build:web
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
+RUST_TEST_THREADS=1 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+git diff --check
+python -I -B scripts/check_pr.py
+python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance
+```
+
+## 9. 后续建议
+
+1. 另立切片：为桌面宿主增加**隐藏窗口启动模式**（当前宿主总是创建可见窗口 + 托盘图标），
+   使 30m/8h/72h soak 能在不打扰用户桌面的前提下实跑。本切片未改 `src-tauri/src/**`。
+2. 另立切片：`TraceListView` 虚拟化（当前全量渲染 10000 条事件），这是 `open-trace` 场景
+   远超阈值的直接原因。
+3. 申请隔离环境（Windows Sandbox 或专用 Ref-Std 机器）后重跑正式 Ref-Std 基线。

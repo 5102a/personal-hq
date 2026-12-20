@@ -1,0 +1,602 @@
+/**
+ * M2-05 shared bench-suite contract for `bench:render` and `bench:soak`.
+ *
+ * This module is deliberately free of side effects so it can be imported by
+ * the CLI entry points (`bench-render.mjs`, `bench-soak.mjs`) and by vitest
+ * without executing a benchmark. It never launches a process, never writes a
+ * file and never reads the network.
+ *
+ * Contract (frozen before any measurement):
+ * - schema `desktop-bench/v1` (same string as M1-07 `bench-startup.mjs`);
+ * - profile `ref-dev` + `provisional: true` + `notFormalRefStd: true`, so a
+ *   Ref-Dev run can never be read as a formal Ref-Std KR2 result;
+ * - dataset `S-Standard` with seed `20261219` and frozen counts;
+ * - pre-registered run count, timeout and long-task threshold;
+ * - every failed or timed-out sample stays in the distribution (censored at
+ *   the pre-registered timeout) and is additionally counted as a violation;
+ * - thresholds are evaluated, never relaxed: `evaluateVerdict` only reads the
+ *   frozen `THRESHOLDS` constant.
+ *
+ * No file in this module may contain a shebang: the repository runs these
+ * scripts as `node <file>.mjs` and a shebang + CRLF checkout breaks the
+ * Vite/Vitest module transform (see `tests/smoke/eol-guard.test.ts`).
+ */
+
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { BENCH_SCHEMA } from "./bench-startup.mjs";
+
+export { BENCH_SCHEMA };
+
+export const SUITE_KIND_RENDER = "render";
+export const SUITE_KIND_SOAK = "soak";
+export const SUITE_KINDS = [SUITE_KIND_RENDER, SUITE_KIND_SOAK];
+
+/** Every M2-05 report is a Ref-Dev provisional baseline, never a formal result. */
+export const SUITE_PROFILE = "ref-dev";
+export const SUITE_REF_LABEL = "Ref-Dev";
+export const RENDER_MEASUREMENT_LEVEL = "component-jsdom";
+export const RENDER_MEASUREMENT_DISCLOSURE =
+  "组件级合成渲染（vitest + jsdom），非真实 WebView2 帧时序；不含真实合成器帧、GPU 或窗口消息循环。";
+export const SOAK_MEASUREMENT_LEVEL = "process-tree-sampler";
+
+/** Frozen `S-Standard` dataset parameters (plan §2.3: 8–16 Bot / 50 项目 / 500 WorkOrder / 1 万 Trace 事件). */
+export const S_STANDARD = Object.freeze({
+  name: "S-Standard",
+  seed: 20261219,
+  bots: 12,
+  projects: 50,
+  workOrders: 500,
+  traceEvents: 10000,
+  logLines: 50000,
+});
+
+/** Pre-registered measurement parameters. Changing them invalidates a baseline. */
+export const PREREGISTERED = Object.freeze({
+  runs: 20,
+  renderTimeoutMs: 5000,
+  longTaskMs: 50,
+  streamEventsPerSecond: 10,
+  streamBursts: 10,
+  logScrollSteps: 20,
+  soakIntervalSeconds: 5,
+  soakMinIntervalSeconds: 5,
+  soakMaxIntervalSeconds: 10,
+  soakClockGapFactor: 3,
+});
+
+/**
+ * Provisional Ref-Dev thresholds (chief ruling 2026-12-20). They are frozen
+ * here and only read by `evaluateVerdict`; no CLI flag can change them.
+ */
+export const THRESHOLDS = Object.freeze({
+  kr22ViewSwitchP95Ms: 200,
+  kr22LongTaskMs: 50,
+  kr22LongTaskShareMax: 0.05,
+  kr23IdleMemoryP95Mb: 400,
+  kr23SteadyCpuSingleCorePercentMax: 1,
+  kr23MonotonicLeakMaxSlopeMbPerHour: 0.5,
+});
+
+export const EXIT_OK = 0;
+export const EXIT_VIOLATION = 1;
+export const EXIT_USAGE = 2;
+export const EXIT_REFUSED = 3;
+
+export const VERDICT_PASS = "pass";
+export const VERDICT_FAIL = "fail";
+export const VERDICT_INSUFFICIENT = "insufficient-data";
+export const VERDICT_UNQUALIFIED = "unqualified";
+
+function round3(value) {
+  return Math.round(value * 1000) / 1000;
+}
+
+/** Nearest-rank percentile over an ascending array (rank 1-based). */
+export function nearestRankPercentile(sorted, fraction) {
+  if (sorted.length === 0) {
+    throw new Error("nearestRankPercentile requires at least one value");
+  }
+  const rank = Math.max(1, Math.ceil(fraction * sorted.length));
+  return sorted[Math.min(rank, sorted.length) - 1];
+}
+
+/**
+ * P50/P95/P99 (nearest-rank) plus bounds and mean. Every value must be a
+ * finite number; callers pass the full sample list including censored
+ * (failed/timeout) samples.
+ */
+export function computePercentileStats(values) {
+  if (!Array.isArray(values) || values.length === 0) {
+    throw new Error("computePercentileStats requires at least one sample");
+  }
+  for (const value of values) {
+    if (!Number.isFinite(value)) {
+      throw new Error("computePercentileStats requires finite numbers");
+    }
+  }
+  const sorted = [...values].sort((left, right) => left - right);
+  const count = sorted.length;
+  const middle = Math.floor(count / 2);
+  const median =
+    count % 2 === 1 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+  const sum = sorted.reduce((total, value) => total + value, 0);
+  return {
+    count,
+    minMs: round3(sorted[0]),
+    maxMs: round3(sorted[count - 1]),
+    p50Ms: round3(median),
+    p95Ms: round3(nearestRankPercentile(sorted, 0.95)),
+    p99Ms: round3(nearestRankPercentile(sorted, 0.99)),
+    meanMs: round3(sum / count),
+    percentileMethod: "nearest-rank",
+  };
+}
+
+/**
+ * Independent re-implementation used only by the validator, so a bug in
+ * `computePercentileStats` cannot validate itself.
+ */
+export function recomputePercentileStatsIndependently(values) {
+  const ordered = Array.from(values).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const count = ordered.length;
+  const pick = (fraction) => {
+    const rank = Math.max(1, Math.ceil((fraction * 100 * count) / 100));
+    return ordered[Math.min(rank, count) - 1];
+  };
+  const median =
+    count % 2 === 1
+      ? ordered[(count - 1) / 2]
+      : (ordered[count / 2 - 1] + ordered[count / 2]) / 2;
+  let total = 0;
+  for (const value of ordered) {
+    total += value;
+  }
+  const to3 = (value) => Math.round(value * 1000) / 1000;
+  return {
+    count,
+    minMs: to3(ordered[0]),
+    maxMs: to3(ordered[count - 1]),
+    p50Ms: to3(median),
+    p95Ms: to3(pick(0.95)),
+    p99Ms: to3(pick(0.99)),
+    meanMs: to3(total / count),
+  };
+}
+
+/** Least-squares slope of `values` against their sample index. */
+export function linearSlope(values) {
+  const count = values.length;
+  if (count < 2) {
+    return 0;
+  }
+  const meanX = (count - 1) / 2;
+  const meanY = values.reduce((total, value) => total + value, 0) / count;
+  let numerator = 0;
+  let denominator = 0;
+  for (let index = 0; index < count; index += 1) {
+    numerator += (index - meanX) * (values[index] - meanY);
+    denominator += (index - meanX) ** 2;
+  }
+  return denominator === 0 ? 0 : numerator / denominator;
+}
+
+/**
+ * True when the series never decreases beyond `tolerance` (a monotonic leak
+ * signature). A single dip larger than the tolerance breaks monotonicity.
+ */
+export function isMonotonicNonDecreasing(values, tolerance) {
+  for (let index = 1; index < values.length; index += 1) {
+    if (values[index] < values[index - 1] - tolerance) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isValidSha(value) {
+  return typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
+}
+
+/**
+ * Environment fingerprint for the report. Only machine-level facts are
+ * recorded: no user name, no absolute path, no network address.
+ */
+export function describeEnvironment() {
+  const cpus = os.cpus();
+  return {
+    os: process.platform === "win32" ? "windows" : process.platform,
+    osVersion: `${os.type()} ${os.release()}`,
+    arch: process.arch,
+    node: process.version,
+    cpu: {
+      model: cpus.length > 0 ? cpus[0].model.trim() : "unknown",
+      logicalCores: Math.max(1, cpus.length),
+    },
+    memoryGiB: Math.round((os.totalmem() / 1024 ** 3) * 100) / 100,
+  };
+}
+
+/** Read-only git fingerprint; throws when git is unavailable. */
+export function readGitInfo(repoRoot) {
+  const run = (args) =>
+    execFileSync("git", args, { cwd: repoRoot, encoding: "utf8", windowsHide: true }).trim();
+  const head = run(["rev-parse", "HEAD"]);
+  if (!isValidSha(head)) {
+    throw new Error(`unexpected git head: ${head}`);
+  }
+  let branch = "detached";
+  try {
+    branch = run(["rev-parse", "--abbrev-ref", "HEAD"]) || "detached";
+  } catch {
+    branch = "detached";
+  }
+  const status = run(["status", "--porcelain"]);
+  return { head, branch, dirty: status !== "" };
+}
+
+/**
+ * Refuse to write evidence inside a git working tree: bench reports are
+ * machine evidence, not repository content.
+ */
+export function assertNotInsideGitWorktree(target) {
+  let current = path.resolve(target);
+  for (;;) {
+    if (existsSync(path.join(current, ".git"))) {
+      throw new Error("refusing to write bench evidence inside a git working tree");
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return;
+    }
+    current = parent;
+  }
+}
+
+/** Parse `30m` / `8h` / `72h` / `90s` into milliseconds. */
+export function parseDurationMs(raw) {
+  if (typeof raw !== "string") {
+    throw new Error("duration must be a string like 30m, 8h or 72h");
+  }
+  const match = /^(\d+)(s|m|h)$/.exec(raw.trim());
+  if (match === null) {
+    throw new Error(`unsupported duration: ${raw}`);
+  }
+  const amount = Number.parseInt(match[1], 10);
+  if (!Number.isInteger(amount) || amount <= 0) {
+    throw new Error(`unsupported duration: ${raw}`);
+  }
+  const unit = { s: 1000, m: 60_000, h: 3_600_000 }[match[2]];
+  return amount * unit;
+}
+
+/**
+ * Evaluate the frozen provisional thresholds against measured scenarios.
+ * Returns `{ state, violations, checked }` and never throws.
+ */
+export function evaluateVerdict(scenarios, options = {}) {
+  const thresholds = options.thresholds ?? THRESHOLDS;
+  const requiredRuns = options.requiredRuns ?? PREREGISTERED.runs;
+  const violations = [];
+  const checked = [];
+  if (!Array.isArray(scenarios) || scenarios.length === 0) {
+    return { state: VERDICT_INSUFFICIENT, violations: ["no scenarios were measured"], checked };
+  }
+  for (const scenario of scenarios) {
+    const id = typeof scenario?.id === "string" ? scenario.id : "unknown";
+    const samples = Array.isArray(scenario?.samples) ? scenario.samples : [];
+    checked.push(id);
+    if (samples.length < requiredRuns) {
+      violations.push(
+        `${id}: only ${samples.length} samples, pre-registered minimum is ${requiredRuns}`,
+      );
+      continue;
+    }
+    const failed = samples.filter((sample) => sample?.ok !== true).length;
+    if (failed > 0) {
+      violations.push(`${id}: ${failed} failed or timed-out samples`);
+    }
+    const missed = samples.reduce(
+      (total, sample) => total + (Number.isInteger(sample?.missedRenders) ? sample.missedRenders : 0),
+      0,
+    );
+    if (missed > 0) {
+      violations.push(`${id}: ${missed} missed renders`);
+    }
+    const stats = scenario?.stats;
+    if (stats === null || typeof stats !== "object" || !Number.isFinite(stats.p95Ms)) {
+      violations.push(`${id}: stats are missing`);
+      continue;
+    }
+    if (stats.p95Ms > thresholds.kr22ViewSwitchP95Ms) {
+      violations.push(
+        `${id}: p95 ${stats.p95Ms}ms exceeds provisional ${thresholds.kr22ViewSwitchP95Ms}ms`,
+      );
+    }
+    const longTaskSamples = samples.filter(
+      (sample) => Number.isInteger(sample?.longTasks) && sample.longTasks > 0,
+    ).length;
+    const share = longTaskSamples / samples.length;
+    if (share > thresholds.kr22LongTaskShareMax) {
+      violations.push(
+        `${id}: ${longTaskSamples}/${samples.length} samples contain a long task (>${thresholds.kr22LongTaskMs}ms), above the ${thresholds.kr22LongTaskShareMax} share`,
+      );
+    }
+  }
+  return {
+    state: violations.length === 0 ? VERDICT_PASS : VERDICT_FAIL,
+    violations,
+    checked,
+  };
+}
+
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.trim() !== "";
+}
+
+function checkCommonHeader(report, fail) {
+  if (report.schema !== BENCH_SCHEMA) {
+    fail(`schema must be ${BENCH_SCHEMA}`);
+  }
+  if (!SUITE_KINDS.includes(report.kind)) {
+    fail(`kind must be one of ${SUITE_KINDS.join(", ")}`);
+  }
+  if (report.profile !== SUITE_PROFILE) {
+    fail(`profile must be ${SUITE_PROFILE}`);
+  }
+  if (report.provisional !== true) {
+    fail("provisional must be true");
+  }
+  if (report.notFormalRefStd !== true) {
+    fail("notFormalRefStd must be true");
+  }
+  if (report.refLabel !== SUITE_REF_LABEL) {
+    fail(`refLabel must be ${SUITE_REF_LABEL}`);
+  }
+  if (typeof report.generatedAt !== "string" || !/^\d{4}-\d{2}-\d{2}T/.test(report.generatedAt)) {
+    fail("generatedAt must be an ISO-8601 timestamp");
+  }
+  if (!isValidSha(report.gitSha)) {
+    fail("gitSha must be a 40-character commit sha");
+  }
+  const git = report.git;
+  if (git === null || typeof git !== "object") {
+    fail("git must be an object");
+  } else {
+    if (!isValidSha(git.head)) {
+      fail("git.head must be a 40-character commit sha");
+    }
+    if (!isNonEmptyString(git.branch)) {
+      fail("git.branch must be a non-empty string");
+    }
+    if (typeof git.dirty !== "boolean") {
+      fail("git.dirty must be a boolean");
+    }
+  }
+  if (!isNonEmptyString(report.command)) {
+    fail("command must be a non-empty string");
+  }
+  const environment = report.environment;
+  if (environment === null || typeof environment !== "object") {
+    fail("environment must be an object");
+  } else {
+    for (const key of ["os", "osVersion", "arch", "node"]) {
+      if (!isNonEmptyString(environment[key])) {
+        fail(`environment.${key} must be a non-empty string`);
+      }
+    }
+    const cpu = environment.cpu;
+    if (cpu === null || typeof cpu !== "object") {
+      fail("environment.cpu must be an object");
+    } else {
+      if (!isNonEmptyString(cpu.model)) {
+        fail("environment.cpu.model must be a non-empty string");
+      }
+      if (!Number.isInteger(cpu.logicalCores) || cpu.logicalCores < 1) {
+        fail("environment.cpu.logicalCores must be a positive integer");
+      }
+    }
+    if (!Number.isFinite(environment.memoryGiB) || environment.memoryGiB <= 0) {
+      fail("environment.memoryGiB must be a positive number");
+    }
+  }
+  const measurement = report.measurement;
+  if (measurement === null || typeof measurement !== "object") {
+    fail("measurement must be an object");
+  } else {
+    if (!isNonEmptyString(measurement.level)) {
+      fail("measurement.level must be a non-empty string");
+    }
+    if (!isNonEmptyString(measurement.disclosure)) {
+      fail("measurement.disclosure must be a non-empty string");
+    }
+  }
+  const preregistered = report.preregistered;
+  if (preregistered === null || typeof preregistered !== "object") {
+    fail("preregistered must be an object");
+  } else if (!Number.isInteger(preregistered.runs) || preregistered.runs < 1) {
+    fail("preregistered.runs must be a positive integer");
+  }
+}
+
+/**
+ * Validate a render report. Returns `{ ok, errors }`; never throws so callers
+ * and tests can see every problem at once.
+ */
+export function validateRenderReport(report, options = {}) {
+  const minimumRuns = options.minimumRuns ?? PREREGISTERED.runs;
+  const errors = [];
+  const fail = (message) => errors.push(message);
+  if (report === null || typeof report !== "object" || Array.isArray(report)) {
+    return { ok: false, errors: ["report must be an object"] };
+  }
+  checkCommonHeader(report, fail);
+  if (report.kind !== SUITE_KIND_RENDER) {
+    fail(`kind must be ${SUITE_KIND_RENDER}`);
+  }
+  if (report.measurement?.level !== RENDER_MEASUREMENT_LEVEL) {
+    fail(`measurement.level must be ${RENDER_MEASUREMENT_LEVEL}`);
+  }
+  if (report.measurement?.frameTimingAvailable !== false) {
+    fail("measurement.frameTimingAvailable must be false for a component-level run");
+  }
+  if (report.measurement?.droppedFrames !== null) {
+    fail("measurement.droppedFrames must be null when no real frame clock exists");
+  }
+
+  const dataset = report.dataset;
+  if (dataset === null || typeof dataset !== "object") {
+    fail("dataset must be an object");
+  } else {
+    if (dataset.name !== S_STANDARD.name) {
+      fail(`dataset.name must be ${S_STANDARD.name}`);
+    }
+    if (dataset.seed !== S_STANDARD.seed) {
+      fail(`dataset.seed must be ${S_STANDARD.seed}`);
+    }
+    for (const key of ["bots", "projects", "workOrders", "traceEvents", "logLines"]) {
+      if (dataset.counts?.[key] !== S_STANDARD[key]) {
+        fail(`dataset.counts.${key} must be ${S_STANDARD[key]}`);
+      }
+    }
+    if (!/^[0-9a-f]{64}$/.test(String(dataset.digest ?? ""))) {
+      fail("dataset.digest must be a sha256 hex digest");
+    }
+  }
+
+  const scenarios = report.scenarios;
+  if (!Array.isArray(scenarios) || scenarios.length === 0) {
+    fail("scenarios must be a non-empty array");
+    return { ok: errors.length === 0, errors };
+  }
+  for (const scenario of scenarios) {
+    const id = typeof scenario?.id === "string" ? scenario.id : "unknown";
+    const samples = Array.isArray(scenario?.samples) ? scenario.samples : null;
+    if (samples === null) {
+      fail(`scenarios[${id}].samples must be an array`);
+      continue;
+    }
+    if (scenario.sampleCount !== samples.length) {
+      fail(`scenarios[${id}].sampleCount must equal samples.length`);
+    }
+    if (samples.length < minimumRuns) {
+      fail(`scenarios[${id}] must contain at least ${minimumRuns} samples`);
+    }
+    samples.forEach((sample, index) => {
+      if (sample === null || typeof sample !== "object") {
+        fail(`scenarios[${id}].samples[${index}] must be an object`);
+        return;
+      }
+      if (sample.index !== index + 1) {
+        fail(`scenarios[${id}].samples[${index}].index must be ${index + 1}`);
+      }
+      if (!Number.isFinite(sample.durationMs) || sample.durationMs <= 0) {
+        fail(`scenarios[${id}].samples[${index}].durationMs must be a positive number`);
+      }
+      if (typeof sample.ok !== "boolean") {
+        fail(`scenarios[${id}].samples[${index}].ok must be a boolean`);
+      }
+      if (typeof sample.censored !== "boolean") {
+        fail(`scenarios[${id}].samples[${index}].censored must be a boolean`);
+      }
+      if (!Number.isInteger(sample.missedRenders) || sample.missedRenders < 0) {
+        fail(`scenarios[${id}].samples[${index}].missedRenders must be a non-negative integer`);
+      }
+      if (sample.ok === false && sample.censored !== true) {
+        fail(`scenarios[${id}].samples[${index}] failed samples must stay censored in the distribution`);
+      }
+    });
+    const durations = samples
+      .map((sample) => sample?.durationMs)
+      .filter((value) => Number.isFinite(value));
+    if (durations.length === samples.length && samples.length > 0) {
+      const expected = recomputePercentileStatsIndependently(durations);
+      const stats = scenario.stats;
+      if (stats === null || typeof stats !== "object") {
+        fail(`scenarios[${id}].stats must be an object`);
+      } else {
+        for (const key of ["count", "minMs", "maxMs", "p50Ms", "p95Ms", "p99Ms", "meanMs"]) {
+          if (typeof stats[key] !== "number" || Math.abs(stats[key] - expected[key]) > 1e-6) {
+            fail(`scenarios[${id}].stats.${key} must equal the independently recomputed value`);
+          }
+        }
+        if (stats.percentileMethod !== "nearest-rank") {
+          fail(`scenarios[${id}].stats.percentileMethod must be nearest-rank`);
+        }
+      }
+    }
+    const failedCount = samples.filter((sample) => sample?.ok !== true).length;
+    if (scenario.failedCount !== failedCount) {
+      fail(`scenarios[${id}].failedCount must equal the number of failed samples`);
+    }
+  }
+
+  const verdict = report.verdict;
+  if (verdict === null || typeof verdict !== "object") {
+    fail("verdict must be an object");
+  } else {
+    if (![VERDICT_PASS, VERDICT_FAIL, VERDICT_INSUFFICIENT].includes(verdict.state)) {
+      fail(`verdict.state must be pass, fail or insufficient-data`);
+    }
+    if (!Array.isArray(verdict.violations)) {
+      fail("verdict.violations must be an array");
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+/** Validate a soak report. Returns `{ ok, errors }`; never throws. */
+export function validateSoakReport(report, options = {}) {
+  const errors = [];
+  const fail = (message) => errors.push(message);
+  if (report === null || typeof report !== "object" || Array.isArray(report)) {
+    return { ok: false, errors: ["report must be an object"] };
+  }
+  checkCommonHeader(report, fail);
+  if (report.kind !== SUITE_KIND_SOAK) {
+    fail(`kind must be ${SUITE_KIND_SOAK}`);
+  }
+  const target = report.target;
+  if (target === null || typeof target !== "object") {
+    fail("target must be an object");
+  } else {
+    if (!isNonEmptyString(target.kind)) {
+      fail("target.kind must be a non-empty string");
+    }
+    if (!isNonEmptyString(target.description)) {
+      fail("target.description must be a non-empty string");
+    }
+  }
+  const sampler = report.sampler;
+  if (sampler === null || typeof sampler !== "object") {
+    fail("sampler must be an object");
+  } else {
+    if (!Number.isInteger(sampler.intervalSeconds) || sampler.intervalSeconds < 1) {
+      fail("sampler.intervalSeconds must be a positive integer");
+    }
+    if (!Number.isInteger(sampler.sampleCount) || sampler.sampleCount < 1) {
+      fail("sampler.sampleCount must be a positive integer");
+    }
+    if (!Array.isArray(sampler.samples) || sampler.samples.length !== sampler.sampleCount) {
+      fail("sampler.samples must be an array whose length equals sampleCount");
+    }
+  }
+  const verdict = report.verdict;
+  if (verdict === null || typeof verdict !== "object") {
+    fail("verdict must be an object");
+  } else {
+    if (
+      ![VERDICT_PASS, VERDICT_FAIL, VERDICT_INSUFFICIENT, VERDICT_UNQUALIFIED].includes(
+        verdict.state,
+      )
+    ) {
+      fail("verdict.state must be pass, fail, insufficient-data or unqualified");
+    }
+    if (!Array.isArray(verdict.violations)) {
+      fail("verdict.violations must be an array");
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
