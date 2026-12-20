@@ -11,6 +11,7 @@ import {
   paGetBrief,
   paGetHistory,
   paGetProjects,
+  sfBotCatalog,
   sfWriteConfirm,
   sfWritePreflight,
 } from "./client";
@@ -50,6 +51,7 @@ const COMMAND_WRAPPERS: readonly (readonly [string, () => Promise<unknown>, read
   ["desktop_get_db_status", desktopGetDbStatus, []],
   ["sf_write_preflight", async () => sfWritePreflight(PREFLIGHT_ARGS), [PREFLIGHT_ARGS]],
   ["sf_write_confirm", async () => sfWriteConfirm(CONFIRM_ARGS), [CONFIRM_ARGS]],
+  ["sf_bot_catalog", async () => sfBotCatalog(null), [{ factoryId: null }]],
 ];
 
 function enableTauriRuntime(): void {

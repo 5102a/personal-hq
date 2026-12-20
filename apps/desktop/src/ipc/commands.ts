@@ -1,10 +1,12 @@
 import type {
   AdHubSummaryDto,
+  BotCatalogDto,
   DesktopDbStatus,
   DesktopSkeletonStatus,
   PaBriefDto,
   PaHistoryPageDto,
   PaProjectsDto,
+  SfBotCatalogArgs,
   SfWriteConfirmArgs,
   SfWritePreflightArgs,
   WriteConfirmDto,
@@ -28,6 +30,7 @@ export const IPC_COMMAND_NAMES = [
   "desktop_get_db_status",
   "sf_write_preflight",
   "sf_write_confirm",
+  "sf_bot_catalog",
 ] as const;
 
 export type IpcCommandName = (typeof IPC_COMMAND_NAMES)[number];
@@ -50,6 +53,7 @@ export interface IpcCommandMap {
   desktop_get_db_status: { args: NoArgs; result: DesktopDbStatus };
   sf_write_preflight: { args: SfWritePreflightArgs; result: WritePreflightDto };
   sf_write_confirm: { args: SfWriteConfirmArgs; result: WriteConfirmDto };
+  sf_bot_catalog: { args: SfBotCatalogArgs; result: BotCatalogDto };
 }
 
 type UncoveredCommand = Exclude<IpcCommandName, keyof IpcCommandMap>;

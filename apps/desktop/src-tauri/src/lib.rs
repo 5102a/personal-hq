@@ -40,6 +40,7 @@ pub mod stream_buffer;
 
 // M1-04 module stubs (do not modify lib.rs in parallel tasks)
 pub mod ad_probe;
+pub mod bot_config;
 pub mod desktop_db;
 pub mod pa_client;
 
@@ -311,6 +312,10 @@ impl IpcCommandError {
     }
 
     fn from_write_ops(error: write_ops::WriteOpsError) -> Self {
+        Self::from_code(error.code())
+    }
+
+    fn from_bot_config(error: bot_config::BotConfigError) -> Self {
         Self::from_code(error.code())
     }
 
@@ -701,6 +706,21 @@ async fn sf_write_preflight(
         .map_err(IpcCommandError::from_write_ops)
 }
 
+/// M2-03 read-only Bot configuration catalog. Reads fixed loopback SF GET
+/// paths and returns a desensitized projection; never writes or compiles.
+#[tauri::command]
+async fn sf_bot_catalog(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+    factory_id: Option<String>,
+) -> Result<bot_config::BotCatalogDto, IpcCommandError> {
+    let service = bot_config::BotConfigService::new(host.sf_client());
+    service
+        .catalog(factory_id)
+        .await
+        .map_err(IpcCommandError::from_bot_config)
+}
+
 /// M2-01 controlled SF session write confirm. Revalidates the preflight
 /// snapshot, enforces local guards and sends at most one write POST (never
 /// replayed after 401/5xx).
@@ -842,6 +862,8 @@ macro_rules! registered_ipc_handler {
             // M2-01 controlled write surface: two-step preflight + confirm.
             sf_write_preflight,
             sf_write_confirm,
+            // M2-03 read-only Bot configuration catalog.
+            sf_bot_catalog,
         ]
     };
 }
@@ -1786,7 +1808,7 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 10] = [
+        let commands: [(&str, serde_json::Value); 11] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
@@ -1818,6 +1840,7 @@ mod tests {
                     "expectedSnapshot": null
                 }),
             ),
+            ("sf_bot_catalog", json!({"factoryId": null})),
         ];
         for (command, payload) in commands {
             assert_eq!(

@@ -419,6 +419,50 @@ const ERROR_SPECS: Readonly<Record<string, ErrorSpec>> = {
     allowsManualRetry: false,
   },
 
+  // --- M2-03 read-only Bot configuration catalog (`bot_config.rs`) --------
+  BOT_CONFIG_INVALID_REQUEST: {
+    kind: "blocked",
+    source: "host",
+    title: "Bot 配置目录请求被阻断：参数非法",
+    detail: "factoryId 形态不符合契约（1-128 位字母数字/._-，且不能以 - 开头）；宿主在发出任何 SF 请求前拒绝。",
+    allowsManualRetry: false,
+  },
+  BOT_CONFIG_BLOCKED: {
+    kind: "blocked",
+    source: "host",
+    title: "Bot 配置目录被阻断：目标地址或路径不被允许",
+    detail: "SF 地址或请求路径未通过回环/重定向守卫；宿主 fail-closed 拒绝，不读取任何配置。",
+    allowsManualRetry: false,
+  },
+  BOT_CONFIG_FORBIDDEN: {
+    kind: "blocked",
+    source: "host",
+    title: "Bot 配置目录被拒绝：SF 权限不足",
+    detail: "SF 守护进程拒绝了只读请求（HTTP 403）；目录保持不可用，不伪造数据。",
+    allowsManualRetry: false,
+  },
+  BOT_CONFIG_NOT_FOUND: {
+    kind: "unavailable",
+    source: "host",
+    title: "Bot 配置目录目标不存在",
+    detail: "SF 返回 HTTP 404，或未登记默认工厂/指定工厂不存在；目录保持 unavailable。",
+    allowsManualRetry: true,
+  },
+  BOT_CONFIG_RATE_LIMITED: {
+    kind: "degraded",
+    source: "host",
+    title: "Bot 配置目录被限流",
+    detail: "SF 返回 HTTP 429；渲染层不自动重试，请稍后手动刷新。",
+    allowsManualRetry: true,
+  },
+  BOT_CONFIG_UPSTREAM: {
+    kind: "degraded",
+    source: "host",
+    title: "Bot 配置目录上游错误",
+    detail: "SF 返回 5xx、重定向之外的异常状态或无法解析的响应结构；目录保持只读且不猜测缺失字段。",
+    allowsManualRetry: true,
+  },
+
   // --- Reserved unified codes (`ARCHITECTURE.md` §3.8) ---------------------
   STREAM_GAP: {
     kind: "gap",

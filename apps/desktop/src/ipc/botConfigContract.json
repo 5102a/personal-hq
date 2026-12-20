@@ -1,0 +1,140 @@
+{
+  "catalog": {
+    "factoryId": "factory-synthetic",
+    "factoryName": "Synthetic Factory",
+    "transportMode": "aether-hub",
+    "providers": [
+      {
+        "id": "local-agy",
+        "kind": "aether-a2a",
+        "preset": null,
+        "model": "model-alpha",
+        "reasoningEffort": "high",
+        "peer": "local",
+        "agentId": "planner-agent",
+        "remoteMode": "patch",
+        "fromSharedPool": true,
+        "health": "healthy",
+        "healthDetail": "aether agent available",
+        "redactedFields": ["authToken"]
+      },
+      {
+        "id": "mock-local",
+        "kind": "mock",
+        "preset": null,
+        "model": null,
+        "reasoningEffort": null,
+        "peer": null,
+        "agentId": null,
+        "remoteMode": null,
+        "fromSharedPool": false,
+        "health": "healthy",
+        "healthDetail": "mock provider (no external dependency)",
+        "redactedFields": []
+      }
+    ],
+    "roles": [
+      {
+        "name": "planner",
+        "primary": {
+          "provider": "local-agy",
+          "model": "model-alpha",
+          "reasoningEffort": "high"
+        },
+        "fallback": [
+          {
+            "provider": "mock-local",
+            "model": null,
+            "reasoningEffort": null
+          }
+        ],
+        "model": null,
+        "reasoningEffort": "high",
+        "escalateAfterFailures": 2,
+        "nativeAgent": null,
+        "sourceFormat": "yaml",
+        "personaTitle": "Planner",
+        "capabilities": {
+          "toolsAllow": ["read_file"],
+          "toolsDeny": ["edit", "shell_write"],
+          "mcpAllow": null,
+          "mcpDeny": ["acp"],
+          "skills": ["workorder-authoring"],
+          "readDirs": ["docs/**"],
+          "writeDirs": null,
+          "denyDirs": [".env*"]
+        },
+        "health": "healthy",
+        "redactedFields": ["fromFile"]
+      }
+    ],
+    "projects": [
+      {
+        "id": "project-alpha",
+        "name": "Project Alpha",
+        "defaultPipeline": "pipeline-alpha",
+        "riskLevel": "yellow",
+        "forbiddenPaths": [".env*", "holdout/**"],
+        "allowedPaths": ["apps/**", "docs/**"],
+        "capabilities": {
+          "toolsAllow": ["read_file"],
+          "toolsDeny": ["shell_write"],
+          "mcpAllow": null,
+          "mcpDeny": ["acp"],
+          "skills": ["workorder-authoring"],
+          "readDirs": ["docs/**"],
+          "writeDirs": null,
+          "denyDirs": [".env*"]
+        }
+      }
+    ],
+    "pipelines": [
+      {
+        "id": "pipeline-alpha",
+        "name": "Pipeline Alpha",
+        "stages": ["intake", "plan", "build", "verify", "repair", "gate"],
+        "reasoningEffort": "medium",
+        "roles": {
+          "planner": "planner",
+          "builder": "builder",
+          "reviewer": "reviewer"
+        },
+        "roleOverrides": {
+          "planner": {
+            "primary": null,
+            "fallback": null,
+            "model": null,
+            "reasoningEffort": "high",
+            "nativeAgent": null,
+            "capabilities": {
+              "toolsAllow": null,
+              "toolsDeny": ["edit"],
+              "mcpAllow": null,
+              "mcpDeny": [],
+              "skills": [],
+              "readDirs": null,
+              "writeDirs": null,
+              "denyDirs": []
+            }
+          }
+        }
+      }
+    ],
+    "workOrders": [
+      {
+        "id": "wo-1",
+        "title": "Synthetic WorkOrder",
+        "riskLevel": "yellow",
+        "projectId": "project-alpha",
+        "pipelineId": "pipeline-alpha",
+        "detailAvailable": false
+      }
+    ],
+    "health": {
+      "aetherHubOnline": true,
+      "source": "sf-agents",
+      "detail": "aether hub online"
+    },
+    "gaps": ["work-order-detail-unavailable"]
+  }
+}

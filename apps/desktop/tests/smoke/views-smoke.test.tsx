@@ -2,6 +2,7 @@ import { QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import contractFixture from "../../src/ipc/botConfigContract.json";
 import { IPC_COMMAND_NAMES } from "../../src/ipc/commands";
 import { NAV_SECTIONS } from "../../src/layout/navSections";
 import { createDesktopQueryClient } from "../../src/store/queryClient";
@@ -34,6 +35,7 @@ const ROUTES: Readonly<Record<string, unknown>> = {
   pa_get_projects: PA_PROJECTS,
   pa_get_history: { entries: [], pageLimitReached: false, nextAfter: null },
   ad_probe_hub: AD_HUB,
+  sf_bot_catalog: (contractFixture as unknown as { catalog: unknown }).catalog,
 };
 
 const ROOT_TEST_IDS: Readonly<Record<NavSectionId, string>> = {

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { IpcCommandMap, IpcCommandName } from "./commands";
 import type {
   AdHubSummaryDto,
+  BotCatalogDto,
   DesktopDbStatus,
   DesktopSkeletonStatus,
   PaBriefDto,
@@ -109,4 +110,12 @@ export function sfWritePreflight(args: SfWritePreflightArgs): Promise<WritePrefl
 
 export function sfWriteConfirm(args: SfWriteConfirmArgs): Promise<WriteConfirmDto> {
   return invokeCommand("sf_write_confirm", args);
+}
+
+/**
+ * M2-03 read-only Bot configuration catalog. `factoryId` is optional on the
+ * wire (the host resolves SF's default factory when null).
+ */
+export function sfBotCatalog(factoryId: string | null = null): Promise<BotCatalogDto> {
+  return invokeCommand("sf_bot_catalog", { factoryId });
 }

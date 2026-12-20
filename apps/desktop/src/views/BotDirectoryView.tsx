@@ -3,6 +3,7 @@ import type { ViewState } from "./data/state";
 import type { BotSummary } from "./data/types";
 import { formatUnknown } from "./format";
 import { useBotsViewState } from "./hooks/useViewData";
+import BotConfigPanel from "./BotConfigPanel";
 
 export interface BotDirectoryViewProps {
   readonly state: ViewState<readonly BotSummary[]>;
@@ -55,5 +56,10 @@ export function BotDirectoryView({ state, onRetry }: BotDirectoryViewProps) {
 
 export default function BotDirectorySection() {
   const bots = useBotsViewState();
-  return <BotDirectoryView state={bots.state} onRetry={bots.retry} />;
+  return (
+    <>
+      <BotDirectoryView state={bots.state} onRetry={bots.retry} />
+      <BotConfigPanel />
+    </>
+  );
 }
