@@ -105,6 +105,33 @@ function sleepSyncMs(ms: number): void {
   Atomics.wait(sleepBuf, 0, 0, ms);
 }
 
+const releasePause = new Int32Array(new SharedArrayBuffer(4));
+const releaseAttemptsPerBurst = 16;
+const releaseRetryDelaysMs = [2, 4, 8, 16, 32, 64];
+
+// Windows can briefly deny unlink while another handle closes. Retry only the
+// removal of the same lock file with bounded backoff; ENOENT means already gone.
+function unlinkLockFile(lockPath: string): void {
+  const deadline = performance.now() + 350;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.unlinkSync(lockPath);
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "ENOENT") return;
+      if (performance.now() >= deadline || (code !== "EPERM" && code !== "EACCES" && code !== "EBUSY")) {
+        throw error;
+      }
+      if (attempt % releaseAttemptsPerBurst === 0) {
+        const delay = releaseRetryDelaysMs[attempt / releaseAttemptsPerBurst - 1];
+        if (delay === undefined || performance.now() + delay > deadline) throw error;
+        Atomics.wait(releasePause, 0, 0, delay);
+      }
+    }
+  }
+}
+
 export function acquireDaemonLock(
   homeDir?: string,
   opts?: {
@@ -143,14 +170,30 @@ export function acquireDaemonLock(
         record,
         release(): void {
           if (released) return;
-          released = true;
-          try {
-            const current = readDaemonLock(lockPath);
-            if (current && current.pid === record.pid && current.nonce === record.nonce) {
-              fs.unlinkSync(lockPath);
+          const current = readDaemonLock(lockPath);
+          if (!current) {
+            if (!fs.existsSync(lockPath)) {
+              released = true;
+              return;
             }
-          } catch {
-            // ignore
+            throw new DaemonLockError(
+              `Unable to verify daemon lock ownership while releasing: ${lockPath}`,
+              null
+            );
+          }
+          if (current.pid !== record.pid || current.nonce !== record.nonce) {
+            released = true;
+            return;
+          }
+          try {
+            unlinkLockFile(lockPath);
+            released = true;
+          } catch (error) {
+            const code = (error as NodeJS.ErrnoException | undefined)?.code ?? "unknown";
+            throw new DaemonLockError(
+              `Failed to release daemon lock (${code}): ${lockPath}`,
+              current
+            );
           }
         },
       };
