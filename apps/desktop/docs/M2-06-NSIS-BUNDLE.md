@@ -1,7 +1,7 @@
 # M2-06 NSIS `unsigned-dev` 安装包、产物扫描与干净环境验收口径
 
 - 任务：`GOAL-OKR-01 / M2-06`
-- 分支：`feat/m2-06-nsis-installer`（基于 `origin/main` = `807545706e43e3893d8c153aa61922e275d3ec5d`）
+- 分支：`feat/m2-06-nsis-installer`（起点 `origin/main` = `807545706e43e3893d8c153aa61922e275d3ec5d`；推送前已合并最新 `origin/main` = `1164e187b951e85fd0bf0deb076cfae5deadabef`，无冲突且保留双方改动）
 - 范围：`apps/desktop/**`（`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`（未改）、`scripts/package-*.mjs`、`scripts/package-win-sandbox.ps1`、`docs/M2-06-*`、`package.json` 新增一行脚本、`.gitignore` 新增忽略目录）。**未改动 `apps/software-factory/**`、`.github/**`、治理脚本及 `scripts/bench-*.mjs`。**
 
 ## 1. 交付物
@@ -170,7 +170,7 @@ node apps/desktop/scripts/package-win-acceptance.mjs `
 
 ## 6. 门禁记录
 
-见本文件末尾“门禁实测”一节（真实命令、退出码与统计）。
+见本文件末尾“8. 门禁实测”一节（真实命令、退出码与统计）。
 
 ## 7. 缺口与后续建议
 
@@ -182,4 +182,27 @@ node apps/desktop/scripts/package-win-acceptance.mjs `
 
 ## 8. 门禁实测
 
-（见最终提交前实测记录，下文由本轮实际执行结果填写。）
+| 命令 | 退出码 | 结果摘要 |
+|---|---|---|
+| `pnpm --dir apps/desktop install --frozen-lockfile` | `0` | 依赖解析成功（公开 registry） |
+| `pnpm --dir apps/desktop run typecheck` | `0` | `tsc -p tsconfig.json --noEmit` 无错误 |
+| `pnpm --dir apps/desktop run lint` | `0` | `eslint .` 无错误 |
+| `pnpm --dir apps/desktop run test` | `0` | **29 test files passed，214 tests passed**（Vitest） |
+| `pnpm --dir apps/desktop run build:web` | `0` | `dist/index.html` 0.41 kB、CSS 8.26 kB、JS 320.65 kB |
+| `cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check` | `0` | rustfmt 检查通过 |
+| `$env:RUST_TEST_THREADS='1'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` | `0` | lib **155 passed, 0 failed, 1 ignored**；集成测试 16 + 3 + 6 + 10 + 12 + 6 = **53 passed, 0 failed**；doc-test 0；合计 **208 passed, 0 failed, 1 ignored** |
+| `pnpm --dir apps/desktop run bundle:win` | `0` | 生成安装包 3,474,701 bytes，SHA256 `d3b7fbb8c72e7af9dc4d95a16d0811b3a27e96711add990ec6c35f2355052a02`；扫描 5 个 artifact 通过 |
+| `node apps/desktop/scripts/package-win.mjs --skip-build` | `0` | 重跑清单与扫描通过（`forbidden=[]`） |
+| `node --check apps/desktop/scripts/package-win.mjs` | `0` | 语法通过 |
+| `node --check apps/desktop/scripts/package-win-acceptance.mjs` | `0` | 语法通过 |
+| PowerShell Parser (`package-win-sandbox.ps1`) | `0` | `PS_PARSER_ERRORS=0` |
+| `node apps/desktop/scripts/package-win-acceptance.mjs --allow-isolated-host ... --out ...` | `3` | 真机 fail-closed：`status:"not-verified"`，未安装/启动/卸载任何内容 |
+| `powershell ... package-win-sandbox.ps1 ... -AllowIsolatedHost` | `3` | 真机 fail-closed：`not Windows Sandbox account (WDAGUtilityAccount)`，未安装/启动/卸载任何内容 |
+| `git diff --check` | `0` | 无空白/冲突标记问题 |
+| `python -I -B scripts/check_pr.py` | `0` | `passed head=8b690846ab8c962b83eb84c8832976461b14babd commits=3 suites=2`（合并 `origin/main` 后将在 PR head 上复跑） |
+| `python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py .` | `0` | `scanned_files=528, finding_count=0`（git-tracked-and-unignored；安装包在忽略路径） |
+
+补充核对：
+- `git ls-files` 不含任何 `.exe` / `.dll` / `.msi` / `.nsi` / `.map` / `dist-bundle/` / `target/` 条目。
+- `dist/` 与 `src-tauri/target/.../bundle/nsis/` 均被 `.gitignore` 忽略；安装包与清单只存在于本机工作区，未入库。
+- 本机全局代理 `HTTP_PROXY/HTTPS_PROXY/ALL_PROXY=http://127.0.0.1:7890` 指向已关闭代理；执行 cargo/pnpm 网络命令时仅在当前 shell 临时清除这些环境变量，未修改全局配置。
