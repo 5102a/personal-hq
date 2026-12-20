@@ -1,12 +1,17 @@
 """Read-only repository configuration drift self-check.
 
-Checks:
+Default mode checks:
 - apps/* directory coverage by .github/dependabot.yml and .github/CODEOWNERS
 - Software Factory runtime.transportMode and single-track provider legality
 - plaintext apiKey keys in YAML (use apiKeyEnv instead)
 
+Comparison mode (--base <sha> --head <sha>):
+- reads the fixed security/config/contract inventory from both commits via git
+- reports affected files with before/after SHA-256 and a drift conclusion
+- fails closed on invalid/unknown SHAs, missing inventory or unsupported blobs
+
 Exit codes:
-- 0: all checks passed
+- 0: all checks passed (or comparison found no drift)
 - 1: configuration drift detected
 - 2: usage error or invalid/unreadable configuration
 
@@ -21,6 +26,7 @@ This script never reads the network, user home directories, credential files,
 or writes into the checked repository.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -39,6 +45,27 @@ FACTORY_CONFIG_NAMES = {"factory.yaml", "factory.yml", "agents.yaml", "agents.ym
 LOCK_FILE_NAMES = {"pnpm-lock.yaml", "pnpm-lock.yml", "npm-shrinkwrap.yaml"}
 SKIP_DIRS = {".git", "node_modules", "dist", "build", ".next", ".venv", "venv"}
 MAX_YAML_BYTES = 1 << 20
+MAX_COMPARE_BYTES = 4 << 20
+SHA_PATTERN = re.compile(r"[0-9a-fA-F]{7,40}")
+# Fixed inventory for --base/--head comparison mode. Paths are repo-relative POSIX
+# globs matched against the commit tree, never against the working tree.
+COMPARE_INVENTORY = (
+    (".github/workflows/*.yml", "ci-workflow"),
+    (".github/workflows/*.yaml", "ci-workflow"),
+    (".github/dependabot.yml", "governance-config"),
+    (".github/CODEOWNERS", "governance-config"),
+    (".harness/skills.json", "governance-config"),
+    ("apps/*/factory.yaml", "factory-config"),
+    ("apps/*/factory.yml", "factory-config"),
+    ("apps/*/agents.yaml", "factory-config"),
+    ("apps/*/agents.yml", "factory-config"),
+    ("apps/software-factory/schemas/*.json", "contract-schema"),
+    ("apps/software-factory/src/config/loader.ts", "config-contract"),
+    ("apps/software-factory/src/optimization/router.ts", "gateway-routing"),
+    ("apps/software-factory/src/pa/protocol.ts", "pa-contract"),
+    ("apps/software-factory/package.json", "package-manifest"),
+    ("apps/personal-agent/package.json", "package-manifest"),
+)
 GIT_ENV_BLOCKLIST = {
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -756,17 +783,195 @@ def _render_text(findings):
     return "config drift check: failed\n" + "\n".join(f"- {finding}" for finding in findings)
 
 
+def _glob_match(path, pattern):
+    parts = []
+    for char in pattern:
+        if char == "*":
+            parts.append("[^/]*")
+        elif char == "?":
+            parts.append("[^/]")
+        else:
+            parts.append(re.escape(char))
+    return re.fullmatch("".join(parts), path) is not None
+
+
+def _inventory_category(path):
+    for pattern, category in COMPARE_INVENTORY:
+        if _glob_match(path, pattern):
+            return category
+    return None
+
+
+def _require_git_root(root):
+    if not root.is_dir():
+        raise DriftError("invalid-root")
+    try:
+        top = _git(root, ["rev-parse", "--show-toplevel"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DriftError("git-unavailable") from exc
+    if top.returncode != 0:
+        raise DriftError("not-a-git-repository")
+    try:
+        top_path = Path(top.stdout.decode("utf-8").strip()).resolve()
+        resolved_root = root.resolve()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DriftError("invalid-git-output:top") from exc
+    if os.path.normcase(str(top_path)) != os.path.normcase(str(resolved_root)):
+        raise DriftError("not-a-git-root")
+    return resolved_root
+
+
+def _resolve_commit(root, rev, label):
+    if not isinstance(rev, str) or not SHA_PATTERN.fullmatch(rev):
+        raise DriftError(f"invalid-sha:{label}")
+    try:
+        result = _git(root, ["rev-parse", "--verify", "--quiet", f"{rev.lower()}^{{commit}}"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DriftError("git-unavailable") from exc
+    if result.returncode != 0:
+        raise DriftError(f"unknown-commit:{label}")
+    resolved = result.stdout.decode("ascii", errors="replace").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", resolved):
+        raise DriftError(f"invalid-git-output:{label}")
+    return resolved
+
+
+def _inventory_entries(root, commit):
+    try:
+        result = _git(root, ["ls-tree", "-r", "-l", "-z", commit])
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DriftError("git-unavailable") from exc
+    if result.returncode != 0:
+        raise DriftError("git-ls-tree")
+    try:
+        raw = result.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DriftError("invalid-git-output:ls-tree") from exc
+    entries = {}
+    for record in raw.split("\0"):
+        if not record:
+            continue
+        meta, separator, path = record.partition("\t")
+        if not separator:
+            raise DriftError("invalid-git-output:ls-tree")
+        fields = meta.split()
+        if len(fields) != 4:
+            raise DriftError("invalid-git-output:ls-tree")
+        mode, kind, oid, size_text = fields
+        if _inventory_category(path) is None:
+            continue
+        if kind != "blob" or mode not in {"100644", "100755"}:
+            raise DriftError(f"unsupported-entry:{path}")
+        try:
+            size = int(size_text)
+        except ValueError as exc:
+            raise DriftError(f"invalid-git-output:{path}") from exc
+        if size < 0 or size > MAX_COMPARE_BYTES:
+            raise DriftError(f"oversize:{path}")
+        entries[path] = (oid, size)
+    return entries
+
+
+def _blob_sha256(root, oid, size, path):
+    try:
+        result = _git(root, ["cat-file", "blob", oid])
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise DriftError("git-unavailable") from exc
+    if result.returncode != 0 or len(result.stdout) != size:
+        raise DriftError(f"unreadable-blob:{path}")
+    return hashlib.sha256(result.stdout).hexdigest()
+
+
+def compare_commits(root, base, head):
+    root = _require_git_root(Path(root))
+    base_commit = _resolve_commit(root, base, "base")
+    head_commit = _resolve_commit(root, head, "head")
+    base_entries = _inventory_entries(root, base_commit)
+    head_entries = base_entries if head_commit == base_commit else _inventory_entries(root, head_commit)
+    paths = sorted(set(base_entries) | set(head_entries))
+    if not paths:
+        raise DriftError("inventory-empty")
+    files = []
+    affected = []
+    for path in paths:
+        before = base_entries.get(path)
+        after = head_entries.get(path)
+        if before is not None and after is not None and before[0] == after[0]:
+            before_hash = _blob_sha256(root, before[0], before[1], path)
+            after_hash = before_hash
+        else:
+            before_hash = _blob_sha256(root, before[0], before[1], path) if before else None
+            after_hash = _blob_sha256(root, after[0], after[1], path) if after else None
+        if before_hash is None:
+            status = "added"
+        elif after_hash is None:
+            status = "removed"
+        elif before_hash == after_hash:
+            status = "unchanged"
+        else:
+            status = "changed"
+        files.append({
+            "path": path,
+            "category": _inventory_category(path),
+            "status": status,
+            "before_sha256": before_hash,
+            "after_sha256": after_hash,
+        })
+        if status != "unchanged":
+            affected.append(path)
+    return {
+        "ok": not affected,
+        "errors": [],
+        "findings": [],
+        "mode": "compare",
+        "base": base_commit,
+        "head": head_commit,
+        "conclusion": "no-drift" if not affected else "drift",
+        "affected": affected,
+        "files": files,
+    }
+
+
+def _render_compare_text(report):
+    header = (
+        f"config drift compare: ok base={report['base']} head={report['head']} "
+        f"files={len(report['files'])} affected=0"
+    )
+    if not report["ok"]:
+        header = (
+            f"config drift compare: drift base={report['base']} head={report['head']} "
+            f"files={len(report['files'])} affected={len(report['affected'])}"
+        )
+    lines = [header]
+    for item in report["files"]:
+        if item["status"] == "unchanged":
+            continue
+        lines.append(
+            f"- {item['status']}: {item['path']} ({item['category']}) "
+            f"sha256 {item['before_sha256'] or 'none'} -> {item['after_sha256'] or 'none'}"
+        )
+    return "\n".join(lines)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Read-only config drift self-check")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
                         help="repository root to inspect")
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    parser.add_argument("--base", help="base commit SHA for --base/--head comparison mode")
+    parser.add_argument("--head", help="head commit SHA for --base/--head comparison mode")
     args = parser.parse_args(argv)
     root = args.root
+    compare_mode = args.base is not None or args.head is not None
     try:
-        if not root.is_dir():
-            raise DriftError("invalid-root")
-        findings = check_repository(root)
+        if compare_mode:
+            if args.base is None or args.head is None:
+                raise DriftError("usage:base-head-pair")
+            report = compare_commits(root, args.base, args.head)
+        else:
+            if not root.is_dir():
+                raise DriftError("invalid-root")
+            findings = check_repository(root)
     except DriftError as exc:
         if args.json:
             print(json.dumps({"ok": False, "errors": [str(exc)], "findings": []}, sort_keys=True))
@@ -779,6 +984,12 @@ def main(argv=None):
         else:
             print("config drift check: error: environment")
         return 2
+    if compare_mode:
+        if args.json:
+            print(json.dumps(report, sort_keys=True))
+        else:
+            print(_render_compare_text(report))
+        return 0 if report["ok"] else 1
     if args.json:
         print(json.dumps({"ok": not findings, "errors": [], "findings": findings}, sort_keys=True))
     else:
