@@ -229,6 +229,37 @@ test("the gate fails closed on hard metrics, missing overflow signal and inconsi
   assert.ok(misreported.gate.violations.includes("reported_gate_mismatch"));
 });
 
+test("the gate fails closed when gateway or model-forwarding P95 exceeds its limit", () => {
+  const slowGateway = syntheticResult();
+  const gatewayByConcurrency = structuredClone(slowGateway.components.gateway.byConcurrency);
+  const gatewaySection = gatewayByConcurrency["1"];
+  gatewaySection.samples = gatewaySection.samples.map((sample: { ms: number; ok: boolean; error: null }) => ({ ...sample, ms: 100 }));
+  gatewaySection.summary = summarizeSamples(gatewaySection.samples, gatewaySection.elapsedMs);
+  slowGateway.components = { ...slowGateway.components, gateway: { ...slowGateway.components.gateway, byConcurrency: gatewayByConcurrency } };
+  const gatewayAnalysis = analyzeResult(slowGateway);
+  assert.equal(gatewayAnalysis.gate.status, "fail");
+  assert.equal(gatewayAnalysis.gate.measuredStatus, "fail");
+  assert.deepEqual(gatewayAnalysis.gate.violations, ["gateway_p95_c1"]);
+  const gatewayCheck = gatewayAnalysis.gate.checks.find((check: { id: string }) => check.id === "gateway_p95_c1");
+  assert.equal(gatewayCheck.passed, false);
+  assert.equal(gatewayCheck.observed, 100);
+  assert.equal(gatewayCheck.expected, P95_LIMITS_MS[1]);
+
+  const slowForwarding = syntheticResult();
+  const forwardingByConcurrency = structuredClone(slowForwarding.components.modelForwarding.byConcurrency);
+  const forwardingSection = forwardingByConcurrency["10"];
+  forwardingSection.samples = forwardingSection.samples.map((sample: { ms: number; ok: boolean; error: null }) => ({ ...sample, ms: 90 }));
+  forwardingSection.summary = summarizeSamples(forwardingSection.samples, forwardingSection.elapsedMs);
+  slowForwarding.components = {
+    ...slowForwarding.components,
+    modelForwarding: { ...slowForwarding.components.modelForwarding, byConcurrency: forwardingByConcurrency },
+  };
+  const forwardingAnalysis = analyzeResult(slowForwarding);
+  assert.equal(forwardingAnalysis.gate.status, "fail");
+  assert.equal(forwardingAnalysis.gate.measuredStatus, "fail");
+  assert.deepEqual(forwardingAnalysis.gate.violations, ["modelForwarding_p95_c10"]);
+});
+
 test("the analyze CLI separates pass, threshold failure and unusable evidence", () => {
   withTempDir(dir => {
     const passing = path.join(dir, "pass.json");
@@ -324,6 +355,17 @@ test("a reduced real run keeps every hard metric at zero and analyses cleanly", 
     .filter((check: { id: string; passed: boolean }) => !check.passed)
     .map((check: { id: string }) => check.id)
     .sort();
-  assert.deepEqual(failed, ["plan_rounds", "plan_samples_per_round", "stream_gap_overflow_signal"]);
-  assert.deepEqual(analyzeResult(JSON.parse(text)).gate.violations.sort(), failed);
+  // Plan and protocol violations are deterministic for a reduced run. P95 checks are timing-sensitive on
+  // loaded CI runners, so they may fail here too; the gate must still report them and keep measuredStatus
+  // consistent with them. That a P95 overage fails the gate is pinned by the synthetic slow-sample test.
+  const timingSensitive = /^(gateway|modelForwarding)_p95_c(1|10|50)$/;
+  assert.deepEqual(
+    failed.filter((id: string) => !timingSensitive.test(id)),
+    ["plan_rounds", "plan_samples_per_round", "stream_gap_overflow_signal"],
+  );
+  assert.equal(analysis.gate.measuredStatus,
+    failed.some((id: string) => id !== "stream_gap_overflow_signal") ? "fail" : "pass");
+  const analyzed = analyzeResult(JSON.parse(text));
+  assert.deepEqual(analyzed.gate.violations.sort(), failed);
+  assert.equal(analyzed.gate.measuredStatus, analysis.gate.measuredStatus);
 });

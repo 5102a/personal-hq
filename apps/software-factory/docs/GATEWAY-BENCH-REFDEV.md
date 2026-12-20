@@ -180,4 +180,8 @@ pnpm --dir apps/software-factory run test:gateway
 repository-internal paths. `--analyze` is strictly read-only.
 
 The benchmark is intentionally **not** wired into the existing CI gates; only the lightweight test file
-above runs in the normal test suite.
+above runs in the normal test suite. That suite also performs a reduced real run (`rounds: 1,
+samplesPerRound: 2`): it asserts the deterministic violations (`plan_rounds`, `plan_samples_per_round`,
+`stream_gap_overflow_signal`) and tolerates timing-sensitive `gateway_p95_c*` / `modelForwarding_p95_c*`
+violations on loaded CI runners (they are still reported and must match `--analyze`), while a synthetic
+slow-sample test pins that a P95 overage still fails the gate and `measuredStatus`.
