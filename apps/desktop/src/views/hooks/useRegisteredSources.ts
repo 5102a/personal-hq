@@ -5,11 +5,13 @@ import {
   desktopGetStatus,
   paGetBrief,
   paGetProjects,
+  paGetSyncStatus,
   type AdHubSummaryDto,
   type DesktopDbStatus,
   type DesktopSkeletonStatus,
   type PaBriefDto,
   type PaProjectsDto,
+  type PaSyncStatusDto,
 } from "../../ipc";
 import { globalQueryKey } from "../../store/queryKeys";
 import { viewStateFromQuery, type ViewState } from "../data/state";
@@ -52,6 +54,14 @@ export function usePaProjectsQuery(enabled: boolean): UseQueryResult<PaProjectsD
   return useQuery({
     queryKey: globalQueryKey("pa-projects"),
     queryFn: paGetProjects,
+    enabled,
+  });
+}
+
+export function usePaSyncStatusQuery(enabled: boolean): UseQueryResult<PaSyncStatusDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-sync-status"),
+    queryFn: paGetSyncStatus,
     enabled,
   });
 }

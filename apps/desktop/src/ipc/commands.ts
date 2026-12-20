@@ -9,6 +9,7 @@ import type {
   PaBriefDto,
   PaHistoryPageDto,
   PaProjectsDto,
+  PaSyncStatusDto,
   SfBotCatalogArgs,
   SfWriteConfirmArgs,
   SfWritePreflightArgs,
@@ -33,6 +34,7 @@ export const IPC_COMMAND_NAMES = [
   "pa_get_brief",
   "pa_get_history",
   "pa_get_projects",
+  "pa_get_sync_status",
   "ad_probe_hub",
   "desktop_get_db_status",
   "sf_write_preflight",
@@ -62,6 +64,7 @@ export interface IpcCommandMap {
   pa_get_brief: { args: NoArgs; result: PaBriefDto };
   pa_get_history: { args: { readonly after: number }; result: PaHistoryPageDto };
   pa_get_projects: { args: NoArgs; result: PaProjectsDto };
+  pa_get_sync_status: { args: NoArgs; result: PaSyncStatusDto };
   ad_probe_hub: { args: NoArgs; result: AdHubSummaryDto };
   desktop_get_db_status: { args: NoArgs; result: DesktopDbStatus };
   sf_write_preflight: { args: SfWritePreflightArgs; result: WritePreflightDto };

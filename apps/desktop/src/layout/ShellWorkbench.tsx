@@ -14,6 +14,7 @@ import {
   desktopWindowHide,
   paGetBrief,
   paGetProjects,
+  paGetSyncStatus,
   type AdHubSummaryDto,
   type DesktopDbStatus,
   type DesktopSkeletonStatus,
@@ -25,6 +26,12 @@ import { clearScopedProjectCaches, isolateProjectScope } from "../store/queryCli
 import { globalQueryKey } from "../store/queryKeys";
 import { selectedScopeOf, useWorkbenchStore } from "../store/workbenchStore";
 import { NAV_SECTIONS, findNavSection } from "./navSections";
+import { NotificationDrawer } from "./NotificationDrawer";
+import {
+  deriveNotifications,
+  filterNotificationsForScope,
+  scopeKeyOf,
+} from "./notifications";
 import { SourceCard, type Fact, type SourceState } from "./SourceCard";
 import { DegradedBanner, OfflineBanner, type DegradedEntry } from "./StatusBanners";
 import ViewRouter from "../views/ViewRouter";
@@ -113,6 +120,9 @@ export default function ShellWorkbench() {
   const toggleSidebar = useWorkbenchStore((state) => state.toggleSidebar);
   const inspectorOpen = useWorkbenchStore((state) => state.inspectorOpen);
   const toggleInspector = useWorkbenchStore((state) => state.toggleInspector);
+  const notificationsOpen = useWorkbenchStore((state) => state.notificationsOpen);
+  const toggleNotifications = useWorkbenchStore((state) => state.toggleNotifications);
+  const closeNotifications = useWorkbenchStore((state) => state.closeNotifications);
 
   const hostQuery = useQuery({
     queryKey: globalQueryKey("desktop-status"),
@@ -144,6 +154,13 @@ export default function ShellWorkbench() {
     queryFn: desktopGetDbStatus,
     enabled: hostConnected,
   });
+  // M2-04: the sync snapshot is only fetched once the drawer is opened (the
+  // PA reconciliation view fetches it on its own when mounted).
+  const paSyncQuery = useQuery({
+    queryKey: globalQueryKey("pa-sync-status"),
+    queryFn: paGetSyncStatus,
+    enabled: hostConnected && notificationsOpen,
+  });
 
   const hideMutation = useMutation({ mutationFn: desktopWindowHide });
   const quitMutation = useMutation({ mutationFn: desktopAppQuit });
@@ -166,6 +183,34 @@ export default function ShellWorkbench() {
   const paProjectsState = sourceStateOf(paProjectsQuery, hostConnected);
   const adHubState = sourceStateOf(adHubQuery, hostConnected);
   const dbStatusState = sourceStateOf(dbStatusQuery, hostConnected);
+  const paSyncState = sourceStateOf(paSyncQuery, hostConnected);
+
+  const notifications = useMemo(
+    () =>
+      deriveNotifications({
+        hostState,
+        paBriefState,
+        paProjectsState,
+        paSyncState,
+        selectedScope,
+      }),
+    [hostState, paBriefState, paProjectsState, paSyncState, selectedScope],
+  );
+  const visibleNotifications = useMemo(
+    () => filterNotificationsForScope(notifications, selectedScope),
+    [notifications, selectedScope],
+  );
+  const scopeKey = scopeKeyOf(selectedScope);
+  const scopeLabel =
+    selectedScope === null
+      ? "全局作用域（未选择项目）"
+      : `${selectedScope.factoryId}/${selectedScope.projectId}`;
+  const notificationLoading =
+    hostState.status === "loading" ||
+    (hostConnected &&
+      (paBriefState.status === "loading" ||
+        paProjectsState.status === "loading" ||
+        paSyncState.status === "loading"));
 
   const degradedEntries: DegradedEntry[] = [];
   if (hostState.status === "error" && !offline) {
@@ -182,6 +227,9 @@ export default function ShellWorkbench() {
   }
   if (dbStatusState.status === "error") {
     degradedEntries.push({ source: "desktop.sqlite", presentation: dbStatusState.presentation });
+  }
+  if (paSyncState.status === "error") {
+    degradedEntries.push({ source: "PA 同步对账", presentation: paSyncState.presentation });
   }
 
   const lifecycleError = hideMutation.error ?? quitMutation.error;
@@ -211,6 +259,19 @@ export default function ShellWorkbench() {
           </span>
           <button
             type="button"
+            className={`hq-wb-btn hq-wb-notifications-toggle${
+              notificationsOpen ? " is-active" : ""
+            }`}
+            onClick={toggleNotifications}
+            aria-expanded={notificationsOpen}
+            aria-controls="notification-drawer"
+            data-testid="notifications-toggle"
+          >
+            通知
+            {visibleNotifications.length > 0 ? ` (${visibleNotifications.length})` : ""}
+          </button>
+          <button
+            type="button"
             className="hq-wb-btn"
             onClick={() => hideMutation.mutate()}
             disabled={!hostConnected || !trayAvailable}
@@ -229,6 +290,25 @@ export default function ShellWorkbench() {
           </button>
         </div>
       </header>
+
+      {notificationsOpen && (
+        <NotificationDrawer
+          notifications={visibleNotifications}
+          scopeLabel={scopeLabel}
+          scopeKey={scopeKey}
+          loading={notificationLoading}
+          offline={offline}
+          onClose={closeNotifications}
+          onRetry={() => {
+            void hostQuery.refetch();
+            if (hostConnected) {
+              void paBriefQuery.refetch();
+              void paProjectsQuery.refetch();
+              void paSyncQuery.refetch();
+            }
+          }}
+        />
+      )}
 
       {lifecyclePresentation !== null && (
         <p className="hq-wb-action-error" role="alert" data-testid="lifecycle-error">

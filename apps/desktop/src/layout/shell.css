@@ -237,3 +237,89 @@
   padding-left: 18px;
   font-size: 12px;
 }
+
+/* M2-04 renderer-layer notification drawer (no OS notification API). */
+.hq-wb-notifications-toggle.is-active {
+  border-color: var(--accent, #38bdf8);
+}
+
+.hq-wb-notification-drawer {
+  position: fixed;
+  top: 56px;
+  right: 16px;
+  z-index: 50;
+  width: min(380px, calc(100vw - 32px));
+  max-height: min(70vh, 520px);
+  overflow: auto;
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--border, #334155);
+  border-radius: 8px;
+  background: var(--panel, #0f172a);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+}
+
+.hq-wb-notification-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hq-wb-notification-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.hq-wb-notification-item {
+  border: 1px solid var(--border, #334155);
+  border-left-width: 3px;
+  border-radius: 6px;
+  padding: 6px 8px;
+  display: grid;
+  gap: 4px;
+}
+
+.hq-wb-notification-item.is-error {
+  border-left-color: var(--danger, #ef4444);
+}
+
+.hq-wb-notification-item.is-warning {
+  border-left-color: var(--warn, #f59e0b);
+}
+
+.hq-wb-notification-item.is-info {
+  border-left-color: var(--accent, #38bdf8);
+}
+
+.hq-wb-notification-item.is-selected {
+  background: var(--panel-alt, #16233d);
+}
+
+.hq-wb-notification-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hq-wb-notification-select {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+}
+
+.hq-wb-notification-severity {
+  font-family: ui-monospace, Consolas, monospace;
+  color: var(--text-muted, #94a3b8);
+}
