@@ -54,8 +54,8 @@ provisional 阈值（`THRESHOLDS`，CLI 无法覆盖）：
 | KR2.2 场景 P95 | ≤ 200 ms |
 | KR2.2 长任务样本占比 | ≤ 5% |
 | KR2.3 空闲常驻总内存 P95 | ≤ 400 MB |
-| KR2.3 稳态 CPU 平均（单核归一） | ≤ 1% |
-| KR2.3 尾部斜率（仅 ≥8h 判定） | ≤ 0.5 MB/h 且非单调不减 |
+| KR2.3 稳态 CPU 平均（单核归一） | ≤ 1%（同时单独报告总核归一 `cpuTotal`） |
+| KR2.3 尾部斜率（仅 ≥8h 判定） | ≤ 0.5 MB/h 且不存在单调净增长泄漏（`isMonotonicLeak`） |
 
 统计口径：P50/P95/P99 均为 nearest-rank；**失败与超时样本不剔除**，以预注册超时值
 censored 计入分布，并单独计入 `failedCount` 与违例。
@@ -110,9 +110,15 @@ pnpm --dir apps/software-factory run bench:gateway   # 真正实现在 SF 侧（
   含 `gitSha`、`git{head,branch,dirty}`、`profile`、`provisional`、`notFormalRefStd`、
   环境指纹、`preregistered`、原始样本、统计与 `verdict`。
 - 证据只写仓库外目录：`--out` 指向 git 工作树内会被拒绝（`assertNotInsideGitWorktree`）。
-- 报告自校验：`validateRenderReport` / `validateSoakReport` 用**独立实现**重算统计，
-  并用 `findSensitiveStrings` 拒绝个人路径/私网地址/邮箱形状。
-- `--analyze` 只读复算，不写文件。
+- 报告自校验：`validateRenderReport` / `validateSoakReport` 均用**独立实现**重算统计
+  （`bench:soak` 同时校验 Working Set、单核/总核 CPU、尾部斜率与非负约束），并用
+  `findSensitiveStrings` 拒绝个人路径/私网地址/邮箱形状。
+- `--analyze` 只读复算，不写文件；若报告内记录的 `verdict` 与独立复算不一致，退出码为 1。
+- 采样器 CPU 口径：按 PID 追踪增量并排除采样器自身的 PowerShell 子进程（`$PID`），
+  避免短命子进程退出导致总 CPU 差分出现负值；样本 1（`wallMs = 0`）仅作基线点不计入稳态 CPU 均值。
+- 启动隔离：`--target app`（仅在显式 opt-in 后允许）复用 `generate-dataset.mjs` 生成的冻结
+  `S-Standard` 合成隔离目录注入 `DESKTOP_HOME`、`PA_HOME` 与独立 `WEBVIEW2_USER_DATA_FOLDER`，
+  退出时按进程树清理。
 
 ## 6. 与 KR2.1–KR2.4 的对应关系
 
@@ -130,7 +136,8 @@ pnpm --dir apps/software-factory run bench:gateway   # 真正实现在 SF 侧（
    需要隔离环境（例如 Windows Sandbox）才能在不打扰用户桌面的前提下取真实曲线。
 2. **Windows Sandbox 可用性：unknown。** 只读执行
    `Get-WindowsOptionalFeature -Online -FeatureName Containers-DisposableClientVM`
-   在本机返回 COM 异常（需要提权），未启用、未重启主机、未进一步探测。
+   在本机返回 COM 异常（需要提权）；只读注册表显示系统 CBS 包中存在
+   `Containers-DisposableClientVM` 包，但未提权确认启用状态，未启用、未重启主机。
 3. **无真实帧时序**：掉帧不可观测（`droppedFrames: null`），KR2.2 的帧率口径无法在本切片判定。
 4. **GC 指标未实现**：采样器只取 Working Set / CPU / 句柄 / 线程；GC 需宿主侧埋点。
 5. **筛选交互不存在**：生产 UI 无 WorkOrder 筛选控件，`filter-workorders` 是作用域过滤代理。
@@ -159,7 +166,43 @@ python -I -B scripts/check_pr.py
 python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py . --require-root-governance
 ```
 
-## 9. 后续建议
+## 9. 首轮实测结果（Ref-Dev，provisional）
+
+运行信息：`git.head = ad41a3ac8c989980c7aaff051b62bb674daf949e`，`git.branch = feat/m2-05-bench-suite`，
+`git.dirty = false`，`runs = 20`，`generatedAt = 2026-12-20T04:06:10.226Z`。
+**主机污染披露**：运行前后本机为用户日常负载（`\\Processor(_Total)\\% Processor Time` 采样约 52%），
+另有其他会话的构建活动；因此该基线只作 Ref-Dev provisional，不作任何正式口径。
+
+| 场景 | P50 (ms) | P95 (ms) | P99 (ms) | 长任务数 | 漏渲染 | 失败 |
+|---|---|---|---|---|---|---|
+| `open-bot-directory` | 3.63 | 5.202 | 21.092 | 0 | 0 | 0 |
+| `switch-factory` | 4.613 | 6.796 | 7.017 | 0 | 0 | 0 |
+| `filter-workorders` | 11.349 | 20.845 | 21.546 | 0 | 0 | 0 |
+| `open-trace` | 1803.507 | **2138.73** | 2581.643 | 20 | 0 | 0 |
+| `stream-10hz` | 496.552 | **524.797** | 551.808 | 42 | 0 | 0 |
+| `scroll-50k-logs` | 102.279 | 157.448 | 161.469 | 0 | 0 | 0 |
+
+判定：`verdict.state = fail`，4 条违例（**如实报告，未放宽任何阈值**）：
+
+1. `open-trace`：P95 2138.73 ms > 200 ms；
+2. `open-trace`：20/20 样本含 >50 ms 长任务（占比 100% > 5%）；
+3. `stream-10hz`：P95 524.797 ms > 200 ms；
+4. `stream-10hz`：15/20 样本含 >50 ms 长任务（占比 75% > 5%）。
+
+根因（组件级观测，非正式结论）：生产 `TraceListView` 对 `snapshot.events` 全量 `map` 渲染，
+未使用 `VirtualList`；`stream-10hz` 每次追加都触发该列表全量重渲染。
+
+`--analyze` 只读复算与报告一致（`ok: true`，`verdictMatches: true`，退出码 1）。
+
+soak 采样器自检（`--target self --duration 1m --interval 5`，**不是应用基线**）：
+12 个样本，Working Set P50 158.824 MB / P95 159.688 MB / 峰值 159.688 MB，
+单核归一 CPU 平均 0.369% / P95 4.595%，`verdict = pass`。
+**桌面应用 30m 真实曲线仍为 unknown（见 §7 第 1 条）。**
+
+证据目录（仓库外，绝对路径不入库，详见交付回执）：`personal-hq-evidence/m2-05/`
+下的 `m2-05-render-refdev.json` 与 `m2-05-soak-self-sampler-check.json`。
+
+## 10. 后续建议
 
 1. 另立切片：为桌面宿主增加**隐藏窗口启动模式**（当前宿主总是创建可见窗口 + 托盘图标），
    使 30m/8h/72h soak 能在不打扰用户桌面的前提下实跑。本切片未改 `src-tauri/src/**`。

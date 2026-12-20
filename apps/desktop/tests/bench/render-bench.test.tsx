@@ -99,7 +99,7 @@ function record(index: number, measure: () => Measurement): Sample {
     }
     return {
       index,
-      durationMs: round3(elapsed),
+      durationMs: Math.max(0.001, round3(elapsed)),
       ok: result.missedRenders === 0,
       censored: false,
       missedRenders: result.missedRenders,

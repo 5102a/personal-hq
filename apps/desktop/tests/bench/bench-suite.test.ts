@@ -1,6 +1,9 @@
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+// @vitest-environment node
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -8,6 +11,9 @@ import {
   BENCH_SCHEMA,
   computePercentileStats,
   evaluateVerdict,
+  EXIT_OK,
+  EXIT_USAGE,
+  EXIT_VIOLATION,
   parseDurationMs,
   PREREGISTERED,
   recomputePercentileStatsIndependently,
@@ -22,6 +28,10 @@ import { analyzeRenderReport, buildRenderReport } from "../../scripts/bench-rend
 import { gatewayDelegationNotice } from "../../scripts/bench-gateway.mjs";
 import { DEFAULT_VIEW_SOURCES } from "../../src/views/data/sources";
 import { BENCH_S_STANDARD, buildBenchDataset, createBenchViewSources } from "./benchSources";
+
+const DESKTOP_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const RENDER_SCRIPT = path.join(DESKTOP_ROOT, "scripts", "bench-render.mjs");
+const GATEWAY_SCRIPT = path.join(DESKTOP_ROOT, "scripts", "bench-gateway.mjs");
 
 const tempDirs: string[] = [];
 
@@ -141,7 +151,7 @@ describe("bench-suite verdict", () => {
 
   it("reports insufficient data instead of a pass when a scenario is short", () => {
     const verdict = evaluateVerdict([scenario("open-trace", makeSamples(19, () => 10))]);
-    expect(verdict.state).toBe(VERDICT_FAIL);
+    expect(verdict.state).toBe(VERDICT_INSUFFICIENT);
     expect(verdict.violations.join(" ")).toContain("pre-registered minimum");
     expect(evaluateVerdict([]).state).toBe(VERDICT_INSUFFICIENT);
   });
@@ -215,6 +225,22 @@ describe("bench-render report", () => {
     expect(validateRenderReport(report).ok).toBe(true);
   });
 
+  it("accepts a missed-render failure sample (ok=false, censored=false, missedRenders>0) and fails the verdict", () => {
+    const samples = makeSamples(20, () => 15);
+    samples[5] = {
+      ...samples[5],
+      ok: false,
+      censored: false,
+      missedRenders: 2,
+      error: "2 missed renders",
+    };
+    const report = makeReport([{ id: "open-bot-directory", description: "d", samples }]);
+    expect(report.scenarios[0].failedCount).toBe(1);
+    expect(report.scenarios[0].missedRenderCount).toBe(2);
+    expect(report.verdict.state).toBe(VERDICT_FAIL);
+    expect(validateRenderReport(report).ok).toBe(true);
+  });
+
   it("analyze recomputes the verdict without writing anything", () => {
     const report = makeReport([
       { id: "open-bot-directory", description: "d", samples: makeSamples(20, () => 12) },
@@ -224,6 +250,42 @@ describe("bench-render report", () => {
     expect(analysis.recomputedVerdict.state).toBe(VERDICT_PASS);
     expect(analysis.verdictMatches).toBe(true);
   });
+
+  it("CLI --analyze enforces exit codes for pass (0), fail/insufficient/mismatch (1) and bad args (2)", () => {
+    const dir = makeTempDir();
+    const passPath = path.join(dir, "pass.json");
+    const failPath = path.join(dir, "fail.json");
+    const insufficientPath = path.join(dir, "insufficient.json");
+    const tamperedVerdictPath = path.join(dir, "tampered-verdict.json");
+
+    const passReport = makeReport([
+      { id: "open-bot-directory", description: "d", samples: makeSamples(20, () => 12) },
+    ]);
+    const failReport = makeReport([
+      { id: "open-trace", description: "d", samples: makeSamples(20, () => 500) },
+    ]);
+    const insufficientReport = makeReport([]);
+    const tamperedVerdict = { ...passReport, verdict: { state: VERDICT_FAIL, violations: ["fake"], checked: [] } };
+
+    writeFileSync(passPath, JSON.stringify(passReport), "utf8");
+    writeFileSync(failPath, JSON.stringify(failReport), "utf8");
+    writeFileSync(insufficientPath, JSON.stringify(insufficientReport), "utf8");
+    writeFileSync(tamperedVerdictPath, JSON.stringify(tamperedVerdict), "utf8");
+
+    const runCli = (args: string[]) =>
+      spawnSync(process.execPath, [RENDER_SCRIPT, ...args], {
+        cwd: DESKTOP_ROOT,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+
+    expect(runCli(["--analyze", passPath]).status).toBe(EXIT_OK);
+    expect(runCli(["--analyze", failPath]).status).toBe(EXIT_VIOLATION);
+    expect(runCli(["--analyze", insufficientPath]).status).toBe(EXIT_VIOLATION);
+    expect(runCli(["--analyze", tamperedVerdictPath]).status).toBe(EXIT_VIOLATION);
+    expect(runCli(["--unknown-flag"]).status).toBe(EXIT_USAGE);
+    expect(runCli(["--out", path.join(DESKTOP_ROOT, "inside-repo.json")]).status).toBe(EXIT_USAGE);
+  }, 20_000);
 });
 
 describe("frozen S-Standard dataset", () => {
@@ -261,8 +323,19 @@ describe("bench:gateway delegation", () => {
     expect(notice.delegated).toBe(true);
     expect(notice.implementedHere).toBe(false);
     expect(notice.script).toBe("apps/software-factory/scripts/gateway-bench.mjs");
+    expect(notice.doc).toBe("apps/software-factory/docs/GATEWAY-BENCH-REFDEV.md");
     expect(notice.command).toContain("apps/software-factory");
-  });
+
+    const cli = spawnSync(process.execPath, [GATEWAY_SCRIPT], {
+      cwd: DESKTOP_ROOT,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    expect(cli.status).toBe(EXIT_OK);
+    const parsed = JSON.parse(cli.stdout);
+    expect(parsed.delegated).toBe(true);
+    expect(parsed.implementedHere).toBe(false);
+  }, 15_000);
 });
 
 describe("duration parsing", () => {

@@ -1,6 +1,9 @@
-import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
+// @vitest-environment node
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -11,7 +14,21 @@ import {
   SoakRefusal,
   summarizeSoakSamples,
 } from "../../scripts/bench-soak.mjs";
-import { validateSoakReport, VERDICT_FAIL, VERDICT_PASS, VERDICT_UNQUALIFIED } from "../../scripts/bench-suite.mjs";
+import {
+  EXIT_OK,
+  EXIT_REFUSED,
+  EXIT_USAGE,
+  EXIT_VIOLATION,
+  isMonotonicLeak,
+  validateSoakReport,
+  VERDICT_FAIL,
+  VERDICT_INSUFFICIENT,
+  VERDICT_PASS,
+  VERDICT_UNQUALIFIED,
+} from "../../scripts/bench-suite.mjs";
+
+const DESKTOP_ROOT = fileURLToPath(new URL("../..", import.meta.url));
+const SOAK_SCRIPT = path.join(DESKTOP_ROOT, "scripts", "bench-soak.mjs");
 
 const tempDirs: string[] = [];
 
@@ -106,6 +123,21 @@ describe("bench:soak default refusal", () => {
     }
   });
 
+  it("CLI default run exits 3 without opt-in and writes no report", () => {
+    const out = path.join(makeTempDir(), "should-not-exist.json");
+    const env = { ...process.env };
+    delete env.PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW;
+    const cli = spawnSync(process.execPath, [SOAK_SCRIPT, "--out", out], {
+      cwd: DESKTOP_ROOT,
+      encoding: "utf8",
+      windowsHide: true,
+      env,
+    });
+    expect(cli.status).toBe(EXIT_REFUSED);
+    expect(cli.stderr).toContain("PERSONAL_HQ_M1_07_ALLOW_VISIBLE_WINDOW");
+    expect(existsSync(out)).toBe(false);
+  }, 15_000);
+
   it("rejects an unknown target and an out-of-range interval", async () => {
     await expect(runBenchSoak({ target: "elsewhere" })).rejects.toThrow("--target");
     await expect(
@@ -166,6 +198,54 @@ describe("bench:soak sampler", () => {
     expect(report.verdict.violations.join(" ")).toContain("root process");
   });
 
+  it("tracks per-PID CPU deltas so exited child processes never produce negative CPU", async () => {
+    const out = path.join(makeTempDir(), "soak-child-exit.json");
+    const state = { clock: 1_000_000, calls: 0 };
+    const { report } = await runBenchSoak({
+      target: "self",
+      duration: "25s",
+      intervalSeconds: 5,
+      out,
+      sampleTree: () => {
+        state.calls += 1;
+        const root = {
+          pid: 4242,
+          parentPid: 1,
+          workingSetBytes: 150 * 1024 * 1024,
+          kernelTime100ns: state.calls * 100_000,
+          userTime100ns: state.calls * 100_000,
+          handles: 500,
+          threads: 20,
+        };
+        if (state.calls === 2) {
+          // A short-lived child with large historical CPU exits before sample 3.
+          return [
+            root,
+            {
+              pid: 9999,
+              parentPid: 4242,
+              workingSetBytes: 20 * 1024 * 1024,
+              kernelTime100ns: 5_000_000,
+              userTime100ns: 5_000_000,
+              handles: 100,
+              threads: 4,
+            },
+          ];
+        }
+        return [root];
+      },
+      sleep: async (ms) => {
+        state.clock += ms;
+      },
+      now: () => state.clock,
+      git: GIT,
+      environment: ENVIRONMENT,
+    });
+    expect(report.sampler.samples.every((sample) => sample.cpuSingleCorePercent >= 0)).toBe(true);
+    expect(report.sampler.samples.every((sample) => sample.cpuTotalPercent >= 0)).toBe(true);
+    expect(validateSoakReport(report).ok).toBe(true);
+  });
+
   it("marks the run unqualified on a clock gap instead of stitching two segments", async () => {
     const out = path.join(makeTempDir(), "soak.json");
     const harness = makeHarness();
@@ -190,13 +270,25 @@ describe("bench:soak sampler", () => {
 
 describe("bench:soak verdict", () => {
   const summary = (workingSetMb, cpuPercent) => ({
-    workingSet: { count: 12, p50Mb: workingSetMb, p95Mb: workingSetMb, peakMb: workingSetMb, meanMb: workingSetMb },
-    cpuSingleCore: { meanPercent: cpuPercent, p95Percent: cpuPercent },
-    tail: { sampleCount: 2, slopeMbPerHour: 0, monotonicNonDecreasing: false },
+    workingSet: {
+      count: 12,
+      p50Mb: workingSetMb,
+      p95Mb: workingSetMb,
+      peakMb: workingSetMb,
+      meanMb: workingSetMb,
+      growthMb: 0,
+    },
+    cpuSingleCore: { meanPercent: cpuPercent, p50Percent: cpuPercent, p95Percent: cpuPercent, peakPercent: cpuPercent },
+    cpuTotal: { meanPercent: cpuPercent / 8, p50Percent: cpuPercent / 8, p95Percent: cpuPercent / 8, peakPercent: cpuPercent / 8 },
+    tail: { sampleCount: 2, slopeMbPerHour: 0, netGrowthMb: 0, monotonicNonDecreasing: false },
   });
 
   it("passes inside the frozen provisional thresholds", () => {
     expect(evaluateSoakVerdict(summary(200, 0.2), { durationMs: 1_800_000 }).state).toBe(VERDICT_PASS);
+  });
+
+  it("reports insufficient-data when summary is missing", () => {
+    expect(evaluateSoakVerdict(null, { durationMs: 1_800_000 }).state).toBe(VERDICT_INSUFFICIENT);
   });
 
   it("fails above the memory and CPU thresholds", () => {
@@ -205,27 +297,48 @@ describe("bench:soak verdict", () => {
   });
 
   it("only gates the leak criterion on runs of 8h or longer", () => {
-    const leaking = { ...summary(200, 0.2), tail: { sampleCount: 2, slopeMbPerHour: 5, monotonicNonDecreasing: true } };
+    const leaking = {
+      ...summary(200, 0.2),
+      tail: { sampleCount: 2, slopeMbPerHour: 5, netGrowthMb: 10, monotonicNonDecreasing: true },
+    };
     expect(evaluateSoakVerdict(leaking, { durationMs: 1_800_000 }).state).toBe(VERDICT_PASS);
     expect(evaluateSoakVerdict(leaking, { durationMs: 28_800_000 }).state).toBe(VERDICT_FAIL);
   });
 
-  it("summarizes percentiles, peak and tail slope", () => {
+  it("does not flag flat or shrinking tails as a monotonic leak", () => {
+    expect(isMonotonicLeak([159.688, 159.68], 0.5)).toBe(false);
+    expect(isMonotonicLeak([200, 200, 200], 0.5)).toBe(false);
+    expect(isMonotonicLeak([200, 200.2, 200.3], 0.5)).toBe(false);
+    expect(isMonotonicLeak([200, 201, 202.5], 0.5)).toBe(true);
+  });
+
+  it("summarizes percentiles, peak, total-core CPU, handles/threads and tail slope", () => {
     const samples = Array.from({ length: 10 }, (_, index) => ({
+      wallMs: index === 0 ? 0 : 5000,
       workingSetMb: 100 + index,
-      cpuSingleCorePercent: 0.1,
+      cpuSingleCorePercent: index === 0 ? 0 : 0.4,
+      cpuTotalPercent: index === 0 ? 0 : 0.05,
+      handles: 500 + index,
+      threads: 20 + index,
     }));
     const result = summarizeSoakSamples(samples, 5);
     // nearest-rank p50 over 10 samples is the 5th value, not the two-middle mean
     expect(result.workingSet.p50Mb).toBe(104);
     expect(result.workingSet.peakMb).toBe(109);
+    expect(result.workingSet.growthMb).toBe(9);
+    // first sample (wallMs=0) is excluded from CPU delta average
+    expect(result.cpuSingleCore.meanPercent).toBe(0.4);
+    expect(result.cpuTotal.meanPercent).toBe(0.05);
+    expect(result.handles.peak).toBe(509);
+    expect(result.threads.peak).toBe(29);
     expect(result.tail.sampleCount).toBe(2);
     expect(result.tail.slopeMbPerHour).toBeGreaterThan(0);
+    expect(result.tail.monotonicNonDecreasing).toBe(true);
   });
 });
 
 describe("bench:soak analyze", () => {
-  it("recomputes the summary and verdict read-only", async () => {
+  it("recomputes the summary and verdict read-only and catches tampered summaries", async () => {
     const out = path.join(makeTempDir(), "soak.json");
     const harness = makeHarness();
     const { report } = await runBenchSoak({
@@ -240,7 +353,31 @@ describe("bench:soak analyze", () => {
     });
     const analysis = analyzeSoakReport(report);
     expect(analysis.ok).toBe(true);
+    expect(analysis.verdictMatches).toBe(true);
     expect(analysis.recomputedVerdict.state).toBe(report.verdict.state);
     expect(analysis.recomputedSummary.workingSet.p95Mb).toBe(report.summary.workingSet.p95Mb);
-  });
+
+    const tampered = {
+      ...report,
+      summary: {
+        ...report.summary,
+        workingSet: { ...report.summary.workingSet, p95Mb: 1 },
+      },
+    };
+    expect(validateSoakReport(tampered).ok).toBe(false);
+    expect(analyzeSoakReport(tampered).ok).toBe(false);
+
+    const runCli = (args: string[]) =>
+      spawnSync(process.execPath, [SOAK_SCRIPT, ...args], {
+        cwd: DESKTOP_ROOT,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+
+    expect(runCli(["--analyze", out]).status).toBe(EXIT_OK);
+    const tamperedPath = path.join(makeTempDir(), "tampered.json");
+    writeFileSync(tamperedPath, JSON.stringify(tampered), "utf8");
+    expect(runCli(["--analyze", tamperedPath]).status).toBe(EXIT_VIOLATION);
+    expect(runCli(["--target", "self", "--unknown"]).status).toBe(EXIT_USAGE);
+  }, 20_000);
 });

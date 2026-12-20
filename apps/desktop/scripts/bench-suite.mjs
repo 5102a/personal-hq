@@ -196,6 +196,22 @@ export function isMonotonicNonDecreasing(values, tolerance) {
   return true;
 }
 
+/**
+ * True when the tail both stays non-decreasing within `tolerance` AND exhibits
+ * positive net growth exceeding `tolerance` (so flat or shrinking curves are
+ * never falsely flagged as monotonic leaks).
+ */
+export function isMonotonicLeak(values, tolerance) {
+  if (!Array.isArray(values) || values.length < 2) {
+    return false;
+  }
+  const netGrowth = values[values.length - 1] - values[0];
+  if (netGrowth <= tolerance) {
+    return false;
+  }
+  return isMonotonicNonDecreasing(values, tolerance) && linearSlope(values) > 0;
+}
+
 export function isValidSha(value) {
   return typeof value === "string" && /^[0-9a-f]{40}$/.test(value);
 }
@@ -281,6 +297,8 @@ export function evaluateVerdict(scenarios, options = {}) {
   const requiredRuns = options.requiredRuns ?? PREREGISTERED.runs;
   const violations = [];
   const checked = [];
+  let hasHardViolation = false;
+  let hasInsufficientData = false;
   if (!Array.isArray(scenarios) || scenarios.length === 0) {
     return { state: VERDICT_INSUFFICIENT, violations: ["no scenarios were measured"], checked };
   }
@@ -289,6 +307,7 @@ export function evaluateVerdict(scenarios, options = {}) {
     const samples = Array.isArray(scenario?.samples) ? scenario.samples : [];
     checked.push(id);
     if (samples.length < requiredRuns) {
+      hasInsufficientData = true;
       violations.push(
         `${id}: only ${samples.length} samples, pre-registered minimum is ${requiredRuns}`,
       );
@@ -296,6 +315,7 @@ export function evaluateVerdict(scenarios, options = {}) {
     }
     const failed = samples.filter((sample) => sample?.ok !== true).length;
     if (failed > 0) {
+      hasHardViolation = true;
       violations.push(`${id}: ${failed} failed or timed-out samples`);
     }
     const missed = samples.reduce(
@@ -303,14 +323,17 @@ export function evaluateVerdict(scenarios, options = {}) {
       0,
     );
     if (missed > 0) {
+      hasHardViolation = true;
       violations.push(`${id}: ${missed} missed renders`);
     }
     const stats = scenario?.stats;
     if (stats === null || typeof stats !== "object" || !Number.isFinite(stats.p95Ms)) {
+      hasInsufficientData = true;
       violations.push(`${id}: stats are missing`);
       continue;
     }
     if (stats.p95Ms > thresholds.kr22ViewSwitchP95Ms) {
+      hasHardViolation = true;
       violations.push(
         `${id}: p95 ${stats.p95Ms}ms exceeds provisional ${thresholds.kr22ViewSwitchP95Ms}ms`,
       );
@@ -320,13 +343,22 @@ export function evaluateVerdict(scenarios, options = {}) {
     ).length;
     const share = longTaskSamples / samples.length;
     if (share > thresholds.kr22LongTaskShareMax) {
+      hasHardViolation = true;
       violations.push(
         `${id}: ${longTaskSamples}/${samples.length} samples contain a long task (>${thresholds.kr22LongTaskMs}ms), above the ${thresholds.kr22LongTaskShareMax} share`,
       );
     }
   }
+  const state =
+    violations.length === 0
+      ? VERDICT_PASS
+      : hasHardViolation
+        ? VERDICT_FAIL
+        : hasInsufficientData
+          ? VERDICT_INSUFFICIENT
+          : VERDICT_FAIL;
   return {
-    state: violations.length === 0 ? VERDICT_PASS : VERDICT_FAIL,
+    state,
     violations,
     checked,
   };
@@ -367,6 +399,8 @@ function checkCommonHeader(report, fail) {
   } else {
     if (!isValidSha(git.head)) {
       fail("git.head must be a 40-character commit sha");
+    } else if (isValidSha(report.gitSha) && report.gitSha !== git.head) {
+      fail("gitSha must match git.head");
     }
     if (!isNonEmptyString(git.branch)) {
       fail("git.branch must be a non-empty string");
@@ -504,8 +538,14 @@ export function validateRenderReport(report, options = {}) {
       if (!Number.isInteger(sample.missedRenders) || sample.missedRenders < 0) {
         fail(`scenarios[${id}].samples[${index}].missedRenders must be a non-negative integer`);
       }
-      if (sample.ok === false && sample.censored !== true) {
-        fail(`scenarios[${id}].samples[${index}] failed samples must stay censored in the distribution`);
+      if (
+        sample.ok === false &&
+        sample.censored !== true &&
+        !(Number.isInteger(sample.missedRenders) && sample.missedRenders > 0)
+      ) {
+        fail(
+          `scenarios[${id}].samples[${index}] failed samples must stay censored or record missedRenders in the distribution`,
+        );
       }
     });
     const durations = samples
@@ -547,8 +587,63 @@ export function validateRenderReport(report, options = {}) {
   return { ok: errors.length === 0, errors };
 }
 
+/** Independent recomputation of soak summary statistics for validation. */
+function recomputeSoakSummaryIndependently(samples, intervalSeconds) {
+  const rank = (sorted, fraction) => {
+    const pos = Math.max(1, Math.ceil((fraction * 100 * sorted.length) / 100)) - 1;
+    return sorted[Math.min(pos, sorted.length - 1)];
+  };
+  const meanOf = (list) => {
+    let total = 0;
+    for (const value of list) {
+      total += value;
+    }
+    return total / list.length;
+  };
+  const ws = samples.map((sample) => sample.workingSetMb);
+  const sortedWs = Array.from(ws).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const deltaSamples = samples.filter((sample) => sample.wallMs === undefined || sample.wallMs > 0);
+  const cpuSource = deltaSamples.length > 0 ? deltaSamples : samples;
+  const cpuSingle = cpuSource.map((sample) => sample.cpuSingleCorePercent);
+  const sortedCpuSingle = Array.from(cpuSingle).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const cpuTotal = cpuSource.map((sample) => sample.cpuTotalPercent ?? 0);
+  const sortedCpuTotal = Array.from(cpuTotal).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const tailCount = Math.max(2, Math.floor(samples.length / 5));
+  const tail = ws.slice(Math.max(0, samples.length - tailCount));
+  const slopeMbPerHour = linearSlope(tail) * (3600 / intervalSeconds);
+  const netGrowthMb = tail.length >= 2 ? tail[tail.length - 1] - tail[0] : 0;
+  return {
+    workingSet: {
+      count: ws.length,
+      p50Mb: round3(rank(sortedWs, 0.5)),
+      p95Mb: round3(rank(sortedWs, 0.95)),
+      peakMb: round3(sortedWs[sortedWs.length - 1]),
+      meanMb: round3(meanOf(ws)),
+      growthMb: round3(ws[ws.length - 1] - ws[0]),
+    },
+    cpuSingleCore: {
+      meanPercent: round3(meanOf(cpuSingle)),
+      p50Percent: round3(rank(sortedCpuSingle, 0.5)),
+      p95Percent: round3(rank(sortedCpuSingle, 0.95)),
+      peakPercent: round3(sortedCpuSingle[sortedCpuSingle.length - 1]),
+    },
+    cpuTotal: {
+      meanPercent: round3(meanOf(cpuTotal)),
+      p50Percent: round3(rank(sortedCpuTotal, 0.5)),
+      p95Percent: round3(rank(sortedCpuTotal, 0.95)),
+      peakPercent: round3(sortedCpuTotal[sortedCpuTotal.length - 1]),
+    },
+    tail: {
+      sampleCount: tail.length,
+      slopeMbPerHour: round3(slopeMbPerHour),
+      netGrowthMb: round3(netGrowthMb),
+      monotonicNonDecreasing: isMonotonicLeak(tail, 0.5),
+    },
+  };
+}
+
 /** Validate a soak report. Returns `{ ok, errors }`; never throws. */
-export function validateSoakReport(report, options = {}) {
+export function validateSoakReport(report) {
   const errors = [];
   const fail = (message) => errors.push(message);
   if (report === null || typeof report !== "object" || Array.isArray(report)) {
@@ -570,6 +665,7 @@ export function validateSoakReport(report, options = {}) {
     }
   }
   const sampler = report.sampler;
+  let validSamples = false;
   if (sampler === null || typeof sampler !== "object") {
     fail("sampler must be an object");
   } else {
@@ -581,6 +677,83 @@ export function validateSoakReport(report, options = {}) {
     }
     if (!Array.isArray(sampler.samples) || sampler.samples.length !== sampler.sampleCount) {
       fail("sampler.samples must be an array whose length equals sampleCount");
+    } else {
+      let allNumeric = sampler.samples.length > 0;
+      sampler.samples.forEach((sample, index) => {
+        if (sample === null || typeof sample !== "object") {
+          fail(`sampler.samples[${index}] must be an object`);
+          allNumeric = false;
+          return;
+        }
+        if (sample.index !== index + 1) {
+          fail(`sampler.samples[${index}].index must be ${index + 1}`);
+        }
+        if (!Number.isFinite(sample.workingSetMb) || sample.workingSetMb <= 0) {
+          fail(`sampler.samples[${index}].workingSetMb must be a positive number`);
+          allNumeric = false;
+        }
+        if (!Number.isFinite(sample.cpuSingleCorePercent) || sample.cpuSingleCorePercent < 0) {
+          fail(`sampler.samples[${index}].cpuSingleCorePercent must be a non-negative number`);
+          allNumeric = false;
+        }
+        if (!Number.isFinite(sample.cpuTotalPercent) || sample.cpuTotalPercent < 0) {
+          fail(`sampler.samples[${index}].cpuTotalPercent must be a non-negative number`);
+          allNumeric = false;
+        }
+        if (!Number.isInteger(sample.handles) || sample.handles < 0) {
+          fail(`sampler.samples[${index}].handles must be a non-negative integer`);
+        }
+        if (!Number.isInteger(sample.threads) || sample.threads < 0) {
+          fail(`sampler.samples[${index}].threads must be a non-negative integer`);
+        }
+        if (!Number.isInteger(sample.processCount) || sample.processCount < 1) {
+          fail(`sampler.samples[${index}].processCount must be a positive integer`);
+        }
+        if (sample.anomaly !== null && !isNonEmptyString(sample.anomaly)) {
+          fail(`sampler.samples[${index}].anomaly must be null or a non-empty string`);
+        }
+      });
+      validSamples = allNumeric && Number.isInteger(sampler.intervalSeconds) && sampler.intervalSeconds >= 1;
+    }
+  }
+  const summary = report.summary;
+  if (validSamples) {
+    if (summary === null || typeof summary !== "object") {
+      fail("summary must be an object");
+    } else {
+      const expected = recomputeSoakSummaryIndependently(sampler.samples, sampler.intervalSeconds);
+      for (const key of ["count", "p50Mb", "p95Mb", "peakMb", "meanMb", "growthMb"]) {
+        if (
+          typeof summary.workingSet?.[key] !== "number" ||
+          Math.abs(summary.workingSet[key] - expected.workingSet[key]) > 1e-6
+        ) {
+          fail(`summary.workingSet.${key} must equal the independently recomputed value`);
+        }
+      }
+      for (const key of ["meanPercent", "p50Percent", "p95Percent", "peakPercent"]) {
+        if (
+          typeof summary.cpuSingleCore?.[key] !== "number" ||
+          Math.abs(summary.cpuSingleCore[key] - expected.cpuSingleCore[key]) > 1e-6
+        ) {
+          fail(`summary.cpuSingleCore.${key} must equal the independently recomputed value`);
+        }
+        if (
+          typeof summary.cpuTotal?.[key] !== "number" ||
+          Math.abs(summary.cpuTotal[key] - expected.cpuTotal[key]) > 1e-6
+        ) {
+          fail(`summary.cpuTotal.${key} must equal the independently recomputed value`);
+        }
+      }
+      if (
+        summary.tail?.sampleCount !== expected.tail.sampleCount ||
+        typeof summary.tail?.slopeMbPerHour !== "number" ||
+        Math.abs(summary.tail.slopeMbPerHour - expected.tail.slopeMbPerHour) > 1e-6 ||
+        typeof summary.tail?.netGrowthMb !== "number" ||
+        Math.abs(summary.tail.netGrowthMb - expected.tail.netGrowthMb) > 1e-6 ||
+        summary.tail?.monotonicNonDecreasing !== expected.tail.monotonicNonDecreasing
+      ) {
+        fail("summary.tail must equal the independently recomputed value");
+      }
     }
   }
   const verdict = report.verdict;

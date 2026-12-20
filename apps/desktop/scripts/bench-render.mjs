@@ -247,7 +247,9 @@ async function main(argv) {
     const analysis = analyzeRenderReport(report);
     process.stdout.write(`${JSON.stringify(analysis, null, 2)}\n`);
     process.exitCode =
-      analysis.ok && analysis.recomputedVerdict.state === "pass" ? EXIT_OK : EXIT_VIOLATION;
+      analysis.ok && analysis.verdictMatches && analysis.recomputedVerdict.state === "pass"
+        ? EXIT_OK
+        : EXIT_VIOLATION;
     return;
   }
   const { report, outPath } = await runBenchRender(options);

@@ -31,13 +31,14 @@
  * No shebang on purpose (see `tests/smoke/eol-guard.test.ts`).
  */
 
-import { execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { findSensitiveStrings, visibleWindowOptInAllowed } from "./bench-startup.mjs";
+import { generateDataset } from "./generate-dataset.mjs";
 import {
   assertNotInsideGitWorktree,
   describeEnvironment,
@@ -45,12 +46,13 @@ import {
   EXIT_REFUSED,
   EXIT_USAGE,
   EXIT_VIOLATION,
-  isMonotonicNonDecreasing,
+  isMonotonicLeak,
   linearSlope,
   nearestRankPercentile,
   parseDurationMs,
   PREREGISTERED,
   readGitInfo,
+  S_STANDARD,
   SOAK_MEASUREMENT_LEVEL,
   SUITE_KIND_SOAK,
   SUITE_PROFILE,
@@ -58,6 +60,7 @@ import {
   THRESHOLDS,
   validateSoakReport,
   VERDICT_FAIL,
+  VERDICT_INSUFFICIENT,
   VERDICT_PASS,
   VERDICT_UNQUALIFIED,
 } from "./bench-suite.mjs";
@@ -89,7 +92,7 @@ const TREE_SCRIPT = [
   "$out = New-Object System.Collections.ArrayList",
   "while ($stack.Count -gt 0) {",
   "  $id = $stack.Pop()",
-  "  if ($seen.ContainsKey($id)) { continue }",
+  "  if ($id -eq $PID -or $seen.ContainsKey($id)) { continue }",
   "  $seen[$id] = $true",
   "  $p = $byPid[$id]",
   "  if ($null -ne $p) {",
@@ -134,13 +137,22 @@ function mb(bytes) {
 /** Summarize one sampled curve. Pure; used by the runner and by `--analyze`. */
 export function summarizeSoakSamples(samples, intervalSeconds) {
   const workingSet = samples.map((sample) => sample.workingSetMb);
-  const cpu = samples.map((sample) => sample.cpuSingleCorePercent);
+  const deltaSamples = samples.filter((sample) => sample.wallMs === undefined || sample.wallMs > 0);
+  const cpuSource = deltaSamples.length > 0 ? deltaSamples : samples;
+  const cpuSingle = cpuSource.map((sample) => sample.cpuSingleCorePercent);
+  const cpuTotal = cpuSource.map((sample) => sample.cpuTotalPercent ?? 0);
+  const handles = samples.map((sample) => sample.handles ?? 0);
+  const threads = samples.map((sample) => sample.threads ?? 0);
   const sortedWs = [...workingSet].sort((left, right) => left - right);
-  const sortedCpu = [...cpu].sort((left, right) => left - right);
+  const sortedCpuSingle = [...cpuSingle].sort((left, right) => left - right);
+  const sortedCpuTotal = [...cpuTotal].sort((left, right) => left - right);
+  const sortedHandles = [...handles].sort((left, right) => left - right);
+  const sortedThreads = [...threads].sort((left, right) => left - right);
   const tailCount = Math.max(2, Math.floor(samples.length / 5));
-  const tail = workingSet.slice(samples.length - tailCount);
+  const tail = workingSet.slice(Math.max(0, samples.length - tailCount));
   const slopePerSample = linearSlope(tail);
   const slopeMbPerHour = slopePerSample * (3600 / intervalSeconds);
+  const netGrowthMb = tail.length >= 2 ? tail[tail.length - 1] - tail[0] : 0;
   return {
     workingSet: {
       count: workingSet.length,
@@ -148,15 +160,35 @@ export function summarizeSoakSamples(samples, intervalSeconds) {
       p95Mb: round3(nearestRankPercentile(sortedWs, 0.95)),
       peakMb: round3(sortedWs[sortedWs.length - 1]),
       meanMb: round3(workingSet.reduce((total, value) => total + value, 0) / workingSet.length),
+      growthMb: round3(workingSet[workingSet.length - 1] - workingSet[0]),
     },
     cpuSingleCore: {
-      meanPercent: round3(cpu.reduce((total, value) => total + value, 0) / cpu.length),
-      p95Percent: round3(nearestRankPercentile(sortedCpu, 0.95)),
+      meanPercent: round3(cpuSingle.reduce((total, value) => total + value, 0) / cpuSingle.length),
+      p50Percent: round3(nearestRankPercentile(sortedCpuSingle, 0.5)),
+      p95Percent: round3(nearestRankPercentile(sortedCpuSingle, 0.95)),
+      peakPercent: round3(sortedCpuSingle[sortedCpuSingle.length - 1]),
+    },
+    cpuTotal: {
+      meanPercent: round3(cpuTotal.reduce((total, value) => total + value, 0) / cpuTotal.length),
+      p50Percent: round3(nearestRankPercentile(sortedCpuTotal, 0.5)),
+      p95Percent: round3(nearestRankPercentile(sortedCpuTotal, 0.95)),
+      peakPercent: round3(sortedCpuTotal[sortedCpuTotal.length - 1]),
+    },
+    handles: {
+      p50: nearestRankPercentile(sortedHandles, 0.5),
+      p95: nearestRankPercentile(sortedHandles, 0.95),
+      peak: sortedHandles[sortedHandles.length - 1],
+    },
+    threads: {
+      p50: nearestRankPercentile(sortedThreads, 0.5),
+      p95: nearestRankPercentile(sortedThreads, 0.95),
+      peak: sortedThreads[sortedThreads.length - 1],
     },
     tail: {
-      sampleCount: tailCount,
+      sampleCount: tail.length,
       slopeMbPerHour: round3(slopeMbPerHour),
-      monotonicNonDecreasing: isMonotonicNonDecreasing(tail, 0.5),
+      netGrowthMb: round3(netGrowthMb),
+      monotonicNonDecreasing: isMonotonicLeak(tail, 0.5),
     },
   };
 }
@@ -178,7 +210,7 @@ export function evaluateSoakVerdict(summary, options = {}) {
     };
   }
   if (summary === null || typeof summary !== "object") {
-    return { state: VERDICT_FAIL, violations: ["no summary statistics"] };
+    return { state: VERDICT_INSUFFICIENT, violations: ["no summary statistics"] };
   }
   if (summary.workingSet.p95Mb > thresholds.kr23IdleMemoryP95Mb) {
     violations.push(
@@ -197,7 +229,7 @@ export function evaluateSoakVerdict(summary, options = {}) {
       );
     }
     if (summary.tail.monotonicNonDecreasing) {
-      violations.push("tail working set is monotonically non-decreasing (leak signature)");
+      violations.push("tail working set is monotonically increasing (leak signature)");
     }
   }
   return { state: violations.length === 0 ? VERDICT_PASS : VERDICT_FAIL, violations };
@@ -212,17 +244,26 @@ export function analyzeSoakReport(report) {
   const anomalies = samples
     .filter((sample) => sample?.anomaly !== null && sample?.anomaly !== undefined)
     .map((sample) => `${sample.index}: ${sample.anomaly}`);
+  const plannedSamples = report?.duration?.plannedSamples;
+  if (Number.isInteger(plannedSamples) && samples.length < plannedSamples) {
+    anomalies.push(`captured ${samples.length} of ${plannedSamples} planned samples (root process exited or interrupted)`);
+  }
   const verdict = evaluateSoakVerdict(summary, {
     durationMs: report?.duration?.executedMs ?? 0,
     anomalies,
   });
   const sensitive = findSensitiveStrings(report);
+  const verdictMatches =
+    report?.verdict?.state === verdict.state &&
+    Array.isArray(report?.verdict?.violations) &&
+    report.verdict.violations.length === verdict.violations.length;
   return {
     ok: validation.ok && sensitive.length === 0,
     errors: [...validation.errors, ...sensitive.map((pattern) => `sensitive pattern: ${pattern}`)],
     recomputedSummary: summary,
     recomputedVerdict: verdict,
     reportedVerdict: report?.verdict ?? null,
+    verdictMatches,
   };
 }
 
@@ -319,8 +360,11 @@ export async function runBenchSoak(options = {}) {
   const now = options.now ?? (() => Date.now());
 
   let child = null;
+  let appWorkDir = null;
   let rootPid = process.pid;
   let targetDescription = "bench harness process tree (node)";
+  const environment = options.environment ?? describeEnvironment();
+  const logicalCores = Math.max(1, environment.cpu?.logicalCores ?? os.cpus().length);
   if (target === "app") {
     const exePath = path.resolve(
       options.exePath ?? path.join(DESKTOP_ROOT, DEFAULT_EXE_RELATIVE),
@@ -328,14 +372,36 @@ export async function runBenchSoak(options = {}) {
     if (!existsSync(exePath)) {
       throw new Error(`missing built release executable; build it first with: ${BUILD_HINT}`);
     }
-    child = spawn(exePath, [], { windowsHide: true, stdio: "ignore" });
+    appWorkDir = mkdtempSync(path.join(os.tmpdir(), "phq-m2-05-soak-app-"));
+    const datasetDir = path.join(appWorkDir, "dataset");
+    const webviewDir = path.join(appWorkDir, "webview2");
+    mkdirSync(webviewDir, { recursive: true });
+    generateDataset({
+      outDir: datasetDir,
+      seed: S_STANDARD.seed,
+      bots: S_STANDARD.bots,
+      projects: S_STANDARD.projects,
+      sessions: S_STANDARD.workOrders,
+      traceEvents: S_STANDARD.traceEvents,
+      logLines: S_STANDARD.logLines,
+    });
+    child = spawn(exePath, [], {
+      windowsHide: true,
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        DESKTOP_HOME: path.join(datasetDir, "desktop-home"),
+        PA_HOME: path.join(datasetDir, "pa-home"),
+        WEBVIEW2_USER_DATA_FOLDER: webviewDir,
+      },
+    });
     rootPid = child.pid ?? 0;
     targetDescription = "personal-hq-desktop.exe process tree";
   }
 
   const samples = [];
   const anomalies = [];
-  let previous = null;
+  let previousCpuByPid = null;
   let previousAt = null;
   const startedAt = now();
   const plannedSamples = Math.max(1, Math.floor(durationMs / (intervalSeconds * 1000)));
@@ -349,29 +415,42 @@ export async function runBenchSoak(options = {}) {
         break;
       }
       const workingSetBytes = tree.reduce((total, entry) => total + entry.workingSetBytes, 0);
-      const cpuTime100ns = tree.reduce(
-        (total, entry) => total + entry.kernelTime100ns + entry.userTime100ns,
-        0,
-      );
       const handles = tree.reduce((total, entry) => total + entry.handles, 0);
       const threads = tree.reduce((total, entry) => total + entry.threads, 0);
+      const currentCpuByPid = new Map();
+      for (const entry of tree) {
+        currentCpuByPid.set(entry.pid, entry.kernelTime100ns + entry.userTime100ns);
+      }
       const wallMs = previousAt === null ? 0 : at - previousAt;
       let cpuSingleCorePercent = 0;
       let anomaly = null;
-      if (previous !== null) {
+      if (previousCpuByPid !== null) {
         if (wallMs <= 0) {
           anomaly = `non-positive wall delta ${wallMs}ms`;
         } else if (wallMs > intervalSeconds * 1000 * PREREGISTERED.soakClockGapFactor) {
           anomaly = `wall delta ${wallMs}ms exceeds ${PREREGISTERED.soakClockGapFactor}x the interval`;
         } else {
-          const cpuSeconds = (cpuTime100ns - previous.cpuTime100ns) / 1e7;
+          // Per-PID delta accounting: exited child processes never subtract
+          // their historical CPU from the tree sum, and newly spawned child
+          // processes contribute their observed CPU time since creation.
+          let deltaCpu100ns = 0;
+          for (const [pid, currentCpu] of currentCpuByPid.entries()) {
+            const priorCpu = previousCpuByPid.get(pid);
+            if (priorCpu === undefined) {
+              deltaCpu100ns += Math.max(0, currentCpu);
+            } else if (currentCpu >= priorCpu) {
+              deltaCpu100ns += currentCpu - priorCpu;
+            } else {
+              deltaCpu100ns += Math.max(0, currentCpu);
+            }
+          }
+          const cpuSeconds = deltaCpu100ns / 1e7;
           cpuSingleCorePercent = (cpuSeconds / (wallMs / 1000)) * 100;
         }
       }
       if (anomaly !== null) {
         anomalies.push(`sample ${index}: ${anomaly}`);
       }
-      const logicalCores = Math.max(1, os.cpus().length);
       samples.push({
         index,
         atMs: at - startedAt,
@@ -384,16 +463,26 @@ export async function runBenchSoak(options = {}) {
         processCount: tree.length,
         anomaly,
       });
-      previous = { cpuTime100ns };
+      previousCpuByPid = currentCpuByPid;
       previousAt = at;
     }
   } finally {
     if (child !== null && child.pid !== undefined) {
-      try {
-        process.kill(child.pid);
-      } catch {
-        // the child already exited; nothing to clean up
+      if (process.platform === "win32") {
+        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+          windowsHide: true,
+          stdio: "ignore",
+        });
+      } else {
+        try {
+          process.kill(child.pid);
+        } catch {
+          // the child already exited; nothing to clean up
+        }
       }
+    }
+    if (appWorkDir !== null) {
+      rmSync(appWorkDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   }
 
@@ -414,7 +503,7 @@ export async function runBenchSoak(options = {}) {
     command:
       options.command ??
       `node scripts/bench-soak.mjs --target ${target} --duration ${options.duration ?? "30m"} --out <evidence>`,
-    environment: options.environment ?? describeEnvironment(),
+    environment,
     measurement: {
       level: SOAK_MEASUREMENT_LEVEL,
       disclosure:
@@ -454,7 +543,9 @@ async function main(argv) {
     const analysis = analyzeSoakReport(report);
     process.stdout.write(`${JSON.stringify(analysis, null, 2)}\n`);
     process.exitCode =
-      analysis.ok && analysis.recomputedVerdict.state === VERDICT_PASS ? EXIT_OK : EXIT_VIOLATION;
+      analysis.ok && analysis.verdictMatches && analysis.recomputedVerdict.state === VERDICT_PASS
+        ? EXIT_OK
+        : EXIT_VIOLATION;
     return;
   }
   const { report, outPath } = await runBenchSoak(options);
