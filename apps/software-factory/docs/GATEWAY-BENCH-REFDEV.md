@@ -40,6 +40,10 @@ used to make a threshold pass.
   `afterSeq` / `Last-Event-ID` (`cursor = max(afterSeq, Last-Event-ID)`).
 * The trace stream applies backpressure (`writableNeedDrain` + `catchUp`) and resumes the same batch on
   `drain`; it never drops an event, so **no overflow-triggered gap path exists**.
+* The gap flags are derived at runtime rather than hardcoded: `literalStreamGapEventPresent` comes from a
+  source probe of `src/trace/http.ts` and `src/trace/store.ts` for a literal `stream_gap`, and
+  `overflowInducedGapImplemented` is that probe OR any `gaps` observed in the slow-consumer `coverage`
+  frame (`protocol.overflowSignalObserved`).
 * PA events paging uses `{seq, token}` cursors; a stale cursor is rejected with `invalid_cursor` (400)
   and a list digest mismatch with `cursor_expired` (410).
 * Router contract: `denyList` is honoured even in the fallback chain; `allowList` restricts candidates
@@ -66,7 +70,8 @@ violation by the gate. Percentiles use nearest rank over **all** samples.
 
 ## 4. Gate checks
 
-* `plan_*` — declared plan equals the preregistered plan (concurrencies, P95 limits, rounds, samples).
+* `plan_*` — concurrencies and P95 limits must equal the preregistered values exactly; rounds and samples
+  per round must be **at least** the preregistered values (a reduced run is reported as a plan violation).
 * `gateway_p95_c*`, `gateway_error_rate_c*`, `modelForwarding_p95_c*`, `modelForwarding_error_rate_c*`.
 * Hard metrics, all required to be `0`:
   `unsupportedRouteAccepted`, `unauthorizedAccepted`, `silentFallbackSuccesses`, `tokenLeaks`.
@@ -77,7 +82,9 @@ violation by the gate. Percentiles use nearest rank over **all** samples.
 
 `gate.measuredStatus` reports the verdict over everything measurable; `gate.status` is the overall
 verdict and drives the exit code. `--analyze` recomputes every summary and the whole gate from the raw
-samples and never trusts the reported numbers.
+samples and never trusts the reported numbers. It also derives `unsupportedRouteAccepted`,
+`unauthorizedAccepted` and `silentFallbackSuccesses` from `hardMetrics.probes[].accepted` and rejects
+evidence (exit code `2`) when the counters disagree or `probes` is empty.
 
 Exit codes: `0` gate pass, `1` gate/threshold fail, `2` argument, environment or unusable evidence.
 
@@ -88,15 +95,15 @@ directory (path supplied via `--out`, not committed).
 
 | Section | C | n | P50 (ms) | P95 (ms) | P99 (ms) | Max (ms) | Error rate | Connection error rate | Throughput (/s) |
 |---|---|---|---|---|---|---|---|---|---|
-| gateway | 1 | 150 | 15.3162 | 16.6039 | 17.4929 | 18.4315 | 0 | 0 | 69.2692 |
-| gateway | 10 | 150 | 8.1651 | 15.3488 | 16.4702 | 16.6488 | 0 | 0 | 1040.3604 |
-| gateway | 50 | 150 | 44.1515 | 56.8346 | 56.9717 | 56.9866 | 0 | 0 | 1000.4929 |
-| modelForwarding | 1 | 150 | 15.3798 | 18.1162 | 23.7039 | 23.956 | 0 | 0 | 68.7193 |
-| modelForwarding | 10 | 150 | 4.8674 | 11.6451 | 13.6422 | 14.2838 | 0 | 0 | 1521.5667 |
-| modelForwarding | 50 | 150 | 37.5659 | 39.9732 | 40.1417 | 40.1906 | 0 | 0 | 1293.6309 |
-| routing | 1 | 150 | 0.0226 | 0.0691 | 0.155 | 1.355 | 0 | 0 | 26454.0933 |
-| routing | 10 | 150 | 0.1238 | 0.221 | 0.2572 | 0.2784 | 0 | 0 | 44473.4345 |
-| routing | 50 | 150 | 0.7764 | 1.6448 | 1.7648 | 1.7862 | 0 | 0 | 35901.4863 |
+| gateway | 1 | 150 | 15.2768 | 16.2286 | 17.3203 | 17.5033 | 0 | 0 | 68.0055 |
+| gateway | 10 | 150 | 10.1641 | 17.6847 | 18.7597 | 18.8589 | 0 | 0 | 880.6796 |
+| gateway | 50 | 150 | 47.7267 | 48.5738 | 48.7248 | 48.7592 | 0 | 0 | 1045.1119 |
+| modelForwarding | 1 | 150 | 15.2046 | 15.8908 | 17.2413 | 18.4897 | 0 | 0 | 71.5122 |
+| modelForwarding | 10 | 150 | 5.7874 | 18.4167 | 19.2965 | 19.4919 | 0 | 0 | 1297.4477 |
+| modelForwarding | 50 | 150 | 33.3389 | 39.71 | 39.7732 | 40.9988 | 0 | 0 | 1303.9022 |
+| routing | 1 | 150 | 0.0224 | 0.0702 | 0.1296 | 1.1555 | 0 | 0 | 27290.5902 |
+| routing | 10 | 150 | 0.1271 | 0.2349 | 0.3977 | 0.4221 | 0 | 0 | 40551.5004 |
+| routing | 50 | 150 | 0.6481 | 1.2088 | 1.2996 | 1.3252 | 0 | 0 | 39128.7335 |
 
 Routing decision latency is measured and reported without a preregistered threshold.
 
@@ -119,9 +126,10 @@ Routing decision latency is measured and reported without a preregistered thresh
 | `trace_stream_missing_token` | unauthorized | HTTP 401 |
 | `trace_stream_cross_origin` | unauthorized | HTTP 403 |
 
-Token leak scan: canary PA grant token and provider bearer token were searched in every file of the
-temporary run root and in the serialized evidence; `tokenLeaks = 0`. Token values are never written to
-the evidence JSON.
+Token leak scan: the canary set is the PA grant token, the provider bearer token and the
+`startFactoryServer` token. Every file of the temporary run root, the serialized evidence JSON and the
+printed summary are scanned for them; `tokenLeaks = 0`. Token values are never written to the evidence
+JSON or the printed summary.
 
 ### Reassembly, cursor and stability
 
@@ -131,9 +139,9 @@ the evidence JSON.
 | Cursor catch-up (`Last-Event-ID`) | consumed 1..6, reconnected at cursor 6, received 7..11; 11/11 unique, lost 0, duplicates 0 |
 | Journal gap signal | `coverage.gaps = [{from: 2, to: 2}]`, `complete = false`; resume from cursor 3 delivered event 4; 0 fabricated events |
 | PA events cursor | page from cursor seq 1 returned `[2]`, tail page empty; stale cursor → HTTP 400 `invalid_cursor` |
-| Circuit breaker | blocked with `circuit_open_cooldown`, 12 probe attempts, recovered in 227 ms (failureThreshold 2, backoffBaseMs 200, maxCooldownMs 1000) |
+| Circuit breaker | blocked with `circuit_open_cooldown`, 14 probe attempts, recovered in 225 ms (failureThreshold 2, backoffBaseMs 200, maxCooldownMs 1000) |
 | Retry amplification | healthy 1.0 (10 logical / 10 wire reads); single injected `unavailable` fault 2.0 (1 logical / 2 wire reads) |
-| Write integrity | 20 concurrent submits, 20 accepted, lost 0, duplicates 0, contiguous event sequences, idempotent replay preserved a single entry |
+| Write integrity | 20 concurrent submits, 20 accepted, lost 0, duplicates 0, contiguous event sequences; the idempotent replay re-reads `ledger.json` after the replay request: 20 write entries before and after, 1 entry for the replayed requirement |
 
 ## 6. Verdict
 

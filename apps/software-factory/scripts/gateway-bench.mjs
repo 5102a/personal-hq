@@ -155,6 +155,67 @@ function scanForTokens(root, canaries) {
   return { leaks, files };
 }
 
+export function readLedgerSnapshot(ledgerFile, requirementIds) {
+  const store = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
+  const entryCounts = new Map();
+  for (const entry of store.entries ?? []) {
+    if (!requirementIds.includes(entry.requirementId)) continue;
+    entryCounts.set(entry.requirementId, (entryCounts.get(entry.requirementId) ?? 0) + 1);
+  }
+  const totalEntries = [...entryCounts.values()].reduce((total, count) => total + count, 0);
+  return { store, entryCounts, totalEntries };
+}
+
+/**
+ * Sends the idempotent replay request and re-reads ledger.json from disk afterwards. The pre-replay
+ * snapshot is never reused for the post-replay assertion.
+ */
+export async function probeIdempotentReplay({ sendReplay, ledgerFile, requirementId, requirementIds }) {
+  const before = readLedgerSnapshot(ledgerFile, requirementIds);
+  const reply = await sendReplay();
+  const after = readLedgerSnapshot(ledgerFile, requirementIds);
+  const beforeCount = before.entryCounts.get(requirementId) ?? 0;
+  const afterCount = after.entryCounts.get(requirementId) ?? 0;
+  return {
+    replayStatus: reply.status,
+    entriesBeforeReplay: before.totalEntries,
+    entriesAfterReplay: after.totalEntries,
+    replayedEntryCount: afterCount,
+    idempotentReplay: reply.status === 200 && beforeCount === 1 && afterCount === 1 &&
+      after.totalEntries === before.totalEntries,
+  };
+}
+
+export function probeStreamGapSource(sourceDir) {
+  const scanned = [];
+  let found = false;
+  for (const relative of ["trace/http.ts", "trace/store.ts"]) {
+    const file = path.join(sourceDir, relative);
+    if (!fs.existsSync(file)) continue;
+    scanned.push(relative);
+    if (/stream[_-]?gap/i.test(fs.readFileSync(file, "utf8"))) found = true;
+  }
+  return { found, scanned };
+}
+
+function streamSourceDir(dist) {
+  const candidates = [
+    path.resolve(fileURLToPath(dist), "..", "src"),
+    path.resolve(fileURLToPath(new URL("../", import.meta.url)), "src"),
+  ];
+  for (const dir of candidates) if (fs.existsSync(path.join(dir, "trace", "http.ts"))) return dir;
+  return candidates[0];
+}
+
+function parseFrameData(frame) {
+  if (!frame || typeof frame.data !== "string") return null;
+  try {
+    return JSON.parse(frame.data);
+  } catch {
+    return null;
+  }
+}
+
 // ------------------------------------------------------------- gateway (PA)
 
 const FIXED_REQUIREMENT = "bench-fixed";
@@ -399,6 +460,7 @@ async function collectMeasurements({ dist, root, rounds, samplesPerRound }) {
   const { GlobalPoolRuntime, providerModelKey } = await import(dist + "src/runtime/pool-runtime.js");
 
   const providerEnv = "SF_GATEWAY_BENCH_PROVIDER_TOKEN";
+  const previousProviderEnv = process.env[providerEnv];
   process.env[providerEnv] = mock.token;
   const absentEnv = "SF_GATEWAY_BENCH_ABSENT_" + randomUUID().replace(/-/g, "").slice(0, 8).toUpperCase();
   delete process.env[absentEnv];
@@ -577,6 +639,7 @@ async function collectMeasurements({ dist, root, rounds, samplesPerRound }) {
     const kernel = createFactoryKernel({ homeDir: path.join(root, "factory-home"), autoSeedDefaultFactory: false });
     const factory = kernel.registry.createManaged({ id: "bench-factory", preset: "minimal" });
     const server = await startFactoryServer({ kernel, port: 0, writeDescriptor: false });
+    canaries.push(server.token);
     const streamUrl = (runId, afterSeq) =>
       `${server.url}/api/v1/factories/${factory.id}/traces/${runId}/stream?projectId=demo&afterSeq=${afterSeq}`;
     const openStream = async (runId, { afterSeq = 0, lastEventId } = {}) => {
@@ -598,7 +661,10 @@ async function collectMeasurements({ dist, root, rounds, samplesPerRound }) {
       return response.json();
     };
 
-    const reassembly = { protocol: { literalStreamGapEventPresent: false } };
+    const sourceProbe = probeStreamGapSource(streamSourceDir(dist));
+    const reassembly = {
+      protocol: { literalStreamGapEventPresent: sourceProbe.found, sourceProbe },
+    };
     try {
       const unauthorizedStream = await fetch(streamUrl("run-slow", 0), {
         headers: { accept: "text/event-stream" }, redirect: "error", signal: AbortSignal.timeout(5000),
@@ -624,9 +690,12 @@ async function collectMeasurements({ dist, root, rounds, samplesPerRound }) {
       );
       const slowIds = traceIds(slow.collector.frames);
       const slowCounts = countIds(slowIds);
+      const slowCoverage = parseFrameData(coverageFrame(slow.collector.frames));
+      const overflowGaps = Array.isArray(slowCoverage?.gaps) ? slowCoverage.gaps : [];
       reassembly.slowConsumer = {
         events: 40, received: slowCounts.unique, lost: Math.max(0, 40 - slowCounts.unique),
         duplicates: slowCounts.duplicates, coverageReceived: coverageFrame(slow.collector.frames) !== null,
+        overflowGaps,
       };
       slow.controller.abort();
 
@@ -694,7 +763,10 @@ async function collectMeasurements({ dist, root, rounds, samplesPerRound }) {
       };
       gapStream.controller.abort();
       resumed.controller.abort();
-      reassembly.overflowInducedGapImplemented = false;
+      const overflowSignalObserved = overflowGaps.length > 0;
+      reassembly.protocol.overflowSignalObserved = overflowSignalObserved;
+      reassembly.overflowInducedGapImplemented =
+        reassembly.protocol.literalStreamGapEventPresent || overflowSignalObserved;
     } finally {
       await server.close();
     }
@@ -770,12 +842,8 @@ async function collectMeasurements({ dist, root, rounds, samplesPerRound }) {
       return { id, status: reply.status, requestId: reply.payload?.requestId ?? null };
     }));
     const ledgerFile = path.join(root, "gateway-home", "pa-v0.11", "ledger.json");
-    const store = JSON.parse(fs.readFileSync(ledgerFile, "utf8"));
-    const entryCounts = new Map();
-    for (const entry of store.entries ?? []) {
-      if (!writeIds.includes(entry.requirementId)) continue;
-      entryCounts.set(entry.requirementId, (entryCounts.get(entry.requirementId) ?? 0) + 1);
-    }
+    const snapshot = readLedgerSnapshot(ledgerFile, writeIds);
+    const { store, entryCounts } = snapshot;
     const acceptedWrites = writeReplies.filter(reply => reply.status === 200).length;
     const lost = writeIds.filter(id => !entryCounts.has(id)).length;
     const duplicates = [...entryCounts.values()].reduce((total, count) => total + (count - 1), 0) +
@@ -784,15 +852,20 @@ async function collectMeasurements({ dist, root, rounds, samplesPerRound }) {
       const entry = (store.entries ?? []).find(candidate => candidate.requirementId === id);
       return entry.events.some((event, index) => event.seq !== index + 1);
     }).length;
-    const replay = await gw.send(gw.envelope("bench-write-replay", submitBody(writeIds[0])));
-    const replayEntries = [...entryCounts.values()].length;
+    const replayProbe = await probeIdempotentReplay({
+      sendReplay: () => gw.send(gw.envelope("bench-write-replay", submitBody(writeIds[0]))),
+      ledgerFile, requirementId: writeIds[0], requirementIds: writeIds,
+    });
     const stability = {
       retryAmplification,
       integrity: {
         submitted: INTEGRITY_WRITES, accepted: acceptedWrites, lost, duplicates,
         nonContiguousEventSequences: nonContiguous,
-        idempotentReplay: replay.status === 200 && (store.entries ?? []).filter(entry => entry.requirementId === writeIds[0]).length === 1,
-        entriesAfterReplay: replayEntries,
+        idempotentReplay: replayProbe.idempotentReplay,
+        replayStatus: replayProbe.replayStatus,
+        entriesBeforeReplay: replayProbe.entriesBeforeReplay,
+        entriesAfterReplay: replayProbe.entriesAfterReplay,
+        replayedEntryCount: replayProbe.replayedEntryCount,
       },
     };
 
@@ -836,6 +909,8 @@ async function collectMeasurements({ dist, root, rounds, samplesPerRound }) {
       providerStats: { requests: mock.stats.requests, unauthorized: mock.stats.unauthorized },
     };
   } finally {
+    if (previousProviderEnv === undefined) delete process.env[providerEnv];
+    else process.env[providerEnv] = previousProviderEnv;
     await gw.server.close();
     await mock.close();
   }
@@ -965,6 +1040,28 @@ export function analyzeResult(result) {
   for (const key of ["unsupportedRouteAccepted", "unauthorizedAccepted", "silentFallbackSuccesses", "tokenLeaks"]) {
     requireInteger(hard[key], `hardMetrics.${key}`);
   }
+  if (!Array.isArray(hard.probes) || hard.probes.length === 0) {
+    throw new InvalidEvidence("hardMetrics.probes must be a non-empty array");
+  }
+  const probeCategories = {
+    unsupported_route: "unsupportedRouteAccepted",
+    unauthorized: "unauthorizedAccepted",
+    silent_fallback: "silentFallbackSuccesses",
+  };
+  const derivedCounters = { unsupportedRouteAccepted: 0, unauthorizedAccepted: 0, silentFallbackSuccesses: 0 };
+  for (const probe of hard.probes) {
+    if (!probe || typeof probe !== "object" || typeof probe.id !== "string" || !probe.id ||
+        typeof probe.accepted !== "boolean" || typeof probe.category !== "string" ||
+        !Object.hasOwn(probeCategories, probe.category)) {
+      throw new InvalidEvidence("invalid hardMetrics.probes entry");
+    }
+    if (probe.accepted) derivedCounters[probeCategories[probe.category]] += 1;
+  }
+  for (const [key, derived] of Object.entries(derivedCounters)) {
+    if (hard[key] !== derived) {
+      throw new InvalidEvidence(`hardMetrics.${key} (${hard[key]}) does not match accepted probes (${derived})`);
+    }
+  }
 
   const reassembly = result.reassembly;
   if (!reassembly || typeof reassembly !== "object") throw new InvalidEvidence("missing reassembly");
@@ -995,6 +1092,9 @@ export function analyzeResult(result) {
     requireInteger(stability.integrity[key], `stability.integrity.${key}`);
   }
   if (typeof stability.integrity.idempotentReplay !== "boolean") throw new InvalidEvidence("stability.integrity.idempotentReplay must be a boolean");
+  for (const key of ["replayStatus", "entriesBeforeReplay", "entriesAfterReplay", "replayedEntryCount"]) {
+    if (stability.integrity[key] !== undefined) requireInteger(stability.integrity[key], `stability.integrity.${key}`);
+  }
   if (!Number.isFinite(stability.retryAmplification.healthy) || !Number.isFinite(stability.retryAmplification.singleFault)) {
     throw new InvalidEvidence("stability.retryAmplification must be finite");
   }
@@ -1083,11 +1183,19 @@ export async function runGatewayBench(options = {}) {
       result.hardMetrics.tokenLeaks += serializedLeaks;
       text = redact(JSON.stringify(result, null, 2) + "\n", measured.canaries);
     }
-    const analysis = analyzeResult(result);
+    let analysis = analyzeResult(result);
     result.gate = analysis.gate;
+    let summaryText = formatSummary(result, analysis);
+    const summaryLeaks = measured.canaries.filter(canary => canary && summaryText.includes(canary)).length;
+    if (summaryLeaks > 0) {
+      result.hardMetrics.tokenLeaks += summaryLeaks;
+      analysis = analyzeResult(result);
+      result.gate = analysis.gate;
+      summaryText = formatSummary(result, analysis);
+    }
     text = redact(JSON.stringify(result, null, 2) + "\n", measured.canaries);
     if (options.out) fs.writeFileSync(path.join(options.out, "result.json"), text);
-    return { result, analysis, text };
+    return { result, analysis, text, summary: redact(summaryText, measured.canaries) };
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -1131,8 +1239,8 @@ async function main(argv) {
         return 2;
       }
       fs.mkdirSync(outDir, { recursive: true });
-      const { result, analysis } = await runGatewayBench({ out: outDir });
-      console.log(formatSummary(result, analysis));
+      const { analysis, summary } = await runGatewayBench({ out: outDir });
+      console.log(summary);
       console.log(`result=${path.join(outDir, "result.json")}`);
       return analysis.gate.status === "pass" ? 0 : 1;
     }

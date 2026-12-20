@@ -12,9 +12,16 @@ const repoRoot = path.resolve(path.dirname(scriptPath), "..", "..", "..");
 const {
   SCHEMA_VERSION, PROFILE, CONCURRENCIES, P95_LIMITS_MS, DEFAULT_ROUNDS, DEFAULT_SAMPLES_PER_ROUND,
   InvalidEvidence, percentile, summarizeSamples, analyzeResult, runGatewayBench,
+  probeIdempotentReplay, probeStreamGapSource,
 } = await import(scriptUrl.href);
 
 const SAMPLES_PER_CONCURRENCY = DEFAULT_ROUNDS * DEFAULT_SAMPLES_PER_ROUND;
+
+function syntheticProbes(accepted: Record<string, number> = {}) {
+  return ["unsupported_route", "unauthorized", "silent_fallback"].map(category => ({
+    id: `${category}_probe`, category, expected: "rejected", accepted: (accepted[category] ?? 0) > 0,
+  }));
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function syntheticResult(overrides: Record<string, unknown> = {}): any {
@@ -61,7 +68,8 @@ function syntheticResult(overrides: Record<string, unknown> = {}): any {
       integrity: { lost: 0, duplicates: 0, nonContiguousEventSequences: 0, idempotentReplay: true },
     },
     hardMetrics: {
-      unsupportedRouteAccepted: 0, unauthorizedAccepted: 0, silentFallbackSuccesses: 0, tokenLeaks: 0, probes: [],
+      unsupportedRouteAccepted: 0, unauthorizedAccepted: 0, silentFallbackSuccesses: 0, tokenLeaks: 0,
+      probes: syntheticProbes(),
     },
     gaps: [],
     ...overrides,
@@ -124,12 +132,80 @@ test("analysis recomputes summaries and rejects unusable evidence", () => {
     ...base,
     reassembly: { ...base.reassembly, slowConsumer: { lost: 0, duplicates: -1 } },
   }), InvalidEvidence);
+
+  const tamperedProbe = structuredClone(base);
+  tamperedProbe.hardMetrics.probes[0].accepted = true;
+  assert.throws(() => analyzeResult(tamperedProbe), InvalidEvidence);
+
+  const counterWithoutProbe = structuredClone(base);
+  counterWithoutProbe.hardMetrics.unauthorizedAccepted = 1;
+  assert.throws(() => analyzeResult(counterWithoutProbe), InvalidEvidence);
+
+  const noProbes = structuredClone(base);
+  noProbes.hardMetrics.probes = [];
+  assert.throws(() => analyzeResult(noProbes), InvalidEvidence);
+});
+
+test("replay integrity re-reads the ledger after the replay request", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-bench-replay-"));
+  try {
+    const ledgerFile = path.join(dir, "ledger.json");
+    const ids = ["bench-write-0", "bench-write-1"];
+    const baseEntries = ids.map(id => ({ requirementId: id, events: [{ seq: 1 }] }));
+    const writeLedger = (entries: unknown[]) => fs.writeFileSync(ledgerFile, JSON.stringify({ entries }));
+    writeLedger(baseEntries);
+
+    const healthy = await probeIdempotentReplay({
+      sendReplay: async () => ({ status: 200 }),
+      ledgerFile, requirementId: "bench-write-0", requirementIds: ids,
+    });
+    assert.equal(healthy.idempotentReplay, true);
+    assert.equal(healthy.entriesBeforeReplay, 2);
+    assert.equal(healthy.entriesAfterReplay, 2);
+    assert.equal(healthy.replayedEntryCount, 1);
+
+    const duplicated = await probeIdempotentReplay({
+      sendReplay: async () => {
+        writeLedger([...baseEntries, { requirementId: "bench-write-0", events: [{ seq: 1 }] }]);
+        return { status: 200 };
+      },
+      ledgerFile, requirementId: "bench-write-0", requirementIds: ids,
+    });
+    assert.equal(duplicated.idempotentReplay, false);
+    assert.equal(duplicated.entriesBeforeReplay, 2);
+    assert.equal(duplicated.entriesAfterReplay, 3);
+    assert.equal(duplicated.replayedEntryCount, 2);
+
+    const rejected = await probeIdempotentReplay({
+      sendReplay: async () => ({ status: 409 }),
+      ledgerFile, requirementId: "bench-write-0", requirementIds: ids,
+    });
+    assert.equal(rejected.idempotentReplay, false);
+    assert.equal(rejected.replayStatus, 409);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("stream gap source probe reports a literal gap event only when the source declares one", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gateway-bench-source-"));
+  try {
+    fs.mkdirSync(path.join(dir, "trace"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "trace", "http.ts"), "const event = \"progress\";\n");
+    assert.deepEqual(probeStreamGapSource(dir), { found: false, scanned: ["trace/http.ts"] });
+    fs.writeFileSync(path.join(dir, "trace", "store.ts"), "const event = \"stream_gap\";\n");
+    assert.deepEqual(probeStreamGapSource(dir), { found: true, scanned: ["trace/http.ts", "trace/store.ts"] });
+    assert.deepEqual(probeStreamGapSource(path.join(dir, "missing")), { found: false, scanned: [] });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the gate fails closed on hard metrics, missing overflow signal and inconsistent reports", () => {
   const leaked = analyzeResult(syntheticResult({
     hardMetrics: {
-      unsupportedRouteAccepted: 0, unauthorizedAccepted: 1, silentFallbackSuccesses: 0, tokenLeaks: 0, probes: [],
+      unsupportedRouteAccepted: 0, unauthorizedAccepted: 1, silentFallbackSuccesses: 0, tokenLeaks: 0,
+      probes: syntheticProbes({ unauthorized: 1 }),
     },
   }));
   assert.equal(leaked.gate.status, "fail");
@@ -144,7 +220,8 @@ test("the gate fails closed on hard metrics, missing overflow signal and inconsi
 
   const misreported = analyzeResult(syntheticResult({
     hardMetrics: {
-      unsupportedRouteAccepted: 1, unauthorizedAccepted: 0, silentFallbackSuccesses: 0, tokenLeaks: 0, probes: [],
+      unsupportedRouteAccepted: 1, unauthorizedAccepted: 0, silentFallbackSuccesses: 0, tokenLeaks: 0,
+      probes: syntheticProbes({ unsupported_route: 1 }),
     },
     gate: { status: "pass" },
   }));
@@ -162,12 +239,22 @@ test("the analyze CLI separates pass, threshold failure and unusable evidence", 
     const failing = path.join(dir, "fail.json");
     fs.writeFileSync(failing, JSON.stringify(syntheticResult({
       hardMetrics: {
-        unsupportedRouteAccepted: 0, unauthorizedAccepted: 0, silentFallbackSuccesses: 1, tokenLeaks: 0, probes: [],
+        unsupportedRouteAccepted: 0, unauthorizedAccepted: 0, silentFallbackSuccesses: 1, tokenLeaks: 0,
+        probes: syntheticProbes({ silent_fallback: 1 }),
       },
     })));
     const failRun = cli(["--analyze", failing]);
     assert.equal(failRun.status, 1, failRun.stderr);
     assert.match(failRun.stdout, /gate status=fail/);
+
+    const inconsistent = structuredClone(syntheticResult());
+    inconsistent.hardMetrics.probes[0].accepted = true;
+    inconsistent.reassembly.overflowInducedGapImplemented = true;
+    const inconsistentFile = path.join(dir, "inconsistent.json");
+    fs.writeFileSync(inconsistentFile, JSON.stringify(inconsistent));
+    const inconsistentRun = cli(["--analyze", inconsistentFile]);
+    assert.equal(inconsistentRun.status, 2, inconsistentRun.stdout);
+    assert.match(inconsistentRun.stderr, /does not match accepted probes/);
 
     const broken = path.join(dir, "broken.json");
     fs.writeFileSync(broken, "{ not json");
@@ -221,7 +308,17 @@ test("a reduced real run keeps every hard metric at zero and analyses cleanly", 
     result.stability.integrity.nonContiguousEventSequences,
   ], [0, 0, 0]);
   assert.equal(result.stability.integrity.idempotentReplay, true);
+  assert.equal(result.stability.integrity.replayStatus, 200);
+  assert.equal(result.stability.integrity.entriesBeforeReplay, 20);
+  assert.equal(result.stability.integrity.entriesAfterReplay, 20);
+  assert.equal(result.stability.integrity.replayedEntryCount, 1);
   assert.equal(result.stability.retryAmplification.healthy, 1);
+  assert.equal(result.hardMetrics.probes.length, 14);
+  assert.equal(result.reassembly.protocol.literalStreamGapEventPresent, false);
+  assert.equal(result.reassembly.protocol.sourceProbe.found, false);
+  assert.ok(result.reassembly.protocol.sourceProbe.scanned.length > 0);
+  assert.equal(result.reassembly.overflowInducedGapImplemented, false);
+  assert.match(text, /"idempotentReplay": true/);
 
   const failed = analysis.gate.checks
     .filter((check: { id: string; passed: boolean }) => !check.passed)
