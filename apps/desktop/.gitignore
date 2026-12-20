@@ -4,6 +4,9 @@ dist/
 *.tsbuildinfo
 *.log
 
+# M2-06 NSIS bundle evidence (never commit installer binaries or manifests)
+dist-bundle/
+
 # Rust / Tauri build outputs
 src-tauri/target/
 target-tray-smoke/

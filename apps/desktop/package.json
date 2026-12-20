@@ -12,6 +12,7 @@
     "dev": "vite",
     "build:web": "vite build",
     "build": "pnpm exec tauri build --no-bundle",
+    "bundle:win": "node scripts/package-win.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
