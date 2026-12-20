@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -976,4 +977,315 @@ test("C2 command dispatch is read-only and rejects unexpected fields", async t =
   assert.equal(afterDelivery.items[0]?.delivered.verified, true);
   assert.equal(afterDelivery.items[0]?.orderUpdated.verified, false);
   assert.equal(afterDelivery.items[0]?.execution.verified, false);
+});
+
+test("C2 order updates must bind to the adjustment revision interval and unchanged adjustments never verify", () => {
+  const f1: GoalFields = {
+    title: GOAL_TITLE,
+    owner: OWNER,
+    acceptance: ACCEPTANCE,
+    priority: 10,
+    constraints: [ORIGINAL_CONSTRAINT],
+  };
+  const f2: GoalFields = { ...f1, title: "修订二标题" };
+  const f3: GoalFields = { ...f2, title: "修订三标题" };
+  const revisions = [
+    { goalId: GOAL_ID, revision: 1, fields: f1 },
+    { goalId: GOAL_ID, revision: 2, fields: f2 },
+    { goalId: GOAL_ID, revision: 3, fields: f3 },
+  ];
+  const goalAt = (revision: number, fields: GoalFields) => ({
+    id: GOAL_ID,
+    revision,
+    previousRevision: revision > 1 ? revision - 1 : null,
+    ...fields,
+    decider: DECIDER,
+    source: "direction_adjustment" as const,
+    recordedAt: "2026-12-21T00:00:00Z",
+  });
+  const writeInterfaces = (["delivery", "order_update", "execution"] as const).map((channel) => ({
+    id: `iface-${channel}`,
+    channel,
+    available: true,
+    reason: null,
+    checkedAt: "2026-12-21T00:00:00Z",
+    sourceRef: "synthetic:write-interface",
+    synthetic: true,
+  }));
+  const base: AdjustmentExecutionInputs = {
+    adjustments: [],
+    goals: [],
+    revisions,
+    tasks: [],
+    deliveryReceipts: [],
+    orderUpdates: [],
+    executionReceipts: [],
+    writeInterfaces,
+  };
+
+  const mismatch = deriveAdjustmentExecution({
+    ...base,
+    adjustments: [
+      {
+        adjustmentId: "adj-recorded",
+        goalId: GOAL_ID,
+        baseRevision: 1,
+        resultRevision: 2,
+        decider: DECIDER,
+        createdAt: "2026-12-21T00:00:00Z",
+        confirmationKind: "recorded",
+      },
+    ],
+    goals: [goalAt(2, f2)],
+    orderUpdates: [
+      {
+        id: "update-r2-r3",
+        adjustmentId: "adj-recorded",
+        goalId: GOAL_ID,
+        before: f2,
+        after: f3,
+        beforeRevision: 2,
+        afterRevision: 3,
+        updatedAt: "2026-12-21T00:02:00Z",
+        decider: DECIDER,
+        sourceRef: "synthetic:goal-record",
+        synthetic: true,
+      },
+    ],
+  });
+  const mismatchItem = mismatch.items[0];
+  assert.ok(mismatchItem);
+  assert.equal(mismatchItem.orderUpdated.state, "error");
+  assert.equal(mismatchItem.orderUpdated.verified, false);
+  assert.equal(mismatchItem.orderUpdated.reason, "order_update_revision_mismatch");
+  assert.deepEqual(mismatchItem.orderUpdated.update?.changedFields, ["title"]);
+  assert.equal(mismatch.counts.orderUpdated, 0);
+  assert.deepEqual(
+    mismatch.exceptions.map((entry) => [entry.kind, entry.identity]),
+    [["order_update_revision_mismatch", "orderUpdate:update-r2-r3"]],
+  );
+
+  const unchanged = deriveAdjustmentExecution({
+    ...base,
+    adjustments: [
+      {
+        adjustmentId: "adj-unchanged",
+        goalId: GOAL_ID,
+        baseRevision: 1,
+        resultRevision: 1,
+        decider: DECIDER,
+        createdAt: "2026-12-21T00:00:00Z",
+        confirmationKind: "unchanged",
+      },
+    ],
+    goals: [goalAt(1, f1)],
+    orderUpdates: [
+      {
+        id: "update-unchanged",
+        adjustmentId: "adj-unchanged",
+        goalId: GOAL_ID,
+        before: f1,
+        after: f2,
+        beforeRevision: 1,
+        afterRevision: 2,
+        updatedAt: "2026-12-21T00:02:00Z",
+        decider: DECIDER,
+        sourceRef: "synthetic:goal-record",
+        synthetic: true,
+      },
+    ],
+  });
+  const unchangedItem = unchanged.items[0];
+  assert.ok(unchangedItem);
+  assert.equal(unchangedItem.orderUpdated.state, "error");
+  assert.equal(unchangedItem.orderUpdated.verified, false);
+  assert.equal(unchangedItem.orderUpdated.reason, "order_update_no_change");
+  assert.deepEqual(unchangedItem.orderUpdated.update?.changedFields, ["title"]);
+  assert.equal(unchanged.counts.orderUpdated, 0);
+  assert.deepEqual(
+    unchanged.exceptions.map((entry) => [entry.kind, entry.identity]),
+    [["order_update_no_change", "orderUpdate:update-unchanged"]],
+  );
+
+  const recorded = deriveAdjustmentExecution({
+    ...base,
+    adjustments: [
+      {
+        adjustmentId: "adj-ok",
+        goalId: GOAL_ID,
+        baseRevision: 1,
+        resultRevision: 2,
+        decider: DECIDER,
+        createdAt: "2026-12-21T00:00:00Z",
+        confirmationKind: "recorded",
+      },
+    ],
+    goals: [goalAt(2, f2)],
+    orderUpdates: [
+      {
+        id: "update-ok",
+        adjustmentId: "adj-ok",
+        goalId: GOAL_ID,
+        before: f1,
+        after: f2,
+        beforeRevision: 1,
+        afterRevision: 2,
+        updatedAt: "2026-12-21T00:02:00Z",
+        decider: DECIDER,
+        sourceRef: "synthetic:goal-record",
+        synthetic: true,
+      },
+    ],
+  });
+  const recordedItem = recorded.items[0];
+  assert.ok(recordedItem);
+  assert.equal(recordedItem.orderUpdated.state, "verified");
+  assert.equal(recordedItem.orderUpdated.verified, true);
+  assert.equal(recordedItem.orderUpdated.reason, null);
+  assert.deepEqual(recordedItem.orderUpdated.update?.changedFields, ["title"]);
+  assert.equal(recorded.counts.orderUpdated, 1);
+});
+
+test("C2 write interface ordering compares parsed instants and fails closed on unparseable checkedAt", () => {
+  const iface = (
+    id: string,
+    channel: AdjustmentWriteChannel,
+    available: boolean,
+    checkedAt: string,
+    reason: string | null = null,
+  ) => ({
+    id,
+    channel,
+    available,
+    reason,
+    checkedAt,
+    sourceRef: "synthetic:write-interface",
+    synthetic: true,
+  });
+  const base: AdjustmentExecutionInputs = {
+    adjustments: [],
+    goals: [],
+    revisions: [],
+    tasks: [],
+    deliveryReceipts: [],
+    orderUpdates: [],
+    executionReceipts: [],
+    writeInterfaces: [],
+  };
+
+  const mixed = deriveAdjustmentExecution({
+    ...base,
+    writeInterfaces: [
+      iface("iface-offset-early", "delivery", false, "2026-12-21T00:00:00+08:00", "较早偏移"),
+      iface("iface-utc-late", "delivery", true, "2026-12-20T17:00:00Z"),
+    ],
+  });
+  const delivery = mixed.writeInterface.find((entry) => entry.channel === "delivery");
+  assert.ok(delivery);
+  assert.equal(delivery.state, "available");
+  assert.equal(delivery.available, true);
+  assert.equal(delivery.checkedAt, "2026-12-20T17:00:00Z");
+
+  const reversed = deriveAdjustmentExecution({
+    ...base,
+    writeInterfaces: [
+      iface("iface-utc-late", "delivery", true, "2026-12-20T17:00:00Z"),
+      iface("iface-offset-early", "delivery", false, "2026-12-21T00:00:00+08:00", "较早偏移"),
+    ],
+  });
+  assert.deepEqual(reversed.writeInterface, mixed.writeInterface);
+
+  const tied = deriveAdjustmentExecution({
+    ...base,
+    writeInterfaces: [
+      iface("iface-tie-1", "execution", true, "2026-12-20T17:00:00Z"),
+      iface("iface-tie-2", "execution", false, "2026-12-21T01:00:00+08:00", "同刻后写记录"),
+    ],
+  });
+  const execution = tied.writeInterface.find((entry) => entry.channel === "execution");
+  assert.ok(execution);
+  assert.equal(execution.state, "unavailable");
+  assert.equal(execution.checkedAt, "2026-12-21T01:00:00+08:00");
+  assert.equal(execution.reason, "同刻后写记录");
+
+  const invalid = deriveAdjustmentExecution({
+    ...base,
+    writeInterfaces: [
+      iface("iface-valid", "order_update", true, "2026-12-20T17:00:00Z"),
+      iface("iface-invalid-text", "order_update", false, "not-a-timestamp", "非法文本"),
+      iface("iface-invalid-date", "order_update", false, "2026-13-40T99:00:00Z", "非法日历"),
+    ],
+  });
+  const orderUpdate = invalid.writeInterface.find((entry) => entry.channel === "order_update");
+  assert.ok(orderUpdate);
+  assert.equal(orderUpdate.state, "available");
+  assert.equal(orderUpdate.checkedAt, "2026-12-20T17:00:00Z");
+
+  const allInvalid = deriveAdjustmentExecution({
+    ...base,
+    writeInterfaces: [iface("iface-only-bad", "delivery", true, "2026-13-40T99:00:00Z")],
+  });
+  const unknownDelivery = allInvalid.writeInterface.find((entry) => entry.channel === "delivery");
+  assert.ok(unknownDelivery);
+  assert.equal(unknownDelivery.state, "unknown");
+  assert.equal(unknownDelivery.available, null);
+  assert.equal(unknownDelivery.checkedAt, null);
+});
+
+test("CLI maps unknown adjustment and goal mismatch to registered error codes", t => {
+  const dir = mkdtempSync(join(tmpdir(), "pa-cli-adjustment-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
+  const store = new Store(dir);
+  let adjustmentId: string;
+  try {
+    seedGoal(store);
+    adjustmentId = seedConfirmedAdjustment(store).adjustmentId;
+  } finally {
+    store.close();
+  }
+  const cli = join(import.meta.dirname, "../src/cli.ts");
+  const runCli = (command: Record<string, unknown>) => {
+    try {
+      const stdout = execFileSync(process.execPath, [cli], {
+        input: `${JSON.stringify(command)}\n`,
+        env: { ...process.env, PA_HOME: dir },
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      return { status: 0, stdout, stderr: "" };
+    } catch (error) {
+      const failed = error as { status?: number | null; stdout?: string; stderr?: string };
+      return {
+        status: failed.status ?? null,
+        stdout: String(failed.stdout ?? ""),
+        stderr: String(failed.stderr ?? ""),
+      };
+    }
+  };
+  const receipt = (id: string, forAdjustment: string, goalId: string) => ({
+    op: "deliveryReceipt",
+    id,
+    adjustmentId: forAdjustment,
+    goalId,
+    recipient: OWNER,
+    deliveredAt: "2026-12-21T00:01:00Z",
+    sourceRef: "synthetic:delivery-notice",
+    synthetic: true,
+  });
+
+  const unknown = runCli(receipt("cli-unknown", "adj-missing", GOAL_ID));
+  assert.equal(unknown.status, 1);
+  assert.equal(unknown.stderr.trim(), JSON.stringify({ error: "unknown_adjustment" }));
+
+  const mismatch = runCli(receipt("cli-mismatch", adjustmentId, "other-goal"));
+  assert.equal(mismatch.status, 1);
+  assert.equal(mismatch.stderr.trim(), JSON.stringify({ error: "goal_mismatch" }));
+
+  const invalid = runCli(receipt("cli-invalid", adjustmentId, "bad goal"));
+  assert.equal(invalid.status, 1);
+  assert.equal(invalid.stderr.trim(), JSON.stringify({ error: "invalid_or_unavailable" }));
+
+  const ok = runCli(receipt("cli-ok", adjustmentId, GOAL_ID));
+  assert.equal(ok.status, 0);
+  assert.equal(JSON.parse(ok.stdout).id, "cli-ok");
 });

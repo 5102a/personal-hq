@@ -211,6 +211,16 @@ describe("OverviewSection KR1.5 operating home (B1)", () => {
       "spatial-lead-synthetic",
     );
 
+    expect(screen.getByTestId("operating-home-focus-delivery-value")).toHaveTextContent(
+      "PICO 本地影音首版",
+    );
+    expect(screen.getByTestId("operating-home-focus-delivery")).toHaveTextContent(
+      "focusId=focus-pico-local-av",
+    );
+    expect(screen.getByTestId("operating-home-focus-delivery")).toHaveTextContent(
+      "taskId=pico-local-av",
+    );
+
     const stale = screen.getByTestId("operating-stale-source-synthetic-device-farm");
     expect(stale).toHaveTextContent("state=stale");
     expect(stale).toHaveTextContent("2026-12-20T08:00:00Z");
@@ -222,6 +232,10 @@ describe("OverviewSection KR1.5 operating home (B1)", () => {
     expect(detail).toHaveTextContent("待决定事项记录");
     expect(detail).toHaveTextContent("state=fresh");
     expect(detail).toHaveTextContent("2026-12-20T09:20:00Z");
+    expect(detail).toHaveTextContent(
+      "locator=https://synthetic.invalid/decisions/decision-ad-stream",
+    );
+    expect(detail.querySelector("a")).toBeNull();
   });
 
   it("renders fail-closed unknown answers when sources are missing or unreachable", async () => {
@@ -233,6 +247,7 @@ describe("OverviewSection KR1.5 operating home (B1)", () => {
       label: null,
       kind: null,
       goalId: null,
+      locator: null,
       state: "unknown" as const,
       lastCheckedAt: null,
       synthetic: null,
@@ -245,6 +260,15 @@ describe("OverviewSection KR1.5 operating home (B1)", () => {
       sourceRefs: ["missing-source-ref"],
       sources: [missingSource],
       goalId: null,
+      title: null,
+      owner: null,
+    };
+    unknownView.home.focusDelivery = {
+      status: "unknown",
+      sourceRefs: ["missing-source-ref"],
+      sources: [missingSource],
+      focusId: null,
+      taskId: null,
       title: null,
       owner: null,
     };
@@ -301,6 +325,12 @@ describe("OverviewSection KR1.5 operating home (B1)", () => {
     expect(card).toHaveTextContent("数据来源：未知（unknown）");
     expect(screen.getByTestId("operating-home-current-goal-value")).not.toHaveTextContent(
       "Spatial Workbench 支持跨设备观看",
+    );
+    expect(screen.getByTestId("operating-home-focus-delivery-value")).toHaveTextContent(
+      "unknown（待核对）",
+    );
+    expect(screen.getByTestId("operating-home-focus-delivery-value")).not.toHaveTextContent(
+      "PICO 本地影音首版",
     );
     expect(screen.getByTestId("operating-home-progress-value")).toHaveTextContent("unknown（待核对）");
     expect(screen.getByTestId("operating-home-blocker-value")).toHaveTextContent("unknown（待核对）");

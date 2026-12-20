@@ -49,6 +49,7 @@ function seedB1(store: Store, synthetic = true) {
     state: "fresh",
     lastCheckedAt: "2026-12-20T09:00:00Z",
     goalId: GOAL_ID,
+    locator: "synthetic/receipts/focus-001",
     synthetic,
   });
   store.record({
@@ -69,6 +70,7 @@ function seedB1(store: Store, synthetic = true) {
     state: "fresh",
     lastCheckedAt: "2026-12-20T09:20:00Z",
     goalId: GOAL_ID,
+    locator: "https://example.invalid/decisions/decision-ad-stream",
     synthetic,
   });
   store.record({
@@ -225,6 +227,17 @@ test("B1 operating home answers the five questions with clickable sources and st
   assert.deepEqual(goal.sourceRefs, ["synthetic-focus-001", `goal-record:${GOAL_ID}`]);
   assert.ok(goal.sources.every((source) => source.found));
   assert.equal(goal.sources[0]?.lastCheckedAt, "2026-12-20T09:00:00Z");
+  assert.equal(goal.sources[0]?.locator, "synthetic/receipts/focus-001");
+
+  const focus = view.home.focusDelivery;
+  assert.equal(focus.status, "known");
+  assert.equal(focus.focusId, "focus-pico-local-av");
+  assert.equal(focus.taskId, "pico-local-av");
+  assert.equal(focus.title, "PICO 本地影音首版");
+  assert.equal(focus.owner, "spatial-device-worker-synthetic");
+  assert.deepEqual(focus.sourceRefs, ["synthetic-focus-001"]);
+  assert.equal(focus.sources[0]?.id, "synthetic-focus-001");
+  assert.equal(focus.sources[0]?.locator, "synthetic/receipts/focus-001");
 
   assert.equal(view.home.progressEvidence.status, "known");
   assert.deepEqual(view.home.progressEvidence.items, [
@@ -254,6 +267,10 @@ test("B1 operating home answers the five questions with clickable sources and st
   assert.equal(view.home.pendingDecision.decisionId, "decision-ad-stream");
   assert.equal(view.home.pendingDecision.title, "是否允许 AD 串流降级到旧版协议");
   assert.equal(view.home.pendingDecision.sourceRef, "synthetic-decision-001");
+  assert.equal(
+    view.home.pendingDecision.sources[0]?.locator,
+    "https://example.invalid/decisions/decision-ad-stream",
+  );
 
   assert.equal(view.home.staleSources.length, 1);
   const stale = view.home.staleSources[0];
@@ -364,6 +381,11 @@ test("missing or unreachable sources fail closed to unknown while stale sources 
   assert.equal(empty.home.currentGoal.status, "unknown");
   assert.equal(empty.home.currentGoal.goalId, null);
   assert.equal(empty.home.currentGoal.title, null);
+  assert.equal(empty.home.focusDelivery.status, "unknown");
+  assert.equal(empty.home.focusDelivery.focusId, null);
+  assert.equal(empty.home.focusDelivery.taskId, null);
+  assert.equal(empty.home.focusDelivery.title, null);
+  assert.equal(empty.home.focusDelivery.owner, null);
   assert.deepEqual(empty.home.progressEvidence.items, []);
   assert.equal(empty.home.blocker.title, null);
   assert.equal(empty.home.nextStep.text, null);
@@ -425,6 +447,11 @@ test("missing or unreachable sources fail closed to unknown while stale sources 
   assert.equal(missing.home.currentGoal.goalId, null);
   assert.equal(missing.home.currentGoal.owner, null);
   assert.equal(missing.home.currentGoal.sources[0]?.found, false);
+  assert.equal(missing.home.focusDelivery.status, "unknown");
+  assert.equal(missing.home.focusDelivery.focusId, null);
+  assert.equal(missing.home.focusDelivery.taskId, null);
+  assert.equal(missing.home.focusDelivery.title, null);
+  assert.equal(missing.home.focusDelivery.owner, null);
   assert.equal(missing.home.progressEvidence.status, "unknown");
   assert.deepEqual(missing.home.progressEvidence.items, []);
   assert.equal(missing.home.nextStep.status, "unknown");
@@ -477,6 +504,9 @@ test("missing or unreachable sources fail closed to unknown while stale sources 
   assert.equal(staleView.home.currentGoal.goalId, GOAL_ID);
   assert.equal(staleView.home.currentGoal.sources[0]?.state, "stale");
   assert.equal(staleView.home.currentGoal.sources[0]?.lastCheckedAt, null);
+  assert.equal(staleView.home.focusDelivery.status, "stale");
+  assert.equal(staleView.home.focusDelivery.title, "过期来源重点交付");
+  assert.equal(staleView.home.focusDelivery.focusId, "focus-stale");
   assert.equal(staleView.home.pendingDecision.status, "stale");
   assert.equal(staleView.home.pendingDecision.title, "引用过期来源的待决定事项");
   assert.equal(staleView.home.staleSources[0]?.lastCheckedAt, null);
@@ -613,6 +643,42 @@ test("commands.execute dispatches operatingView and record ops while preserving 
   assert.equal(view.tree.counts.tasks, 2);
   assert.equal(view.tree.unassignedTasks[0]?.id, "orphan");
 
+  await execute(store, {
+    op: "unassignedTask",
+    id: "orphan-null",
+    title: "Orphan null",
+    goalId: null,
+    synthetic: true,
+  });
+  const withNullGoal = await execute(store, { op: "operatingView" });
+  const orphanNull = withNullGoal.tree.unassignedTasks.find(
+    (task: { id: string; goalId: string | null; reason: string }) => task.id === "orphan-null",
+  );
+  assert.ok(orphanNull);
+  assert.equal(orphanNull.goalId, null);
+  assert.equal(orphanNull.reason, "unassigned_goal");
+
+  await assert.rejects(
+    () =>
+      execute(store, {
+        op: "unassignedTask",
+        id: "orphan-bad-goal",
+        title: "x",
+        goalId: "g",
+      }),
+    /invalid_input/,
+  );
+  await assert.rejects(
+    () =>
+      execute(store, {
+        op: "unassignedTask",
+        id: "orphan-bad-goal-type",
+        title: "x",
+        goalId: 3,
+      }),
+    /invalid_input/,
+  );
+
   await assert.rejects(() => execute(store, { op: "operatingView", extra: true }));
   await assert.rejects(() => execute(store, { op: "task", id: "bad", goalId: "missing", title: "x" }), /unknown_goal/);
   await assert.rejects(() => execute(store, { op: "task", id: "bad2", title: "x" }), /unknown_goal|invalid_input/);
@@ -664,6 +730,29 @@ test("commands.execute dispatches operatingView and record ops while preserving 
       }),
     /invalid_input/,
   );
+  for (const badLocator of [
+    "javascript:alert(1)",
+    "data:text/html,x",
+    "file:///C:/secret",
+    "https://example.invalid/a b",
+    " padded",
+    "a".repeat(513),
+    3,
+  ]) {
+    await assert.rejects(
+      () =>
+        execute(store, {
+          op: "source",
+          id: "bad-locator",
+          label: "x",
+          kind: "k",
+          state: "fresh",
+          lastCheckedAt: "2026-12-20T08:00:00Z",
+          locator: badLocator,
+        }),
+      /invalid_input/,
+    );
+  }
   await assert.rejects(
     () =>
       execute(store, {
@@ -717,6 +806,114 @@ test("commands.execute dispatches operatingView and record ops while preserving 
     synthetic: true,
   });
   assert.equal(replay.id, "p");
+});
+
+test("source locator round-trips as snapshot text while unsafe schemes and overlong values fail closed", async t => {
+  const { open } = openStore(t);
+  const store = open();
+  seedGoal(store);
+  await execute(store, {
+    op: "source",
+    id: "locator-https",
+    label: "安全外链记录",
+    kind: "test_receipt_synthetic",
+    state: "stale",
+    lastCheckedAt: "2026-12-20T08:00:00Z",
+    locator: "https://example.invalid/receipts/1",
+    synthetic: true,
+  });
+  await execute(store, {
+    op: "source",
+    id: "locator-relative",
+    label: "相对定位记录",
+    kind: "test_receipt_synthetic",
+    state: "stale",
+    lastCheckedAt: "2026-12-20T08:00:00Z",
+    locator: "receipts/focus-001",
+    synthetic: true,
+  });
+  const view = store.operatingView();
+  const byId = new Map(view.home.staleSources.map((source) => [source.id, source]));
+  assert.equal(byId.get("locator-https")?.locator, "https://example.invalid/receipts/1");
+  assert.equal(byId.get("locator-relative")?.locator, "receipts/focus-001");
+});
+
+test("bidirectional task and artifact registration counts one association while same-side duplicates stay visible", t => {
+  const { open } = openStore(t);
+  const store = open();
+  seedGoal(store);
+  store.record({
+    op: "project",
+    id: PROJECT_ID,
+    goalId: GOAL_ID,
+    title: "Spatial Workbench 项目",
+    owner: "spatial-lead-synthetic",
+    synthetic: true,
+  });
+  store.record({
+    op: "task",
+    id: "t-both",
+    goalId: GOAL_ID,
+    projectId: PROJECT_ID,
+    title: "双向登记任务",
+    owner: "worker-a-synthetic",
+    artifactRefs: ["a-both"],
+    synthetic: true,
+  });
+  store.record({
+    op: "artifact",
+    id: "a-both",
+    taskId: "t-both",
+    kind: "apk-synthetic",
+    referencedBy: ["t-both"],
+    synthetic: true,
+  });
+  const single = store.operatingView().tree;
+  assert.equal(single.counts.uniqueAssociations, 1);
+  assert.equal(single.counts.duplicateReferences, 0);
+  assert.equal(single.associations.unique[0]?.occurrences, 1);
+  assert.equal(
+    single.exceptions.some((item) => item.kind === "duplicate_reference"),
+    false,
+  );
+  assert.equal(single.exceptions.some((item) => item.kind === "missing_artifact"), false);
+  assert.equal(single.exceptions.some((item) => item.kind === "missing_task"), false);
+
+  const { open: openSecond } = openStore(t);
+  const duplicated = openSecond();
+  seedGoal(duplicated);
+  duplicated.record({
+    op: "project",
+    id: PROJECT_ID,
+    goalId: GOAL_ID,
+    title: "Spatial Workbench 项目",
+    owner: "spatial-lead-synthetic",
+    synthetic: true,
+  });
+  duplicated.record({
+    op: "task",
+    id: "t-dup",
+    goalId: GOAL_ID,
+    projectId: PROJECT_ID,
+    title: "两侧重复任务",
+    owner: "worker-a-synthetic",
+    artifactRefs: ["a-dup", "a-dup"],
+    synthetic: true,
+  });
+  duplicated.record({
+    op: "artifact",
+    id: "a-dup",
+    taskId: "t-dup",
+    kind: "apk-synthetic",
+    referencedBy: ["t-dup", "t-dup"],
+    synthetic: true,
+  });
+  const both = duplicated.operatingView().tree;
+  assert.equal(both.counts.uniqueAssociations, 1);
+  assert.equal(both.counts.duplicateReferences, 1);
+  assert.equal(both.associations.unique[0]?.occurrences, 2);
+  const duplicate = both.exceptions.find((item) => item.kind === "duplicate_reference");
+  assert.equal(duplicate?.occurrences, 2);
 });
 
 test("brief exposes unassigned tasks with goalId null while legacy task writes still require a goal", t => {

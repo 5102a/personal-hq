@@ -2643,6 +2643,9 @@ exit /b !PHQ_EXIT_CODE!\r\n";
                         "title": "Bearer synthetic-operating-secret",
                         "owner": null
                     })),
+                    "focusDelivery": answer(json!({
+                        "focusId": null, "taskId": null, "title": null, "owner": null
+                    })),
                     "progressEvidence": answer(json!({ "items": [] })),
                     "blocker": answer(json!({
                         "blockerId": null, "title": null, "blocks": null, "owner": null

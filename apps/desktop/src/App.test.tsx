@@ -69,6 +69,15 @@ const OPERATING_VIEW: PaOperatingViewDto = {
       title: null,
       owner: null,
     },
+    focusDelivery: {
+      status: "unknown",
+      sourceRefs: [],
+      sources: [],
+      focusId: null,
+      taskId: null,
+      title: null,
+      owner: null,
+    },
     progressEvidence: { status: "unknown", sourceRefs: [], sources: [], items: [] },
     blocker: {
       status: "unknown",

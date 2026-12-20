@@ -94,6 +94,7 @@ export function OperatingHomeCard({
   const home: PaOperatingHomeDto = state.data.home;
   const allSources = [
     ...home.currentGoal.sources,
+    ...home.focusDelivery.sources,
     ...home.progressEvidence.sources,
     ...home.blocker.sources,
     ...home.nextStep.sources,
@@ -107,6 +108,7 @@ export function OperatingHomeCard({
       : allSources.find((source) => source.id === selectedSourceId) ?? null;
 
   const goalUnknown = home.currentGoal.status === "unknown";
+  const focusUnknown = home.focusDelivery.status === "unknown";
   const progressUnknown = home.progressEvidence.status === "unknown";
   const blockerUnknown = home.blocker.status === "unknown";
   const nextStepUnknown = home.nextStep.status === "unknown";
@@ -132,6 +134,21 @@ export function OperatingHomeCard({
             goalId={formatUnknown(home.currentGoal.goalId)} · owner=
             {formatUnknown(home.currentGoal.owner)} ·{" "}
             <SourceChips sources={home.currentGoal.sources} onSelect={setSelectedSourceId} />
+          </dd>
+        </div>
+
+        <div data-testid="operating-home-focus-delivery">
+          <dt>重点交付</dt>
+          <dd data-testid="operating-home-focus-delivery-value">
+            {focusUnknown ? "unknown（待核对）" : formatUnknown(home.focusDelivery.title)}
+            {" · "}
+            <AnswerBadge status={home.focusDelivery.status} />
+          </dd>
+          <dd className="hq-wb-muted">
+            focusId={formatUnknown(home.focusDelivery.focusId)} · taskId=
+            {formatUnknown(home.focusDelivery.taskId)} · owner=
+            {formatUnknown(home.focusDelivery.owner)} ·{" "}
+            <SourceChips sources={home.focusDelivery.sources} onSelect={setSelectedSourceId} />
           </dd>
         </div>
 
@@ -236,8 +253,8 @@ export function OperatingHomeCard({
           <h4 className="hq-wb-card-title">来源详情：{selectedSource.id}</h4>
           <p>
             label={formatUnknown(selectedSource.label)} · kind={formatUnknown(selectedSource.kind)} ·
-            state={selectedSource.state} · lastCheckedAt=
-            {formatUnknown(selectedSource.lastCheckedAt)} · 来源：
+            locator={formatUnknown(selectedSource.locator)} · state={selectedSource.state} ·
+            lastCheckedAt={formatUnknown(selectedSource.lastCheckedAt)} · 来源：
             {originLabel(selectedSource.origin)} · found=
             {String(selectedSource.found)}
           </p>

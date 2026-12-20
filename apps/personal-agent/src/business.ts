@@ -62,6 +62,7 @@ export type BusinessSource = {
   state: BusinessSourceState;
   lastCheckedAt: string | null;
   goalId?: string;
+  locator?: string;
   synthetic: boolean;
 };
 
@@ -105,6 +106,7 @@ export type BusinessSourceSnapshot = {
   label: string | null;
   kind: string | null;
   goalId: string | null;
+  locator: string | null;
   state: BusinessSourceSnapshotState;
   lastCheckedAt: string | null;
   synthetic: boolean | null;
@@ -121,6 +123,12 @@ export type OperatingHome = {
   origin: BusinessOrigin;
   currentGoal: AnswerBase & {
     goalId: string | null;
+    title: string | null;
+    owner: string | null;
+  };
+  focusDelivery: AnswerBase & {
+    focusId: string | null;
+    taskId: string | null;
     title: string | null;
     owner: string | null;
   };
@@ -296,6 +304,7 @@ function goalRecordSnapshot(goal: GoalRevision): BusinessSourceSnapshot {
     label: "PA 目标记录",
     kind: "goal_record",
     goalId: goal.id,
+    locator: null,
     state: "fresh",
     lastCheckedAt: goal.recordedAt ?? null,
     synthetic: null,
@@ -315,6 +324,7 @@ function sourceSnapshot(
     label: null,
     kind: null,
     goalId: null,
+    locator: null,
     state: "unknown",
     lastCheckedAt: null,
     synthetic: null,
@@ -371,6 +381,7 @@ function deriveHome(inputs: BusinessInputs): OperatingHome {
       label: source.label,
       kind: source.kind,
       goalId: source.goalId ?? null,
+      locator: source.locator ?? null,
       state: source.state,
       lastCheckedAt: source.lastCheckedAt,
       synthetic: source.synthetic,
@@ -422,6 +433,22 @@ function deriveHome(inputs: BusinessInputs): OperatingHome {
       goalId: known ? currentGoalRecord.id : null,
       title: known ? currentGoalRecord.title : null,
       owner: known ? currentGoalRecord.owner : null,
+    };
+  }
+
+  let focusDelivery: OperatingHome["focusDelivery"];
+  {
+    const base = withStatus(
+      provenance(focus ? [focus.sourceRef] : [], snapshots),
+      focus !== null,
+    );
+    const known = base.status !== "unknown" && focus !== null;
+    focusDelivery = {
+      ...base,
+      focusId: known ? focus.id : null,
+      taskId: known ? focus.taskId ?? null : null,
+      title: known ? focus.title : null,
+      owner: known ? focus.owner : null,
     };
   }
 
@@ -517,6 +544,7 @@ function deriveHome(inputs: BusinessInputs): OperatingHome {
   return {
     origin: originOf(homeFlags),
     currentGoal,
+    focusDelivery,
     progressEvidence,
     blocker: blockerAnswer,
     nextStep,
@@ -823,16 +851,37 @@ function deriveTree(inputs: BusinessInputs): OperatingTree {
     );
   }
 
-  type RawReference = { taskId: string; artifactId: string };
-  const rawReferences: RawReference[] = [];
+  // Registration from both sides describes the same association; count each
+  // side separately and keep max(taskSide, artifactSide) so bidirectional
+  // registration is one association while same-side duplicates stay visible.
+  const pairCounts = new Map<
+    string,
+    { taskId: string; artifactId: string; taskOccurrences: number; artifactOccurrences: number }
+  >();
+  const countReference = (
+    taskId: string,
+    artifactId: string,
+    side: "task" | "artifact",
+  ): void => {
+    const key = JSON.stringify([taskId, artifactId]);
+    const entry = pairCounts.get(key) ?? {
+      taskId,
+      artifactId,
+      taskOccurrences: 0,
+      artifactOccurrences: 0,
+    };
+    if (side === "task") entry.taskOccurrences += 1;
+    else entry.artifactOccurrences += 1;
+    pairCounts.set(key, entry);
+  };
   for (const task of tasks) {
     for (const artifactId of task.artifactRefs ?? []) {
-      rawReferences.push({ taskId: task.id, artifactId });
+      countReference(task.id, artifactId, "task");
     }
   }
   for (const artifact of inputs.artifacts) {
     for (const taskId of artifact.referencedBy) {
-      rawReferences.push({ taskId, artifactId: artifact.id });
+      countReference(taskId, artifact.id, "artifact");
     }
   }
   const missingArtifactPairs = new Set<string>();
@@ -847,7 +896,7 @@ function deriveTree(inputs: BusinessInputs): OperatingTree {
       occurrences: number;
     }
   >();
-  for (const reference of rawReferences) {
+  for (const reference of pairCounts.values()) {
     const task = taskById.get(reference.taskId);
     const artifact = artifactById.get(reference.artifactId);
     if (!task) {
@@ -887,18 +936,13 @@ function deriveTree(inputs: BusinessInputs): OperatingTree {
     }
     const scope = scopeOfTask(task);
     const key = `${scope}:${task.id}:${artifact.id}`;
-    const existing = associationCounts.get(key);
-    if (existing) {
-      existing.occurrences += 1;
-    } else {
-      associationCounts.set(key, {
-        identity: `association:${key}`,
-        projectId: task.projectId ?? null,
-        taskId: task.id,
-        artifactId: artifact.id,
-        occurrences: 1,
-      });
-    }
+    associationCounts.set(key, {
+      identity: `association:${key}`,
+      projectId: task.projectId ?? null,
+      taskId: task.id,
+      artifactId: artifact.id,
+      occurrences: Math.max(reference.taskOccurrences, reference.artifactOccurrences),
+    });
   }
   const unique = [...associationCounts.values()];
   let duplicateReferences = 0;

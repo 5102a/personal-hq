@@ -182,6 +182,7 @@ export interface PaOperatingSourceSnapshotDto {
   readonly label: string | null;
   readonly kind: string | null;
   readonly goalId: string | null;
+  readonly locator: string | null;
   readonly state: PaOperatingSourceStateDto;
   readonly lastCheckedAt: string | null;
   readonly synthetic: boolean | null;
@@ -198,6 +199,12 @@ export interface PaOperatingHomeDto {
   readonly origin: PaOperatingOriginDto;
   readonly currentGoal: PaOperatingAnswerBaseDto & {
     readonly goalId: string | null;
+    readonly title: string | null;
+    readonly owner: string | null;
+  };
+  readonly focusDelivery: PaOperatingAnswerBaseDto & {
+    readonly focusId: string | null;
+    readonly taskId: string | null;
     readonly title: string | null;
     readonly owner: string | null;
   };

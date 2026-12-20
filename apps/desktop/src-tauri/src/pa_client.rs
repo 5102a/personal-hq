@@ -68,7 +68,7 @@ pub const PA_GOAL_WRITE_OPS: [&str; 2] = ["goalReviseConfirm", "goalProposalConf
 /// The list mirrors the `known` array in `apps/personal-agent/src/cli.ts`.
 /// Any other stderr code (including the CLI's own `invalid_or_unavailable`
 /// fallback) collapses into [`PaError::CliFailed`].
-pub const PA_CLI_ERROR_WHITELIST: [&str; 30] = [
+pub const PA_CLI_ERROR_WHITELIST: [&str; 32] = [
     "invalid_project",
     "unknown_project",
     "invalid_criteria",
@@ -99,6 +99,8 @@ pub const PA_CLI_ERROR_WHITELIST: [&str; 30] = [
     "proposal_mismatch",
     "idempotency_conflict",
     "invalid_acceptance",
+    "unknown_adjustment",
+    "goal_mismatch",
 ];
 
 /// Parent environment keys forwarded to the PA CLI child.
@@ -1200,6 +1202,24 @@ fn validate_nullable_u64(map: &Map<String, Value>, key: &str) -> Result<(), PaEr
     }
 }
 
+fn is_safe_locator(value: &str) -> bool {
+    if value.is_empty() || value.encode_utf16().count() > 512 || value.trim() != value {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix("https://") {
+        return !rest.is_empty() && !rest.chars().any(char::is_whitespace);
+    }
+    if let Some(rest) = value.strip_prefix("http://") {
+        return !rest.is_empty() && !rest.chars().any(char::is_whitespace);
+    }
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+}
+
 fn validate_operating_source_snapshot(value: &Value) -> Result<(), PaError> {
     let map = as_object(value)?;
     required_str(map, "id")?;
@@ -1207,6 +1227,11 @@ fn validate_operating_source_snapshot(value: &Value) -> Result<(), PaError> {
     validate_nullable_str(map, "label")?;
     validate_nullable_str(map, "kind")?;
     validate_nullable_str(map, "goalId")?;
+    match required(map, "locator")? {
+        Value::Null => {}
+        Value::String(locator) if is_safe_locator(locator) => {}
+        _ => return Err(malformed()),
+    }
     match required_str(map, "state")?.as_str() {
         "fresh" | "stale" | "unreachable" | "unknown" => {}
         _ => return Err(malformed()),
@@ -1237,6 +1262,13 @@ fn validate_operating_home(value: &Value) -> Result<(), PaError> {
     validate_nullable_str(current_goal, "goalId")?;
     validate_nullable_str(current_goal, "title")?;
     validate_nullable_str(current_goal, "owner")?;
+
+    let focus_delivery = as_object(required(map, "focusDelivery")?)?;
+    validate_operating_answer_base(focus_delivery)?;
+    validate_nullable_str(focus_delivery, "focusId")?;
+    validate_nullable_str(focus_delivery, "taskId")?;
+    validate_nullable_str(focus_delivery, "title")?;
+    validate_nullable_str(focus_delivery, "owner")?;
 
     let progress = as_object(required(map, "progressEvidence")?)?;
     validate_operating_answer_base(progress)?;
@@ -1345,7 +1377,9 @@ fn validate_operating_tree(value: &Value) -> Result<(), PaError> {
         }
     }
     let associations = as_object(required(map, "associations")?)?;
-    required_str(associations, "strategy")?;
+    if required_str(associations, "strategy")? != "project_scoped_stable_id" {
+        return Err(malformed());
+    }
     for association in required_array(associations, "unique")? {
         let association = as_object(association)?;
         required_str(association, "identity")?;
@@ -1357,7 +1391,22 @@ fn validate_operating_tree(value: &Value) -> Result<(), PaError> {
     required_u64(associations, "duplicateReferences")?;
     for exception in required_array(map, "exceptions")? {
         let exception = as_object(exception)?;
-        required_str(exception, "kind")?;
+        if !matches!(
+            required_str(exception, "kind")?.as_str(),
+            "unassigned_task"
+                | "duplicate_reference"
+                | "cross_project_same_title"
+                | "missing_artifact"
+                | "missing_task"
+                | "task_unknown_goal"
+                | "task_unknown_project"
+                | "task_unknown_key_result"
+                | "task_project_mismatch"
+                | "project_unknown_goal"
+                | "key_result_unknown_project"
+        ) {
+            return Err(malformed());
+        }
         required_str(exception, "identity")?;
         required_str(exception, "message")?;
         validate_nullable_str(exception, "taskId")?;
@@ -1477,11 +1526,13 @@ fn validate_nullable_timestamp_field(map: &Map<String, Value>, key: &str) -> Res
     }
 }
 
-fn validate_nullable_positive_u64(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+fn nullable_positive_u64(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, PaError> {
     match required(map, key)? {
-        Value::Null => Ok(()),
-        value if value.as_u64().is_some_and(|number| number >= 1) => Ok(()),
-        _ => Err(malformed()),
+        Value::Null => Ok(None),
+        value => match value.as_u64() {
+            Some(number) if number >= 1 => Ok(Some(number)),
+            _ => Err(malformed()),
+        },
     }
 }
 
@@ -1543,34 +1594,87 @@ fn validate_adjustment_delivery_receipt(value: &Value) -> Result<(), PaError> {
     Ok(())
 }
 
-fn validate_adjustment_order_update(value: &Value) -> Result<Vec<String>, PaError> {
+struct AdjustmentOrderUpdate {
+    changed_fields: Vec<String>,
+    before_revision: Option<u64>,
+    after_revision: Option<u64>,
+}
+
+fn adjustment_order_update_changed_fields(
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+) -> Vec<String> {
+    let constraints = |map: &Map<String, Value>| -> Vec<String> {
+        map.get("constraints")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut changed = Vec::new();
+    let before_constraints = constraints(before);
+    let after_constraints = constraints(after);
+    let constraints_changed = after_constraints
+        .iter()
+        .any(|item| !before_constraints.contains(item))
+        || before_constraints
+            .iter()
+            .any(|item| !after_constraints.contains(item));
+    if constraints_changed {
+        changed.push("constraints".to_owned());
+    }
+    let note = |map: &Map<String, Value>| -> Option<String> {
+        match map.get("priorityNote") {
+            Some(Value::String(text)) => Some(text.clone()),
+            _ => None,
+        }
+    };
+    if note(before) != note(after) {
+        changed.push("priorityNote".to_owned());
+    }
+    for key in ["title", "owner", "acceptance"] {
+        if before.get(key).and_then(Value::as_str) != after.get(key).and_then(Value::as_str) {
+            changed.push(key.to_owned());
+        }
+    }
+    if before.get("priority").and_then(Value::as_i64)
+        != after.get("priority").and_then(Value::as_i64)
+    {
+        changed.push("priority".to_owned());
+    }
+    changed
+}
+
+fn validate_adjustment_order_update(value: &Value) -> Result<AdjustmentOrderUpdate, PaError> {
     let map = as_object(value)?;
     required_key(map, "id")?;
-    validate_adjustment_goal_fields(required(map, "before")?)?;
-    validate_adjustment_goal_fields(required(map, "after")?)?;
+    let before_value = required(map, "before")?;
+    validate_adjustment_goal_fields(before_value)?;
+    let before = as_object(before_value)?;
+    let after_value = required(map, "after")?;
+    validate_adjustment_goal_fields(after_value)?;
+    let after = as_object(after_value)?;
     let changed = string_array(map, "changedFields")?;
-    let allowed = [
-        "title",
-        "owner",
-        "acceptance",
-        "priority",
-        "constraints",
-        "priorityNote",
-    ];
-    if changed.len() > allowed.len()
-        || changed
-            .iter()
-            .any(|field| !allowed.contains(&field.as_str()))
-    {
+    // `changedFields` is the PA's derived diff, not a free-form claim: it must
+    // equal the recomputed diff in the same canonical field order.
+    if changed != adjustment_order_update_changed_fields(before, after) {
         return Err(malformed());
     }
     validate_timestamp_field(map, "updatedAt")?;
     required_key(map, "decider")?;
     required_key(map, "sourceRef")?;
-    validate_nullable_positive_u64(map, "beforeRevision")?;
-    validate_nullable_positive_u64(map, "afterRevision")?;
+    let before_revision = nullable_positive_u64(map, "beforeRevision")?;
+    let after_revision = nullable_positive_u64(map, "afterRevision")?;
     validate_adjustment_origin(map, "origin")?;
-    Ok(changed)
+    Ok(AdjustmentOrderUpdate {
+        changed_fields: changed,
+        before_revision,
+        after_revision,
+    })
 }
 
 fn validate_adjustment_execution_receipt(value: &Value) -> Result<String, PaError> {
@@ -1659,6 +1763,7 @@ fn validate_adjustment_stage(
     value: &Value,
     stage: &str,
     interface_state: &str,
+    revisions: Option<(&str, u64, u64)>,
 ) -> Result<(String, Option<String>, bool), PaError> {
     let map = as_object(value)?;
     let state = required_str(map, "state")?;
@@ -1730,12 +1835,28 @@ fn validate_adjustment_stage(
         match stage {
             "delivery" => validate_adjustment_delivery_receipt(evidence)?,
             "order_update" => {
-                let changed = validate_adjustment_order_update(evidence)?;
-                if state == "verified" && changed.is_empty() {
-                    return Err(malformed());
+                let update = validate_adjustment_order_update(evidence)?;
+                if state == "verified" {
+                    let (confirmation_kind, base_revision, result_revision) =
+                        revisions.ok_or_else(malformed)?;
+                    let revisions_match = match (update.before_revision, update.after_revision) {
+                        (Some(before), Some(after)) => {
+                            before < after && before == base_revision && after == result_revision
+                        }
+                        _ => false,
+                    };
+                    if update.changed_fields.is_empty()
+                        || confirmation_kind != "recorded"
+                        || !revisions_match
+                    {
+                        return Err(malformed());
+                    }
                 }
-                if reason.as_deref() == Some("order_update_no_change") && !changed.is_empty() {
-                    return Err(malformed());
+                if reason.as_deref() == Some("order_update_no_change") {
+                    let (confirmation_kind, _, _) = revisions.ok_or_else(malformed)?;
+                    if confirmation_kind == "recorded" && !update.changed_fields.is_empty() {
+                        return Err(malformed());
+                    }
                 }
             }
             "execution" => {
@@ -1880,20 +2001,24 @@ fn validate_adjustment_execution_response(value: &Value) -> Result<(), PaError> 
         }
         validate_operating_origin(item_map, "origin")?;
 
+        let item_revisions = Some((confirmation_kind.as_str(), base_revision, result_revision));
         let delivered = validate_adjustment_stage(
             required(item_map, "delivered")?,
             "delivery",
             &interface_state("delivery")?,
+            item_revisions,
         )?;
         let order_updated = validate_adjustment_stage(
             required(item_map, "orderUpdated")?,
             "order_update",
             &interface_state("order_update")?,
+            item_revisions,
         )?;
         let execution = validate_adjustment_stage(
             required(item_map, "execution")?,
             "execution",
             &interface_state("execution")?,
+            item_revisions,
         )?;
 
         let pending_sync = as_object(required(item_map, "pendingSync")?)?;
@@ -2695,6 +2820,8 @@ mod tests {
             "proposal_mismatch",
             "idempotency_conflict",
             "invalid_acceptance",
+            "unknown_adjustment",
+            "goal_mismatch",
         ] {
             assert_eq!(
                 PaCliCode::from_whitelisted(code).map(|code| code.as_str()),
@@ -3083,6 +3210,7 @@ mod tests {
             "home": {
                 "origin": "unknown",
                 "currentGoal": empty_answer(json!({ "goalId": null, "title": null, "owner": null })),
+                "focusDelivery": empty_answer(json!({ "focusId": null, "taskId": null, "title": null, "owner": null })),
                 "progressEvidence": empty_answer(json!({ "items": [] })),
                 "blocker": empty_answer(json!({ "blockerId": null, "title": null, "blocks": null, "owner": null })),
                 "nextStep": empty_answer(json!({ "text": null })),
@@ -3090,7 +3218,7 @@ mod tests {
                 "pendingDecision": empty_answer(json!({ "decisionId": null, "title": null, "sourceRef": null })),
                 "staleSources": [{
                     "id": "synthetic-device-farm", "found": true, "label": "设备农场",
-                    "kind": "device_farm_synthetic", "goalId": null, "state": "stale",
+                    "kind": "device_farm_synthetic", "goalId": null, "locator": null, "state": "stale",
                     "lastCheckedAt": "2026-12-20T08:00:00Z", "synthetic": true, "origin": "synthetic"
                 }]
             },
@@ -3161,6 +3289,15 @@ mod tests {
             );
         }
 
+        for locator in [
+            json!("https://example.invalid/device-farm"),
+            json!("receipts/device-farm"),
+        ] {
+            let mut with_locator = valid.clone();
+            with_locator["home"]["staleSources"][0]["locator"] = locator;
+            validate_operating_view_response(&with_locator).expect("safe locator accepted");
+        }
+
         for (label, pointer, replacement) in [
             ("home origin", "/home/origin", json!("invalid")),
             (
@@ -3169,6 +3306,27 @@ mod tests {
                 json!("unknownish"),
             ),
             ("source shape", "/home/staleSources/0/found", json!("yes")),
+            (
+                "source locator type",
+                "/home/staleSources/0/locator",
+                json!(3),
+            ),
+            (
+                "source locator scheme",
+                "/home/staleSources/0/locator",
+                json!("javascript:alert(1)"),
+            ),
+            (
+                "source locator whitespace",
+                "/home/staleSources/0/locator",
+                json!("https://example.invalid/a b"),
+            ),
+            ("focus delivery shape", "/home/focusDelivery", json!([])),
+            (
+                "focus delivery title",
+                "/home/focusDelivery/title",
+                json!(7),
+            ),
             ("nullable goalId", "/home/currentGoal/goalId", json!(3)),
             (
                 "progress items",
@@ -3190,6 +3348,16 @@ mod tests {
                 "association type",
                 "/tree/associations/unique/0/occurrences",
                 json!("2"),
+            ),
+            (
+                "association strategy",
+                "/tree/associations/strategy",
+                json!("other"),
+            ),
+            (
+                "exception kind enum",
+                "/tree/exceptions/0/kind",
+                json!("other"),
             ),
             (
                 "exception identity",
@@ -3408,6 +3576,18 @@ mod tests {
         validate_adjustment_execution_response(&assigned_pending)
             .expect("assigned execution receipt pending acceptance is valid");
 
+        // Unchanged adjustments never accept a verified order update; a
+        // supplied update is surfaced as an order_update_no_change error.
+        let mut unchanged_error = valid.clone();
+        unchanged_error["items"][0]["confirmationKind"] = json!("unchanged");
+        unchanged_error["items"][0]["resultRevision"] = json!(1);
+        unchanged_error["items"][0]["orderUpdated"]["state"] = json!("error");
+        unchanged_error["items"][0]["orderUpdated"]["verified"] = json!(false);
+        unchanged_error["items"][0]["orderUpdated"]["reason"] = json!("order_update_no_change");
+        unchanged_error["counts"]["orderUpdated"] = json!(0);
+        validate_adjustment_execution_response(&unchanged_error)
+            .expect("unchanged adjustment with an order update error is valid");
+
         let mutations: Vec<(&str, Value, Box<dyn Fn(&mut Value)>)> = vec![
             (
                 "schema",
@@ -3599,6 +3779,86 @@ mod tests {
                 valid.clone(),
                 Box::new(|doc| {
                     doc["items"][0]["orderUpdated"]["update"]["changedFields"] = json!([]);
+                }),
+            ),
+            (
+                "verified update after equals before",
+                valid.clone(),
+                Box::new(|doc| {
+                    let before = doc["items"][0]["orderUpdated"]["update"]["before"].clone();
+                    doc["items"][0]["orderUpdated"]["update"]["after"] = before;
+                }),
+            ),
+            (
+                "verified update changedFields wrong field",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] = json!(["title"]);
+                }),
+            ),
+            (
+                "verified update changedFields missing diff",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] =
+                        json!(["constraints"]);
+                }),
+            ),
+            (
+                "verified update changedFields order mismatch",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] =
+                        json!(["priorityNote", "constraints"]);
+                }),
+            ),
+            (
+                "verified update changedFields extra unchanged",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] =
+                        json!(["constraints", "priorityNote", "title"]);
+                }),
+            ),
+            (
+                "verified update beforeRevision mismatch",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["beforeRevision"] = json!(2);
+                    doc["items"][0]["orderUpdated"]["update"]["afterRevision"] = json!(3);
+                }),
+            ),
+            (
+                "verified update afterRevision mismatch",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["afterRevision"] = json!(3);
+                }),
+            ),
+            (
+                "verified update beforeRevision null",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["beforeRevision"] = Value::Null;
+                }),
+            ),
+            (
+                "verified update on unchanged item",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["confirmationKind"] = json!("unchanged");
+                    doc["items"][0]["resultRevision"] = json!(1);
+                    doc["items"][0]["orderUpdated"]["update"]["beforeRevision"] = json!(1);
+                    doc["items"][0]["orderUpdated"]["update"]["afterRevision"] = json!(1);
+                }),
+            ),
+            (
+                "error no_change with actual changes",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["state"] = json!("error");
+                    doc["items"][0]["orderUpdated"]["verified"] = json!(false);
+                    doc["items"][0]["orderUpdated"]["reason"] = json!("order_update_no_change");
                 }),
             ),
             (

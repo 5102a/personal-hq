@@ -11,7 +11,7 @@ import type {
 } from "../src/ipc";
 import { createDesktopQueryClient } from "../src/store/queryClient";
 import type { ViewState } from "../src/views/data/state";
-import { PaGoalPanels } from "../src/views/PaGoalPanels";
+import { makeIdempotencyKey, PaGoalPanels } from "../src/views/PaGoalPanels";
 import { HOST_STATUS, PA_GOAL_WORKSPACE } from "./fixtures/viewFixtures";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
@@ -620,5 +620,48 @@ describe("PaGoalPanels workspace states", () => {
       "RENDERER_HOST_UNAVAILABLE",
     );
     expect(invokeMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("makeIdempotencyKey", () => {
+  const UUID = "11111111-1111-4111-8111-111111111111";
+  const KEY_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/;
+
+  it("keeps the exact short key shape", () => {
+    expect(makeIdempotencyKey("a1", "goal-1", 1, UUID)).toBe(`a1-goal-1-1-${UUID}`);
+    expect(makeIdempotencyKey("c1", "goal-1", 12, UUID)).toBe(`c1-goal-1-12-${UUID}`);
+  });
+
+  it("stays within 128 characters for long goal ids while remaining unique", () => {
+    const longA = "g".repeat(128);
+    const longB = `g${"h".repeat(199)}`;
+    const keyA = makeIdempotencyKey("a1", longA, 1, UUID);
+    const keyB = makeIdempotencyKey("a1", longB, 1, UUID);
+    expect(keyA.length).toBeLessThanOrEqual(128);
+    expect(keyB.length).toBeLessThanOrEqual(128);
+    expect(keyA).toMatch(KEY_PATTERN);
+    expect(keyB).toMatch(KEY_PATTERN);
+    expect(keyA.startsWith("a1-")).toBe(true);
+    expect(keyA.endsWith(`-1-${UUID}`)).toBe(true);
+    expect(keyA).not.toBe(keyB);
+    expect(keyA).toBe(makeIdempotencyKey("a1", longA, 1, UUID));
+
+    const c1Long = makeIdempotencyKey("c1", "k".repeat(200), 34, UUID);
+    expect(c1Long.length).toBeLessThanOrEqual(128);
+    expect(c1Long).toMatch(KEY_PATTERN);
+    expect(c1Long.startsWith("c1-")).toBe(true);
+    expect(c1Long.endsWith(`-34-${UUID}`)).toBe(true);
+  });
+
+  it("leaves the goal id verbatim up to the boundary and truncates with a hash past it", () => {
+    const suffix = `-1-${UUID}`;
+    const maxGoalPart = 128 - 2 - 1 - suffix.length;
+    const exact = "x".repeat(maxGoalPart);
+    expect(makeIdempotencyKey("a1", exact, 1, UUID)).toBe(`a1-${exact}${suffix}`);
+    const over = `${"x".repeat(maxGoalPart)}y`;
+    const truncated = makeIdempotencyKey("a1", over, 1, UUID);
+    expect(truncated.length).toBeLessThanOrEqual(128);
+    expect(truncated).toMatch(KEY_PATTERN);
+    expect(truncated).not.toBe(`a1-${over}${suffix}`);
   });
 });

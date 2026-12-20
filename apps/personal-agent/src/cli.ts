@@ -44,7 +44,8 @@ try {
   const known = ["invalid_project", "unknown_project", "invalid_criteria", "project_conflict", "plan_unavailable", "plan_mismatch", "missing_evidence", "lease_invalid", "lease_expired", "lease_required", "connection_unavailable", "absolute_home_required", "unsupported_database", "unknown_task", "unknown_goal", "invalid_dependency",
     "observation_superseded", "dependency_pending", "already_bound", "invalid_target", "read_only", "not_delegated",
     "scope_mismatch", "id_conflict", "intent_conflict", "local_only", "missing_capability",
-    "proposal_mismatch", "idempotency_conflict", "invalid_acceptance"];
+    "proposal_mismatch", "idempotency_conflict", "invalid_acceptance",
+    "unknown_adjustment", "goal_mismatch"];
   const message = error instanceof Error ? error.message : "";
   process.stderr.write(JSON.stringify({ error: known.includes(message) ? message : "invalid_or_unavailable" }) + "\n");
   process.exitCode = 1;

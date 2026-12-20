@@ -114,6 +114,17 @@ function optionalText(value: unknown): string | undefined {
   return value === undefined || value === null ? undefined : text(value);
 }
 
+function optionalLocator(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  check(typeof value === "string" && value.length > 0 && value.length <= 512, "invalid_input");
+  check(value.trim() === value, "invalid_input");
+  check(
+    /^https?:\/\/\S+$/.test(value) || /^[a-zA-Z0-9][a-zA-Z0-9_./-]*$/.test(value),
+    "invalid_input",
+  );
+  return value;
+}
+
 function optionalBool(value: unknown, fallback = false): boolean {
   if (value === undefined || value === null) return fallback;
   check(typeof value === "boolean");
@@ -884,10 +895,13 @@ export class Store {
         });
       }
       if (op === "source") {
-        fields(input, ["op", "id", "label", "kind", "state", "lastCheckedAt", "goalId", "synthetic"]);
+        fields(input, [
+          "op", "id", "label", "kind", "state", "lastCheckedAt", "goalId", "locator", "synthetic",
+        ]);
         check(["fresh", "stale", "unreachable"].includes(input.state as string));
         const goalId = optionalKey(input.goalId);
         if (goalId) check(this.row("goal", goalId), "unknown_goal");
+        const locator = optionalLocator(input.locator);
         return saveNew("source", {
           id,
           label: text(input.label),
@@ -895,6 +909,7 @@ export class Store {
           state: input.state as BusinessSource["state"],
           lastCheckedAt: timestamp(input.lastCheckedAt),
           ...(goalId ? { goalId } : {}),
+          ...(locator ? { locator } : {}),
           synthetic: optionalBool(input.synthetic),
         });
       }
@@ -1032,7 +1047,10 @@ export class Store {
         });
       }
       if (op === "unassignedTask") {
-        fields(input, ["op", "id", "title", "owner", "dependsOn", "projectId", "synthetic"]);
+        fields(input, [
+          "op", "id", "title", "owner", "dependsOn", "projectId", "goalId", "synthetic",
+        ]);
+        check(input.goalId === undefined || input.goalId === null, "invalid_input");
         const projectId = optionalKey(input.projectId);
         if (projectId) check(this.row("project", projectId), "unknown_project");
         const dependsOn = parseKeys(input.dependsOn, "invalid_dependency");

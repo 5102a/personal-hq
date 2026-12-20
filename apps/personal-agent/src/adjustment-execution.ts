@@ -242,6 +242,15 @@ const WRITE_CHANNELS: readonly AdjustmentWriteChannel[] = [
   "execution",
 ];
 
+const TIMESTAMP_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function parsedTimestamp(value: unknown): number | null {
+  if (typeof value !== "string" || !TIMESTAMP_PATTERN.test(value)) return null;
+  const epoch = Date.parse(value);
+  return Number.isNaN(epoch) ? null : epoch;
+}
+
 const PENDING_REASONS: readonly AdjustmentPendingReason[] = [
   "write_interface_unavailable",
   "write_interface_unknown",
@@ -365,16 +374,31 @@ function validateOrderUpdate(
   if (record.goalId !== adjustment.goalId) {
     return { ok: false, reason: "goal_mismatch" };
   }
+  if (adjustment.confirmationKind === "unchanged") {
+    return { ok: false, reason: "order_update_no_change" };
+  }
   const diff = diffGoalFields(record.before, record.after);
   if (diff.changedFields.length === 0) {
     return { ok: false, reason: "order_update_no_change" };
   }
+  if (
+    record.beforeRevision === null ||
+    record.afterRevision === null ||
+    record.beforeRevision !== adjustment.baseRevision ||
+    record.afterRevision !== adjustment.resultRevision
+  ) {
+    return { ok: false, reason: "order_update_revision_mismatch" };
+  }
   const beforeMatch = matchingRevision(record.before, record.beforeRevision, revisions);
-  if (!beforeMatch) {
+  if (!beforeMatch || beforeMatch.revision !== adjustment.baseRevision) {
     return { ok: false, reason: "order_update_revision_mismatch" };
   }
   const afterMatch = matchingRevision(record.after, record.afterRevision, revisions);
-  if (!afterMatch || beforeMatch.revision >= afterMatch.revision) {
+  if (
+    !afterMatch ||
+    afterMatch.revision !== adjustment.resultRevision ||
+    beforeMatch.revision >= afterMatch.revision
+  ) {
     return { ok: false, reason: "order_update_revision_mismatch" };
   }
   return { ok: true };
@@ -413,15 +437,21 @@ export function deriveAdjustmentExecution(
   const tasksById = new Map<string, BusinessTask>();
   for (const task of tasks) tasksById.set(task.id, task);
 
-  const latestByChannel = new Map<AdjustmentWriteChannel, WriteInterfaceRecord>();
+  const latestByChannel = new Map<
+    AdjustmentWriteChannel,
+    { record: WriteInterfaceRecord; epoch: number }
+  >();
   for (const record of writeInterfaces) {
+    const epoch = parsedTimestamp(record.checkedAt);
+    // Fail closed: an unparseable checkedAt can never become authoritative.
+    if (epoch === null) continue;
     const prior = latestByChannel.get(record.channel);
-    if (!prior || record.checkedAt >= prior.checkedAt) {
-      latestByChannel.set(record.channel, record);
+    if (!prior || epoch >= prior.epoch) {
+      latestByChannel.set(record.channel, { record, epoch });
     }
   }
   const interfaceOf = (channel: AdjustmentWriteChannel): AdjustmentWriteInterfaceView => {
-    const record = latestByChannel.get(channel);
+    const record = latestByChannel.get(channel)?.record;
     if (!record) {
       return {
         channel,
