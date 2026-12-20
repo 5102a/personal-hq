@@ -10,10 +10,14 @@ import type {
   PaBriefDto,
   PaHistoryPageDto,
   PaProjectsDto,
+  SfWriteConfirmArgs,
+  SfWritePreflightArgs,
   TraceReplayMode,
   TraceStreamBatchDto,
   TraceTimelineDto,
   TracesResponseDto,
+  WriteConfirmDto,
+  WritePreflightDto,
 } from "./dto";
 import {
   hostUnavailableView,
@@ -24,7 +28,8 @@ import {
 } from "./errors";
 
 /**
- * Typed IPC client for the read-only surface registered by M1-04b.
+ * Typed IPC client for the read-only surface registered by M1-04b plus the
+ * M2-01 controlled write commands (`sf_write_preflight` / `sf_write_confirm`).
  *
  * - Every failure becomes a `DesktopIpcError` carrying a normalized
  *   `IpcErrorView`; the renderer never sees a raw rejection.
@@ -103,6 +108,14 @@ export function adProbeHub(): Promise<AdHubSummaryDto> {
 
 export function desktopGetDbStatus(): Promise<DesktopDbStatus> {
   return invokeCommand("desktop_get_db_status", undefined);
+}
+
+export function sfWritePreflight(args: SfWritePreflightArgs): Promise<WritePreflightDto> {
+  return invokeCommand("sf_write_preflight", args);
+}
+
+export function sfWriteConfirm(args: SfWriteConfirmArgs): Promise<WriteConfirmDto> {
+  return invokeCommand("sf_write_confirm", args);
 }
 
 export function sfListFlows(factoryId: string, projectId: string): Promise<FlowsResponseDto> {

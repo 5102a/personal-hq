@@ -439,3 +439,105 @@ export interface TraceStreamBatchDto {
   readonly truncated: boolean;
   readonly retriedAfterRefresh: boolean;
 }
+
+/** M2-01 controlled SF session write actions (`write_ops.rs`). */
+export type WriteAction = "approve" | "reject" | "resume" | "cancel" | "reconcile";
+
+export const WRITE_ACTIONS: readonly WriteAction[] = [
+  "approve",
+  "reject",
+  "resume",
+  "cancel",
+  "reconcile",
+];
+
+/** `WriteSnapshotDto` — sanitized snapshot of the SF session at preflight. */
+export interface WriteSnapshotDto {
+  readonly sessionId: string;
+  readonly factoryId: string;
+  readonly projectId: string | null;
+  readonly specId: string | null;
+  readonly status: string;
+  readonly currentStage: string | null;
+  readonly approved: boolean | null;
+  readonly updatedAt: string | null;
+  readonly healthStatus: string | null;
+  readonly healthReason: string | null;
+  readonly lastSeq: number | null;
+  readonly approvalProvenance: string;
+  readonly waitReason: string | null;
+  readonly approvalId: string | null;
+  readonly actionsKind: string | null;
+  readonly nextAction: string | null;
+  readonly receiptDigest: string | null;
+  readonly relatedRunId: string | null;
+  readonly error: string | null;
+}
+
+/** `ReconcilePreflightDto` — SF reconcile dry-run result (`snapshotDigest` is the confirm token). */
+export interface ReconcilePreflightDto {
+  readonly snapshotDigest: string | null;
+  readonly classification: string | null;
+  readonly canApply: boolean;
+  readonly applied: boolean;
+  readonly holds: readonly string[];
+  readonly reason: string | null;
+  readonly previousStatus: string | null;
+  readonly newStatus: string | null;
+  readonly proposedStatus: string | null;
+  readonly lastSeq: number | null;
+  readonly mode: string | null;
+}
+
+/** `WritePreflightDto` — `sf_write_preflight`. */
+export interface WritePreflightDto {
+  readonly sessionId: string;
+  readonly action: string;
+  readonly factoryId: string;
+  readonly projectId: string | null;
+  readonly confirmDigest: string;
+  readonly expectedRevision: number;
+  readonly blocked: boolean;
+  readonly blockReasonCode: string | null;
+  readonly blockReason: string | null;
+  readonly needsReconciliation: boolean;
+  readonly requiresGrantRef: boolean;
+  readonly snapshot: WriteSnapshotDto;
+  readonly reconcile: ReconcilePreflightDto | null;
+}
+
+/** `WriteConfirmDto` — `sf_write_confirm` receipt. */
+export interface WriteConfirmDto {
+  readonly action: string;
+  readonly sessionId: string;
+  readonly factoryId: string;
+  readonly httpStatus: number;
+  readonly outcome: string;
+  readonly applied: boolean;
+  readonly status: string | null;
+  readonly reason: string | null;
+  readonly classification: string | null;
+  readonly holds: readonly string[] | null;
+  readonly newStatus: string | null;
+}
+
+/** Arguments for `sf_write_preflight` (camelCase wire names). */
+export interface SfWritePreflightArgs {
+  readonly sessionId: string;
+  readonly action: WriteAction;
+  readonly factoryId: string | null;
+  readonly projectId: string | null;
+}
+
+/** Arguments for `sf_write_confirm` (camelCase wire names). */
+export interface SfWriteConfirmArgs {
+  readonly sessionId: string;
+  readonly action: WriteAction;
+  readonly factoryId: string | null;
+  readonly projectId: string | null;
+  readonly confirmDigest: string;
+  readonly expectedRevision: number;
+  readonly basis: string | null;
+  readonly grantRef: string | null;
+  readonly expectedSnapshot: string | null;
+}

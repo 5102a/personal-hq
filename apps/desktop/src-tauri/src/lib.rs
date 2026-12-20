@@ -12,6 +12,8 @@
 //!   [`sanitize::sanitize_text`] at the IPC boundary, and every registered IPC
 //!   command shares [`MainWindowGuard`], including the three M1-01 skeleton
 //!   commands.
+//! - M2-01 registers the controlled SF write surface (`sf_write_preflight` /
+//!   `sf_write_confirm`) behind [`MainWindowGuard`]; see `write_ops.rs`.
 
 use crate::sanitize::{sanitize_json, sanitize_text};
 use serde::Serialize;
@@ -40,6 +42,9 @@ pub mod stream_buffer;
 pub mod ad_probe;
 pub mod desktop_db;
 pub mod pa_client;
+
+// M2-01 controlled write operations
+pub mod write_ops;
 
 // M2-02 read-only Software Factory composition/Trace projection surface.
 pub mod sf_readonly;
@@ -199,6 +204,7 @@ pub struct HostPaths {
     pa_home: Option<PathBuf>,
     ad_descriptor_path: PathBuf,
     desktop_data_dir: Option<PathBuf>,
+    sf_descriptor_path: PathBuf,
 }
 
 impl std::fmt::Debug for HostPaths {
@@ -213,6 +219,7 @@ impl std::fmt::Debug for HostPaths {
                 "desktop_data_dir",
                 &self.desktop_data_dir.as_ref().map(|_| "<redacted>"),
             )
+            .field("sf_descriptor_path", &"<redacted>")
             .finish()
     }
 }
@@ -230,12 +237,16 @@ impl HostPaths {
         let ad_descriptor_path = ad_probe::descriptor_path_from_process_env();
         let desktop_data_dir =
             non_empty_env_path(DESKTOP_HOME_ENV).or_else(|| app.path().app_data_dir().ok());
+        let sf_descriptor_path = sf_client::DaemonDescriptorCredentialSource::discover()
+            .descriptor_path()
+            .to_path_buf();
         Self {
             node_program,
             pa_cli_script,
             pa_home,
             ad_descriptor_path,
             desktop_data_dir,
+            sf_descriptor_path,
         }
     }
 
@@ -245,6 +256,17 @@ impl HostPaths {
             config = config.pa_home(home);
         }
         pa_client::PaClient::new(config)
+    }
+
+    /// SF client resolved from the host's `daemon.json` descriptor path. The
+    /// descriptor is re-read on every request so rotated tokens are picked up
+    /// (reads retry once on 401; writes never replay).
+    fn sf_client(&self) -> sf_client::SfClient {
+        let mut config = sf_client::SfClientConfig::from_daemon_descriptor();
+        config.credential_source = std::sync::Arc::new(
+            sf_client::DaemonDescriptorCredentialSource::from_path(self.sf_descriptor_path.clone()),
+        );
+        sf_client::SfClient::new(config)
     }
 }
 
@@ -289,6 +311,10 @@ impl IpcCommandError {
             found_version: None,
             supported_version: None,
         }
+    }
+
+    fn from_write_ops(error: write_ops::WriteOpsError) -> Self {
+        Self::from_code(error.code())
     }
 
     fn from_desktop_db(error: desktop_db::DesktopDbError) -> Self {
@@ -762,6 +788,64 @@ fn desktop_get_db_status(
     desktop_db_status_at(data_dir)
 }
 
+/// M2-01 read-only preflight for a controlled SF session write. Reads the
+/// session snapshot, builds the confirmation digest/revision and runs local
+/// guard checks; the only POST it can issue is SF's read-only reconcile dry-run.
+#[tauri::command]
+async fn sf_write_preflight(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+    session_id: String,
+    action: String,
+    factory_id: Option<String>,
+    project_id: Option<String>,
+) -> Result<write_ops::WritePreflightDto, IpcCommandError> {
+    let service = write_ops::WriteOpsService::new(host.sf_client());
+    service
+        .preflight(write_ops::WritePreflightRequest {
+            session_id,
+            action,
+            factory_id,
+            project_id,
+        })
+        .await
+        .map_err(IpcCommandError::from_write_ops)
+}
+
+/// M2-01 controlled SF session write confirm. Revalidates the preflight
+/// snapshot, enforces local guards and sends at most one write POST (never
+/// replayed after 401/5xx).
+#[tauri::command]
+async fn sf_write_confirm(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+    session_id: String,
+    action: String,
+    factory_id: Option<String>,
+    project_id: Option<String>,
+    confirm_digest: String,
+    expected_revision: u64,
+    basis: Option<String>,
+    grant_ref: Option<String>,
+    expected_snapshot: Option<String>,
+) -> Result<write_ops::WriteConfirmDto, IpcCommandError> {
+    let service = write_ops::WriteOpsService::new(host.sf_client());
+    service
+        .confirm(write_ops::WriteConfirmRequest {
+            session_id,
+            action,
+            factory_id,
+            project_id,
+            confirm_digest,
+            expected_revision,
+            basis,
+            grant_ref,
+            expected_snapshot,
+        })
+        .await
+        .map_err(IpcCommandError::from_write_ops)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     Show,
@@ -866,6 +950,9 @@ macro_rules! registered_ipc_handler {
             pa_get_projects,
             ad_probe_hub,
             desktop_get_db_status,
+            // M2-01 controlled write surface: two-step preflight + confirm.
+            sf_write_preflight,
+            sf_write_confirm,
             // M2-02 read-only SF composition pipeline and Trace replay surface.
             sf_list_flows,
             sf_list_flow_runs,
@@ -1388,6 +1475,7 @@ mod tests {
             pa_home: None,
             ad_descriptor_path: root.join("agent-hub.json"),
             desktop_data_dir: Some(root.to_path_buf()),
+            sf_descriptor_path: root.join("daemon.json"),
         }
     }
 
@@ -1816,7 +1904,7 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 14] = [
+        let commands: [(&str, serde_json::Value); 16] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
@@ -1861,6 +1949,29 @@ mod tests {
                     "afterSeq": 0,
                     "maxEvents": 10,
                     "idleMs": 100
+                }),
+            ),
+            (
+                "sf_write_preflight",
+                json!({
+                    "sessionId": "sess-1",
+                    "action": "approve",
+                    "factoryId": "factory-1",
+                    "projectId": null
+                }),
+            ),
+            (
+                "sf_write_confirm",
+                json!({
+                    "sessionId": "sess-1",
+                    "action": "approve",
+                    "factoryId": "factory-1",
+                    "projectId": null,
+                    "confirmDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "expectedRevision": 1,
+                    "basis": "synthetic basis",
+                    "grantRef": null,
+                    "expectedSnapshot": null
                 }),
             ),
         ];
@@ -1918,6 +2029,209 @@ mod tests {
                 "write/mutation command {forbidden} must not be registered"
             );
         }
+    }
+
+    #[test]
+    fn sf_write_ipc_requires_main_window_and_rejects_blank_basis_locally() {
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let host = host_paths_fixture(directory.path());
+        let app = mock_ipc_app(host);
+        let main = mock_window(&app, "main");
+
+        let digest = "a".repeat(64);
+        let error = invoke_ipc(
+            &main,
+            "sf_write_confirm",
+            json!({
+                "sessionId": "sess-1",
+                "action": "approve",
+                "factoryId": "factory-1",
+                "projectId": null,
+                "confirmDigest": digest,
+                "expectedRevision": 1,
+                "basis": "  \n ",
+                "grantRef": null,
+                "expectedSnapshot": null
+            }),
+        )
+        .expect_err("blank basis must fail locally");
+        assert_eq!(error, json!({"code": "WRITE_OPS_APPROVAL_BASIS_REQUIRED"}));
+
+        let error = invoke_ipc(
+            &main,
+            "sf_write_preflight",
+            json!({
+                "sessionId": "../escape",
+                "action": "approve",
+                "factoryId": "factory-1",
+                "projectId": null
+            }),
+        )
+        .expect_err("traversal id must fail locally");
+        assert_eq!(error, json!({"code": "WRITE_OPS_INVALID_REQUEST"}));
+    }
+
+    #[test]
+    fn sf_write_ipc_round_trip_uses_daemon_descriptor_and_two_step_flow() {
+        use serde_json::json;
+        use std::io::{Read, Write};
+
+        fn spawn_http_responses(
+            responses: Vec<(&'static str, String)>,
+        ) -> (String, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let handle = std::thread::spawn(move || {
+                for (status, body) in responses {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut chunk) else {
+                            break None;
+                        };
+                        if n == 0 {
+                            break None;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(idx + 4);
+                        }
+                    };
+                    let Some(header_end) = header_end else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_length = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_length {
+                        let Ok(n) = stream.read(&mut chunk) else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            (format!("http://{addr}"), handle)
+        }
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let host = host_paths_fixture(directory.path());
+        let digest = "a".repeat(64);
+        let detail = json!({
+            "summary": {
+                "sessionId": "sess-1",
+                "factoryId": "factory-1",
+                "projectId": "project-1",
+                "specId": "spec-1",
+                "status": "paused_for_approval",
+                "currentStage": "approval",
+                "approved": false,
+                "updatedAt": "2026-12-20T00:00:00Z",
+                "wait": {
+                    "approvalId": "approval-1",
+                    "reason": "yellow_gate_approval",
+                    "since": "2026-12-20T00:00:00Z",
+                    "gaps": []
+                },
+                "actions": {
+                    "kind": "approval",
+                    "nextAction": "Approve or reject",
+                    "receiptDigest": digest
+                }
+            },
+            "state": {"approvalProvenance": "audit"},
+            "events": [{"seq": 4}]
+        });
+        let (base_url, server) = spawn_http_responses(vec![
+            ("200 OK", detail.to_string()),
+            ("200 OK", detail.to_string()),
+            (
+                "202 Accepted",
+                json!({"sessionId": "sess-1", "factoryId": "factory-1", "status": "running"})
+                    .to_string(),
+            ),
+        ]);
+        std::fs::write(
+            &host.sf_descriptor_path,
+            serde_json::to_vec(&json!({
+                "url": base_url,
+                "token": "synthetic-daemon-token",
+                "homeDir": "C:\\Users\\user\\.software-factory"
+            }))
+            .expect("descriptor json"),
+        )
+        .expect("write daemon.json");
+
+        let app = mock_ipc_app(host);
+        let main = mock_window(&app, "main");
+        let preflight = invoke_ipc(
+            &main,
+            "sf_write_preflight",
+            json!({
+                "sessionId": "sess-1",
+                "action": "approve",
+                "factoryId": "factory-1",
+                "projectId": "project-1"
+            }),
+        )
+        .expect("preflight");
+        assert_eq!(preflight["blocked"], json!(false));
+        assert_eq!(preflight["snapshot"]["approvalId"], json!("approval-1"));
+        assert_eq!(preflight["snapshot"]["receiptDigest"], json!(digest));
+        assert_eq!(
+            preflight["snapshot"]["nextAction"],
+            json!("Approve or reject")
+        );
+        assert_eq!(preflight["snapshot"]["lastSeq"], Value::Null);
+        assert_eq!(preflight["expectedRevision"], json!(4));
+        let confirm_digest = preflight["confirmDigest"]
+            .as_str()
+            .expect("confirm digest")
+            .to_string();
+        let expected_revision = preflight["expectedRevision"].as_u64().expect("revision");
+
+        let receipt = invoke_ipc(
+            &main,
+            "sf_write_confirm",
+            json!({
+                "sessionId": "sess-1",
+                "action": "approve",
+                "factoryId": "factory-1",
+                "projectId": "project-1",
+                "confirmDigest": confirm_digest,
+                "expectedRevision": expected_revision,
+                "basis": "synthetic approval basis",
+                "grantRef": null,
+                "expectedSnapshot": null
+            }),
+        )
+        .expect("confirm");
+        assert_eq!(receipt["outcome"], json!("approved"));
+        assert_eq!(receipt["applied"], json!(true));
+        assert_eq!(receipt["status"], json!("running"));
+        server.join().expect("server thread");
     }
 
     #[cfg(windows)]

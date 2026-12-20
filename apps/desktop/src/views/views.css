@@ -170,3 +170,130 @@
   margin-bottom: 4px;
   overflow-wrap: anywhere;
 }
+
+/* M2-01 controlled session write panel */
+.hq-write-ops {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hq-write-ops[data-write-gate="green"] {
+  border-left: 3px solid #22c55e;
+}
+
+.hq-write-ops[data-write-gate="yellow"] {
+  border-left: 3px solid #eab308;
+}
+
+.hq-write-ops[data-write-gate="red"] {
+  border-left: 3px solid #ef4444;
+}
+
+.hq-write-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hq-write-badge {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border, #334155);
+  color: var(--text-muted, #94a3b8);
+}
+
+.hq-write-actions,
+.hq-write-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.hq-write-form {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hq-write-label {
+  font-size: 12px;
+  color: var(--text-muted, #94a3b8);
+}
+
+.hq-write-textarea,
+.hq-write-input {
+  width: 100%;
+  box-sizing: border-box;
+  background: transparent;
+  color: inherit;
+  border: 1px solid var(--border, #334155);
+  border-radius: 4px;
+  padding: 6px;
+  font: inherit;
+  font-size: 12px;
+}
+
+.hq-write-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.hq-write-muted {
+  color: var(--text-muted, #94a3b8);
+  font-size: 12px;
+  margin: 0;
+}
+
+.hq-write-warning {
+  color: #eab308;
+  font-size: 12px;
+  margin: 0;
+}
+
+.hq-write-error {
+  border: 1px solid #ef4444;
+  border-radius: 4px;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hq-write-error-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.hq-write-receipt {
+  border: 1px solid #22c55e;
+  border-radius: 4px;
+  padding: 8px;
+}
+
+.hq-write-receipt-title {
+  margin: 0 0 4px;
+  font-weight: 600;
+}
+
+.hq-write-ack {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.hq-write-blockers {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: #eab308;
+}
+
+.hq-write-confirm-btn {
+  align-self: flex-start;
+}

@@ -66,7 +66,10 @@ describe("IPC command contract", () => {
     expect(blocks.some((names) => sameNames(names, contract))).toBe(true);
   });
 
-  it("registers no mutation command in M1-05", () => {
-    expect(MUTATION_IPC_COMMANDS).toEqual([]);
+  it("declares exactly the two M2-01 controlled write commands as mutations", () => {
+    expect(MUTATION_IPC_COMMANDS).toEqual(["sf_write_preflight", "sf_write_confirm"]);
+    for (const name of MUTATION_IPC_COMMANDS) {
+      expect(contract, name).toContain(name);
+    }
   });
 });

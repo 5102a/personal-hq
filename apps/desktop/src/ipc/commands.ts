@@ -8,10 +8,14 @@ import type {
   PaBriefDto,
   PaHistoryPageDto,
   PaProjectsDto,
+  SfWriteConfirmArgs,
+  SfWritePreflightArgs,
   TraceReplayMode,
   TraceStreamBatchDto,
   TraceTimelineDto,
   TracesResponseDto,
+  WriteConfirmDto,
+  WritePreflightDto,
 } from "./dto";
 
 /**
@@ -29,6 +33,8 @@ export const IPC_COMMAND_NAMES = [
   "pa_get_projects",
   "ad_probe_hub",
   "desktop_get_db_status",
+  "sf_write_preflight",
+  "sf_write_confirm",
   "sf_list_flows",
   "sf_list_flow_runs",
   "sf_list_checkpoints",
@@ -55,6 +61,8 @@ export interface IpcCommandMap {
   pa_get_projects: { args: NoArgs; result: PaProjectsDto };
   ad_probe_hub: { args: NoArgs; result: AdHubSummaryDto };
   desktop_get_db_status: { args: NoArgs; result: DesktopDbStatus };
+  sf_write_preflight: { args: SfWritePreflightArgs; result: WritePreflightDto };
+  sf_write_confirm: { args: SfWriteConfirmArgs; result: WriteConfirmDto };
   sf_list_flows: {
     args: { readonly factoryId: string; readonly projectId: string };
     result: FlowsResponseDto;
@@ -104,8 +112,12 @@ type UncoveredCommand = Exclude<IpcCommandName, keyof IpcCommandMap>;
 export const IPC_CONTRACT_IS_EXHAUSTIVE: UncoveredCommand extends never ? true : false = true;
 
 /**
- * M1-04b registers no mutation command; controlled writes arrive with M2-01.
- * The list stays empty on purpose so a future write command has to be declared
- * explicitly instead of slipping in through this contract.
+ * M2-01 controlled write surface. Only these two commands can mutate SF state
+ * (preflight itself only reads, plus SF's read-only reconcile dry-run; confirm
+ * sends at most one write POST). The list is explicit so the renderer can
+ * treat them differently from read-only commands.
  */
-export const MUTATION_IPC_COMMANDS: readonly IpcCommandName[] = [];
+export const MUTATION_IPC_COMMANDS: readonly IpcCommandName[] = [
+  "sf_write_preflight",
+  "sf_write_confirm",
+];
