@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import type { IpcCommandMap, IpcCommandName } from "./commands";
 import type {
   AdHubSummaryDto,
+  BotCatalogDto,
   CheckpointsResponseDto,
   DesktopDbStatus,
   DesktopSkeletonStatus,
@@ -179,4 +180,12 @@ export function sfResumeTraceStream(
     maxEvents: options.maxEvents ?? null,
     idleMs: options.idleMs ?? null,
   });
+}
+
+/**
+ * M2-03 read-only Bot configuration catalog. `factoryId` is optional on the
+ * wire (the host resolves SF's default factory when null).
+ */
+export function sfBotCatalog(factoryId: string | null = null): Promise<BotCatalogDto> {
+  return invokeCommand("sf_bot_catalog", { factoryId });
 }

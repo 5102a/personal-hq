@@ -11,6 +11,7 @@ import {
   paGetBrief,
   paGetHistory,
   paGetProjects,
+  sfBotCatalog,
   sfGetTraceTimeline,
   sfListCheckpoints,
   sfListFlowRuns,
@@ -104,6 +105,7 @@ const COMMAND_WRAPPERS: readonly (readonly [string, () => Promise<unknown>, read
       },
     ],
   ],
+  ["sf_bot_catalog", async () => sfBotCatalog(null), [{ factoryId: null }]],
 ];
 
 function enableTauriRuntime(): void {

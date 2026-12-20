@@ -3,6 +3,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import type { ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { describeIpcError, hostUnavailableView, presentIpcError } from "../src/ipc";
+import contractFixture from "../src/ipc/botConfigContract.json";
 import { createDesktopQueryClient } from "../src/store/queryClient";
 import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "../src/store/workbenchStore";
 import BotDirectorySection, { BotDirectoryView } from "../src/views/BotDirectoryView";
@@ -31,12 +32,18 @@ function enableTauriRuntime(): void {
   (window as unknown as { __TAURI_INTERNALS__?: Record<string, never> }).__TAURI_INTERNALS__ = {};
 }
 
+const CATALOG = (contractFixture as unknown as { catalog: unknown }).catalog;
+
 function installHost(): void {
-  invokeMock.mockImplementation((command: string) =>
-    command === "desktop_get_status"
-      ? Promise.resolve(HOST_STATUS)
-      : Promise.reject(new Error(`unexpected command: ${command}`)),
-  );
+  invokeMock.mockImplementation((command: string) => {
+    if (command === "desktop_get_status") {
+      return Promise.resolve(HOST_STATUS);
+    }
+    if (command === "sf_bot_catalog") {
+      return Promise.resolve(CATALOG);
+    }
+    return Promise.reject(new Error(`unexpected command: ${command}`));
+  });
 }
 
 function renderWithSources(ui: ReactElement, sources: ViewSources) {

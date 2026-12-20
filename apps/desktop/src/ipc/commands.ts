@@ -1,5 +1,6 @@
 import type {
   AdHubSummaryDto,
+  BotCatalogDto,
   CheckpointsResponseDto,
   DesktopDbStatus,
   DesktopSkeletonStatus,
@@ -8,6 +9,7 @@ import type {
   PaBriefDto,
   PaHistoryPageDto,
   PaProjectsDto,
+  SfBotCatalogArgs,
   SfWriteConfirmArgs,
   SfWritePreflightArgs,
   TraceReplayMode,
@@ -41,6 +43,7 @@ export const IPC_COMMAND_NAMES = [
   "sf_list_traces",
   "sf_get_trace_timeline",
   "sf_resume_trace_stream",
+  "sf_bot_catalog",
 ] as const;
 
 export type IpcCommandName = (typeof IPC_COMMAND_NAMES)[number];
@@ -101,6 +104,7 @@ export interface IpcCommandMap {
     };
     result: TraceStreamBatchDto;
   };
+  sf_bot_catalog: { args: SfBotCatalogArgs; result: BotCatalogDto };
 }
 
 type UncoveredCommand = Exclude<IpcCommandName, keyof IpcCommandMap>;
