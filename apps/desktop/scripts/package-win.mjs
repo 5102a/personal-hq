@@ -16,6 +16,8 @@
  *
  * Usage:
  *   node scripts/package-win.mjs [--out <dir>] [--skip-build] [--installer <file>]
+ *   node scripts/package-win.mjs --verify-manifest <dir|bundle-manifest.json|SHA256SUMS.txt> [--installer <file>]
+ *   node scripts/package-win.mjs --scan-file <file>
  *
  * Exit codes:
  *   0 = installer produced (or reused) and the artifact scan passed
@@ -46,8 +48,8 @@ const TARGET_TRIPLE = "x86_64-pc-windows-msvc";
 
 /** Credential-shaped literals that must never reach the shipped installer. */
 const FORBIDDEN_PATTERNS = [
-  { id: "absolute-windows-user-path", re: /[A-Za-z]:\\(?:Users|Documents and Settings)\\/g },
-  { id: "absolute-unc-user-path", re: /\\\\[A-Za-z0-9._-]+\\Users\\/g },
+  { id: "absolute-windows-user-path", re: /[A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/]/gi },
+  { id: "absolute-unc-user-path", re: /\\\\[A-Za-z0-9._-]+\\Users\\/gi },
   { id: "absolute-posix-home-path", re: /\/home\/[A-Za-z0-9._-]+\//g },
   { id: "private-key-block", re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/g },
   { id: "bearer-credential", re: /Bearer\s+[A-Za-z0-9._\-+/=]{20,}/g },
@@ -60,7 +62,7 @@ const FORBIDDEN_PATTERNS = [
   { id: "uac-require-administrator", re: /requestedExecutionLevel\s+level\s*=\s*"requireAdministrator"/g },
   { id: "nsis-admin-execution-level", re: /RequestExecutionLevel\s+admin/gi },
   { id: "uac-highest-available", re: /requestedExecutionLevel\s+level\s*=\s*"highestAvailable"/g },
-  { id: "source-mapsource-url", re: /sourceMappingURL=(?!data:application\/json)/gi },
+  { id: "source-map-url", re: /sourceMappingURL=(?!data:application\/json)/gi },
 ];
 
 /** Informational literals that legitimately appear as config file names / header names. */
@@ -72,7 +74,13 @@ const INFORMATIONAL_PATTERNS = [
 ];
 
 function parseArgs(argv) {
-  const options = { out: DEFAULT_OUT, skipBuild: false, installer: null, scanFile: null };
+  const options = {
+    out: DEFAULT_OUT,
+    skipBuild: false,
+    installer: null,
+    scanFile: null,
+    verifyManifest: null,
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--out") {
@@ -83,6 +91,10 @@ function parseArgs(argv) {
       options.installer = path.resolve(argv[++i] ?? "");
     } else if (arg === "--scan-file") {
       options.scanFile = path.resolve(argv[++i] ?? "");
+    } else if (arg === "--verify-manifest") {
+      const target = argv[++i];
+      if (!target) throw new Error("--verify-manifest requires a directory or file path");
+      options.verifyManifest = path.resolve(target);
     } else if (arg === "--help" || arg === "-h") {
       options.help = true;
     } else {
@@ -111,7 +123,14 @@ function assertBundleConfig(conf) {
   if (nsis.installMode !== "currentUser") {
     problems.push(`bundle.windows.nsis.installMode must be "currentUser", got ${JSON.stringify(nsis.installMode)}`);
   }
-  if (bundle.signCommand || bundle.sign || bundle.windows?.certificateThumbprint || bundle.windows?.signCommand) {
+  if (
+    bundle.signCommand ||
+    bundle.sign ||
+    bundle.windows?.certificateThumbprint ||
+    bundle.windows?.signCommand ||
+    bundle.windows?.timestampUrl ||
+    bundle.windows?.digestAlgorithm
+  ) {
     problems.push("signing configuration must stay absent (unsigned-dev)");
   }
   if (conf.identifier !== "io.github.5102a.personal-hq.desktop") {
@@ -288,11 +307,173 @@ function findNsisScript() {
   return null;
 }
 
+function parseSha256Sums(text) {
+  const entries = [];
+  for (const rawLine of String(text ?? "").split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    if (!line.trim()) continue;
+    const match = line.match(/^([0-9a-f]{64})  (.+)$/i);
+    if (!match) {
+      return { ok: false, entries: [], error: `invalid SHA256SUMS line format: ${line.slice(0, 80)}` };
+    }
+    entries.push({ sha256: match[1].toLowerCase(), file: match[2] });
+  }
+  if (entries.length === 0) {
+    return { ok: false, entries: [], error: "SHA256SUMS file contains no entries" };
+  }
+  return { ok: true, entries, error: null };
+}
+
+/**
+ * Standalone fail-closed verification of `bundle-manifest.json` + `SHA256SUMS.txt`
+ * against the installer binary on disk.
+ */
+function verifyManifest(manifestTarget, installerOverride = null) {
+  const problems = [];
+  if (!manifestTarget || !fs.existsSync(manifestTarget)) {
+    return { ok: false, problems: [`manifest target not found: ${manifestTarget}`] };
+  }
+  const stat = fs.statSync(manifestTarget);
+  let manifestPath = null;
+  let sumsPath = null;
+  let baseDir = null;
+  if (stat.isDirectory()) {
+    baseDir = manifestTarget;
+    manifestPath = path.join(baseDir, "bundle-manifest.json");
+    sumsPath = path.join(baseDir, "SHA256SUMS.txt");
+  } else if (path.basename(manifestTarget).toLowerCase() === "sha256sums.txt") {
+    baseDir = path.dirname(manifestTarget);
+    sumsPath = manifestTarget;
+    const siblingManifest = path.join(baseDir, "bundle-manifest.json");
+    if (fs.existsSync(siblingManifest)) manifestPath = siblingManifest;
+  } else {
+    baseDir = path.dirname(manifestTarget);
+    manifestPath = manifestTarget;
+    const siblingSums = path.join(baseDir, "SHA256SUMS.txt");
+    if (fs.existsSync(siblingSums)) sumsPath = siblingSums;
+  }
+
+  let manifest = null;
+  if (manifestPath) {
+    if (!fs.existsSync(manifestPath)) {
+      problems.push(`bundle-manifest.json not found at ${manifestPath}`);
+    } else {
+      try {
+        manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      } catch (error) {
+        problems.push(`failed to parse bundle-manifest.json: ${error.message}`);
+      }
+    }
+  }
+
+  let sumsEntry = null;
+  if (sumsPath) {
+    if (!fs.existsSync(sumsPath)) {
+      problems.push(`SHA256SUMS.txt not found at ${sumsPath}`);
+    } else {
+      const parsed = parseSha256Sums(fs.readFileSync(sumsPath, "utf8"));
+      if (!parsed.ok) {
+        problems.push(parsed.error);
+      } else {
+        const wantedFile = manifest?.installer?.file ?? (installerOverride ? path.basename(installerOverride) : null);
+        sumsEntry =
+          (wantedFile ? parsed.entries.find((entry) => entry.file === wantedFile) : null) ??
+          (parsed.entries.length === 1 ? parsed.entries[0] : null);
+        if (!sumsEntry) {
+          problems.push(`no matching entry in SHA256SUMS.txt for ${wantedFile ?? "(unknown installer)"}`);
+        }
+      }
+    }
+  }
+
+  if (manifest) {
+    if (manifest.schema !== "personal-hq-bundle/v1") {
+      problems.push(`unexpected manifest schema: ${JSON.stringify(manifest.schema)}`);
+    }
+    if (manifest.installMode !== "currentUser") {
+      problems.push(`manifest installMode must be currentUser, got ${JSON.stringify(manifest.installMode)}`);
+    }
+    if (manifest.installerExecutionLevel !== "asInvoker") {
+      problems.push(
+        `manifest installerExecutionLevel must be asInvoker, got ${JSON.stringify(manifest.installerExecutionLevel)}`,
+      );
+    }
+    if (manifest.scan?.passed !== true || (manifest.scan?.forbidden?.length ?? 0) > 0) {
+      problems.push("manifest records a failed artifact scan");
+    }
+    if (!/^[0-9a-f]{64}$/i.test(String(manifest.installer?.sha256 ?? ""))) {
+      problems.push("manifest installer.sha256 is missing or invalid");
+    }
+    if (!Number.isInteger(manifest.installer?.sizeBytes) || manifest.installer.sizeBytes <= 0) {
+      problems.push("manifest installer.sizeBytes is missing or invalid");
+    }
+    if (
+      !manifest.installer?.file ||
+      typeof manifest.installer.file !== "string" ||
+      /[\\/]/.test(manifest.installer.file)
+    ) {
+      problems.push("manifest installer.file must be a non-empty filename without path separators");
+    }
+  }
+
+  if (manifest && sumsEntry) {
+    if (manifest.installer?.sha256?.toLowerCase() !== sumsEntry.sha256) {
+      problems.push("SHA256SUMS.txt hash does not match bundle-manifest.json installer.sha256");
+    }
+    if (manifest.installer?.file !== sumsEntry.file) {
+      problems.push("SHA256SUMS.txt filename does not match bundle-manifest.json installer.file");
+    }
+  }
+
+  const expectedFile = manifest?.installer?.file ?? sumsEntry?.file ?? null;
+  const expectedSha256 = (manifest?.installer?.sha256 ?? sumsEntry?.sha256 ?? "").toLowerCase() || null;
+  const expectedSizeBytes = manifest?.installer?.sizeBytes ?? null;
+
+  let installerPath = installerOverride;
+  if (!installerPath && expectedFile) {
+    const localCandidate = path.join(baseDir, expectedFile);
+    if (fs.existsSync(localCandidate)) installerPath = localCandidate;
+    else {
+      const discovered = findInstaller();
+      if (discovered && path.basename(discovered) === expectedFile) installerPath = discovered;
+    }
+  }
+
+  let actualSha256 = null;
+  let actualSizeBytes = null;
+  if (!installerPath || !fs.existsSync(installerPath)) {
+    problems.push(`installer file not found for verification: ${installerPath ?? expectedFile ?? "(unspecified)"}`);
+  } else {
+    const buffer = fs.readFileSync(installerPath);
+    actualSha256 = createHash("sha256").update(buffer).digest("hex");
+    actualSizeBytes = buffer.byteLength;
+    if (expectedSha256 && actualSha256 !== expectedSha256) {
+      problems.push(`installer SHA256 mismatch: expected ${expectedSha256}, got ${actualSha256}`);
+    }
+    if (expectedSizeBytes !== null && actualSizeBytes !== expectedSizeBytes) {
+      problems.push(`installer size mismatch: expected ${expectedSizeBytes} bytes, got ${actualSizeBytes} bytes`);
+    }
+  }
+
+  return {
+    ok: problems.length === 0,
+    problems,
+    manifestPath,
+    sumsPath,
+    installer: installerPath ?? null,
+    expectedFile,
+    expectedSha256,
+    actualSha256,
+    expectedSizeBytes,
+    actualSizeBytes,
+  };
+}
+
 function isMainModule() {
   return process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 }
 
-export { assertBundleConfig, readInstallerExecutionLevel, scanArtifact };
+export { assertBundleConfig, parseSha256Sums, readInstallerExecutionLevel, scanArtifact, verifyManifest };
 
 function main() {
   let options;
@@ -304,9 +485,15 @@ function main() {
   }
   if (options.help) {
     console.log(
-      "usage: node scripts/package-win.mjs [--out <dir>] [--skip-build] [--installer <file>] [--scan-file <file>]",
+      "usage: node scripts/package-win.mjs [--out <dir>] [--skip-build] [--installer <file>] " +
+        "[--scan-file <file>] [--verify-manifest <dir|manifest|SHA256SUMS.txt>]",
     );
     process.exit(EXIT_OK);
+  }
+  if (options.verifyManifest) {
+    const verification = verifyManifest(options.verifyManifest, options.installer);
+    console.log(JSON.stringify(verification, null, 2));
+    process.exit(verification.ok ? EXIT_OK : EXIT_SCAN_FAILED);
   }
   if (process.platform !== "win32" || process.arch !== "x64") {
     console.error(

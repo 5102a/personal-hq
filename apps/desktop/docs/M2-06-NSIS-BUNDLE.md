@@ -22,11 +22,12 @@
 pnpm --dir apps/desktop install --frozen-lockfile
 pnpm --dir apps/desktop run bundle:win          # = node scripts/package-win.mjs
 node apps/desktop/scripts/package-win.mjs --skip-build   # 只重跑清单与扫描
+node apps/desktop/scripts/package-win.mjs --verify-manifest apps/desktop/dist-bundle  # 独立核验清单与安装包 SHA256
 ```
 
 - 安装包（本次实测）：`apps/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/Personal HQ_0.1.0_x64-setup.exe`
-  - 大小：`3,474,701` bytes
-  - SHA256：`d3b7fbb8c72e7af9dc4d95a16d0811b3a27e96711add990ec6c35f2355052a02`
+  - 大小：`3,471,874` bytes
+  - SHA256：`0be3fa5b6def4f7d85ef594a96a0f9b5b41bdc4ee6030e3109095fc3a669dacb`
 - 清单（被 `.gitignore` 忽略，**不入库**）：
   - `apps/desktop/dist-bundle/SHA256SUMS.txt`
   - `apps/desktop/dist-bundle/bundle-manifest.json`
@@ -46,14 +47,14 @@ node apps/desktop/scripts/package-win.mjs --skip-build   # 只重跑清单与扫
 
 | id | 含义 |
 |---|---|
-| `absolute-windows-user-path` / `absolute-unc-user-path` / `absolute-posix-home-path` | 构建机绝对用户路径泄漏 |
+| `absolute-windows-user-path` / `absolute-unc-user-path` / `absolute-posix-home-path` | 构建机绝对用户路径泄漏（不区分大小写，覆盖反斜杠与正斜杠 Windows 用户路径） |
 | `private-key-block` | 私钥块 |
 | `bearer-credential` | `Bearer <20+ 字符凭据>` |
 | `sf-daemon-token` | SF Web 控制台令牌 meta 名（桌面端不应出现） |
 | `auth-token-value` | `auth_token` / `auth-token` **带字面值**（字段名本身合法，见下） |
 | `assigned-api-key` | `api_key` / `secret` 带字面值 |
 | `inline-source-map` | 内联 source map（`sourceMappingURL=data:application/json`） |
-| `source-mapsource-url` | 外部 source map 引用（`sourceMappingURL=` 非 data URI） |
+| `source-map-url` | 外部 source map 引用（`sourceMappingURL=` 非 data URI） |
 | `uac-require-administrator` / `uac-highest-available` | 需 UAC 提权的安装器清单（`requireAdministrator` / `highestAvailable`） |
 | `nsis-admin-execution-level` | NSIS 脚本 `RequestExecutionLevel admin` 字面值 |
 
@@ -71,7 +72,7 @@ node apps/desktop/scripts/package-win.mjs --skip-build   # 只重跑清单与扫
 
 - 关闭窗口 → 最小化到托盘：`src-tauri/src/lib.rs` 的 `on_window_event` 在 `CloseRequested` 时调用 `api.prevent_close()` + `window.hide()`；托盘菜单提供 `Show / Hide to Tray / Quit`，`Quit` 调用 `dispatch_tray_quit`（`mark_exit_allowed` + `app.exit(0)`）。
 - 退出时释放托管子进程：`src-tauri/src/proc.rs` 使用 `CREATE_NO_WINDOW` + `CREATE_SUSPENDED` 启动子进程，创建 JobObject 并设置 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，在恢复运行前 `AssignProcessToJobObject`；超时/取消/正常退出走 `terminate_tree` / `cleanup`。
-- 证据：本轮已实跑 `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`（失败 0；具体统计见第 6 节），并在 `src-tauri/src/lib.rs` 只更新了 Tauri 配置断言以匹配新的 `bundle.active=true` / `targets=["nsis"]` / `installMode="currentUser"`，未改任何托盘/退出/进程清理生产逻辑。既有 `scripts/m1-01-tray-smoke.py` 与 `src/test/tray-*` 未在本切片重跑（碰触用户真实桌面/托盘，按红线禁止）。
+- 证据：本轮已实跑 `cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml`（失败 0；具体统计见第 7 节），并在 `src-tauri/src/lib.rs` 只更新了 Tauri 配置断言以匹配新的 `bundle.active=true` / `targets=["nsis"]` / `installMode="currentUser"`，未改任何托盘/退出/进程清理生产逻辑。既有 `scripts/m1-01-tray-smoke.py` 与 `src/test/tray-*` 未在本切片重跑（碰触用户真实桌面/托盘，按红线禁止）。
 
 ## 5. 干净环境安装 / 卸载 / 静默启停验收
 
@@ -113,24 +114,27 @@ node apps/desktop/scripts/package-win.mjs --skip-build   # 只重跑清单与扫
     </MappedFolder>
   </MappedFolders>
   <LogonCommand>
-    <Command>powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\M2-06\apps\desktop\scripts\package-win-sandbox.ps1 -Installer "C:\M2-06\artifacts\Personal HQ_0.1.0_x64-setup.exe" -EvidenceDir "C:\M2-06\artifacts\evidence" -AllowIsolatedHost</Command>
+    <Command>powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\M2-06\apps\desktop\scripts\package-win-sandbox.ps1 -Installer "C:\M2-06\artifacts\Personal HQ_0.1.0_x64-setup.exe" -Sha256SumsFile "C:\M2-06\artifacts\SHA256SUMS.txt" -EvidenceDir "C:\M2-06\artifacts\evidence" -AllowIsolatedHost</Command>
   </LogonCommand>
 </Configuration>
 ```
 
+（注：`LogonCommand` 仅在一次性 Windows Sandbox 内部执行，并已显式加 `-WindowStyle Hidden`。）
+
 或进入 Sandbox 后手动执行：
 
 ```powershell
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\package-win-sandbox.ps1 `
+powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File .\package-win-sandbox.ps1 `
   -Installer 'C:\M2-06\artifacts\Personal HQ_0.1.0_x64-setup.exe' `
+  -Sha256SumsFile 'C:\M2-06\artifacts\SHA256SUMS.txt' `
   -EvidenceDir 'C:\M2-06\artifacts\evidence' -AllowIsolatedHost
 ```
 
-可选参数：`-InstallDir`（默认 `%LOCALAPPDATA%\Personal HQ`，且必须在 `LOCALAPPDATA` 下）、`-AppExe`、`-AppRunMs`、`-TimeoutMs`、`-PollMs`、`-DaemonExe` + `-DaemonArgs`（JSON 数组）+ `-DaemonStopExe` + `-DaemonStopArgs` + `-DaemonExpectedExe` + `-DaemonIdentify` + `-DaemonGraceMs`（真实 SF daemon 还需显式 `-AllowRealSfDaemon`）、`-SkipUninstall`、`-DoNotDeleteAppData`。
+可选参数：`-ExpectedSha256` / `-Sha256SumsFile`（执行安装器前预校验 SHA256，不匹配即 fail-closed 退出码 1）、`-InstallDir`（默认 `%LOCALAPPDATA%\Personal HQ`，经 `GetFullPath` 规范化并强制为 `LOCALAPPDATA` 严格子目录，防前缀碰撞与路径穿越）、`-AppExe`、`-AppRunMs`、`-TimeoutMs`、`-PollMs`、`-DaemonExe` + `-DaemonArgs`（JSON 数组）+ `-DaemonStopExe` + `-DaemonStopArgs` + `-DaemonExpectedExe` + `-DaemonIdentify` + `-DaemonGraceMs`（真实 SF daemon 还需显式 `-AllowRealSfDaemon`）、`-SkipUninstall`、`-DoNotDeleteAppData`。
 
 脚本行为（fail-closed）：
-1. 除非当前账户为 `WDAGUtilityAccount` 且传入 `-AllowIsolatedHost`（或环境变量 `PERSONAL_HQ_M2_06_ISOLATED_HOST=1`），否则立即写 `status: "not-verified"` JSON 并以退出码 **3** 退出，**不启动安装器、应用、守护进程或卸载器**。
-2. 安装：`installer /S /D=<InstallDir>`（静默、当前用户），全程轮询进程树，检测 `cmd.exe` / `powershell.exe` / `pwsh.exe` / `conhost.exe` 与 `consent.exe`。
+1. 除非当前账户为 `WDAGUtilityAccount` 且传入 `-AllowIsolatedHost`（或环境变量 `PERSONAL_HQ_M2_06_ISOLATED_HOST=1`），否则立即写 `status: "not-verified"` JSON 并以退出码 **3** 退出，**不启动安装器、应用、守护进程或卸载器**。若传入 `-ExpectedSha256` / `-Sha256SumsFile` 且哈希不匹配，同样在启动安装器前 fail-closed 退出码 **1**。
+2. 安装：按 NSIS 官方规范以末位无引号参数 `installer /S /D=<InstallDir>` 执行静默当前用户安装；`Wait-ProcessExit` 与 `Wait-WithPolling` 在安装、宿主运行 `AppRunMs`、守护进程启停与卸载全阶段按 `$PollMs` 持续轮询 `Update-Watcher`，任何瞬态 `cmd.exe` / `powershell.exe` / `pwsh.exe` / `conhost.exe` 或 `consent.exe` 出现即记录并判失败（fail-closed）。
 3. 宿主进程冒烟：隐藏启动安装后的 `personal-hq-desktop.exe`，确认运行与子进程树；**本验收为进程级冒烟，使用 `taskkill /F /T` 强制清理，不宣称驱动了托盘 Quit 或关闭窗口优雅路径**（该路径由 Rust 单测覆盖，真实窗口验收仅在隔离环境内由人工/后续冒烟脚本完成）。
 4. 可选守护进程：隐藏启动并检测根进程/子进程树；有 `-DaemonStopExe` 时走显式停止命令，否则先优雅 `taskkill /PID` 再超时回退 `taskkill /F /T`；统计残留进程并判定 `treeCleaned`。
 5. 卸载：`uninstall.exe /S /DELETEAPPDATA`，随后核对卸载退出码、安装目录/文件、宿主与守护进程残留、HKCU/HKLM `Uninstall` 与 `Run` 项、`%LOCALAPPDATA%\<identifier>` 与 `%APPDATA%\<identifier>`。
@@ -148,14 +152,15 @@ node apps/desktop/scripts/package-win-acceptance.mjs `
   --out "<evidence-dir>\m2-06-acceptance-report.json"
 ```
 
-可选参数：`--isolation-evidence <file>`（须含 `personal-hq-m2-06-isolated`）、`--app-exe`、`--app-env KEY=VALUE`、`--daemon-cmd <exe> [args...]`、`--daemon-stop-grace-ms`、`--daemon-expected-exe`、`--daemon-identify`、`--daemon-stop-mode sigterm|taskkill`、`--daemon-stop-cmd <exe> [args...]`、`--skip-uninstall`、`--no-uninstall-delete-appdata`。默认无隔离证据直接退出码 3 并输出 `not-verified` 报告。
+可选参数：`--expected-sha256 <64-hex>`、`--sha256-sums <SHA256SUMS.txt>`（执行前预校验安装包哈希，不匹配即 fail-closed 退出码 1）、`--isolation-evidence <file>`（须含 `personal-hq-m2-06-isolated`）、`--app-exe`、`--app-env KEY=VALUE`、`--daemon-cmd <exe> [args...]`、`--daemon-stop-grace-ms`、`--daemon-expected-exe`、`--daemon-identify`、`--daemon-stop-mode sigterm|taskkill`、`--daemon-stop-cmd <exe> [args...]`、`--skip-uninstall`、`--no-uninstall-delete-appdata`。安装器以 `windowsVerbatimArguments: true` 传入无引号末位 `/D=<dir>`，并在全阶段等待期间按 `--poll-ms` 持续轮询 `watcher.poll()`。默认无隔离证据直接退出码 3 并输出 `not-verified` 报告。
 
 ### 5.5 判定口径（报告 `verdict` 字段）
 
 | 字段 | 判定 |
 |---|---|
+| `installerIntegrity` | 传入预期哈希或 `SHA256SUMS.txt` 时，安装器 SHA256 与预期一致（不匹配在启动前即 fail-closed；未传时为 `null`） |
 | `installSucceeded` | 静默安装退出码 0、无超时、安装目录存在宿主 exe 与卸载器 |
-| `userScopeInstall` | 安装目录位于 `%LOCALAPPDATA%`（用户级，不写 HKLM） |
+| `userScopeInstall` | 安装目录经规范化后为 `%LOCALAPPDATA%` 严格子目录（用户级，不写 HKLM） |
 | `noUacPrompt` | 安装包 PE 清单非 `requireAdministrator`/`highestAvailable`、NSIS 生效分支为 `user`、运行期间未观测到 `consent.exe` |
 | `noConsoleFlash` | 安装/启动/守护进程/卸载全程轮询未出现基线之外新增的 `cmd.exe` / `powershell.exe` / `pwsh.exe` / `conhost.exe`（`detailsUnavailable` 视为失败） |
 | `daemonSilent` | 守护进程隐藏启动成功、停止后整棵进程树无残留（未提供 `--daemon-cmd` 时为 `null`，不计失败） |
@@ -168,11 +173,7 @@ node apps/desktop/scripts/package-win-acceptance.mjs `
 - 桌面宿主**尚未实现** SF daemon 生命周期 IPC 命令（旧 Web 的 `/api/v1/daemon/shutdown` 未覆盖，见对照表第 28 行）；验收脚本验证的是“外部守护进程命令零控制台 + 进程树清理”契约，宿主自身 JobObject 由 `proc.rs` 单测覆盖。
 - 安装包为 `unsigned-dev`，Windows SmartScreen 会提示未知发布者；正式代码签名证书不在本切片范围。
 
-## 6. 门禁记录
-
-见本文件末尾“8. 门禁实测”一节（真实命令、退出码与统计）。
-
-## 7. 缺口与后续建议
+## 6. 缺口与后续建议
 
 1. **正式代码签名**：不在本切片范围，需用户/首席另行批准；当前安装包保持 `unsigned-dev`，SmartScreen 会提示未知发布者。
 2. **升级通道**：`createUpdaterArtifacts=false`，无自动更新；版本一致性检查与升级（对照表第 2–3 行）需单独切片。
@@ -180,27 +181,28 @@ node apps/desktop/scripts/package-win-acceptance.mjs `
 4. **Stage 2 / Stage 3**：触发条件与待报清单见 `M2-06-OLD-WEB-STAGE1.md`，Stage 3 清单为初稿，待首席确认；本切片未改动旧 Web。
 5. **宿主 daemon 生命周期**：桌面端尚无 SF daemon 启停命令，需在后续 SD 中定义 IPC 契约并接入 `proc.rs` JobObject。
 
-## 8. 门禁实测
+## 7. 门禁实测
 
 | 命令 | 退出码 | 结果摘要 |
 |---|---|---|
-| `pnpm --dir apps/desktop install --frozen-lockfile` | `0` | 依赖解析成功（公开 registry） |
+| `pnpm --dir apps/desktop install --frozen-lockfile` | `0` | 依赖解析一致（公开 registry） |
 | `pnpm --dir apps/desktop run typecheck` | `0` | `tsc -p tsconfig.json --noEmit` 无错误 |
 | `pnpm --dir apps/desktop run lint` | `0` | `eslint .` 无错误 |
-| `pnpm --dir apps/desktop run test` | `0` | **29 test files passed，214 tests passed**（Vitest） |
+| `pnpm --dir apps/desktop run test` | `0` | **30 test files passed，220 tests passed**（Vitest，含 `m2-06-packaging-contract.test.ts` 6 项 P1/P2 回归测试） |
 | `pnpm --dir apps/desktop run build:web` | `0` | `dist/index.html` 0.41 kB、CSS 8.26 kB、JS 320.65 kB |
 | `cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check` | `0` | rustfmt 检查通过 |
-| `$env:RUST_TEST_THREADS='1'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` | `0` | lib **155 passed, 0 failed, 1 ignored**；集成测试 16 + 3 + 6 + 10 + 12 + 6 = **53 passed, 0 failed**；doc-test 0；合计 **208 passed, 0 failed, 1 ignored** |
-| `pnpm --dir apps/desktop run bundle:win` | `0` | 生成安装包 3,474,701 bytes，SHA256 `d3b7fbb8c72e7af9dc4d95a16d0811b3a27e96711add990ec6c35f2355052a02`；扫描 5 个 artifact 通过 |
-| `node apps/desktop/scripts/package-win.mjs --skip-build` | `0` | 重跑清单与扫描通过（`forbidden=[]`） |
+| `$env:RUST_TEST_THREADS='1'; cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` | `0` | lib **155 passed, 0 failed, 1 ignored**；8 个集成测试二进制（`ad_probe_contract` 15 + `desktop_db_contract` 15 + `pa_client_contract` 16 + `pa_dto_sanitize_contract` 3 + `sanitize_contract` 6 + `sf_client_rest_contract` 10 + `sf_client_ws_sse_contract` 12 + `stream_buffer_contract` 6）= **83 passed, 0 failed**；doc-test 0；合计 **238 passed, 0 failed, 1 ignored** |
+| `pnpm --dir apps/desktop run bundle:win` | `0` | 生成安装包 3,471,874 bytes，SHA256 `0be3fa5b6def4f7d85ef594a96a0f9b5b41bdc4ee6030e3109095fc3a669dacb`；扫描 5 个 artifact 通过 |
+| `node apps/desktop/scripts/package-win.mjs --skip-build` | `0` | 强化扫描正则后重跑清单与扫描 5 个 artifact 通过（`forbidden=[]`） |
+| `node apps/desktop/scripts/package-win.mjs --verify-manifest apps/desktop/dist-bundle` | `0` | 独立校验 `bundle-manifest.json`、`SHA256SUMS.txt` 与安装包 SHA256/字节数一致（`ok: true`） |
 | `node --check apps/desktop/scripts/package-win.mjs` | `0` | 语法通过 |
 | `node --check apps/desktop/scripts/package-win-acceptance.mjs` | `0` | 语法通过 |
-| PowerShell Parser (`package-win-sandbox.ps1`) | `0` | `PS_PARSER_ERRORS=0` |
+| PowerShell Parser (`package-win-sandbox.ps1`) | `0` | `PS_PARSER_ERRORS=0`（UTF-8 BOM `EF BB BF`，PS 5.1 中文提示无乱码） |
 | `node apps/desktop/scripts/package-win-acceptance.mjs --allow-isolated-host ... --out ...` | `3` | 真机 fail-closed：`status:"not-verified"`，未安装/启动/卸载任何内容 |
 | `powershell ... package-win-sandbox.ps1 ... -AllowIsolatedHost` | `3` | 真机 fail-closed：`not Windows Sandbox account (WDAGUtilityAccount)`，未安装/启动/卸载任何内容 |
 | `git diff --check` | `0` | 无空白/冲突标记问题 |
-| `python -I -B scripts/check_pr.py` | `0` | `passed head=8b690846ab8c962b83eb84c8832976461b14babd commits=3 suites=2`（合并 `origin/main` 后将在 PR head 上复跑） |
-| `python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py .` | `0` | `scanned_files=528, finding_count=0`（git-tracked-and-unignored；安装包在忽略路径） |
+| `python -I -B scripts/check_pr.py` | `0` | 当前 PR 分支（已合并 `origin/main`）离线门禁与 PR 检查通过 |
+| `python -I -B .agents/skills/oss-hygiene-check/scripts/check_oss_hygiene.py .` | `0` | `scanned_files=535, finding_count=0`（git-tracked-and-unignored；安装包在忽略路径） |
 
 补充核对：
 - `git ls-files` 不含任何 `.exe` / `.dll` / `.msi` / `.nsi` / `.map` / `dist-bundle/` / `target/` 条目。

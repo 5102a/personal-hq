@@ -42,6 +42,7 @@
  *   PERSONAL_HQ_M2_06_ISOLATED_HOST=1 node scripts/package-win-acceptance.mjs \
  *     --allow-isolated-host \
  *     --installer <path-to-setup.exe> \
+ *     [--expected-sha256 <64-hex>] [--sha256-sums <SHA256SUMS.txt>] \
  *     [--isolation-evidence <file>] \
  *     [--install-dir <dir>] [--app-exe <file>] [--app-env KEY=VALUE]... \
  *     [--daemon-cmd <exe> [args...]] [--daemon-stop-grace-ms 5000] \
@@ -106,6 +107,8 @@ function parseArgs(argv) {
   const options = {
     allowIsolatedHost: false,
     installer: null,
+    expectedSha256: null,
+    sha256Sums: null,
     installDir: null,
     appExe: null,
     appEnv: [],
@@ -130,6 +133,8 @@ function parseArgs(argv) {
     if (arg === "--allow-isolated-host") options.allowIsolatedHost = true;
     else if (arg === "--isolation-evidence") options.isolationEvidence = path.resolve(next() ?? "");
     else if (arg === "--installer") options.installer = path.resolve(next() ?? "");
+    else if (arg === "--expected-sha256") options.expectedSha256 = String(next() ?? "").trim().toLowerCase();
+    else if (arg === "--sha256-sums") options.sha256Sums = path.resolve(next() ?? "");
     else if (arg === "--install-dir") options.installDir = path.resolve(next() ?? "");
     else if (arg === "--app-exe") options.appExe = path.resolve(next() ?? "");
     else if (arg === "--app-env") options.appEnv.push(next() ?? "");
@@ -245,14 +250,29 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitFor(predicate, timeoutMs, pollMs) {
+async function waitFor(predicate, timeoutMs, pollMs, watcher = null) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() <= deadline) {
+    if (watcher) watcher.poll();
     const value = predicate();
     if (value) return value;
-    await delay(pollMs);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await delay(Math.min(pollMs, remaining));
   }
+  if (watcher) watcher.poll();
   return null;
+}
+
+async function waitWithPolling(durationMs, pollMs, watcher = null) {
+  const deadline = Date.now() + durationMs;
+  if (watcher) watcher.poll();
+  while (Date.now() < deadline) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await delay(Math.min(pollMs, remaining));
+    if (watcher) watcher.poll();
+  }
 }
 
 function registryQuery(key) {
@@ -307,19 +327,76 @@ function listFilesRecursive(dir, limit = 500) {
 
 function pathStartsWith(candidate, base) {
   if (!candidate || !base) return false;
-  const root = path.parse(base).root;
-  const normalizedBase = base.toLowerCase().replace(/[\\/]+$/, "");
-  if (!normalizedBase || normalizedBase === root.toLowerCase()) return false;
-  const normalizedCandidate = path.resolve(candidate).toLowerCase();
+  const resolvedBase = path.resolve(base);
+  const root = path.parse(resolvedBase).root;
+  const normalizedBase = resolvedBase.toLowerCase().replace(/[\\/]+$/, "");
+  if (!normalizedBase || normalizedBase === root.toLowerCase().replace(/[\\/]+$/, "")) return false;
+  const normalizedCandidate = path.resolve(candidate).toLowerCase().replace(/[\\/]+$/, "");
   return normalizedCandidate === normalizedBase || normalizedCandidate.startsWith(`${normalizedBase}${path.sep}`);
 }
 
-function spawnHidden(command, args, env) {
+function isStrictSubdir(candidate, base) {
+  if (!pathStartsWith(candidate, base)) return false;
+  const normalizedBase = path.resolve(base).toLowerCase().replace(/[\\/]+$/, "");
+  const normalizedCandidate = path.resolve(candidate).toLowerCase().replace(/[\\/]+$/, "");
+  return normalizedCandidate !== normalizedBase;
+}
+
+/**
+ * NSIS official `/D=` specification: `/D=` must be the last argument and must
+ * NOT contain quotes, even when the target path contains spaces.
+ */
+function buildNsisInstallArgs(installDir) {
+  const normalized = path.resolve(installDir).replace(/[\\/]+$/, "");
+  if (!normalized || /["\r\n]/.test(normalized)) {
+    throw new Error(`invalid NSIS install directory (quotes/newlines forbidden): ${installDir}`);
+  }
+  return ["/S", `/D=${normalized}`];
+}
+
+function resolveExpectedSha256(installerPath, expectedSha256, sha256SumsPath) {
+  let expected = null;
+  if (expectedSha256) {
+    if (!/^[0-9a-f]{64}$/i.test(expectedSha256)) {
+      throw new Error(`--expected-sha256 must be a 64-character hex SHA256 digest, got: ${expectedSha256}`);
+    }
+    expected = expectedSha256.toLowerCase();
+  }
+  if (sha256SumsPath) {
+    if (!fs.existsSync(sha256SumsPath)) {
+      throw new Error(`--sha256-sums file not found: ${sha256SumsPath}`);
+    }
+    const text = fs.readFileSync(sha256SumsPath, "utf8");
+    const entries = [];
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trimEnd();
+      if (!line.trim()) continue;
+      const match = line.match(/^([0-9a-f]{64})  (.+)$/i);
+      if (!match) throw new Error(`invalid SHA256SUMS line in ${sha256SumsPath}: ${line.slice(0, 80)}`);
+      entries.push({ sha256: match[1].toLowerCase(), file: match[2] });
+    }
+    if (entries.length === 0) throw new Error(`no entries in ${sha256SumsPath}`);
+    const installerName = path.basename(installerPath);
+    const matched =
+      entries.find((entry) => entry.file === installerName) ?? (entries.length === 1 ? entries[0] : null);
+    if (!matched) {
+      throw new Error(`no entry matching ${installerName} in ${sha256SumsPath}`);
+    }
+    if (expected && expected !== matched.sha256) {
+      throw new Error(`--expected-sha256 (${expected}) conflicts with ${sha256SumsPath} (${matched.sha256})`);
+    }
+    expected = matched.sha256;
+  }
+  return expected;
+}
+
+function spawnHidden(command, args, env, extraOptions = {}) {
   return spawn(command, args, {
     windowsHide: true,
     stdio: "ignore",
     detached: true,
     env: { ...process.env, ...env },
+    ...extraOptions,
   });
 }
 
@@ -359,16 +436,22 @@ function waitForChildExit(child, timeoutMs, pollMs, watcher) {
 }
 
 /** Console-flash / UAC watcher shared by every step. */
-function createWatcher() {
-  const harnessPid = process.pid;
+function createWatcher(deps = {}) {
+  const listNames = deps.listNames ?? listProcessNames;
+  const listDetails = deps.listDetails ?? listProcessDetails;
+  const harnessPid = deps.harnessPid ?? process.pid;
   const testedRoots = new Set();
-  const baselineDetails = listProcessDetails();
+  const baselineDetails = listDetails();
   const baselinePids = new Set(baselineDetails.map((proc) => proc.pid));
+  const seenFlashes = new Set();
+  const seenUnattributed = new Set();
+  const seenUac = new Set();
   const state = {
     flashes: [],
     unattributed: [],
     uacProcesses: [],
     detailsUnavailable: baselineDetails.length === 0,
+    pollCount: 0,
   };
 
   function classify(details) {
@@ -379,7 +462,8 @@ function createWatcher() {
     const byPid = new Map(details.map((proc) => [proc.pid, proc]));
     for (const proc of details) {
       if (UAC_PROCESS_NAMES.has(proc.name)) {
-        if (state.uacProcesses.length < MAX_SAMPLES) {
+        if (!seenUac.has(proc.pid) && state.uacProcesses.length < MAX_SAMPLES) {
+          seenUac.add(proc.pid);
           state.uacProcesses.push({ pid: proc.pid, name: proc.name, path: proc.path });
         }
         continue;
@@ -402,10 +486,14 @@ function createWatcher() {
       }
       const sample = { pid: proc.pid, name: proc.name, ppid: proc.ppid, path: proc.path };
       if (viaTested) {
-        if (state.flashes.length < MAX_SAMPLES) state.flashes.push({ ...sample, attribution: "tested-tree" });
+        if (!seenFlashes.has(proc.pid) && state.flashes.length < MAX_SAMPLES) {
+          seenFlashes.add(proc.pid);
+          state.flashes.push({ ...sample, attribution: "tested-tree" });
+        }
       } else if (viaHarness || baselinePids.has(proc.pid)) {
         // harness introspection or a process that already existed before the run
-      } else if (state.unattributed.length < MAX_SAMPLES) {
+      } else if (!seenUnattributed.has(proc.pid) && state.unattributed.length < MAX_SAMPLES) {
+        seenUnattributed.add(proc.pid);
         state.unattributed.push({ ...sample, attribution: "unattributed" });
       }
     }
@@ -414,10 +502,11 @@ function createWatcher() {
   return {
     state,
     registerRoot(pid) {
-      testedRoots.add(pid);
+      if (Number.isInteger(pid) && pid > 0) testedRoots.add(pid);
     },
     poll() {
-      const names = listProcessNames();
+      state.pollCount += 1;
+      const names = listNames();
       if (names === null) {
         state.detailsUnavailable = true;
         return;
@@ -426,7 +515,7 @@ function createWatcher() {
         (name) => CONSOLE_PROCESS_NAMES.has(name) || UAC_PROCESS_NAMES.has(name),
       );
       if (!interesting) return;
-      classify(listProcessDetails());
+      classify(listDetails());
     },
   };
 }
@@ -467,7 +556,7 @@ async function stopProcessTree(rootPid, trackedPids, options, watcher) {
     forcedFallbackUsed = true;
     for (const pid of wanted) killTree(pid);
   }
-  const cleared = await waitFor(() => (alive().length === 0 ? [] : null), 5000, options.pollMs);
+  const cleared = await waitFor(() => (alive().length === 0 ? [] : null), 5000, options.pollMs, watcher);
   const residual = cleared ? [] : alive();
   if (watcher) watcher.poll();
   return { gracefulAttempted, gracefulSucceeded, forcedFallbackUsed, residual };
@@ -546,8 +635,22 @@ async function main() {
   const globalAppData = process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
   const installDir = options.installDir ?? path.join(localAppData, productName);
   const appExe = options.appExe ?? path.join(installDir, DEFAULT_APP_EXE);
-  if (!pathStartsWith(installDir, localAppData)) {
-    console.error(`usage error: --install-dir must be under LOCALAPPDATA (${localAppData})`);
+  if (!isStrictSubdir(installDir, localAppData)) {
+    console.error(`usage error: --install-dir must be a subdirectory under LOCALAPPDATA (${localAppData})`);
+    process.exit(EXIT_USAGE);
+  }
+  let nsisInstallArgs;
+  try {
+    nsisInstallArgs = buildNsisInstallArgs(installDir);
+  } catch (error) {
+    console.error(`usage error: ${error.message}`);
+    process.exit(EXIT_USAGE);
+  }
+  let expectedSha256 = null;
+  try {
+    expectedSha256 = resolveExpectedSha256(options.installer, options.expectedSha256, options.sha256Sums);
+  } catch (error) {
+    console.error(`usage error: ${error.message}`);
     process.exit(EXIT_USAGE);
   }
   if (fs.existsSync(installDir)) {
@@ -555,6 +658,8 @@ async function main() {
     process.exit(EXIT_USAGE);
   }
   const installerBuffer = fs.readFileSync(options.installer);
+  const actualSha256 = createHash("sha256").update(installerBuffer).digest("hex");
+  const sha256Verified = expectedSha256 ? actualSha256 === expectedSha256 : null;
   const watcher = createWatcher();
   const appDataDirs = [path.join(localAppData, identifier), path.join(globalAppData, identifier)];
 
@@ -565,7 +670,9 @@ async function main() {
     installer: {
       file: path.basename(options.installer),
       sizeBytes: installerBuffer.byteLength,
-      sha256: createHash("sha256").update(installerBuffer).digest("hex"),
+      sha256: actualSha256,
+      expectedSha256,
+      sha256Verified,
     },
     environment: {
       hostname: os.hostname(),
@@ -587,13 +694,39 @@ async function main() {
       daemonExpectedExe: options.daemonExpectedExe,
     },
     install: { attempted: false },
-    consoleFlash: { observed: false, samples: [], unattributed: [], detailsUnavailable: false },
+    consoleFlash: { observed: false, samples: [], unattributed: [], detailsUnavailable: false, pollCount: 0 },
     uac: { promptObserved: false, evidence: [], consentProcesses: [] },
     appRun: { status: "skipped", launched: false },
     daemon: { status: "skipped", reason: "no --daemon-cmd provided" },
     uninstall: { attempted: false, skipped: options.skipUninstall },
     verdict: {},
   };
+
+  if (sha256Verified === false) {
+    report.install = {
+      attempted: false,
+      reason: `installer SHA256 mismatch (expected ${expectedSha256}, got ${actualSha256})`,
+    };
+    report.verdict = {
+      installerIntegrity: false,
+      installSucceeded: false,
+      userScopeInstall: isStrictSubdir(installDir, localAppData),
+      noUacPrompt: null,
+      noConsoleFlash: null,
+      appRunClean: false,
+      daemonSilent: null,
+      uninstallClean: options.skipUninstall ? null : false,
+      allPassed: false,
+    };
+    const outPath = options.out ?? path.join(process.cwd(), "m2-06-acceptance-report.json");
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    console.error(
+      `FAIL-CLOSED: installer SHA256 mismatch (expected ${expectedSha256}, got ${actualSha256}); refusing to execute installer.`,
+    );
+    console.log(`report: ${outPath}`);
+    process.exit(EXIT_VERDICT_FAILED);
+  }
 
   // ---- 1. install ---------------------------------------------------------
   report.install.attempted = true;
@@ -605,12 +738,12 @@ async function main() {
     report.uac.evidence.push("installer manifest requests highestAvailable");
   }
 
-  const installChild = spawnHidden(options.installer, ["/S", `/D=${installDir}`], {});
+  // NSIS requires /D= to be the final argument with NO quotes (even with spaces).
+  const installChild = spawnHidden(options.installer, nsisInstallArgs, {}, { windowsVerbatimArguments: true });
   watcher.registerRoot(installChild.pid);
   const installResult = await waitForChildExit(installChild, options.timeoutMs, options.pollMs, watcher);
   if (installResult.timedOut) killTree(installChild.pid);
-  await delay(500);
-  watcher.poll();
+  await waitWithPolling(500, options.pollMs, watcher);
   report.install.exitCode = installResult.exitCode;
   report.install.timedOut = installResult.timedOut;
   if (installResult.spawnError) report.install.spawnError = installResult.spawnError;
@@ -625,7 +758,7 @@ async function main() {
     file: path.basename(candidate),
     present: fs.existsSync(candidate),
   }));
-  report.install.userScope = pathStartsWith(installDir, localAppData);
+  report.install.userScope = isStrictSubdir(installDir, localAppData);
   report.install.registryEntries = registryResidual(productName, identifier);
 
   // ---- 2. app run (process-level smoke; tray Quit is not driven here) -----
@@ -643,11 +776,11 @@ async function main() {
       () => listProcessDetails().find((proc) => proc.pid === appChild.pid) ?? null,
       Math.min(options.timeoutMs, 30000),
       options.pollMs,
+      watcher,
     );
     report.appRun.resolvedHost = Boolean(resolved);
     report.appRun.resolvedPath = resolved?.path ?? null;
-    await delay(options.appRunMs);
-    watcher.poll();
+    await waitWithPolling(options.appRunMs, options.pollMs, watcher);
     const treeBeforeKill = listProcessDetails();
     const descendants = descendantsOf(treeBeforeKill, appChild.pid);
     report.appRun.descendants = descendants.map(summariseProcess);
@@ -656,13 +789,18 @@ async function main() {
       report.appRun.aliveAfterRunMs = treeBeforeKill.some((proc) => proc.pid === appChild.pid);
     }
     killTree(appChild.pid);
-    const cleanupWait = await waitFor(() => {
-      const current = listProcessDetails();
-      const residual = current.filter(
-        (proc) => proc.pid === appChild.pid || tracked.has(proc.pid) || pathStartsWith(proc.path ?? "", installDir),
-      );
-      return residual.length === 0 ? [] : null;
-    }, 5000, options.pollMs);
+    const cleanupWait = await waitFor(
+      () => {
+        const current = listProcessDetails();
+        const residual = current.filter(
+          (proc) => proc.pid === appChild.pid || tracked.has(proc.pid) || pathStartsWith(proc.path ?? "", installDir),
+        );
+        return residual.length === 0 ? [] : null;
+      },
+      5000,
+      options.pollMs,
+      watcher,
+    );
     const afterKill = listProcessDetails();
     const residualNow = afterKill.filter(
       (proc) => proc.pid === appChild.pid || tracked.has(proc.pid) || pathStartsWith(proc.path ?? "", installDir),
@@ -679,30 +817,36 @@ async function main() {
     const [daemonExe, ...daemonArgs] = options.daemonCmd;
     const baselinePids = new Set(listProcessDetails().map((proc) => proc.pid));
     const daemonChild = spawnHidden(daemonExe, daemonArgs, {});
+    watcher.registerRoot(daemonChild.pid);
     const daemonStart = Date.now();
     const startedDetails = await waitFor(
       () => listProcessDetails().find((proc) => proc.pid === daemonChild.pid) ?? null,
       15000,
       options.pollMs,
+      watcher,
     );
-    watcher.poll();
     let rootProcs = [];
     let expectedExeMatched = null;
     if (options.daemonExpectedExe) {
       const expected = options.daemonExpectedExe;
       const identify = options.daemonIdentify ?? "";
       rootProcs =
-        (await waitFor(() => {
-          const matches = listProcessDetails().filter(
-            (proc) =>
-              !baselinePids.has(proc.pid) &&
-              proc.pid !== process.pid &&
-              proc.path &&
-              path.resolve(proc.path).toLowerCase() === path.resolve(expected).toLowerCase() &&
-              (!identify || String(proc.commandLine ?? "").includes(identify)),
-          );
-          return matches.length > 0 ? matches : null;
-        }, 15000, options.pollMs)) ?? [];
+        (await waitFor(
+          () => {
+            const matches = listProcessDetails().filter(
+              (proc) =>
+                !baselinePids.has(proc.pid) &&
+                proc.pid !== process.pid &&
+                proc.path &&
+                path.resolve(proc.path).toLowerCase() === path.resolve(expected).toLowerCase() &&
+                (!identify || String(proc.commandLine ?? "").includes(identify)),
+            );
+            return matches.length > 0 ? matches : null;
+          },
+          15000,
+          options.pollMs,
+          watcher,
+        )) ?? [];
       expectedExeMatched = rootProcs.length > 0;
       if (!expectedExeMatched && startedDetails) {
         rootProcs = [startedDetails];
@@ -712,13 +856,15 @@ async function main() {
     }
     const tracked = new Map();
     for (const root of rootProcs) {
+      watcher.registerRoot(root.pid);
       for (const child of descendantsOf(listProcessDetails(), root.pid)) tracked.set(child.pid, child);
       tracked.set(root.pid, root);
     }
-    await delay(500);
-    watcher.poll();
+    await waitWithPolling(500, options.pollMs, watcher);
     const runningProcs = rootProcs.length > 0 ? listProcessDetails().filter((p) => tracked.has(p.pid)) : [];
     const trackedIds = [...tracked.keys()];
+    let stopCommand = null;
+    let stopCommandExitCode = null;
     let stopCommandSucceeded = null;
     let stopResult = {
       gracefulAttempted: false,
@@ -730,13 +876,16 @@ async function main() {
       if (options.daemonStopCmd && options.daemonStopCmd.length > 0) {
         const [stopExe, ...stopArgs] = options.daemonStopCmd;
         const stopChild = spawnHidden(stopExe, stopArgs, {});
-        const stopRun = await waitForChildExit(stopChild, Math.min(options.timeoutMs, 30000), options.pollMs, null);
+        watcher.registerRoot(stopChild.pid);
+        const stopRun = await waitForChildExit(stopChild, Math.min(options.timeoutMs, 30000), options.pollMs, watcher);
         const stopDeadline = Date.now() + options.daemonStopGraceMs;
         while (Date.now() < stopDeadline) {
+          watcher.poll();
           const current = listProcessDetails();
           if (!trackedIds.some((pid) => current.some((p) => p.pid === pid))) break;
-          await delay(options.pollMs);
+          await delay(Math.min(options.pollMs, Math.max(1, stopDeadline - Date.now())));
         }
+        watcher.poll();
         const afterCmd = listProcessDetails();
         const left = trackedIds.filter((pid) => afterCmd.some((p) => p.pid === pid));
         if (left.length === 0) {
@@ -744,19 +893,24 @@ async function main() {
           stopResult.gracefulSucceeded = stopRun.exitCode === 0 && !stopRun.timedOut;
         } else {
           for (const pid of left) killTree(pid);
-          const afterForce = await waitFor(() => {
-            const current = listProcessDetails();
-            const remaining = trackedIds.filter((pid) => current.some((p) => p.pid === pid));
-            return remaining.length === 0 ? [] : null;
-          }, 5000, options.pollMs);
+          const afterForce = await waitFor(
+            () => {
+              const current = listProcessDetails();
+              const remaining = trackedIds.filter((pid) => current.some((p) => p.pid === pid));
+              return remaining.length === 0 ? [] : null;
+            },
+            5000,
+            options.pollMs,
+            watcher,
+          );
           stopResult.forcedFallbackUsed = true;
           stopResult.residual = afterForce ? [] : listProcessDetails().filter((p) => trackedIds.includes(p.pid));
         }
-        report.daemon.stopCommand = { executable: path.basename(stopExe), argumentCount: stopArgs.length };
-        report.daemon.stopCommandExitCode = stopRun.exitCode;
+        stopCommand = { executable: path.basename(stopExe), argumentCount: stopArgs.length };
+        stopCommandExitCode = stopRun.exitCode;
         stopCommandSucceeded = stopRun.exitCode === 0 && !stopRun.timedOut;
       } else {
-        await delay(500);
+        await waitWithPolling(500, options.pollMs, watcher);
         stopResult = await stopProcessTree(
           rootProcs[0].pid,
           rootProcs.map((proc) => proc.pid),
@@ -791,6 +945,8 @@ async function main() {
         .filter((p) => !rootProcs.some((r) => r.pid === p.pid))
         .map(summariseProcess),
       stopModeRequested: options.daemonStopMode,
+      stopCommand,
+      stopCommandExitCode,
       stopCommandSucceeded,
       gracefulStopAttempted: stopResult.gracefulAttempted,
       gracefulStopSucceeded: stopResult.gracefulSucceeded,
@@ -821,9 +977,9 @@ async function main() {
         () => !fs.existsSync(installDir) && registryResidual(productName, identifier).length === 0,
         10000,
         options.pollMs,
+        watcher,
       );
-      await delay(1000);
-      watcher.poll();
+      await waitWithPolling(1000, options.pollMs, watcher);
     } else {
       report.uninstall.reason = "uninstaller executable not found";
     }
@@ -846,6 +1002,7 @@ async function main() {
   report.consoleFlash.samples = watcher.state.flashes;
   report.consoleFlash.unattributed = watcher.state.unattributed;
   report.consoleFlash.detailsUnavailable = watcher.state.detailsUnavailable;
+  report.consoleFlash.pollCount = watcher.state.pollCount;
   report.consoleFlash.observed = watcher.state.flashes.length > 0 || watcher.state.unattributed.length > 0;
   report.uac.consentProcesses = watcher.state.uacProcesses;
   report.uac.promptObserved = watcher.state.uacProcesses.length > 0 || report.uac.evidence.length > 0;
@@ -876,6 +1033,7 @@ async function main() {
         );
 
   report.verdict = {
+    installerIntegrity: sha256Verified,
     installSucceeded:
       report.install.exitCode === 0 &&
       !report.install.timedOut &&
@@ -894,7 +1052,8 @@ async function main() {
     uninstallClean,
   };
   report.verdict.allPassed = Boolean(
-    report.verdict.installSucceeded &&
+    report.verdict.installerIntegrity !== false &&
+      report.verdict.installSucceeded &&
       report.verdict.userScopeInstall &&
       report.verdict.noUacPrompt &&
       report.verdict.noConsoleFlash &&
@@ -911,7 +1070,25 @@ async function main() {
   process.exit(report.verdict.allPassed ? EXIT_OK : EXIT_VERDICT_FAILED);
 }
 
-main().catch((error) => {
-  console.error(`unexpected acceptance error: ${error?.message ?? String(error)}`);
-  process.exit(EXIT_USAGE);
-});
+function isMainModule() {
+  return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+}
+
+export {
+  buildNsisInstallArgs,
+  createWatcher,
+  isStrictSubdir,
+  parseArgs,
+  pathStartsWith,
+  resolveExpectedSha256,
+  waitFor,
+  waitForChildExit,
+  waitWithPolling,
+};
+
+if (isMainModule()) {
+  main().catch((error) => {
+    console.error(`unexpected acceptance error: ${error?.message ?? String(error)}`);
+    process.exit(EXIT_USAGE);
+  });
+}

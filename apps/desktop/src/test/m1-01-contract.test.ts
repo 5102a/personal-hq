@@ -16,7 +16,9 @@ interface TauriConfig {
     signCommand?: unknown;
     windows?: {
       certificateThumbprint?: string;
+      digestAlgorithm?: string;
       signCommand?: unknown;
+      timestampUrl?: string;
       nsis?: { installMode?: string };
     };
   };
@@ -81,7 +83,9 @@ describe("M1-01 desktop skeleton contract", () => {
     expect(config.bundle?.windows?.nsis?.installMode).toBe("currentUser");
     expect(config.bundle?.signCommand).toBeUndefined();
     expect(config.bundle?.windows?.certificateThumbprint).toBeUndefined();
+    expect(config.bundle?.windows?.digestAlgorithm).toBeUndefined();
     expect(config.bundle?.windows?.signCommand).toBeUndefined();
+    expect(config.bundle?.windows?.timestampUrl).toBeUndefined();
   });
 
   it("keeps the M2-06 bundle:win script and ignored evidence directory", () => {

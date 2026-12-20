@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   M2-06 Windows Sandbox unattended acceptance for the NSIS `unsigned-dev` installer.
 
@@ -54,6 +54,8 @@ param(
   [Parameter(Mandatory = $true)][string]$Installer,
   [Parameter(Mandatory = $true)][string]$EvidenceDir,
   [switch]$AllowIsolatedHost,
+  [string]$ExpectedSha256 = '',
+  [string]$Sha256SumsFile = '',
   [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Personal HQ'),
   [string]$AppExe = '',
   [int]$AppRunMs = 8000,
@@ -128,14 +130,95 @@ if (-not (Test-Path -LiteralPath $tauriConfPath)) {
   exit 2
 }
 
+function Test-PathUnderBase([string]$Candidate, [string]$Base, [switch]$StrictChild) {
+  if ([string]::IsNullOrWhiteSpace($Candidate) -or [string]::IsNullOrWhiteSpace($Base)) { return $false }
+  try {
+    $normBase = [System.IO.Path]::GetFullPath($Base).TrimEnd('\', '/')
+    $normCand = [System.IO.Path]::GetFullPath($Candidate).TrimEnd('\', '/')
+  } catch {
+    return $false
+  }
+  $baseRoot = [System.IO.Path]::GetPathRoot($normBase).TrimEnd('\', '/')
+  if ([string]::IsNullOrEmpty($normBase) -or $normBase.Equals($baseRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $false
+  }
+  if (-not $StrictChild.IsPresent -and $normCand.Equals($normBase, [System.StringComparison]::OrdinalIgnoreCase)) {
+    return $true
+  }
+  return $normCand.StartsWith($normBase + '\', [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Format-NsisInstallArguments([string]$InstallDirectory) {
+  $full = [System.IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\', '/')
+  if ([string]::IsNullOrWhiteSpace($full) -or $full -match '["\r\n]') {
+    throw "InstallDir must not contain quotes or line breaks: $InstallDirectory"
+  }
+  # NSIS requires /D= to be the final parameter and unquoted even when the path contains spaces.
+  return "/S /D=$full"
+}
+
+function Resolve-ExpectedSha256([string]$InstallerPath, [string]$InlineSha256, [string]$SumsFilePath) {
+  $expected = $null
+  if (-not [string]::IsNullOrWhiteSpace($InlineSha256)) {
+    $trimmed = $InlineSha256.Trim().ToLowerInvariant()
+    if ($trimmed -notmatch '^[0-9a-f]{64}$') {
+      throw "ExpectedSha256 must be a 64-character hex SHA256 digest"
+    }
+    $expected = $trimmed
+  }
+  if (-not [string]::IsNullOrWhiteSpace($SumsFilePath)) {
+    if (-not (Test-Path -LiteralPath $SumsFilePath)) {
+      throw "Sha256SumsFile not found: $SumsFilePath"
+    }
+    $entries = @()
+    foreach ($rawLine in (Get-Content -LiteralPath $SumsFilePath -Encoding UTF8)) {
+      $line = $rawLine.TrimEnd()
+      if ([string]::IsNullOrWhiteSpace($line)) { continue }
+      if ($line -notmatch '^([0-9a-fA-F]{64})  (.+)$') {
+        throw "invalid SHA256SUMS line format in $SumsFilePath"
+      }
+      $entries += [pscustomobject]@{ sha256 = $Matches[1].ToLowerInvariant(); file = $Matches[2] }
+    }
+    if ($entries.Count -eq 0) { throw "Sha256SumsFile contains no entries: $SumsFilePath" }
+    $installerName = Split-Path $InstallerPath -Leaf
+    $matched = @($entries | Where-Object { $_.file -eq $installerName }) | Select-Object -First 1
+    if (-not $matched -and $entries.Count -eq 1) { $matched = $entries[0] }
+    if (-not $matched) { throw "no entry matching $installerName in $SumsFilePath" }
+    if ($expected -and $expected -ne $matched.sha256) {
+      throw "ExpectedSha256 ($expected) conflicts with $SumsFilePath ($($matched.sha256))"
+    }
+    $expected = $matched.sha256
+  }
+  return $expected
+}
+
 $conf = Get-Content -LiteralPath $tauriConfPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $productName = [string]$conf.productName
 $identifier = [string]$conf.identifier
-if ([string]::IsNullOrWhiteSpace($AppExe)) { $AppExe = Join-Path $InstallDir 'personal-hq-desktop.exe' }
-if (-not $InstallDir.StartsWith($env:LOCALAPPDATA, [System.StringComparison]::OrdinalIgnoreCase)) {
-  [Console]::Error.WriteLine("usage error: InstallDir must be under LOCALAPPDATA")
+foreach ($numPair in @(@('AppRunMs', $AppRunMs), @('TimeoutMs', $TimeoutMs), @('PollMs', $PollMs), @('DaemonGraceMs', $DaemonGraceMs))) {
+  if ($numPair[1] -lt 1) {
+    [Console]::Error.WriteLine("usage error: $($numPair[0]) must be a positive integer")
+    exit 2
+  }
+}
+if (-not (Test-PathUnderBase $InstallDir $env:LOCALAPPDATA -StrictChild)) {
+  [Console]::Error.WriteLine("usage error: InstallDir must be a subdirectory under LOCALAPPDATA")
   exit 2
 }
+$InstallDir = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\', '/')
+try {
+  $nsisInstallArgs = Format-NsisInstallArguments $InstallDir
+} catch {
+  [Console]::Error.WriteLine("usage error: $($_.Exception.Message)")
+  exit 2
+}
+try {
+  $resolvedExpectedSha256 = Resolve-ExpectedSha256 $Installer $ExpectedSha256 $Sha256SumsFile
+} catch {
+  [Console]::Error.WriteLine("usage error: $($_.Exception.Message)")
+  exit 2
+}
+if ([string]::IsNullOrWhiteSpace($AppExe)) { $AppExe = Join-Path $InstallDir 'personal-hq-desktop.exe' }
 if (Test-Path -LiteralPath $InstallDir) {
   [Console]::Error.WriteLine("usage error: InstallDir already exists; refusing to overwrite: $InstallDir")
   exit 2
@@ -249,24 +332,30 @@ function Get-RegistryResidual([string]$Product, [string]$Identifier) {
 }
 
 $harnessPid = $PID
-$selfSnapshots = @('Win32_Process', 'Select-Object ProcessId', 'Get-Processes')
 $baseline = @(Get-Processes)
 $baselinePids = @{}
 foreach ($p in $baseline) { $baselinePids[$p.pid] = $true }
 $testedRoots = @{}
 $flashSamples = New-Object System.Collections.ArrayList
 $uacSamples = New-Object System.Collections.ArrayList
+$seenFlashPids = @{}
+$seenUacPids = @{}
 $detailsUnavailable = $false
+$watcherPollCount = 0
 $consoleNames = @('cmd.exe', 'powershell.exe', 'pwsh.exe', 'conhost.exe')
 
 function Update-Watcher {
+  $script:watcherPollCount += 1
   $all = @(Get-Processes)
   if ($all.Count -eq 0) { $script:detailsUnavailable = $true; return }
   $byPid = @{}
   foreach ($p in $all) { $byPid[$p.pid] = $p }
   foreach ($p in $all) {
     if ($p.name -ieq 'consent.exe') {
-      if ($script:uacSamples.Count -lt 20) { [void]$script:uacSamples.Add([ordered]@{ pid = $p.pid; name = $p.name }) }
+      if (-not $script:seenUacPids.ContainsKey($p.pid) -and $script:uacSamples.Count -lt 20) {
+        $script:seenUacPids[$p.pid] = $true
+        [void]$script:uacSamples.Add([ordered]@{ pid = $p.pid; name = $p.name })
+      }
       continue
     }
     if ($consoleNames -notcontains $p.name.ToLowerInvariant()) { continue }
@@ -283,26 +372,32 @@ function Update-Watcher {
       $cursor = $byPid[$cursor].ppid
     }
     if ($viaTested) {
-      if ($script:flashSamples.Count -lt 20) {
+      if (-not $script:seenFlashPids.ContainsKey($p.pid) -and $script:flashSamples.Count -lt 20) {
+        $script:seenFlashPids[$p.pid] = $true
         [void]$script:flashSamples.Add([ordered]@{ pid = $p.pid; name = $p.name; ppid = $p.ppid; attribution = 'tested-tree' })
       }
     } elseif (-not ($viaHarness -or $baselinePids.ContainsKey($p.pid))) {
-      if ($script:flashSamples.Count -lt 20) {
+      if (-not $script:seenFlashPids.ContainsKey($p.pid) -and $script:flashSamples.Count -lt 20) {
+        $script:seenFlashPids[$p.pid] = $true
         [void]$script:flashSamples.Add([ordered]@{ pid = $p.pid; name = $p.name; ppid = $p.ppid; attribution = 'unattributed' })
       }
     }
   }
 }
 
-function Start-Hidden([string]$FilePath, [string[]]$ArgumentList = @()) {
+function Start-Hidden([string]$FilePath, [string[]]$ArgumentList = @(), [string]$RawArguments = '') {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $FilePath
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
   $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
-  $psi.Arguments = (@($ArgumentList | ForEach-Object {
-      if ($_ -match '[\s"]') { '"' + ([string]$_ -replace '"', '\"') + '"' } else { [string]$_ }
-    }) -join ' ')
+  if (-not [string]::IsNullOrEmpty($RawArguments)) {
+    $psi.Arguments = $RawArguments
+  } else {
+    $psi.Arguments = (@($ArgumentList | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ([string]$_ -replace '"', '\"') + '"' } else { [string]$_ }
+      }) -join ' ')
+  }
   $p = New-Object System.Diagnostics.Process
   $p.StartInfo = $psi
   [void]$p.Start()
@@ -310,10 +405,32 @@ function Start-Hidden([string]$FilePath, [string[]]$ArgumentList = @()) {
   return $p
 }
 
+function Wait-WithPolling([int]$Milliseconds) {
+  $deadline = [DateTime]::UtcNow.AddMilliseconds($Milliseconds)
+  Update-Watcher
+  while ([DateTime]::UtcNow -lt $deadline) {
+    $remaining = [int][Math]::Ceiling(($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+    if ($remaining -le 0) { break }
+    Start-Sleep -Milliseconds ([Math]::Min($PollMs, $remaining))
+    Update-Watcher
+  }
+}
+
 function Wait-ProcessExit($Process, [int]$Milliseconds) {
-  $exited = $Process.WaitForExit($Milliseconds)
-  if ($exited) { return [pscustomobject]@{ exitCode = $Process.ExitCode; timedOut = $false } }
-  return [pscustomobject]@{ exitCode = $null; timedOut = $true }
+  $deadline = [DateTime]::UtcNow.AddMilliseconds($Milliseconds)
+  Update-Watcher
+  while (-not $Process.HasExited) {
+    $remaining = [int][Math]::Ceiling(($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+    if ($remaining -le 0) {
+      return [pscustomobject]@{ exitCode = $null; timedOut = $true }
+    }
+    $step = [Math]::Min($PollMs, $remaining)
+    if ($Process.WaitForExit($step)) { break }
+    Update-Watcher
+  }
+  $Process.WaitForExit()
+  Update-Watcher
+  return [pscustomobject]@{ exitCode = $Process.ExitCode; timedOut = $false }
 }
 
 function Kill-Tree([int]$ProcessId) {
@@ -322,11 +439,18 @@ function Kill-Tree([int]$ProcessId) {
 
 $installerInfo = Get-Item -LiteralPath $Installer
 $sha = (Get-FileHash -LiteralPath $Installer -Algorithm SHA256).Hash.ToLowerInvariant()
+$sha256Verified = if ($null -ne $resolvedExpectedSha256) { $sha -eq $resolvedExpectedSha256 } else { $null }
 $report = [ordered]@{
   schema = 'personal-hq-m2-06-acceptance/v1'
   milestone = 'M2-06'
   generatedAt = [DateTime]::UtcNow.ToString('o')
-  installer = [ordered]@{ file = $installerInfo.Name; sizeBytes = [int64]$installerInfo.Length; sha256 = $sha }
+  installer = [ordered]@{
+    file = $installerInfo.Name
+    sizeBytes = [int64]$installerInfo.Length
+    sha256 = $sha
+    expectedSha256 = $resolvedExpectedSha256
+    sha256Verified = $sha256Verified
+  }
   environment = [ordered]@{
     hostname = $env:COMPUTERNAME
     username = $env:USERNAME
@@ -334,24 +458,47 @@ $report = [ordered]@{
     isolationSignals = @($evidenceSignals)
     platform = 'windows-' + [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
   }
-  install = [ordered]@{ attempted = $true }
+  install = [ordered]@{ attempted = $false }
   appRun = [ordered]@{ status = 'skipped' }
   daemon = [ordered]@{ status = 'skipped' }
   uninstall = [ordered]@{ attempted = $false; skipped = $SkipUninstall.IsPresent }
-  consoleFlash = [ordered]@{ observed = $false; samples = @(); detailsUnavailable = $false }
+  consoleFlash = [ordered]@{ observed = $false; samples = @(); detailsUnavailable = $false; pollCount = 0 }
   uac = [ordered]@{ promptObserved = $false; evidence = @(); consentProcesses = @() }
   verdict = [ordered]@{}
 }
 
+if ($sha256Verified -eq $false) {
+  $report.install = [ordered]@{
+    attempted = $false
+    reason = "installer SHA256 mismatch (expected $resolvedExpectedSha256, got $sha)"
+  }
+  $report.verdict = [ordered]@{
+    installerIntegrity = $false
+    installSucceeded = $false
+    userScopeInstall = (Test-PathUnderBase $InstallDir $env:LOCALAPPDATA -StrictChild)
+    noUacPrompt = $null
+    noConsoleFlash = $null
+    appRunClean = $false
+    daemonSilent = $null
+    uninstallClean = if ($SkipUninstall.IsPresent) { $null } else { $false }
+    allPassed = $false
+  }
+  $reportPath = Join-Path $EvidenceDir 'm2-06-sandbox-acceptance.json'
+  Write-JsonFile $reportPath $report
+  [Console]::Error.WriteLine("FAIL-CLOSED: installer SHA256 mismatch (expected $resolvedExpectedSha256, got $sha); refusing to execute installer.")
+  Write-Host ("report: " + $reportPath)
+  exit 1
+}
+
 # 1. Silent per-user install.
+$report.install.attempted = $true
 $installerText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($Installer))
-if ($installerText -match 'requireAdministrator') { $report.uac.evidence += 'installer manifest requests requireAdministrator' }
-if ($installerText -match 'highestAvailable') { $report.uac.evidence += 'installer manifest requests highestAvailable' }
-$installProc = Start-Hidden $Installer @('/S', ('/D=' + $InstallDir))
+if ($installerText -match 'requestedExecutionLevel\s+level\s*=\s*"requireAdministrator"') { $report.uac.evidence += 'installer manifest requests requireAdministrator' }
+if ($installerText -match 'requestedExecutionLevel\s+level\s*=\s*"highestAvailable"') { $report.uac.evidence += 'installer manifest requests highestAvailable' }
+$installProc = Start-Hidden -FilePath $Installer -RawArguments $nsisInstallArgs
 $installResult = Wait-ProcessExit $installProc $TimeoutMs
 if ($installResult.timedOut) { Kill-Tree $installProc.Id }
-Start-Sleep -Milliseconds 500
-Update-Watcher
+Wait-WithPolling 500
 $report.install.exitCode = $installResult.exitCode
 $report.install.timedOut = $installResult.timedOut
 $report.install.installDir = $InstallDir
@@ -362,7 +509,7 @@ if (-not (Test-Path -LiteralPath $uninstaller)) {
   if (Test-Path -LiteralPath $alt) { $uninstaller = $alt }
 }
 $report.install.uninstallerPresent = Test-Path -LiteralPath $uninstaller
-$report.install.userScope = $InstallDir.StartsWith($env:LOCALAPPDATA, [System.StringComparison]::OrdinalIgnoreCase)
+$report.install.userScope = (Test-PathUnderBase $InstallDir $env:LOCALAPPDATA -StrictChild)
 $files = @()
 if (Test-Path -LiteralPath $InstallDir) {
   $files = @(Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
@@ -378,23 +525,22 @@ if (Test-Path -LiteralPath $AppExe) {
   $resolved = $null
   $deadline = [DateTime]::UtcNow.AddSeconds(30)
   while ([DateTime]::UtcNow -lt $deadline) {
+    Update-Watcher
     $resolved = @(Get-Processes | Where-Object { $_.pid -eq $appProc.Id }) | Select-Object -First 1
     if ($resolved) { break }
     Start-Sleep -Milliseconds $PollMs
   }
   $report.appRun.resolvedHost = [bool]$resolved
-  Start-Sleep -Milliseconds $AppRunMs
-  Update-Watcher
+  Wait-WithPolling $AppRunMs
   $before = @(Get-Processes)
   $desc = @(Get-Descendants $before $appProc.Id)
   $report.appRun.descendants = @($desc | ForEach-Object { [ordered]@{ pid = $_.pid; name = $_.name; path = $_.path } })
   $report.appRun.aliveAfterRunMs = [bool](@($before | Where-Object { $_.pid -eq $appProc.Id }).Count -gt 0)
   Kill-Tree $appProc.Id
-  Start-Sleep -Milliseconds 1000
-  Update-Watcher
+  Wait-WithPolling 1000
   $after = @(Get-Processes)
   $residualApp = @($after | Where-Object {
-      $_.pid -eq $appProc.Id -or $_.path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) -or $_.name -ieq (Split-Path $AppExe -Leaf)
+      $_.pid -eq $appProc.Id -or (Test-PathUnderBase $_.path $InstallDir) -or $_.name -ieq (Split-Path $AppExe -Leaf)
     })
   $report.appRun.residualProcesses = @($residualApp | ForEach-Object { [ordered]@{ pid = $_.pid; name = $_.name; path = $_.path } })
   $report.appRun.cleanupClean = ($residualApp.Count -eq 0)
@@ -411,6 +557,7 @@ if (-not [string]::IsNullOrWhiteSpace($DaemonExe)) {
   $started = $null
   $deadline = [DateTime]::UtcNow.AddSeconds(15)
   while ([DateTime]::UtcNow -lt $deadline) {
+    Update-Watcher
     $started = @(Get-Processes | Where-Object { $_.pid -eq $daemonProc.Id }) | Select-Object -First 1
     if ($started) { break }
     Start-Sleep -Milliseconds $PollMs
@@ -421,6 +568,7 @@ if (-not [string]::IsNullOrWhiteSpace($DaemonExe)) {
     $expectedName = Split-Path $DaemonExpectedExe -Leaf
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     while ([DateTime]::UtcNow -lt $deadline) {
+      Update-Watcher
       $roots = @(Get-Processes | Where-Object {
           -not $daemonBaseline.ContainsKey($_.pid) -and $_.pid -ne $PID -and
           (($_.path -ieq $DaemonExpectedExe) -or ($_.name -ieq $expectedName)) -and
@@ -437,11 +585,11 @@ if (-not [string]::IsNullOrWhiteSpace($DaemonExe)) {
   if ($roots.Count -eq 0 -and $started) { $roots = @($started) }
   $tracked = @{}
   foreach ($root in $roots) {
+    $script:testedRoots[$root.pid] = $true
     $tracked[$root.pid] = $root
     foreach ($child in @(Get-Descendants @(Get-Processes) $root.pid)) { $tracked[$child.pid] = $child }
   }
-  Start-Sleep -Milliseconds 500
-  Update-Watcher
+  Wait-WithPolling 500
   $running = @(@(Get-Processes) | Where-Object { $tracked.ContainsKey($_.pid) })
   $gracefulAttempted = $false
   $gracefulSucceeded = $false
@@ -449,10 +597,13 @@ if (-not [string]::IsNullOrWhiteSpace($DaemonExe)) {
   $stopCommandSucceeded = $null
   if ($roots.Count -gt 0) {
     if (-not [string]::IsNullOrWhiteSpace($DaemonStopExe)) {
-      $stopResult = Invoke-Hidden $DaemonStopExe @($parsedStopArgs) ([Math]::Min($TimeoutMs, 30000))
+      $stopProc = Start-Hidden $DaemonStopExe @($parsedStopArgs)
+      $stopResult = Wait-ProcessExit $stopProc ([Math]::Min($TimeoutMs, 30000))
+      if ($stopResult.timedOut) { Kill-Tree $stopProc.Id }
       $stopCommandSucceeded = ($stopResult.exitCode -eq 0 -and -not $stopResult.timedOut)
       $stopDeadline = [DateTime]::UtcNow.AddMilliseconds($DaemonGraceMs)
       while ([DateTime]::UtcNow -lt $stopDeadline) {
+        Update-Watcher
         $current = @(Get-Processes)
         $left = @($current | Where-Object { $tracked.ContainsKey($_.pid) })
         if ($left.Count -eq 0) { break }
@@ -463,6 +614,7 @@ if (-not [string]::IsNullOrWhiteSpace($DaemonExe)) {
       [void](Invoke-Hidden 'taskkill.exe' @('/PID', [string]$roots[0].pid) 15000)
       $stopDeadline = [DateTime]::UtcNow.AddMilliseconds($DaemonGraceMs)
       while ([DateTime]::UtcNow -lt $stopDeadline) {
+        Update-Watcher
         $current = @(Get-Processes)
         $leftIds = @($tracked.Keys | Where-Object { $id = $_; @($current | Where-Object { $_.pid -eq $id }).Count -gt 0 })
         if ($leftIds.Count -eq 0) { $gracefulSucceeded = $true; break }
@@ -474,7 +626,7 @@ if (-not [string]::IsNullOrWhiteSpace($DaemonExe)) {
     if ($left.Count -gt 0) {
       $forcedFallback = $true
       foreach ($p in $left) { Kill-Tree $p.pid }
-      Start-Sleep -Milliseconds 1000
+      Wait-WithPolling 1000
     }
   }
   Update-Watcher
@@ -517,8 +669,7 @@ if (-not $SkipUninstall.IsPresent) {
     $uproc = Start-Hidden $uninstaller @($uargs)
     $uresult = Wait-ProcessExit $uproc $TimeoutMs
     if ($uresult.timedOut) { Kill-Tree $uproc.Id }
-    Start-Sleep -Milliseconds 1500
-    Update-Watcher
+    Wait-WithPolling 1500
     $report.uninstall.exitCode = $uresult.exitCode
     $report.uninstall.timedOut = $uresult.timedOut
     $report.uninstall.deleteAppData = (-not $DoNotDeleteAppData.IsPresent)
@@ -529,7 +680,7 @@ if (-not $SkipUninstall.IsPresent) {
   $details = @(Get-Processes)
   $appName = Split-Path $AppExe -Leaf
   $report.uninstall.residualProcesses = @($details | Where-Object {
-      $_.path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) -or $_.name -ieq $appName
+      (Test-PathUnderBase $_.path $InstallDir) -or $_.name -ieq $appName
     } | ForEach-Object { [ordered]@{ pid = $_.pid; name = $_.name; path = $_.path } })
   $report.uninstall.installDirExists = Test-Path -LiteralPath $InstallDir
   $leftFiles = @()
@@ -556,6 +707,7 @@ if (-not $SkipUninstall.IsPresent) {
 # 5. Verdict.
 $report.consoleFlash.samples = @($flashSamples)
 $report.consoleFlash.detailsUnavailable = $detailsUnavailable
+$report.consoleFlash.pollCount = $watcherPollCount
 $report.consoleFlash.observed = ($flashSamples.Count -gt 0)
 $report.uac.consentProcesses = @($uacSamples)
 $report.uac.promptObserved = ($uacSamples.Count -gt 0 -or @($report.uac.evidence).Count -gt 0)
@@ -577,6 +729,7 @@ if ($report.daemon.status -eq 'executed') {
   $daemonSilent = [bool]($report.daemon.started -and $report.daemon.treeCleaned -and $report.daemon.expectedExeMatched -ne $false -and $report.daemon.stopCommandSucceeded -ne $false)
 }
 $report.verdict = [ordered]@{
+  installerIntegrity = $sha256Verified
   installSucceeded = [bool]($report.install.exitCode -eq 0 -and -not $report.install.timedOut -and $report.install.appExePresent -and $report.install.uninstallerPresent)
   userScopeInstall = [bool]$report.install.userScope
   noUacPrompt = -not $report.uac.promptObserved
@@ -586,6 +739,7 @@ $report.verdict = [ordered]@{
   uninstallClean = $uninstallClean
 }
 $report.verdict.allPassed = [bool](
+  $report.verdict.installerIntegrity -ne $false -and
   $report.verdict.installSucceeded -and $report.verdict.userScopeInstall -and $report.verdict.noUacPrompt -and
   $report.verdict.noConsoleFlash -and $report.verdict.appRunClean -and
   $report.verdict.daemonSilent -ne $false -and $report.verdict.uninstallClean -eq $true
