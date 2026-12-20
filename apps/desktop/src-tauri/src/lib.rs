@@ -8,7 +8,12 @@
 //!   tightens the capability allow-list. The registered surface is limited to
 //!   PA `brief`/`history`/`projects`, the AD Hub descriptor probe, and a
 //!   read-only `desktop.sqlite` status read; no write/mutation command exists.
+//! - M1-04 P2 hardening: PA free-text DTO fields pass through
+//!   [`sanitize::sanitize_text`] at the IPC boundary, and every registered IPC
+//!   command shares [`MainWindowGuard`], including the three M1-01 skeleton
+//!   commands.
 
+use crate::sanitize::sanitize_text;
 use serde::Serialize;
 use serde_json::Value;
 use std::ffi::OsStr;
@@ -107,17 +112,27 @@ pub fn runtime_status_dto<R: tauri::Runtime>(app: &AppHandle<R>) -> DesktopSkele
 }
 
 #[tauri::command]
-fn desktop_get_status(app: AppHandle) -> DesktopSkeletonStatus {
+fn desktop_get_status<R: tauri::Runtime>(
+    _guard: MainWindowGuard,
+    app: AppHandle<R>,
+) -> DesktopSkeletonStatus {
     runtime_status_dto(&app)
 }
 
 #[tauri::command]
-fn desktop_window_hide(app: AppHandle) -> Result<(), String> {
+fn desktop_window_hide<R: tauri::Runtime>(
+    _guard: MainWindowGuard,
+    app: AppHandle<R>,
+) -> Result<(), String> {
     dispatch_tray_action(&app, TrayAction::Hide)
 }
 
 #[tauri::command]
-fn desktop_app_quit(app: AppHandle, lifecycle: State<'_, AppLifecycle>) {
+fn desktop_app_quit<R: tauri::Runtime>(
+    _guard: MainWindowGuard,
+    app: AppHandle<R>,
+    lifecycle: State<'_, AppLifecycle>,
+) {
     dispatch_tray_quit(&app, &lifecycle);
 }
 
@@ -321,7 +336,7 @@ impl From<pa_client::LeaseView> for PaLeaseViewDto {
         Self {
             state: view.state.as_str(),
             epoch: view.epoch,
-            holder: view.holder,
+            holder: view.holder.map(|holder| sanitize_text(&holder)),
             expires_at: view.expires_at,
             truncated: view.truncated,
         }
@@ -342,8 +357,8 @@ impl From<pa_client::PaGoal> for PaGoalDto {
     fn from(goal: pa_client::PaGoal) -> Self {
         Self {
             id: goal.id,
-            title: goal.title,
-            acceptance: goal.acceptance,
+            title: sanitize_text(&goal.title),
+            acceptance: sanitize_text(&goal.acceptance),
             priority: goal.priority,
             status: goal.status,
         }
@@ -365,7 +380,7 @@ impl From<pa_client::PaDecision> for PaDecisionDto {
             id: decision.id,
             goal_id: decision.goal_id,
             source_ref: decision.source_ref,
-            summary: decision.summary,
+            summary: sanitize_text(&decision.summary),
         }
     }
 }
@@ -393,14 +408,14 @@ impl From<pa_client::PaTask> for PaTaskDto {
         Self {
             id: task.id,
             goal_id: task.goal_id,
-            title: task.title,
+            title: sanitize_text(&task.title),
             owner: task.owner,
             depends_on: task.depends_on,
             version: task.version,
             status: task.status,
             delegation: task.delegation,
             evidence: task.evidence,
-            exception: task.exception,
+            exception: task.exception.map(|exception| sanitize_text(&exception)),
             observed_at: task.observed_at,
             waiting_for: task.waiting_for,
             lease: task.lease.into(),
@@ -495,7 +510,11 @@ impl From<pa_client::PaProject> for PaProjectDto {
             factory_id: project.factory_id,
             risk_level: project.risk_level,
             base_sha: project.base_sha,
-            checks: project.checks,
+            checks: project
+                .checks
+                .into_iter()
+                .map(|check| sanitize_text(&check))
+                .collect(),
         }
     }
 }
@@ -547,7 +566,9 @@ pub struct DesktopDbStatus {
 }
 
 /// Opens `desktop.sqlite` read-only under `data_dir`. Never creates, never
-/// migrates; a newer `user_version` stays fail-closed.
+/// migrates; a newer `user_version` stays fail-closed. A WAL-mode store fails
+/// with `DESKTOP_DB_WAL_UNSUPPORTED`: converting it back to rollback-journal
+/// mode is a write operation and is outside this read-only surface.
 pub fn desktop_db_status_at(data_dir: &Path) -> Result<DesktopDbStatus, IpcCommandError> {
     let path = desktop_db::default_db_path(data_dir);
     let db = desktop_db::open_readonly(&path).map_err(IpcCommandError::from_desktop_db)?;
@@ -626,7 +647,7 @@ pub enum TrayAction {
     Quit,
 }
 
-fn show_main_window(app: &AppHandle) -> Result<(), String> {
+fn show_main_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         window.show().map_err(|err| err.to_string())?;
         let _ = window.unminimize();
@@ -635,20 +656,23 @@ fn show_main_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn hide_main_window(app: &AppHandle) -> Result<(), String> {
+fn hide_main_window<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         window.hide().map_err(|err| err.to_string())?;
     }
     Ok(())
 }
 
-fn dispatch_tray_quit(app: &AppHandle, lifecycle: &AppLifecycle) {
+fn dispatch_tray_quit<R: tauri::Runtime>(app: &AppHandle<R>, lifecycle: &AppLifecycle) {
     lifecycle.mark_exit_allowed();
     app.exit(0);
 }
 
 /// Single shared action path for tray menu/click, renderer IPC, and runtime smoke checks.
-pub fn dispatch_tray_action(app: &AppHandle, action: TrayAction) -> Result<(), String> {
+pub fn dispatch_tray_action<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    action: TrayAction,
+) -> Result<(), String> {
     match action {
         TrayAction::Show => show_main_window(app),
         TrayAction::Hide => hide_main_window(app),
@@ -701,6 +725,25 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Single source of truth for the IPC command registry, shared by the real app
+/// and the mock-runtime tests so the negative assertions exercise the same set.
+macro_rules! registered_ipc_handler {
+    () => {
+        tauri::generate_handler![
+            desktop_get_status,
+            desktop_window_hide,
+            desktop_app_quit,
+            // M1-04b read-only surface: PA brief/history/projects, AD Hub probe,
+            // desktop.sqlite status. No write/mutation command is registered.
+            pa_get_brief,
+            pa_get_history,
+            pa_get_projects,
+            ad_probe_hub,
+            desktop_get_db_status,
+        ]
+    };
+}
+
 fn build_app() -> tauri::Builder<tauri::Wry> {
     tauri::Builder::default()
         .manage(AppLifecycle::default())
@@ -721,18 +764,7 @@ fn build_app() -> tauri::Builder<tauri::Wry> {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![
-            desktop_get_status,
-            desktop_window_hide,
-            desktop_app_quit,
-            // M1-04b read-only surface: PA brief/history/projects, AD Hub probe,
-            // desktop.sqlite status. No write/mutation command is registered.
-            pa_get_brief,
-            pa_get_history,
-            pa_get_projects,
-            ad_probe_hub,
-            desktop_get_db_status,
-        ])
+        .invoke_handler(registered_ipc_handler!())
 }
 
 /// Environment-variable entry point for the explicit `tray-smoke` feature.
@@ -1148,16 +1180,11 @@ mod tests {
         }
     }
 
-    fn mock_readonly_app(host: HostPaths) -> tauri::App<tauri::test::MockRuntime> {
+    fn mock_ipc_app(host: HostPaths) -> tauri::App<tauri::test::MockRuntime> {
         tauri::test::mock_builder()
             .manage(host)
-            .invoke_handler(tauri::generate_handler![
-                pa_get_brief,
-                pa_get_history,
-                pa_get_projects,
-                ad_probe_hub,
-                desktop_get_db_status
-            ])
+            .manage(AppLifecycle::default())
+            .invoke_handler(registered_ipc_handler!())
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("build mock app")
     }
@@ -1241,6 +1268,158 @@ mod tests {
     }
 
     #[test]
+    fn pa_dtos_sanitize_free_text_fields_including_control_and_html_samples() {
+        use serde_json::json;
+
+        let win_path = ["C:", "Users", "alice", "secret.txt"].join("\\");
+        let html = "<script>alert('dto')</script>";
+        let control = "\u{0007}\u{001b}[31m";
+        let goal_title = format!("{html}{control} Fix login token=synthetic-goal-token {win_path}");
+        let goal_acceptance =
+            "Accept\n\rAccept <img src=x onerror=alert(1)> Authorization: Bearer synthetic-dto-bearer-12345"
+                .to_owned();
+        let decision_summary = format!(
+            "Summary {html} contact dev.ops+alert@example.org fallback=https://alice:pw@example.invalid/x"
+        );
+        let task_title = format!("Task{control} title {html} token=synthetic-task-token");
+        let task_exception =
+            format!("Exception <svg onload=alert(1)> token=synthetic-exception-token {win_path}");
+        let holder = format!("holder token=synthetic-holder-token {html}");
+        let project_check = "lint token=synthetic-check-token".to_owned();
+        let history_note = format!("history {html}{control} token=synthetic-history-token");
+
+        let brief = pa_client::parse_brief(&json!({
+            "sequence": 9,
+            "goals": [{
+                "id": "g1",
+                "title": goal_title,
+                "acceptance": goal_acceptance,
+                "priority": 1,
+                "status": "open"
+            }],
+            "decisions": [{
+                "id": "d1",
+                "goalId": "g1",
+                "sourceRef": "ref",
+                "summary": decision_summary
+            }],
+            "tasks": [{
+                "id": "t1",
+                "goalId": "g1",
+                "title": task_title,
+                "owner": "hq",
+                "dependsOn": [],
+                "version": 1,
+                "status": "ready",
+                "evidence": [{"note": format!("evidence {html} token=synthetic-evidence-token")}],
+                "exception": task_exception,
+                "observedAt": "2026-01-01T00:00:00Z",
+                "waitingFor": []
+            }]
+        }))
+        .expect("parse brief");
+        let brief = serde_json::to_value(PaBriefDto::from(brief)).expect("brief value");
+
+        assert_eq!(
+            brief["goals"][0]["title"],
+            sanitize::sanitize_text(&goal_title)
+        );
+        assert_eq!(
+            brief["goals"][0]["acceptance"],
+            sanitize::sanitize_text(&goal_acceptance)
+        );
+        assert_eq!(
+            brief["decisions"][0]["summary"],
+            sanitize::sanitize_text(&decision_summary)
+        );
+        assert_eq!(
+            brief["tasks"][0]["title"],
+            sanitize::sanitize_text(&task_title)
+        );
+        assert_eq!(
+            brief["tasks"][0]["exception"],
+            sanitize::sanitize_text(&task_exception)
+        );
+        assert_eq!(
+            brief["tasks"][0]["evidence"][0]["note"],
+            sanitize::sanitize_text(&format!("evidence {html} token=synthetic-evidence-token"))
+        );
+
+        let rendered = brief.to_string();
+        for secret in [
+            "synthetic-goal-token",
+            "synthetic-dto-bearer-12345",
+            "synthetic-task-token",
+            "synthetic-exception-token",
+            "synthetic-evidence-token",
+            "alice",
+            "dev.ops+alert@example.org",
+            "pw@example.invalid",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "leaked {secret:?} in {rendered}"
+            );
+        }
+        assert!(rendered.contains("REDACTED"));
+        assert!(rendered.contains("<HOME>"));
+        // `sanitize_text` redacts secrets/paths only; HTML fragments and control
+        // characters remain literal text (the renderer treats DTO strings as
+        // text: React text nodes, no dangerouslySetInnerHTML, strict CSP) and
+        // must not bypass redaction.
+        let goal_title_out = brief["goals"][0]["title"].as_str().expect("title string");
+        assert!(goal_title_out.contains(html), "out={goal_title_out:?}");
+        assert!(goal_title_out.contains(control), "out={goal_title_out:?}");
+
+        let lease = PaLeaseViewDto::from(pa_client::LeaseView {
+            state: pa_client::LeaseState::Known,
+            epoch: Some(4),
+            holder: Some(holder.clone()),
+            expires_at: Some(1_767_225_600_000),
+            truncated: false,
+        });
+        let lease = serde_json::to_value(&lease).expect("lease value");
+        assert_eq!(lease["holder"], sanitize::sanitize_text(&holder));
+        assert!(!lease.to_string().contains("synthetic-holder-token"));
+
+        let projects = pa_client::parse_projects(&json!({
+            "projects": [{
+                "id": "p1",
+                "factoryId": "f1",
+                "riskLevel": "high",
+                "baseSha": "abc123",
+                "checks": ["lint", project_check]
+            }]
+        }))
+        .expect("parse projects");
+        let projects = serde_json::to_value(PaProjectsDto::from(projects)).expect("projects value");
+        assert_eq!(projects["projects"][0]["checks"][0], "lint");
+        assert_eq!(
+            projects["projects"][0]["checks"][1],
+            sanitize::sanitize_text(&project_check)
+        );
+        assert!(!projects.to_string().contains("synthetic-check-token"));
+
+        let history = pa_client::parse_history(&json!({
+            "entries": [{
+                "seq": 1,
+                "kind": "task",
+                "id": "t1",
+                "at": "2026-01-02T00:00:00Z",
+                "action": "transfer",
+                "data": {"note": history_note}
+            }]
+        }))
+        .expect("parse history");
+        let history = serde_json::to_value(PaHistoryPageDto::from(history)).expect("history value");
+        assert_eq!(
+            history["entries"][0]["data"]["note"],
+            sanitize::sanitize_text(&history_note)
+        );
+        assert!(!history.to_string().contains("synthetic-history-token"));
+    }
+
+    #[test]
     fn pa_dtos_use_camel_case_keep_unknown_leases_and_strip_evidence_secrets() {
         use serde_json::json;
 
@@ -1316,7 +1495,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("tempdir");
         let host = host_paths_fixture(directory.path());
         let descriptor_path = host.ad_descriptor_path.clone();
-        let app = mock_readonly_app(host);
+        let app = mock_ipc_app(host);
         let window = mock_window(&app, "main");
 
         std::fs::write(
@@ -1373,7 +1552,7 @@ mod tests {
             .desktop_data_dir
             .clone()
             .expect("desktop data dir fixture");
-        let app = mock_readonly_app(host);
+        let app = mock_ipc_app(host);
         let window = mock_window(&app, "main");
         let db_path = data_dir.join(desktop_db::DESKTOP_DB_FILE_NAME);
 
@@ -1419,30 +1598,74 @@ mod tests {
     }
 
     #[test]
-    fn readonly_ipc_rejects_non_main_windows_and_unregistered_commands() {
+    fn all_registered_ipc_commands_reject_non_main_windows() {
         use serde_json::json;
 
         let directory = tempfile::tempdir().expect("tempdir");
         let host = host_paths_fixture(directory.path());
-        let app = mock_readonly_app(host);
+        let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        assert_eq!(
-            invoke_ipc(&other, "desktop_get_db_status", json!({})),
-            Err(json!({"code": "IPC_WINDOW_NOT_ALLOWED"}))
-        );
+        let commands: [(&str, serde_json::Value); 8] = [
+            ("desktop_get_status", json!({})),
+            ("desktop_window_hide", json!({})),
+            ("desktop_app_quit", json!({})),
+            ("pa_get_brief", json!({})),
+            ("pa_get_history", json!({"after": 0})),
+            ("pa_get_projects", json!({})),
+            ("ad_probe_hub", json!({})),
+            ("desktop_get_db_status", json!({})),
+        ];
+        for (command, payload) in commands {
+            assert_eq!(
+                invoke_ipc(&other, command, payload),
+                Err(json!({"code": "IPC_WINDOW_NOT_ALLOWED"})),
+                "non-main window must be rejected for {command}"
+            );
+        }
+    }
 
+    #[test]
+    fn skeleton_commands_are_guarded_and_available_to_the_main_window() {
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let host = host_paths_fixture(directory.path());
+        let app = mock_ipc_app(host);
+        let main = mock_window(&app, "main");
+
+        let status = invoke_ipc(&main, "desktop_get_status", json!({})).expect("status");
+        assert_eq!(status["stage"], "m1-01-skeleton");
+        assert_eq!(status["trayConfigured"], json!(false));
+        assert_eq!(status["cspConfigured"], json!(false));
+        invoke_ipc(&main, "desktop_window_hide", json!({})).expect("hide");
+        // `desktop_app_quit` is only invoked on non-main windows in tests because
+        // the mock runtime implements `request_exit` with `unimplemented!()`.
+    }
+
+    #[test]
+    fn unregistered_write_commands_are_not_reachable_from_the_renderer() {
+        use serde_json::json;
+
+        let directory = tempfile::tempdir().expect("tempdir");
+        let host = host_paths_fixture(directory.path());
+        let app = mock_ipc_app(host);
         let main = mock_window(&app, "main");
         for forbidden in [
+            "pa_goal",
+            "pa_task",
+            "pa_decision",
             "pa_submit",
             "pa_sync",
             "pa_cancel",
             "pa_track_ad",
             "desktop_db_migrate",
             "desktop_db_write_preference",
+            "desktop_db_backup",
+            "desktop_window_show",
         ] {
-            let result = invoke_ipc(&main, forbidden, json!({}));
-            assert!(
-                result.is_err(),
+            assert_eq!(
+                invoke_ipc(&main, forbidden, json!({})),
+                Err(json!(format!("Command {forbidden} not found"))),
                 "write/mutation command {forbidden} must not be registered"
             );
         }
@@ -1501,7 +1724,7 @@ exit /b !PHQ_EXIT_CODE!\r\n";
         fn pa_ipc_commands_round_trip_only_brief_history_and_projects() {
             let (directory, host) = fixture();
             let root = directory.path();
-            let app = mock_readonly_app(host);
+            let app = mock_ipc_app(host);
             let window = mock_window(&app, "main");
             std::fs::write(root.join("version.txt"), "v24.12.0\r\n").expect("version");
 

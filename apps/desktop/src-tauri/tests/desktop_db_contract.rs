@@ -220,6 +220,87 @@ fn corrupt_file_is_rejected_without_writes() {
     assert_eq!(fs::read(&path).expect("read"), before);
 }
 
+/// A header that cannot be read (empty file or truncated SQLite header) must
+/// fail closed before SQLite is opened, returning a stable error and leaving
+/// the store directory byte-identical (no `-wal`/`-shm`/`-journal` side files).
+#[test]
+fn unreadable_truncated_or_empty_header_fails_closed_without_side_effects() {
+    let mut truncated_wal_marker = [0u8; 19];
+    truncated_wal_marker[..16].copy_from_slice(b"SQLite format 3\0");
+    truncated_wal_marker[18] = 2;
+    let cases: [(&str, &[u8]); 3] = [
+        ("empty", b""),
+        ("partial_magic", b"SQLite format 3\0"),
+        ("truncated_wal_marker", &truncated_wal_marker),
+    ];
+    for (label, bytes) in cases {
+        let directory: TempDir = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("desktop.sqlite");
+        fs::write(&path, bytes).expect("write fixture");
+        let before = directory_state(directory.path());
+
+        let error = open_readonly(&path).expect_err("unreadable header must fail closed");
+
+        assert_eq!(error, DesktopDbError::OpenFailed, "case {label}");
+        assert_eq!(error.code(), "DESKTOP_DB_OPEN_FAILED", "case {label}");
+        assert_eq!(directory_state(directory.path()), before, "case {label}");
+        assert_eq!(
+            read_user_version(&path).expect_err("read_user_version must also fail closed"),
+            DesktopDbError::OpenFailed,
+            "case {label}"
+        );
+        assert_eq!(directory_state(directory.path()), before, "case {label}");
+    }
+}
+
+/// A path whose header cannot be opened or read (here a directory) must fail
+/// closed with the stable open error and leave the directory untouched.
+#[test]
+fn unreadable_store_path_fails_closed_without_side_effects() {
+    let directory: TempDir = tempfile::tempdir().expect("tempdir");
+    let store_path = directory.path().join("desktop.sqlite");
+    fs::create_dir(&store_path).expect("mkdir fixture");
+    fs::write(store_path.join("keep.txt"), b"keep").expect("write marker");
+    let before_entries = directory_entries(directory.path());
+    let before_marker = fs::read(store_path.join("keep.txt")).expect("read marker");
+
+    let error = open_readonly(&store_path).expect_err("unreadable path must fail closed");
+
+    assert_eq!(error, DesktopDbError::OpenFailed);
+    assert_eq!(error.code(), "DESKTOP_DB_OPEN_FAILED");
+    assert_eq!(directory_entries(directory.path()), before_entries);
+    assert_eq!(
+        fs::read(store_path.join("keep.txt")).expect("read marker"),
+        before_marker
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn exclusively_locked_header_fails_closed_without_touching_the_directory() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let directory: TempDir = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("desktop.sqlite");
+    create_supported_database(&path);
+    let before = directory_state(directory.path());
+    let before_entries = directory_entries(directory.path());
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&path)
+        .expect("exclusive lock");
+
+    let error = open_readonly(&path).expect_err("locked store must fail closed");
+
+    assert_eq!(error, DesktopDbError::OpenFailed);
+    assert_eq!(error.code(), "DESKTOP_DB_OPEN_FAILED");
+    assert_eq!(directory_entries(directory.path()), before_entries);
+    drop(lock);
+    assert_eq!(directory_state(directory.path()), before);
+}
+
 #[test]
 fn missing_table_is_reported_instead_of_returning_a_default() {
     let directory: TempDir = tempfile::tempdir().expect("tempdir");
