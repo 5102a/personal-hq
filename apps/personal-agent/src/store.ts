@@ -95,6 +95,20 @@ import {
   type DecisionRevocationRecord,
   type InboxItemRecord,
 } from "./decision-inbox.ts";
+import {
+  computeBriefingConditionKey,
+  deriveChangeBriefing,
+  parseBriefingEventRecord,
+  parseBriefingRunRecord,
+  parseBriefingSendRequestRecord,
+  parseBriefingSourceRecord,
+  statusAllowedForKind,
+  type BriefingEventRecord,
+  type BriefingRunRecord,
+  type BriefingSendRequestRecord,
+  type BriefingSourceRecord,
+  type ChangeBriefingView,
+} from "./change-briefing.ts";
 
 type Decision = BusinessDecision;
 export type SfLink = {
@@ -150,6 +164,11 @@ type ReworkRecord =
   | ReworkVersionRecord
   | ReworkRetestRecord
   | ReworkRecurrenceRecord;
+type BriefingRecord =
+  | BriefingSourceRecord
+  | BriefingEventRecord
+  | BriefingRunRecord
+  | BriefingSendRequestRecord;
 type Kind =
   | "goal"
   | "task"
@@ -183,7 +202,11 @@ type Kind =
   | "reworkReturn"
   | "reworkVersion"
   | "reworkRetest"
-  | "reworkRecurrence";
+  | "reworkRecurrence"
+  | "briefingSource"
+  | "briefingEvent"
+  | "briefingRun"
+  | "briefingSendRequest";
 
 export function check(ok: unknown, reason = "invalid_input"): asserts ok {
   if (!ok) throw new Error(reason);
@@ -301,6 +324,30 @@ function parseReworkRefList(value: unknown): string[] {
   const refs = value.map(parseReworkRef);
   check(new Set(refs).size === refs.length, "invalid_acceptance");
   return refs;
+}
+
+function parseBriefingRef(value: unknown): string {
+  check(
+    typeof value === "string" &&
+      /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,511}$/.test(value) &&
+      !value.includes(".."),
+    "invalid_briefing",
+  );
+  return value;
+}
+
+function parseBriefingKeyList(value: unknown, allowEmpty: boolean): string[] {
+  check(Array.isArray(value) && value.length <= 64, "invalid_briefing");
+  if (!allowEmpty) check(value.length >= 1, "invalid_briefing");
+  const out = value.map(key);
+  check(new Set(out).size === out.length, "invalid_briefing");
+  return out;
+}
+
+function briefingTimestampMs(value: unknown): number {
+  const parsed = parseStrictTimestampMillis(value);
+  check(parsed !== null, "invalid_briefing");
+  return parsed;
 }
 
 function parsePositiveInt(value: unknown): number {
@@ -933,7 +980,8 @@ export class Store {
       | AcceptanceRecord
       | OutcomeRecord
       | DecisionInboxRecord
-      | ReworkRecord,
+      | ReworkRecord
+      | BriefingRecord,
     action: string,
     lease?: LeaseInfo,
     at = new Date().toISOString(),
@@ -1010,7 +1058,8 @@ export class Store {
           | AcceptanceRecord
           | OutcomeRecord
           | DecisionInboxRecord
-          | ReworkRecord,
+          | ReworkRecord
+          | BriefingRecord,
       ) => {
         const prior = this.row(kind, id);
         if (!prior) return this.save(kind, recordValue, "created");
@@ -1910,6 +1959,179 @@ export class Store {
           synthetic: optionalBool(input.synthetic),
         });
       }
+      if (op === "briefingSource") {
+        fields(input, [
+          "op", "id", "projectId", "kind", "title", "locator", "introducedAt",
+          "contentSha256", "synthetic",
+        ]);
+        const record = parseBriefingSourceRecord({
+          id,
+          projectId: key(input.projectId),
+          kind: input.kind,
+          title: text(input.title),
+          locator: parseBriefingRef(input.locator),
+          introducedAt: text(input.introducedAt),
+          contentSha256: input.contentSha256,
+          synthetic: optionalBool(input.synthetic),
+        });
+        check(record !== null, "invalid_briefing");
+        return saveNew("briefingSource", record);
+      }
+      if (op === "briefingEvent") {
+        fields(input, [
+          "op", "id", "projectId", "dedupeKey", "sourceId", "sequence",
+          "previousEventId", "previousEventSha256", "status", "summary", "owner",
+          "severity", "observedAt", "contentSha256", "synthetic",
+        ]);
+        const record = parseBriefingEventRecord({
+          id,
+          projectId: key(input.projectId),
+          dedupeKey: key(input.dedupeKey),
+          sourceId: key(input.sourceId),
+          sequence: input.sequence,
+          previousEventId: input.previousEventId,
+          previousEventSha256: input.previousEventSha256,
+          status: input.status,
+          summary: text(input.summary),
+          owner: key(input.owner),
+          severity: input.severity,
+          observedAt: text(input.observedAt),
+          contentSha256: input.contentSha256,
+          synthetic: optionalBool(input.synthetic),
+        });
+        check(record !== null, "invalid_briefing");
+        const priorSameId = this.row("briefingEvent", id);
+        if (priorSameId) return saveNew("briefingEvent", record);
+
+        const sourceRow = this.row("briefingSource", record.sourceId);
+        check(sourceRow, "invalid_briefing");
+        const source = parseBriefingSourceRecord(JSON.parse(String(sourceRow.data)));
+        check(source !== null, "invalid_briefing");
+        check(source.projectId === record.projectId, "invalid_briefing");
+        check(statusAllowedForKind(source.kind, record.status), "invalid_briefing");
+
+        const existing = this.db
+          .prepare("SELECT data FROM records WHERE kind='briefingEvent' ORDER BY rowid")
+          .all()
+          .map((row) => parseBriefingEventRecord(JSON.parse(String(row.data))))
+          .filter((entry): entry is BriefingEventRecord => entry !== null);
+        const conflicting = existing.find(
+          (entry) => entry.dedupeKey === record.dedupeKey && entry.id !== record.id,
+        );
+        if (conflicting) {
+          // Same dedupeKey is a duplicate delivery only when the content hash matches.
+          check(conflicting.contentSha256 === record.contentSha256, "invalid_briefing");
+          return saveNew("briefingEvent", record);
+        }
+        const canonical = new Map<string, BriefingEventRecord>();
+        for (const entry of existing) {
+          if (!canonical.has(entry.dedupeKey)) canonical.set(entry.dedupeKey, entry);
+        }
+        const previous = [...canonical.values()]
+          .filter((entry) => entry.sourceId === record.sourceId)
+          .sort((left, right) => left.sequence - right.sequence)
+          .pop();
+        if (previous) {
+          check(record.sequence === previous.sequence + 1, "invalid_briefing");
+          check(record.previousEventId === previous.id, "invalid_briefing");
+          check(record.previousEventSha256 === previous.contentSha256, "invalid_briefing");
+          check(
+            briefingTimestampMs(record.observedAt) >= briefingTimestampMs(previous.observedAt),
+            "invalid_briefing",
+          );
+        } else {
+          check(record.sequence === 1, "invalid_briefing");
+          check(record.previousEventId === null, "invalid_briefing");
+          check(record.previousEventSha256 === null, "invalid_briefing");
+        }
+        return saveNew("briefingEvent", record);
+      }
+      if (op === "briefingRun") {
+        fields(input, [
+          "op", "id", "projectId", "audience", "windowStart", "asOf", "filters",
+          "sequence", "synthetic",
+        ]);
+        const record = parseBriefingRunRecord({
+          id,
+          projectId: key(input.projectId),
+          audience: key(input.audience),
+          windowStart: input.windowStart === undefined ? null : input.windowStart,
+          asOf: text(input.asOf),
+          filters: parseBriefingKeyList(input.filters, true),
+          sequence: input.sequence,
+          synthetic: optionalBool(input.synthetic),
+        });
+        check(record !== null, "invalid_briefing");
+        const priorSameId = this.row("briefingRun", id);
+        if (priorSameId) return saveNew("briefingRun", record);
+
+        const existing = this.db
+          .prepare("SELECT data FROM records WHERE kind='briefingRun' ORDER BY rowid")
+          .all()
+          .map((row) => parseBriefingRunRecord(JSON.parse(String(row.data))))
+          .filter((entry): entry is BriefingRunRecord => entry !== null)
+          .filter((entry) => entry.projectId === record.projectId)
+          .sort((left, right) => left.sequence - right.sequence);
+        const previous = existing[existing.length - 1];
+        if (previous) {
+          check(record.sequence === previous.sequence + 1, "invalid_briefing");
+          check(
+            computeBriefingConditionKey(record) === computeBriefingConditionKey(previous),
+            "invalid_briefing",
+          );
+          check(
+            briefingTimestampMs(record.asOf) > briefingTimestampMs(previous.asOf),
+            "invalid_briefing",
+          );
+        } else {
+          check(record.sequence === 1, "invalid_briefing");
+        }
+        return saveNew("briefingRun", record);
+      }
+      if (op === "briefingSendRequest") {
+        fields(input, [
+          "op", "id", "projectId", "briefingId", "decisionId", "object", "purpose",
+          "scope", "environment", "permissions", "risk", "conditionsSatisfied",
+          "requestedAt", "synthetic",
+        ]);
+        const record = parseBriefingSendRequestRecord({
+          id,
+          projectId: key(input.projectId),
+          briefingId: key(input.briefingId),
+          decisionId:
+            input.decisionId === undefined || input.decisionId === null
+              ? null
+              : key(input.decisionId),
+          object: input.object,
+          purpose: input.purpose,
+          scope: input.scope,
+          environment: input.environment,
+          permissions: input.permissions,
+          risk: input.risk,
+          conditionsSatisfied: parseBriefingKeyList(input.conditionsSatisfied, true),
+          requestedAt: text(input.requestedAt),
+          synthetic: optionalBool(input.synthetic),
+        });
+        check(record !== null, "invalid_briefing");
+        const priorSameId = this.row("briefingSendRequest", id);
+        if (priorSameId) return saveNew("briefingSendRequest", record);
+
+        const briefingRow = this.row("briefingRun", record.briefingId);
+        check(briefingRow, "invalid_briefing");
+        const briefing = parseBriefingRunRecord(JSON.parse(String(briefingRow.data)));
+        check(briefing !== null && briefing.projectId === record.projectId, "invalid_briefing");
+        const existing = this.db
+          .prepare("SELECT id, data FROM records WHERE kind='briefingSendRequest' ORDER BY rowid")
+          .all();
+        check(
+          existing.every((row) => String(row.id) === record.id),
+          "invalid_briefing",
+        );
+        if (record.decisionId !== null) {
+          check(this.row("decisionRecord", record.decisionId), "unknown_decision");
+        }
+        return saveNew("briefingSendRequest", record);
+      }
       if (op === "unassignedTask") {
         fields(input, [
           "op", "id", "title", "owner", "dependsOn", "projectId", "goalId", "synthetic",
@@ -2105,6 +2327,30 @@ export class Store {
           expiries: rows<DecisionExpiryRecord>("decisionExpiry"),
           inboxItems: rows<InboxItemRecord>("inboxItem"),
           requests: rows<DecisionRequestRecord>("decisionRequest"),
+        },
+        { scopeProjectId },
+      );
+    }, false);
+  }
+
+  changeBriefing(scopeProjectId: string | null = null): ChangeBriefingView {
+    check(!this.#lease, "lease_invalid");
+    return this.transaction(() => {
+      const rows = <T>(kind: Kind): T[] =>
+        this.db
+          .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid")
+          .all(kind)
+          .map((row) => JSON.parse(String(row.data)) as T);
+      return deriveChangeBriefing(
+        {
+          sources: rows<BriefingSourceRecord>("briefingSource"),
+          events: rows<BriefingEventRecord>("briefingEvent"),
+          briefings: rows<BriefingRunRecord>("briefingRun"),
+          sendRequests: rows<BriefingSendRequestRecord>("briefingSendRequest"),
+          decisions: rows<DecisionRecord>("decisionRecord"),
+          revocations: rows<DecisionRevocationRecord>("decisionRevocation"),
+          consumptions: rows<DecisionConsumptionRecord>("decisionConsumption"),
+          expiries: rows<DecisionExpiryRecord>("decisionExpiry"),
         },
         { scopeProjectId },
       );

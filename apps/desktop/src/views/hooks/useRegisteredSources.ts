@@ -6,6 +6,7 @@ import {
   paGetAcceptanceRework,
   paGetAdjustmentExecution,
   paGetBrief,
+  paGetChangeBriefing,
   paGetDecisionInbox,
   paGetDeliveryAcceptance,
   paGetGoalWorkspace,
@@ -19,6 +20,7 @@ import {
   type PaAcceptanceReworkDto,
   type PaAdjustmentExecutionDto,
   type PaBriefDto,
+  type PaChangeBriefingDto,
   type PaDecisionInboxDto,
   type PaDeliveryAcceptanceDto,
   type PaGoalWorkspaceDto,
@@ -126,6 +128,16 @@ export function usePaDecisionInboxQuery(
   return useQuery({
     queryKey: globalQueryKey("pa-decision-inbox"),
     queryFn: paGetDecisionInbox,
+    enabled,
+  });
+}
+
+export function usePaChangeBriefingQuery(
+  enabled: boolean,
+): UseQueryResult<PaChangeBriefingDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-change-briefing"),
+    queryFn: paGetChangeBriefing,
     enabled,
   });
 }

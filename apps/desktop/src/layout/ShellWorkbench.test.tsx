@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RENDERER_ERROR_CODES, type AdHubSummaryDto, type DesktopDbStatus, type DesktopSkeletonStatus, type PaBriefDto, type PaOperatingViewDto, type PaProjectsDto } from "../ipc";
 import { createDesktopQueryClient } from "../store/queryClient";
-import { PA_ACCEPTANCE_REWORK, PA_ADJUSTMENT_EXECUTION, PA_DECISION_INBOX, PA_DELIVERY_ACCEPTANCE, PA_OUTCOME_PROGRESS } from "../../tests/fixtures/viewFixtures";
+import { PA_ACCEPTANCE_REWORK, PA_ADJUSTMENT_EXECUTION, PA_CHANGE_BRIEFING, PA_DECISION_INBOX, PA_DELIVERY_ACCEPTANCE, PA_OUTCOME_PROGRESS } from "../../tests/fixtures/viewFixtures";
 import { scopedQueryKey } from "../store/queryKeys";
 import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "../store/workbenchStore";
 import ShellWorkbench from "./ShellWorkbench";
@@ -103,6 +103,7 @@ const ROUTES: Readonly<Record<string, unknown>> = {
   pa_outcome_progress: PA_OUTCOME_PROGRESS,
   pa_acceptance_rework: PA_ACCEPTANCE_REWORK,
   pa_decision_inbox: PA_DECISION_INBOX,
+  pa_change_briefing: PA_CHANGE_BRIEFING,
   pa_get_projects: PROJECTS,
   ad_probe_hub: AD_HUB,
   desktop_get_db_status: DB_STATUS,

@@ -15,6 +15,7 @@ export type NavSectionId =
   | "pa"
   | "acceptance"
   | "inbox"
+  | "briefing"
   | "doctor";
 
 export interface WorkbenchState {

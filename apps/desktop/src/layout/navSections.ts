@@ -60,6 +60,13 @@ export const NAV_SECTIONS: readonly NavSection[] = [
       "统一聚合待本人判断事项，只读展示决定依据、可撤回状态与命中核对（只读）。",
   },
   {
+    id: "briefing",
+    label: "按变化汇报",
+    plannedStage: "KR1.7 D3",
+    description:
+      "相同条件两次简报的增量核对：新增成果、字段变化与未解除阻塞的持续项（只读）。",
+  },
+  {
     id: "doctor",
     label: "环境体检",
     plannedStage: "M1-04 / M1-06",

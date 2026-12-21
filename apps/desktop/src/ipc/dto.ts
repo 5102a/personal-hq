@@ -1966,3 +1966,245 @@ export interface PaDecisionInboxDto {
   readonly counts: PaDecisionInboxCountsDto;
   readonly exceptions: readonly PaDecisionInboxExceptionDto[];
 }
+
+export type PaChangeBriefingOriginDto = "synthetic" | "real" | "mixed" | "unknown";
+export type PaChangeBriefingSourceKindDto = "outcome" | "deliverable" | "acceptance" | "blocker";
+export type PaChangeBriefingStatusDto =
+  | "active"
+  | "completed"
+  | "withdrawn"
+  | "invalidated"
+  | "reopened"
+  | "open"
+  | "resolved";
+export type PaChangeBriefingSeverityDto = "low" | "medium" | "high" | "critical";
+export type PaChangeBriefingEntryTypeDto = "new" | "changed" | "persistent_blocker";
+export type PaChangeBriefingChangeKindDto =
+  | "status_changed"
+  | "summary_changed"
+  | "owner_changed"
+  | "severity_worsened"
+  | "severity_improved";
+export type PaChangeBriefingSendStatusDto =
+  | "not_requested"
+  | "awaiting_separate_authorization"
+  | "rejected";
+export type PaChangeBriefingDecisionSourceDto =
+  | "user_explicit"
+  | "long_term_authorization"
+  | "supervisor_delegation"
+  | "rejection";
+export type PaChangeBriefingDecisionStatusDto =
+  | "active"
+  | "revoked"
+  | "expired"
+  | "rejected"
+  | "consumed";
+export type PaChangeBriefingApprovalStateDto = "pending" | "approved" | "rejected";
+export type PaChangeBriefingAcceptanceStateDto = "pending" | "accepted" | "rejected";
+export type PaChangeBriefingMatchOutcomeDto =
+  | "reuse"
+  | "object_mismatch"
+  | "purpose_mismatch"
+  | "environment_mismatch"
+  | "scope_expanded"
+  | "permission_mismatch"
+  | "risk_exceeded"
+  | "condition_unmet"
+  | "not_approved"
+  | "revoked"
+  | "expired"
+  | "one_time_consumed"
+  | "rejected"
+  | "unknown";
+export type PaChangeBriefingMatchActionDto = "reuse" | "ask_user" | "block";
+export type PaChangeBriefingExceptionKindDto =
+  | "invalid_record"
+  | "duplicate_id"
+  | "source_missing"
+  | "source_hash_mismatch"
+  | "event_hash_mismatch"
+  | "event_chain_broken"
+  | "event_time_order_broken"
+  | "conflicting_event"
+  | "duplicate_briefing_sequence"
+  | "briefing_sequence_broken"
+  | "condition_mismatch"
+  | "as_of_order_broken"
+  | "invalid_time_range"
+  | "orphan_reference"
+  | "project_mismatch"
+  | "cross_project_record"
+  | "missing_previous_state"
+  | "contradictory_record";
+
+export interface PaChangeBriefingSourceDto {
+  readonly id: string;
+  readonly projectId: string;
+  readonly kind: PaChangeBriefingSourceKindDto;
+  readonly title: string;
+  readonly locator: string;
+  readonly introducedAt: string;
+  readonly contentSha256: string;
+  readonly synthetic: boolean;
+}
+
+export interface PaChangeBriefingEventDto {
+  readonly id: string;
+  readonly projectId: string;
+  readonly dedupeKey: string;
+  readonly sourceId: string;
+  readonly sequence: number;
+  readonly previousEventId: string | null;
+  readonly previousEventSha256: string | null;
+  readonly status: PaChangeBriefingStatusDto;
+  readonly summary: string;
+  readonly owner: string;
+  readonly severity: PaChangeBriefingSeverityDto;
+  readonly observedAt: string;
+  readonly contentSha256: string;
+  readonly synthetic: boolean;
+}
+
+export interface PaChangeBriefingSnapshotDto {
+  readonly eventId: string;
+  readonly sequence: number;
+  readonly status: PaChangeBriefingStatusDto;
+  readonly summary: string;
+  readonly owner: string;
+  readonly severity: PaChangeBriefingSeverityDto;
+  readonly observedAt: string;
+}
+
+export interface PaChangeBriefingEventRefDto {
+  readonly eventId: string;
+  readonly sequence: number;
+  readonly contentSha256: string;
+  readonly observedAt: string;
+}
+
+export interface PaChangeBriefingEntryDto {
+  readonly entryType: PaChangeBriefingEntryTypeDto;
+  readonly sourceKind: PaChangeBriefingSourceKindDto;
+  readonly sourceId: string;
+  readonly sourceTitle: string;
+  readonly sourceLocator: string;
+  readonly sourceSha256: string;
+  readonly owner: string;
+  readonly occurredAt: string;
+  readonly before: PaChangeBriefingSnapshotDto | null;
+  readonly after: PaChangeBriefingSnapshotDto;
+  readonly eventRefs: readonly PaChangeBriefingEventRefDto[];
+  readonly changeKinds: readonly PaChangeBriefingChangeKindDto[];
+  readonly firstSeenAt: string | null;
+  readonly durationMs: number | null;
+}
+
+export interface PaChangeBriefingBaselineDto {
+  readonly items: number;
+  readonly blockers: number;
+}
+
+export interface PaChangeBriefingSummaryDto {
+  readonly newCount: number;
+  readonly changedCount: number;
+  readonly persistentBlockerCount: number;
+  readonly unchangedCount: number;
+}
+
+export interface PaChangeBriefingRunDto {
+  readonly id: string;
+  readonly projectId: string;
+  readonly audience: string;
+  readonly windowStart: string | null;
+  readonly asOf: string;
+  readonly filters: readonly string[];
+  readonly sequence: number;
+  readonly conditionKey: string;
+  readonly baseline: PaChangeBriefingBaselineDto;
+  readonly entries: readonly PaChangeBriefingEntryDto[];
+  readonly summary: PaChangeBriefingSummaryDto;
+  readonly synthetic: boolean;
+}
+
+export interface PaChangeBriefingDedupeDto {
+  readonly dedupeKey: string;
+  readonly canonicalEventId: string;
+  readonly rawEventIds: readonly string[];
+  readonly duplicateEventIds: readonly string[];
+  readonly eventCount: number;
+  readonly duplicateCount: number;
+  readonly firstSeenAt: string;
+  readonly lastSeenAt: string;
+  readonly coveredByBriefingId: string | null;
+  readonly coveredBySequence: number | null;
+}
+
+export interface PaChangeBriefingExternalSendRequestDto {
+  readonly object: string;
+  readonly purpose: string;
+  readonly scope: readonly string[];
+  readonly environment: string;
+  readonly permissions: readonly string[];
+  readonly risk: "low" | "medium" | "high";
+  readonly conditionsSatisfied: readonly string[];
+  readonly requestedAt: string;
+}
+
+export interface PaChangeBriefingExternalSendDto {
+  readonly status: PaChangeBriefingSendStatusDto;
+  readonly sent: false;
+  readonly localViewIsNotAuthorization: true;
+  readonly approvalIsNotAcceptance: true;
+  readonly requestId: string | null;
+  readonly briefingId: string | null;
+  readonly request: PaChangeBriefingExternalSendRequestDto | null;
+  readonly decisionId: string | null;
+  readonly decisionSource: PaChangeBriefingDecisionSourceDto | null;
+  readonly decisionStatus: PaChangeBriefingDecisionStatusDto | null;
+  readonly approvalState: PaChangeBriefingApprovalStateDto | null;
+  readonly acceptanceState: PaChangeBriefingAcceptanceStateDto | null;
+  readonly matchOutcome: PaChangeBriefingMatchOutcomeDto | null;
+  readonly matchAction: PaChangeBriefingMatchActionDto | null;
+}
+
+export interface PaChangeBriefingCountsDto {
+  readonly briefings: number;
+  readonly sources: number;
+  readonly rawEvents: number;
+  readonly uniqueEvents: number;
+  readonly duplicateEvents: number;
+  readonly dedupeKeys: number;
+  readonly coveredDedupeKeys: number;
+  readonly newEntries: number;
+  readonly changedEntries: number;
+  readonly persistentBlockerEntries: number;
+  readonly exceptions: number;
+}
+
+export interface PaChangeBriefingExceptionDto {
+  readonly kind: PaChangeBriefingExceptionKindDto;
+  readonly identity: string;
+  readonly message: string;
+}
+
+export interface PaChangeBriefingOriginEvidenceDto {
+  readonly syntheticRecords: number;
+  readonly realRecords: number;
+}
+
+/** KR1.7 D3 read-only change-based briefing view. */
+export interface PaChangeBriefingDto {
+  readonly schema: "pa-change-briefing/v1";
+  readonly origin: PaChangeBriefingOriginDto;
+  readonly originEvidence: PaChangeBriefingOriginEvidenceDto;
+  readonly scopeProjectId: string | null;
+  readonly blocked: boolean;
+  readonly briefings: readonly PaChangeBriefingRunDto[];
+  readonly sources: readonly PaChangeBriefingSourceDto[];
+  readonly events: readonly PaChangeBriefingEventDto[];
+  readonly dedupe: readonly PaChangeBriefingDedupeDto[];
+  readonly externalSend: PaChangeBriefingExternalSendDto | null;
+  readonly counts: PaChangeBriefingCountsDto;
+  readonly exceptions: readonly PaChangeBriefingExceptionDto[];
+}

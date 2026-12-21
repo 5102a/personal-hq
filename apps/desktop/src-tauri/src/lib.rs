@@ -42,6 +42,7 @@ pub mod stream_buffer;
 pub mod acceptance_rework;
 pub mod ad_probe;
 pub mod bot_config;
+pub mod change_briefing;
 pub mod desktop_db;
 pub mod pa_client;
 
@@ -756,6 +757,18 @@ async fn pa_decision_inbox(
 }
 
 #[tauri::command]
+async fn pa_change_briefing(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .change_briefing()
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
 async fn pa_goal_draft(
     _guard: MainWindowGuard,
     host: State<'_, HostPaths>,
@@ -1173,6 +1186,8 @@ macro_rules! registered_ipc_handler {
             pa_acceptance_rework,
             // KR1.7 D1/D2 read-only decision inbox + revocable decision ledger.
             pa_decision_inbox,
+            // KR1.7 D3 read-only change-based briefing (KR1.7 D3).
+            pa_change_briefing,
             // M2-04 read-only PA sync reconciliation snapshot.
             pa_get_sync_status,
             // A1/C1 goal revisions + direction adjustment: draft/preview/workspace
@@ -2140,7 +2155,7 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 29] = [
+        let commands: [(&str, serde_json::Value); 30] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
@@ -2153,6 +2168,7 @@ mod tests {
             ("pa_outcome_progress", json!({})),
             ("pa_acceptance_rework", json!({})),
             ("pa_decision_inbox", json!({})),
+            ("pa_change_briefing", json!({})),
             ("pa_get_sync_status", json!({})),
             ("pa_goal_workspace", json!({})),
             (
@@ -3089,6 +3105,47 @@ exit /b !PHQ_EXIT_CODE!\r\n";
                     .expect("stdin")
                     .trim(),
                 "{\"op\":\"decisionInbox\"}"
+            );
+
+            let change_briefing = crate::change_briefing::test_fixture::valid_view();
+            std::fs::write(root.join("stdout.txt"), change_briefing.to_string())
+                .expect("change briefing");
+            let briefing =
+                invoke_ipc(&window, "pa_change_briefing", json!({})).expect("change briefing");
+            assert_eq!(briefing["schema"], "pa-change-briefing/v1");
+            assert_eq!(briefing["blocked"], false);
+            assert_eq!(briefing["briefings"][1]["summary"]["newCount"], 2);
+            assert_eq!(
+                briefing["briefings"][1]["entries"][2]["entryType"],
+                "persistent_blocker"
+            );
+            assert_eq!(briefing["externalSend"]["sent"], false);
+            assert_eq!(briefing["externalSend"]["status"], "not_requested");
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                "{\"op\":\"changeBriefing\"}"
+            );
+
+            let blocked = crate::change_briefing::test_fixture::blocked_view(
+                "Bearer synthetic-briefing-secret 合成阻断",
+            );
+            std::fs::write(root.join("stdout.txt"), blocked.to_string()).expect("blocked");
+            let blocked_view = invoke_ipc(&window, "pa_change_briefing", json!({}))
+                .expect("blocked change briefing");
+            assert_eq!(blocked_view["blocked"], true);
+            assert!(
+                !blocked_view
+                    .to_string()
+                    .contains("synthetic-briefing-secret"),
+                "change briefing secrets must be redacted at the IPC boundary"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                "{\"op\":\"changeBriefing\"}"
             );
 
             let digest = "a".repeat(64);
