@@ -106,3 +106,86 @@ test("the host can revoke a request while its capability check backs off", async
   assert.equal(checks, 2);
   assert.equal(calls.length, 1);
 });
+
+async function rejection(promise: Promise<unknown>) {
+  try {
+    await promise;
+  } catch (error) {
+    return error as any;
+  }
+  assert.fail("expected rejection");
+}
+
+test("transport failures keep a normalized cause code, original cause and message prefix", async () => {
+  const cause = Object.assign(new Error("connect ECONNREFUSED C:\\secret\\token.txt"), { code: "ECONNRESET" });
+  const failure = new TypeError("fetch failed", { cause });
+  const { client, calls } = fixture(failure, failure, failure);
+  const error = await rejection(client.request({ op: "capabilities" }));
+  assert.equal(error.name, "Interrupted");
+  assert.match(error.message, /^PA connection interrupted/);
+  assert.equal(error.code, "ECONNRESET");
+  assert.equal(error.cause, failure);
+  assert.equal(error.cause.cause, cause);
+  assert.equal(error.attempts, 3);
+  assert.equal(error.op, "capabilities");
+  assert.equal(calls.length, 3);
+  assert.equal(error.message.includes("secret"), false);
+  assert.equal(error.message.includes("token"), false);
+});
+
+test("read requests retry transient transport failures within a bounded budget", async () => {
+  const transient = () => new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+  const { client, calls } = fixture(transient(), transient(), "capabilities");
+  const started = performance.now();
+  const reply = await client.request({ op: "capabilities" });
+  const elapsed = performance.now() - started;
+  assert.equal(reply.kind, "PAResult");
+  assert.equal(reply.body.op, "capabilities");
+  assert.equal(calls.length, 3);
+  assert.ok(elapsed >= 150, "retries back off between attempts");
+  assert.ok(elapsed < 1000, "retry budget stays well below the request timeout");
+});
+
+test("persistent read failures stop after three attempts", async () => {
+  const failure = () => new TypeError("fetch failed", { cause: Object.assign(new Error("closed"), { code: "UND_ERR_SOCKET" }) });
+  const { client, calls } = fixture(failure(), failure(), failure(), failure());
+  const started = performance.now();
+  const error = await rejection(client.request({ op: "capabilities" }));
+  const elapsed = performance.now() - started;
+  assert.equal(calls.length, 3);
+  assert.equal(error.name, "Interrupted");
+  assert.match(error.message, /^PA connection interrupted/);
+  assert.equal(error.code, "UND_ERR_SOCKET");
+  assert.equal(error.attempts, 3);
+  assert.ok(elapsed < 1000);
+});
+
+test("terminated response streams are classified without echoing raw details", async () => {
+  let calls = 0;
+  const client = createPaClient({
+    ...config,
+    fetch: async () => {
+      calls++;
+      return new Response(new ReadableStream({
+        start(controller) { controller.error(new TypeError("terminated at C:\\secret\\socket")); },
+      }), { status: 200 });
+    },
+  });
+  const error = await rejection(client.request({ op: "capabilities" }));
+  assert.equal(calls, 3);
+  assert.equal(error.name, "Interrupted");
+  assert.equal(error.code, "stream_terminated");
+  assert.match(error.message, /^PA connection interrupted/);
+  assert.equal(error.message.includes("secret"), false);
+});
+
+test("write requests are not blindly retried after a transport error", async () => {
+  const failure = new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+  const { client, calls } = fixture("capabilities", failure);
+  const error = await rejection(client.request(examples.cancel.request.body));
+  assert.equal(error.name, "Interrupted");
+  assert.equal(error.code, "ECONNRESET");
+  assert.equal(error.attempts, 1);
+  assert.equal(error.op, "cancel");
+  assert.deepEqual(calls.map(c => c.body.op), ["capabilities", "cancel"]);
+});

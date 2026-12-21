@@ -12,7 +12,64 @@ interface ClientOptions {
 }
 
 export type PaReply = PaMessage & { recovery?: { snapshot: PaMessage; exceptions: PaMessage } };
-class Interrupted extends Error {}
+
+const TRANSPORT_CODE_ALLOWLIST = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "ENOBUFS", "ENOMEM", "EPIPE", "ETIMEDOUT",
+  "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "EADDRNOTAVAIL", "EAI_AGAIN", "ENOTFOUND",
+]);
+const UNDICI_CODE_PATTERN = /^UND_ERR_[A-Z0-9_]{1,48}$/;
+// Read-only requests get at most 3 attempts total. The backoff sum (50 + 150 ms)
+// is a hard 200 ms budget, far below the 5 s request timeout and 30 s round timeout.
+const READ_RETRY_DELAYS_MS = [50, 150] as const;
+
+function errorName(value: unknown): string | undefined {
+  return value && typeof value === "object" && typeof (value as { name?: unknown }).name === "string"
+    ? (value as { name: string }).name
+    : undefined;
+}
+
+function transportReason(error: unknown, signal: AbortSignal): string {
+  if (errorName(error) === "TimeoutError" || (signal.aborted && errorName(signal.reason) === "TimeoutError")) {
+    return "TimeoutError";
+  }
+  if (errorName(error) === "AbortError" || (signal.aborted && errorName(signal.reason) === "AbortError")) {
+    return "AbortError";
+  }
+  const seen = new Set<unknown>();
+  const chain: unknown[] = [];
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object" && !seen.has(current); depth++) {
+    seen.add(current);
+    chain.push(current);
+    current = (current as { cause?: unknown }).cause;
+  }
+  for (const item of chain) {
+    const code = (item as { code?: unknown }).code;
+    if (typeof code === "string" && (TRANSPORT_CODE_ALLOWLIST.has(code) || UNDICI_CODE_PATTERN.test(code))) return code;
+  }
+  for (const item of chain) {
+    const name = errorName(item);
+    if (name === "TimeoutError" || name === "AbortError") return name;
+  }
+  for (const item of chain) {
+    if (item instanceof TypeError || errorName(item) === "TypeError") {
+      const message = (item as { message?: unknown }).message;
+      if (typeof message === "string" && /terminated/i.test(message)) return "stream_terminated";
+    }
+  }
+  return error instanceof TypeError ? "TypeError" : "unknown";
+}
+
+class Interrupted extends Error {
+  readonly code: string;
+  attempts = 1;
+  op?: string;
+  constructor(code: string, cause?: unknown) {
+    super(`PA connection interrupted (${code})`, { cause });
+    this.name = "Interrupted";
+    this.code = code;
+  }
+}
 
 export async function readPaInput(stream: AsyncIterable<Uint8Array>) {
   const chunks: Uint8Array[] = [];
@@ -62,8 +119,11 @@ export function createPaClient(options: ClientOptions) {
       }
       reply = await readPaInput(response.body);
     } catch (error) {
-      if (signal.aborted || error instanceof TypeError || (error instanceof Error && error.name === "TimeoutError"))
-        throw new Interrupted("PA connection interrupted");
+      if (signal.aborted || error instanceof TypeError || errorName(error) === "TimeoutError") {
+        const interrupted = new Interrupted(transportReason(error, signal), error);
+        interrupted.op = request.body.op;
+        throw interrupted;
+      }
       throw error;
     }
     assertPaResult(reply, request);
@@ -76,14 +136,20 @@ export function createPaClient(options: ClientOptions) {
   }
 
   async function readWithRetry(body: PaMessage["body"], exchange: typeof sendOnce) {
-    try {
-      const result = await exchange(envelope(body));
-      if (result.body.code !== "unavailable") return result;
-    } catch (error) {
-      if (!(error instanceof Interrupted)) throw error;
+    let unavailableRetried = false;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const result = await exchange(envelope(body));
+        if (result.body.code !== "unavailable") return result;
+        if (unavailableRetried || attempt > READ_RETRY_DELAYS_MS.length) return result;
+        unavailableRetried = true;
+      } catch (error) {
+        if (!(error instanceof Interrupted)) throw error;
+        error.attempts = attempt;
+        if (attempt > READ_RETRY_DELAYS_MS.length) throw error;
+      }
+      await delay(READ_RETRY_DELAYS_MS[attempt - 1] ?? 0);
     }
-    await delay(50);
-    return exchange(envelope(body));
   }
 
   // Re-check the current host before each wire attempt, including recovery and retry.

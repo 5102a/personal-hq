@@ -1,4 +1,4 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import { assertPaRequest, assertPaResult, paPath, paStatus, parsePaJson, type PaMessage, type PaScope } from "./protocol.js";
 
@@ -12,6 +12,43 @@ interface Options {
   port?: number;
   grants: () => PaGrant[];
   handle: (request: any, allowed: string[]) => unknown;
+  // Opt-in for short-lived embedded servers: reply with Connection: close so
+  // clients do not pool keep-alive sockets across server restarts/port reuse.
+  keepAlive?: boolean;
+}
+
+// WHATWG Fetch "bad port" list: Node/WHATWG fetch rejects these ports before connecting.
+const FETCH_BAD_PORTS: ReadonlySet<number> = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79,
+  87, 95, 101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137,
+  139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540,
+  548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049,
+  3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679,
+  6697, 10080,
+]);
+export const AUTO_PORT_MAX_ATTEMPTS = 20;
+
+export function isFetchForbiddenPort(port: number) {
+  return FETCH_BAD_PORTS.has(port);
+}
+
+export interface PortListener {
+  port: number;
+  close: () => Promise<void>;
+}
+
+// Auto-selected ports must be reachable by fetch. Every rejected listener is
+// closed before the next attempt; the attempt cap prevents endless rebinding.
+export async function chooseSafeAutoPort(
+  open: () => Promise<PortListener>,
+  maxAttempts = AUTO_PORT_MAX_ATTEMPTS,
+): Promise<PortListener> {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const listener = await open();
+    if (!isFetchForbiddenPort(listener.port)) return listener;
+    await listener.close();
+  }
+  throw Error(`Unable to select a fetch-safe PA port after ${maxAttempts} attempts`);
 }
 
 function authenticate(req: IncomingMessage, options: Options): PaGrant | undefined {
@@ -38,7 +75,11 @@ async function readRequest(req: IncomingMessage): Promise<PaMessage> {
 
 async function dispatch(req: IncomingMessage, res: ServerResponse, options: Options) {
   function send(status: number, payload: unknown = { error: "request_rejected" }) {
-    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.writeHead(status, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      ...(options.keepAlive === false ? { Connection: "close" } : {}),
+    });
     res.end(JSON.stringify(payload));
   }
   if (!authenticate(req, options)) return send(401);
@@ -81,22 +122,45 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, options: Opti
   send(paStatus(result), result);
 }
 
-export async function startPaServer(options: Options) {
-  const server = createServer({ requestTimeout: 30_000 }, (req, res) => {
+function createPaServer(options: Options) {
+  return createServer({ requestTimeout: 30_000 }, (req, res) => {
     void dispatch(req, res, options).catch(() => {
-      if (!res.headersSent) res.writeHead(503);
+      if (!res.headersSent) {
+        if (options.keepAlive === false) res.writeHead(503, { Connection: "close" });
+        else res.writeHead(503);
+      }
       res.end();
     });
   });
-  server.listen(options.port ?? 0, "127.0.0.1");
-  await once(server, "listening");
+}
+
+async function openPaListener(options: Options, port: number): Promise<PortListener> {
+  const server: Server = createPaServer(options);
+  const close = () => new Promise<void>((resolve, reject) => {
+    server.close(err => err ? reject(err) : resolve());
+    server.closeAllConnections();
+  });
+  try {
+    server.listen(port, "127.0.0.1");
+    await once(server, "listening");
+  } catch (error) {
+    try { server.close(); } catch { /* listener never started */ }
+    throw error;
+  }
   const address = server.address();
-  if (!address || typeof address === "string") throw Error("Missing PA listener");
+  if (!address || typeof address === "string") {
+    await close();
+    throw Error("Missing PA listener");
+  }
+  return { port: address.port, close };
+}
+
+export async function startPaServer(options: Options) {
+  const listener = options.port === undefined
+    ? await chooseSafeAutoPort(() => openPaListener(options, 0))
+    : await openPaListener(options, options.port);
   return {
-    url: "http://127.0.0.1:" + address.port,
-    close: () => new Promise<void>((resolve, reject) => {
-      server.close(err => err ? reject(err) : resolve());
-      server.closeAllConnections();
-    }),
+    url: "http://127.0.0.1:" + listener.port,
+    close: listener.close,
   };
 }

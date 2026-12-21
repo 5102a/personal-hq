@@ -23,12 +23,27 @@ const submit = requirementId => ({
 const get = requirementId => ({ op: "get", requirementId });
 const accepted = requirementId => ({ op: "submit", requirementId, revision: 1, outcome: "accepted" });
 
-async function observeRound({ dist, root, anchor, round }) {
+async function observeRound(data) {
+  const progress = { phase: "init", op: "import" };
+  try {
+    return await observeRoundBody(data, progress);
+  } catch (error) {
+    if (error && typeof error === "object") {
+      if (typeof error.phase !== "string") error.phase = progress.phase;
+      if (typeof error.op !== "string") error.op = progress.op;
+    }
+    throw error;
+  }
+}
+
+async function observeRoundBody({ dist, root, anchor, round }, progress) {
+  const mark = (phase, op) => { progress.phase = phase; progress.op = op; };
   const { startPaServer } = await import(dist + "src/pa/http.js");
   const { createPaClient } = await import(dist + "src/pa/client.js");
   const { PaLedger } = await import(dist + "src/pa/ledger.js");
 
-  async function withServer(home, check) {
+  async function withServer(home, phase, check) {
+    mark(phase, "start-server");
     const ledger = new PaLedger(home, ["local"]);
     const grant = { token: randomUUID(), scope, operations };
     let enabled = true;
@@ -36,17 +51,20 @@ async function observeRound({ dist, root, anchor, round }) {
     const server = await startPaServer({
       grants: () => enabled ? [grant] : [],
       handle: (req, allowed) => { calls++; return ledger.handle(req, allowed); },
+      keepAlive: false,
     });
     try {
       const options = { ...grant, url: server.url };
       const { request } = createPaClient(options);
       const send = async body => {
+        mark(phase, body.op);
         const reply = await request(body);
         assert.equal(reply.kind, "PAResult", body.op + " failed: " + reply.body.code);
         assert.equal(reply.recovery, undefined, "unexpected cursor reset");
         return reply.body;
       };
       const revoke = async body => {
+        mark(phase, "revoke");
         const before = calls;
         enabled = false;
         const { paPath } = await import(dist + "src/pa/protocol.js");
@@ -69,7 +87,7 @@ async function observeRound({ dist, root, anchor, round }) {
 
   // Read the original snapshot before replay. A missing ledger must never be silently reseeded.
   const original = "in-flight";
-  const fixed = await withServer(path.join(root, "anchor"), async ({ ledger, send }) => {
+  const fixed = await withServer(path.join(root, "anchor"), "anchor", async ({ ledger, send }) => {
     if (!anchor) {
       assert.equal(round, 1);
       assert.deepEqual(await send(submit(original)), accepted(original));
@@ -90,10 +108,12 @@ async function observeRound({ dist, root, anchor, round }) {
   });
 
   // Keep disk usage constant. Every round has a fresh, independent race and cancellation.
+  mark("before", "prepare");
   const home = fs.mkdtempSync(path.join(root, "round-"));
   const id = "probe-" + round;
-  const before = await withServer(home, async ({ ledger, send, options }) => {
+  const before = await withServer(home, "before", async ({ ledger, send, options }) => {
     let attempts = 0;
+    mark("before", "submit");
     const lost = createPaClient({ ...options, fetch: async (url, init) => {
       const res = await fetch(url, init);
       if (JSON.parse(init.body).body.op === "submit") {
@@ -113,6 +133,7 @@ async function observeRound({ dist, root, anchor, round }) {
     const after = recovered.body.cursor;
     assert.equal(after.seq, 1);
 
+    mark("before", "claim");
     const contender = new Worker(new URL(import.meta.url), { execArgv: [], workerData: { task: "claim", dist, home, id } });
     try {
       await once(contender, "message");
@@ -135,7 +156,7 @@ async function observeRound({ dist, root, anchor, round }) {
     }
   });
 
-  const evidence = await withServer(home, async ({ ledger, send, revoke }) => {
+  const evidence = await withServer(home, "evidence", async ({ ledger, send, revoke }) => {
     const snapshot = await send(get(id));
     assert.deepEqual(snapshot, before.snapshot);
     assert.equal(ledger.get(scope, id).runId, before.owner);
@@ -191,13 +212,69 @@ async function boundedRound(data) {
     return await Promise.race([
       once(worker, "message").then(([value]) => value),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(Error("round made no progress within 30 seconds")), roundTimeoutMs);
+        timer = setTimeout(() => {
+          const error = Error("round made no progress within 30 seconds");
+          error.code = "ROUND_TIMEOUT";
+          error.phase = "round";
+          error.op = "timeout";
+          reject(error);
+        }, roundTimeoutMs);
       }),
     ]);
   } finally {
     clearTimeout(timer);
     await worker.terminate();
   }
+}
+
+const SAFE_FAILURE_PHASES = new Set(["init", "anchor", "before", "evidence", "round"]);
+const SAFE_ERROR_CODE = /^[A-Z][A-Z0-9_]{1,47}$/;
+const SAFE_CAUSE_CODE = /^(?:[A-Z][A-Z0-9_]{1,47}|TimeoutError|AbortError|stream_terminated|TypeError|unknown)$/;
+const SAFE_OP = /^[a-z][a-z0-9-]{0,39}$/;
+
+function basenameOf(value) {
+  return value.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "file";
+}
+
+// Keep failure diagnostics useful without echoing local paths or credentials.
+function sanitizeErrorMessage(message) {
+  if (typeof message !== "string" || !message) return "unknown error";
+  return message
+    .replace(/file:\/\/\/[^\s'"`]+/gi, value => "[path]/" + basenameOf(value.replace(/^file:\/\/\//i, "")))
+    .replace(/\\\\[^\s'"`)]+/g, value => "[path]/" + basenameOf(value))
+    .replace(/\b[A-Za-z]:[\\/][^\s'"`]+/g, value => "[path]/" + basenameOf(value))
+    .replace(/(^|[\s'"`(])(\/(?:[^\s'"`)]+\/)+[^\s'"`)]+)/g, (_, prefix, value) => prefix + "[path]/" + basenameOf(value));
+}
+
+function causeCodeOf(error) {
+  const seen = new Set();
+  let current = error;
+  for (let depth = 0; depth < 4 && current && typeof current === "object" && !seen.has(current); depth++) {
+    seen.add(current);
+    if (typeof current.code === "string" && SAFE_CAUSE_CODE.test(current.code)) return current.code;
+    if (current.name === "TimeoutError" || current.name === "AbortError") return current.name;
+    current = current.cause;
+  }
+  return "none";
+}
+
+function describeFailure(error) {
+  const object = error && typeof error === "object" ? error : {};
+  const phase = typeof object.phase === "string" && SAFE_FAILURE_PHASES.has(object.phase) ? object.phase : "unknown";
+  const op = typeof object.op === "string" && SAFE_OP.test(object.op) ? object.op : "unknown";
+  const attempt = Number.isInteger(object.attempts) && object.attempts > 0 && object.attempts <= 10 ? object.attempts : null;
+  let errorCode;
+  let errorCause;
+  if (object.name === "Interrupted") {
+    errorCode = "PA_CONNECTION_INTERRUPTED";
+    errorCause = typeof object.code === "string" && SAFE_CAUSE_CODE.test(object.code) ? object.code : "unknown";
+  } else {
+    if (typeof object.code === "string" && SAFE_ERROR_CODE.test(object.code)) errorCode = object.code;
+    else if (typeof object.name === "string" && object.name !== "Error" && /^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(object.name)) errorCode = object.name;
+    else errorCode = "ERROR";
+    errorCause = causeCodeOf(error);
+  }
+  return { phase, op, attempt, errorCode, errorCause };
 }
 
 export async function runSoak(mode, out, dist = new URL("../dist/", import.meta.url).href) {
@@ -260,9 +337,22 @@ export async function runSoak(mode, out, dist = new URL("../dist/", import.meta.
     publish();
     return report;
   } catch (error) {
+    const failedRound = report.rounds + 1;
+    const failure = describeFailure(error);
     report.status = "failed";
     report.qualified72h = false;
-    report.error = error.message;
+    report.error = sanitizeErrorMessage(error instanceof Error ? error.message : String(error));
+    report.failedRound = failedRound;
+    report.failedPhase = failure.phase;
+    report.failedOp = failure.op;
+    report.errorCode = failure.errorCode;
+    report.errorCause = failure.errorCause;
+    if (failure.attempt !== null) report.failedAttempt = failure.attempt;
+    fs.appendFileSync(path.join(out, "failures.jsonl"), JSON.stringify({
+      round: failedRound, at: new Date().toISOString(), phase: failure.phase, op: failure.op,
+      ...(failure.attempt !== null ? { attempt: failure.attempt } : {}),
+      causeCode: failure.errorCause,
+    }) + "\n");
     publish();
     throw error;
   } finally {
