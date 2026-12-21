@@ -17,7 +17,12 @@ import {
 } from "./hooks/useRegisteredSources";
 import { PaAdjustmentExecutionCard } from "./PaAdjustmentExecutionCard";
 import { PaGoalPanels } from "./PaGoalPanels";
-import { describeSyncGap, readSyncSnapshot, reconciliationLabel } from "./paSyncModel";
+import {
+  describeSyncGap,
+  formatSyncTaskStatus,
+  readSyncSnapshot,
+  reconciliationLabel,
+} from "./paSyncModel";
 
 export interface PaReconciliationViewProps {
   readonly briefState: ViewState<PaBriefDto>;
@@ -290,7 +295,7 @@ function PaSyncStatusCard({
               <dd>{formatUnknown(snapshot.counts.unknown)}</dd>
             </div>
             <div>
-              <dt>失败/取消 failed</dt>
+              <dt>终态 failed（失败或已取消，按 status 区分）</dt>
               <dd>{formatUnknown(snapshot.counts.failed)}</dd>
             </div>
           </dl>
@@ -316,16 +321,16 @@ function PaSyncStatusCard({
                     <div data-testid={`pa-sync-task-${task.taskId}-reconciliation`}>
                       <dt>对账状态</dt>
                       <dd>
-                        {task.reconciliation}（{reconciliationLabel(task.reconciliation)}）
+                        {task.reconciliation}（{reconciliationLabel(task.reconciliation, task.status)}）
                       </dd>
                     </div>
                     <div>
                       <dt>对账原因</dt>
                       <dd>{formatUnknown(task.reconciliationReason)}</dd>
                     </div>
-                    <div>
+                    <div data-testid={`pa-sync-task-${task.taskId}-status`}>
                       <dt>status</dt>
-                      <dd>{formatUnknown(task.status)}</dd>
+                      <dd>{formatSyncTaskStatus(task.status)}</dd>
                     </div>
                     <div>
                       <dt>委托系统</dt>

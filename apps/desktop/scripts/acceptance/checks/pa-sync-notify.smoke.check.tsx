@@ -209,7 +209,10 @@ describe("PA sync reconciliation view", () => {
       "pending（待对账）",
     );
     expect(screen.getByTestId("pa-sync-task-task-b-reconciliation")).toHaveTextContent(
-      "failed（同步失败/取消）",
+      "failed（同步失败）",
+    );
+    expect(screen.getByTestId("pa-sync-task-task-b-status")).toHaveTextContent(
+      "failed（同步失败）",
     );
     expect(screen.getByTestId("pa-sync-task-task-b-lease")).toHaveTextContent("known");
     expect(screen.getByTestId("pa-sync-task-task-b")).toHaveTextContent("2");

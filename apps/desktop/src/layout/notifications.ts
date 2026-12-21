@@ -3,6 +3,7 @@ import type { ScopeSelector } from "../store/queryKeys";
 import {
   describeSyncGap,
   readSyncSnapshot,
+  syncTaskStatusLabel,
   type SyncSnapshotView,
 } from "../views/paSyncModel";
 import type { SourceState } from "./SourceCard";
@@ -150,7 +151,21 @@ function syncNotifications(
       ? `${task.delegationFactoryId}/${task.delegationProjectId}`
       : "global";
     const unattributed = hasScope ? "" : "（未归属项目作用域）";
-    if (task.reconciliation === "pending") {
+    const statusLabel = syncTaskStatusLabel(task.status);
+    const statusDetail = statusLabel === null
+      ? `status=${task.status ?? "unknown"}`
+      : `status=${task.status ?? "unknown"}（${statusLabel}）`;
+    if (task.status === "cancel_requested" && task.reconciliation === "pending") {
+      items.push({
+        id: `pa-sync-task:${task.taskId}:${index}:cancel_requested`,
+        severity: "warning",
+        title: `任务取消请求中（尚未确认取消）${unattributed}`,
+        detail: `${task.taskId} · ${statusDetail} · 原因 ${
+          task.reconciliationReason ?? "unknown"
+        }`,
+        scope,
+      });
+    } else if (task.reconciliation === "pending") {
       items.push({
         id: `pa-sync-task:${task.taskId}:${index}:pending`,
         severity: "warning",
@@ -169,11 +184,16 @@ function syncNotifications(
         scope,
       });
     } else if (task.reconciliation === "failed") {
+      const cancelled = task.status === "cancelled";
       items.push({
-        id: `pa-sync-task:${task.taskId}:${index}:failed`,
+        id: `pa-sync-task:${task.taskId}:${index}:${cancelled ? "cancelled" : "failed"}`,
         severity: "error",
-        title: `任务同步失败/取消${unattributed}`,
-        detail: `${task.taskId} · status=${task.status ?? "unknown"} · 原因 ${
+        title: cancelled
+          ? `任务已取消${unattributed}`
+          : task.status === "failed"
+            ? `任务同步失败${unattributed}`
+            : `任务终态失败${unattributed}`,
+        detail: `${task.taskId} · ${statusDetail} · 原因 ${
           task.reconciliationReason ?? "unknown"
         }`,
         scope,
