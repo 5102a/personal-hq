@@ -89,7 +89,7 @@
 | 命中矩阵 14 结果与不扩大权限 | `evaluateDecisionMatch`（PA/Rust/TS 同序） | PA 全矩阵测试；Rust 变异测试；Desktop 篡改测试 |
 | approval 与 acceptance 分离 | schema 不变量 + UI 独立标签 | PA/Rust/TS 全链拒绝“验收冒充批准” |
 | 严格 RFC3339 日历校验 | 三端 `parseStrictTimestampMillis` | 非法日历/越界 offset 测试 |
-| 非法 payload fail-closed 不渲染部分数据并重试 | `readDecisionInbox` | Desktop 30+ 变异 payload 测试 |
+| 非法 payload fail-closed 不渲染部分数据并重试 | `readDecisionInbox` | Desktop 26 项变异 payload + 1 项重试恢复测试（共 27 项非法 payload 用例） |
 | 主窗口守卫 IPC | `MainWindowGuard` + 注册测试 | Rust lib 测试 |
 
 ## 7. 验证命令与结果
@@ -106,6 +106,7 @@
 
 在 `apps/desktop/src-tauri`：
 - `RUST_TEST_THREADS=1 cargo test --offline --lib` → 204 passed / 0 failed / 1 ignored。
+- Rust `decision_inbox_validator_accepts_documented_shape_and_fails_closed` 覆盖 31 项 mutation fail-closed 断言 + 1 条合法基准校验 + 空 inbox 与 mixed origin 合法用例。
 - `RUST_TEST_THREADS=1 cargo test --offline`（全量含集成测试与 doc-tests）→ 全部通过（记录见仓库外报告）。
 - `cargo fmt --all -- --check` → exit 0。
 
@@ -116,4 +117,5 @@
 - 仅使用合成夹具与离线测试；未连接真实 Orca / Personal Agent / Software Factory 平台，不包含真实决定数据。
 - 未启动真实 Tauri 可见窗口，未做桌面截图/输入注入/真机验证。
 - 未进行人工验收；运行时模型口径记为 `unknown`（configured 为 `opendesign-ds/deepseek-v4.1-flash`）。
+- 运行态 `scopeProjectId` 局限（P2-1，后续项）：按项目过滤的 `scopeProjectId` 仅在 PA 纯函数 `deriveDecisionInbox(inputs, { scopeProjectId })` 选项可触发；CLI `decisionInbox` 不接收 scope 参数，Rust/Desktop 运行态始终传 `null`，因此页面当前无法触发 `cross_project_record`（跨项目引用仍按 `project_mismatch` 阻断并进入 `exceptions`）。本切片不改代码，留作后续只读 scope 过滤扩展项。
 - 本切片仅本地提交，不 push、不建 PR、不合并；未触碰冻结验收 manifest、CI 工作流、治理脚本或其他 apps。
