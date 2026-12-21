@@ -1,5 +1,6 @@
 import type { NavSectionId } from "../store/workbenchStore";
 import BotDirectorySection from "./BotDirectoryView";
+import ChangeBriefingSection from "./ChangeBriefingView";
 import DecisionInboxSection from "./DecisionInboxView";
 import DeliveryAcceptanceSection from "./DeliveryAcceptanceView";
 import HealthCheckSection from "./HealthCheckView";
@@ -29,6 +30,8 @@ export default function ViewRouter({ section }: { readonly section: NavSectionId
       return <DeliveryAcceptanceSection />;
     case "inbox":
       return <DecisionInboxSection />;
+    case "briefing":
+      return <ChangeBriefingSection />;
     case "doctor":
       return <HealthCheckSection />;
   }

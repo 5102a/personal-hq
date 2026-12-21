@@ -48,7 +48,7 @@ pub const PA_DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const PA_HISTORY_PAGE_LIMIT: usize = 100;
 /// The complete set of read-only/preview ops this adapter may send.
 /// Anything else outside [`PA_GOAL_WRITE_OPS`] is rejected.
-pub const PA_READ_ONLY_OPS: [&str; 12] = [
+pub const PA_READ_ONLY_OPS: [&str; 13] = [
     "brief",
     "history",
     "projects",
@@ -61,6 +61,7 @@ pub const PA_READ_ONLY_OPS: [&str; 12] = [
     "outcomeProgress",
     "acceptanceRework",
     "decisionInbox",
+    "changeBriefing",
 ];
 
 /// The only explicit PA confirmation writes this adapter may send. They are
@@ -335,6 +336,8 @@ pub enum PaReadOnlyOp {
     AcceptanceRework,
     /// `{"op":"decisionInbox"}` — read-only KR1.7 D1/D2 decision inbox + ledger.
     DecisionInbox,
+    /// `{"op":"changeBriefing"}` — read-only KR1.7 D3 change-based briefing.
+    ChangeBriefing,
 }
 
 impl PaReadOnlyOp {
@@ -352,6 +355,7 @@ impl PaReadOnlyOp {
             Self::OutcomeProgress => "outcomeProgress",
             Self::AcceptanceRework => "acceptanceRework",
             Self::DecisionInbox => "decisionInbox",
+            Self::ChangeBriefing => "changeBriefing",
         }
     }
 
@@ -370,6 +374,7 @@ impl PaReadOnlyOp {
             Self::OutcomeProgress => json!({ "op": "outcomeProgress" }).to_string(),
             Self::AcceptanceRework => json!({ "op": "acceptanceRework" }).to_string(),
             Self::DecisionInbox => json!({ "op": "decisionInbox" }).to_string(),
+            Self::ChangeBriefing => json!({ "op": "changeBriefing" }).to_string(),
         }
     }
 }
@@ -4575,6 +4580,14 @@ impl PaClient {
         Ok(sanitize_json(&value))
     }
 
+    /// Read-only `changeBriefing`: KR1.7 D3 change-based briefing view.
+    pub async fn change_briefing(&self) -> Result<Value, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::ChangeBriefing).await?;
+        crate::change_briefing::validate_change_briefing_response(&value)
+            .map_err(|_| malformed())?;
+        Ok(sanitize_json(&value))
+    }
+
     /// Read-only A1 draft. Never persists; only `goalReviseConfirm` writes.
     pub async fn goal_draft(&self, request: &PaGoalDraftRequest) -> Result<Value, PaError> {
         request.validate()?;
@@ -4722,6 +4735,7 @@ mod tests {
                 &["op"][..],
             ),
             (PaReadOnlyOp::DecisionInbox.to_request_json(), &["op"][..]),
+            (PaReadOnlyOp::ChangeBriefing.to_request_json(), &["op"][..]),
             (
                 PaGoalDraftRequest {
                     text: "再加一条限制：不要中断已经在制的任务".to_owned(),
@@ -7337,5 +7351,271 @@ mod tests {
         assert!(
             crate::acceptance_rework::validate_rework_tracking_response(&broken_chain).is_err()
         );
+    }
+
+    #[test]
+    fn change_briefing_validator_accepts_valid_view_and_fails_closed() {
+        let valid = crate::change_briefing::test_fixture::valid_view();
+        crate::change_briefing::validate_change_briefing_response(&valid)
+            .expect("valid change briefing view");
+        assert_eq!(
+            PaReadOnlyOp::ChangeBriefing.to_request_json(),
+            "{\"op\":\"changeBriefing\"}"
+        );
+        assert!(PA_READ_ONLY_OPS.contains(&"changeBriefing"));
+
+        let blocked = crate::change_briefing::test_fixture::blocked_view("合成阻断");
+        crate::change_briefing::validate_change_briefing_response(&blocked)
+            .expect("blocked view with exceptions");
+
+        let mut bad_hash = valid.clone();
+        bad_hash["briefings"][1]["entries"][0]["sourceSha256"] = json!("0".repeat(64));
+        assert!(crate::change_briefing::validate_change_briefing_response(&bad_hash).is_err());
+
+        let mut bad_first_seen = valid.clone();
+        bad_first_seen["briefings"][1]["entries"][2]["firstSeenAt"] = json!("2026-12-21T00:30:00Z");
+        assert!(
+            crate::change_briefing::validate_change_briefing_response(&bad_first_seen).is_err()
+        );
+
+        let mut bad_duration = valid.clone();
+        bad_duration["briefings"][1]["entries"][2]["durationMs"] = json!(1);
+        assert!(crate::change_briefing::validate_change_briefing_response(&bad_duration).is_err());
+
+        let mut bad_summary = valid.clone();
+        bad_summary["briefings"][1]["summary"]["unchangedCount"] = json!(3);
+        assert!(crate::change_briefing::validate_change_briefing_response(&bad_summary).is_err());
+
+        let mut bad_counts = valid.clone();
+        bad_counts["counts"]["duplicateEvents"] = json!(0);
+        assert!(crate::change_briefing::validate_change_briefing_response(&bad_counts).is_err());
+
+        let mut bad_blocked = valid.clone();
+        bad_blocked["blocked"] = json!(true);
+        assert!(crate::change_briefing::validate_change_briefing_response(&bad_blocked).is_err());
+
+        let mut empty_blocked = blocked.clone();
+        empty_blocked["exceptions"] = json!([]);
+        assert!(crate::change_briefing::validate_change_briefing_response(&empty_blocked).is_err());
+
+        let mut sent = valid.clone();
+        sent["externalSend"]["sent"] = json!(true);
+        assert!(crate::change_briefing::validate_change_briefing_response(&sent).is_err());
+
+        let mut extra = valid.clone();
+        extra["extra"] = json!(true);
+        assert!(crate::change_briefing::validate_change_briefing_response(&extra).is_err());
+
+        let mut bad_condition = valid.clone();
+        bad_condition["briefings"][1]["conditionKey"] = json!("f".repeat(64));
+        assert!(crate::change_briefing::validate_change_briefing_response(&bad_condition).is_err());
+
+        let mut bad_event = valid.clone();
+        bad_event["events"][0]["summary"] = json!("被改写的摘要");
+        assert!(crate::change_briefing::validate_change_briefing_response(&bad_event).is_err());
+
+        let mut bad_dedupe = valid.clone();
+        bad_dedupe["dedupe"][3]["duplicateCount"] = json!(0);
+        assert!(crate::change_briefing::validate_change_briefing_response(&bad_dedupe).is_err());
+
+        let mut missing_source = valid.clone();
+        missing_source["briefings"][1]["entries"][1]["sourceId"] = json!("ghost-source");
+        assert!(
+            crate::change_briefing::validate_change_briefing_response(&missing_source).is_err()
+        );
+
+        let mut contradictory = valid.clone();
+        contradictory["briefings"][1]["entries"][0]["entryType"] = json!("changed");
+        contradictory["briefings"][1]["entries"][0]["changeKinds"] = json!(["status_changed"]);
+        assert!(crate::change_briefing::validate_change_briefing_response(&contradictory).is_err());
+
+        // P2-4: new/changed blockers never claim an ongoing duration.
+        let mut bad_new_duration = valid.clone();
+        bad_new_duration["briefings"][1]["entries"][1]["durationMs"] = json!(5_400_000);
+        assert!(
+            crate::change_briefing::validate_change_briefing_response(&bad_new_duration).is_err()
+        );
+
+        // P2-1: origin must be proven by originEvidence counts.
+        let mut bad_origin = valid.clone();
+        bad_origin["origin"] = json!("real");
+        assert!(crate::change_briefing::validate_change_briefing_response(&bad_origin).is_err());
+
+        let mut bad_origin_evidence = valid.clone();
+        bad_origin_evidence["originEvidence"]["syntheticRecords"] = json!(0);
+        assert!(
+            crate::change_briefing::validate_change_briefing_response(&bad_origin_evidence)
+                .is_err()
+        );
+
+        let mut bad_origin_recount = valid.clone();
+        bad_origin_recount["originEvidence"]["syntheticRecords"] = json!(10);
+        assert!(
+            crate::change_briefing::validate_change_briefing_response(&bad_origin_recount).is_err()
+        );
+
+        let mut blocked_bad_origin = blocked.clone();
+        blocked_bad_origin["origin"] = json!("real");
+        assert!(
+            crate::change_briefing::validate_change_briefing_response(&blocked_bad_origin).is_err()
+        );
+
+        // P2-2: unblocked records require a non-null scope equal to the sole project;
+        // empty unblocked views require scopeProjectId=null.
+        let mut bad_scope = valid.clone();
+        bad_scope["scopeProjectId"] = json!(null);
+        assert!(crate::change_briefing::validate_change_briefing_response(&bad_scope).is_err());
+
+        let mut empty_view = json!({
+            "schema": "pa-change-briefing/v1",
+            "origin": "unknown",
+            "originEvidence": { "syntheticRecords": 0, "realRecords": 0 },
+            "scopeProjectId": null,
+            "blocked": false,
+            "briefings": [],
+            "sources": [],
+            "events": [],
+            "dedupe": [],
+            "externalSend": {
+                "status": "not_requested",
+                "sent": false,
+                "localViewIsNotAuthorization": true,
+                "approvalIsNotAcceptance": true,
+                "requestId": null,
+                "briefingId": null,
+                "request": null,
+                "decisionId": null,
+                "decisionSource": null,
+                "decisionStatus": null,
+                "approvalState": null,
+                "acceptanceState": null,
+                "matchOutcome": null,
+                "matchAction": null
+            },
+            "counts": {
+                "briefings": 0,
+                "sources": 0,
+                "rawEvents": 0,
+                "uniqueEvents": 0,
+                "duplicateEvents": 0,
+                "dedupeKeys": 0,
+                "coveredDedupeKeys": 0,
+                "newEntries": 0,
+                "changedEntries": 0,
+                "persistentBlockerEntries": 0,
+                "exceptions": 0
+            },
+            "exceptions": []
+        });
+        crate::change_briefing::validate_change_briefing_response(&empty_view)
+            .expect("empty unblocked view with null scope");
+        empty_view["scopeProjectId"] = json!("project-hq");
+        assert!(crate::change_briefing::validate_change_briefing_response(&empty_view).is_err());
+
+        let with_send = |patch: Value| -> Value {
+            let mut view = valid.clone();
+            let mut send = json!({
+                "status": "awaiting_separate_authorization",
+                "sent": false,
+                "localViewIsNotAuthorization": true,
+                "approvalIsNotAcceptance": true,
+                "requestId": "send-1",
+                "briefingId": "brief-2",
+                "request": {
+                    "object": "change_briefing.external_send",
+                    "purpose": "external_share",
+                    "scope": ["project-hq"],
+                    "environment": "production",
+                    "permissions": ["external_send"],
+                    "risk": "medium",
+                    "conditionsSatisfied": ["local-review"],
+                    "requestedAt": "2026-12-21T04:30:00Z"
+                },
+                "decisionId": null,
+                "decisionSource": null,
+                "decisionStatus": null,
+                "approvalState": null,
+                "acceptanceState": null,
+                "matchOutcome": null,
+                "matchAction": "ask_user"
+            });
+            for (key, value) in patch.as_object().expect("patch object") {
+                send[key] = value.clone();
+            }
+            view["externalSend"] = send;
+            view
+        };
+        crate::change_briefing::validate_change_briefing_response(&with_send(json!({})))
+            .expect("awaiting send without decision");
+        crate::change_briefing::validate_change_briefing_response(&with_send(json!({
+            "decisionId": "dec-1",
+            "decisionSource": "user_explicit",
+            "decisionStatus": "active",
+            "approvalState": "approved",
+            "acceptanceState": "pending",
+            "matchOutcome": "reuse",
+            "matchAction": "reuse",
+            "status": "awaiting_separate_authorization"
+        })))
+        .expect("matching decision stays awaiting, never authorized_not_sent");
+
+        // P1-1 / P2-5: fabricated authorization, accepted-while-unsent, missing requestId
+        // and inconsistent rejection states fail closed.
+        for forged in [
+            with_send(json!({
+                "decisionId": "dec-1",
+                "decisionSource": "user_explicit",
+                "decisionStatus": "active",
+                "approvalState": "approved",
+                "acceptanceState": "pending",
+                "matchOutcome": "reuse",
+                "matchAction": "reuse",
+                "status": "authorized_not_sent"
+            })),
+            with_send(json!({
+                "decisionId": "dec-1",
+                "decisionSource": "user_explicit",
+                "decisionStatus": "active",
+                "approvalState": "approved",
+                "acceptanceState": "accepted",
+                "matchOutcome": "reuse",
+                "matchAction": "reuse",
+                "status": "awaiting_separate_authorization"
+            })),
+            with_send(json!({ "requestId": null })),
+            with_send(json!({
+                "decisionId": "dec-rej",
+                "decisionSource": "rejection",
+                "decisionStatus": "rejected",
+                "approvalState": "rejected",
+                "acceptanceState": "pending",
+                "matchOutcome": "rejected",
+                "matchAction": "ask_user",
+                "status": "awaiting_separate_authorization"
+            })),
+            with_send(json!({
+                "decisionId": "dec-rej",
+                "decisionSource": "rejection",
+                "decisionStatus": "active",
+                "approvalState": "approved",
+                "acceptanceState": "pending",
+                "matchOutcome": "rejected",
+                "matchAction": "ask_user",
+                "status": "rejected"
+            })),
+        ] {
+            assert!(crate::change_briefing::validate_change_briefing_response(&forged).is_err());
+        }
+        crate::change_briefing::validate_change_briefing_response(&with_send(json!({
+            "decisionId": "dec-rej",
+            "decisionSource": "rejection",
+            "decisionStatus": "rejected",
+            "approvalState": "rejected",
+            "acceptanceState": "pending",
+            "matchOutcome": "rejected",
+            "matchAction": "ask_user",
+            "status": "rejected"
+        })))
+        .expect("rejection decision maps to rejected");
     }
 }

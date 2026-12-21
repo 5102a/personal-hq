@@ -3,6 +3,7 @@ import type {
   BotCatalogDto,
   PaAcceptanceReworkDto,
   PaAdjustmentExecutionDto,
+  PaChangeBriefingDto,
   PaDecisionInboxDto,
   PaDeliveryAcceptanceDto,
   PaOutcomeProgressDto,
@@ -55,6 +56,7 @@ export const IPC_COMMAND_NAMES = [
   "pa_outcome_progress",
   "pa_acceptance_rework",
   "pa_decision_inbox",
+  "pa_change_briefing",
   "pa_get_sync_status",
   "pa_goal_workspace",
   "pa_goal_draft",
@@ -96,6 +98,7 @@ export interface IpcCommandMap {
   pa_outcome_progress: { args: NoArgs; result: PaOutcomeProgressDto };
   pa_acceptance_rework: { args: NoArgs; result: PaAcceptanceReworkDto };
   pa_decision_inbox: { args: NoArgs; result: PaDecisionInboxDto };
+  pa_change_briefing: { args: NoArgs; result: PaChangeBriefingDto };
   pa_get_sync_status: { args: NoArgs; result: PaSyncStatusDto };
   pa_goal_workspace: { args: NoArgs; result: PaGoalWorkspaceDto };
   pa_goal_draft: { args: PaGoalDraftArgs; result: PaGoalDraftResultDto };

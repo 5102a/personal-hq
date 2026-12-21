@@ -70,6 +70,10 @@ export async function execute(store: Store, input: Record<string, unknown>) {
     fields(input, ["op"]);
     return store.decisionInbox();
   }
+  if (op === "changeBriefing") {
+    fields(input, ["op"]);
+    return store.changeBriefing();
+  }
   if (op === "projects") {
     fields(input, ["op"]);
     const { loadProjects, projectSummary } = await import("./projects.ts");
@@ -100,7 +104,9 @@ export async function execute(store: Store, input: Record<string, unknown>) {
     op === "inboxItem" || op === "acceptanceStandard" ||
     op === "failedSample" || op === "reworkItem" ||
     op === "reworkReturn" || op === "reworkVersion" ||
-    op === "reworkRetest" || op === "reworkRecurrence"
+    op === "reworkRetest" || op === "reworkRecurrence" ||
+    op === "briefingSource" || op === "briefingEvent" ||
+    op === "briefingRun" || op === "briefingSendRequest"
   ) {
     return store.record(input);
   }

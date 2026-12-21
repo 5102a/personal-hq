@@ -1,0 +1,409 @@
+{
+  "schema": "pa-change-briefing/v1",
+  "origin": "synthetic",
+  "originEvidence": {
+    "syntheticRecords": 11,
+    "realRecords": 0
+  },
+  "scopeProjectId": "project-hq",
+  "blocked": false,
+  "briefings": [
+    {
+      "id": "brief-1",
+      "projectId": "project-hq",
+      "audience": "chief",
+      "windowStart": null,
+      "asOf": "2026-12-21T01:00:00Z",
+      "filters": [
+        "p0"
+      ],
+      "sequence": 1,
+      "conditionKey": "e0d7999ed2f61e6dfd107ee9580e1ef55daaed7beb5756aeb4b23695c3ccc16c",
+      "baseline": {
+        "items": 1,
+        "blockers": 1
+      },
+      "entries": [
+        {
+          "entryType": "persistent_blocker",
+          "sourceKind": "blocker",
+          "sourceId": "src-b",
+          "sourceTitle": "阻塞 B",
+          "sourceLocator": "synthetic://blockers/b",
+          "sourceSha256": "9d396e7bb863766ae4dca912ffbf7562d0e4ca5d76c53123a63609070dc66973",
+          "owner": "owner-synthetic",
+          "occurredAt": "2026-12-21T00:00:00Z",
+          "before": null,
+          "after": {
+            "eventId": "evt-b-1",
+            "sequence": 1,
+            "status": "open",
+            "summary": "阻塞 B 未解除",
+            "owner": "owner-synthetic",
+            "severity": "high",
+            "observedAt": "2026-12-21T00:00:00Z"
+          },
+          "eventRefs": [
+            {
+              "eventId": "evt-b-1",
+              "sequence": 1,
+              "contentSha256": "0c7f3cf22f50aaa216013347a71025aea413c045a7defe2fa799f142ddb12a02",
+              "observedAt": "2026-12-21T00:00:00Z"
+            }
+          ],
+          "changeKinds": [],
+          "firstSeenAt": "2026-12-21T00:00:00Z",
+          "durationMs": 3600000
+        }
+      ],
+      "summary": {
+        "newCount": 0,
+        "changedCount": 0,
+        "persistentBlockerCount": 1,
+        "unchangedCount": 0
+      },
+      "synthetic": true
+    },
+    {
+      "id": "brief-2",
+      "projectId": "project-hq",
+      "audience": "chief",
+      "windowStart": null,
+      "asOf": "2026-12-21T04:00:00Z",
+      "filters": [
+        "p0"
+      ],
+      "sequence": 2,
+      "conditionKey": "e0d7999ed2f61e6dfd107ee9580e1ef55daaed7beb5756aeb4b23695c3ccc16c",
+      "baseline": {
+        "items": 2,
+        "blockers": 2
+      },
+      "entries": [
+        {
+          "entryType": "new",
+          "sourceKind": "deliverable",
+          "sourceId": "src-c",
+          "sourceTitle": "交付 C",
+          "sourceLocator": "synthetic://outcomes/src-c",
+          "sourceSha256": "46c60a2445215cbc4f71c37cc9c6a7079928c01e3f1698c69b40b49190cbbeb8",
+          "owner": "owner-synthetic",
+          "occurredAt": "2026-12-21T02:00:00Z",
+          "before": null,
+          "after": {
+            "eventId": "evt-c-1",
+            "sequence": 1,
+            "status": "completed",
+            "summary": "交付 C 已完成",
+            "owner": "owner-synthetic",
+            "severity": "medium",
+            "observedAt": "2026-12-21T02:00:00Z"
+          },
+          "eventRefs": [
+            {
+              "eventId": "evt-c-1",
+              "sequence": 1,
+              "contentSha256": "f6fed3e3d24fcb99686be4284d35fb18c8065d61c35453eee61a5b20d5eccc67",
+              "observedAt": "2026-12-21T02:00:00Z"
+            }
+          ],
+          "changeKinds": [],
+          "firstSeenAt": null,
+          "durationMs": null
+        },
+        {
+          "entryType": "new",
+          "sourceKind": "blocker",
+          "sourceId": "src-d",
+          "sourceTitle": "新阻塞 D",
+          "sourceLocator": "synthetic://blockers/d",
+          "sourceSha256": "513c6026fa00f6d6ce1843465051563fd48b9f9d2e42273443ace677a167282c",
+          "owner": "owner-synthetic",
+          "occurredAt": "2026-12-21T02:30:00Z",
+          "before": null,
+          "after": {
+            "eventId": "evt-d-1",
+            "sequence": 1,
+            "status": "open",
+            "summary": "新阻塞 D 未解除",
+            "owner": "owner-synthetic",
+            "severity": "high",
+            "observedAt": "2026-12-21T02:30:00Z"
+          },
+          "eventRefs": [
+            {
+              "eventId": "evt-d-1",
+              "sequence": 1,
+              "contentSha256": "5e213e8d502cb59c671e87fdd3fae6cdf92807b68968ba0c4eaf519d46953041",
+              "observedAt": "2026-12-21T02:30:00Z"
+            }
+          ],
+          "changeKinds": [],
+          "firstSeenAt": null,
+          "durationMs": null
+        },
+        {
+          "entryType": "persistent_blocker",
+          "sourceKind": "blocker",
+          "sourceId": "src-b",
+          "sourceTitle": "阻塞 B",
+          "sourceLocator": "synthetic://blockers/b",
+          "sourceSha256": "9d396e7bb863766ae4dca912ffbf7562d0e4ca5d76c53123a63609070dc66973",
+          "owner": "owner-synthetic",
+          "occurredAt": "2026-12-21T00:00:00Z",
+          "before": {
+            "eventId": "evt-b-1",
+            "sequence": 1,
+            "status": "open",
+            "summary": "阻塞 B 未解除",
+            "owner": "owner-synthetic",
+            "severity": "high",
+            "observedAt": "2026-12-21T00:00:00Z"
+          },
+          "after": {
+            "eventId": "evt-b-1",
+            "sequence": 1,
+            "status": "open",
+            "summary": "阻塞 B 未解除",
+            "owner": "owner-synthetic",
+            "severity": "high",
+            "observedAt": "2026-12-21T00:00:00Z"
+          },
+          "eventRefs": [
+            {
+              "eventId": "evt-b-1",
+              "sequence": 1,
+              "contentSha256": "0c7f3cf22f50aaa216013347a71025aea413c045a7defe2fa799f142ddb12a02",
+              "observedAt": "2026-12-21T00:00:00Z"
+            }
+          ],
+          "changeKinds": [],
+          "firstSeenAt": "2026-12-21T00:00:00Z",
+          "durationMs": 14400000
+        }
+      ],
+      "summary": {
+        "newCount": 2,
+        "changedCount": 0,
+        "persistentBlockerCount": 1,
+        "unchangedCount": 1
+      },
+      "synthetic": true
+    }
+  ],
+  "sources": [
+    {
+      "id": "src-a",
+      "projectId": "project-hq",
+      "kind": "outcome",
+      "title": "成果 A",
+      "locator": "synthetic://outcomes/src-a",
+      "introducedAt": "2026-12-21T00:00:00Z",
+      "contentSha256": "5ceadcdc4425f51270eb08df82ab33ec12b1eabf3d4160d95e712d3db3bf0909",
+      "synthetic": true
+    },
+    {
+      "id": "src-b",
+      "projectId": "project-hq",
+      "kind": "blocker",
+      "title": "阻塞 B",
+      "locator": "synthetic://blockers/b",
+      "introducedAt": "2026-12-21T00:00:00Z",
+      "contentSha256": "9d396e7bb863766ae4dca912ffbf7562d0e4ca5d76c53123a63609070dc66973",
+      "synthetic": true
+    },
+    {
+      "id": "src-c",
+      "projectId": "project-hq",
+      "kind": "deliverable",
+      "title": "交付 C",
+      "locator": "synthetic://outcomes/src-c",
+      "introducedAt": "2026-12-21T00:00:00Z",
+      "contentSha256": "46c60a2445215cbc4f71c37cc9c6a7079928c01e3f1698c69b40b49190cbbeb8",
+      "synthetic": true
+    },
+    {
+      "id": "src-d",
+      "projectId": "project-hq",
+      "kind": "blocker",
+      "title": "新阻塞 D",
+      "locator": "synthetic://blockers/d",
+      "introducedAt": "2026-12-21T00:00:00Z",
+      "contentSha256": "513c6026fa00f6d6ce1843465051563fd48b9f9d2e42273443ace677a167282c",
+      "synthetic": true
+    }
+  ],
+  "events": [
+    {
+      "id": "evt-a-1",
+      "projectId": "project-hq",
+      "dedupeKey": "key-a-1",
+      "sourceId": "src-a",
+      "sequence": 1,
+      "previousEventId": null,
+      "previousEventSha256": null,
+      "status": "active",
+      "summary": "成果 A 进行中",
+      "owner": "owner-synthetic",
+      "severity": "medium",
+      "observedAt": "2026-12-21T00:00:00Z",
+      "contentSha256": "0c3ecee4ecf9004d96c8e6ce24326dac64ba6726dbaf08c6987fef9b5a6e160c",
+      "synthetic": true
+    },
+    {
+      "id": "evt-b-1",
+      "projectId": "project-hq",
+      "dedupeKey": "key-b-1",
+      "sourceId": "src-b",
+      "sequence": 1,
+      "previousEventId": null,
+      "previousEventSha256": null,
+      "status": "open",
+      "summary": "阻塞 B 未解除",
+      "owner": "owner-synthetic",
+      "severity": "high",
+      "observedAt": "2026-12-21T00:00:00Z",
+      "contentSha256": "0c7f3cf22f50aaa216013347a71025aea413c045a7defe2fa799f142ddb12a02",
+      "synthetic": true
+    },
+    {
+      "id": "evt-c-1",
+      "projectId": "project-hq",
+      "dedupeKey": "key-c-1",
+      "sourceId": "src-c",
+      "sequence": 1,
+      "previousEventId": null,
+      "previousEventSha256": null,
+      "status": "completed",
+      "summary": "交付 C 已完成",
+      "owner": "owner-synthetic",
+      "severity": "medium",
+      "observedAt": "2026-12-21T02:00:00Z",
+      "contentSha256": "f6fed3e3d24fcb99686be4284d35fb18c8065d61c35453eee61a5b20d5eccc67",
+      "synthetic": true
+    },
+    {
+      "id": "evt-d-1",
+      "projectId": "project-hq",
+      "dedupeKey": "key-d-1",
+      "sourceId": "src-d",
+      "sequence": 1,
+      "previousEventId": null,
+      "previousEventSha256": null,
+      "status": "open",
+      "summary": "新阻塞 D 未解除",
+      "owner": "owner-synthetic",
+      "severity": "high",
+      "observedAt": "2026-12-21T02:30:00Z",
+      "contentSha256": "5e213e8d502cb59c671e87fdd3fae6cdf92807b68968ba0c4eaf519d46953041",
+      "synthetic": true
+    },
+    {
+      "id": "evt-d-1-dup",
+      "projectId": "project-hq",
+      "dedupeKey": "key-d-1",
+      "sourceId": "src-d",
+      "sequence": 1,
+      "previousEventId": null,
+      "previousEventSha256": null,
+      "status": "open",
+      "summary": "新阻塞 D 未解除",
+      "owner": "owner-synthetic",
+      "severity": "high",
+      "observedAt": "2026-12-21T02:30:00Z",
+      "contentSha256": "5e213e8d502cb59c671e87fdd3fae6cdf92807b68968ba0c4eaf519d46953041",
+      "synthetic": true
+    }
+  ],
+  "dedupe": [
+    {
+      "dedupeKey": "key-a-1",
+      "canonicalEventId": "evt-a-1",
+      "rawEventIds": [
+        "evt-a-1"
+      ],
+      "duplicateEventIds": [],
+      "eventCount": 1,
+      "duplicateCount": 0,
+      "firstSeenAt": "2026-12-21T00:00:00Z",
+      "lastSeenAt": "2026-12-21T00:00:00Z",
+      "coveredByBriefingId": null,
+      "coveredBySequence": null
+    },
+    {
+      "dedupeKey": "key-b-1",
+      "canonicalEventId": "evt-b-1",
+      "rawEventIds": [
+        "evt-b-1"
+      ],
+      "duplicateEventIds": [],
+      "eventCount": 1,
+      "duplicateCount": 0,
+      "firstSeenAt": "2026-12-21T00:00:00Z",
+      "lastSeenAt": "2026-12-21T00:00:00Z",
+      "coveredByBriefingId": "brief-1",
+      "coveredBySequence": 1
+    },
+    {
+      "dedupeKey": "key-c-1",
+      "canonicalEventId": "evt-c-1",
+      "rawEventIds": [
+        "evt-c-1"
+      ],
+      "duplicateEventIds": [],
+      "eventCount": 1,
+      "duplicateCount": 0,
+      "firstSeenAt": "2026-12-21T02:00:00Z",
+      "lastSeenAt": "2026-12-21T02:00:00Z",
+      "coveredByBriefingId": "brief-2",
+      "coveredBySequence": 2
+    },
+    {
+      "dedupeKey": "key-d-1",
+      "canonicalEventId": "evt-d-1",
+      "rawEventIds": [
+        "evt-d-1",
+        "evt-d-1-dup"
+      ],
+      "duplicateEventIds": [
+        "evt-d-1-dup"
+      ],
+      "eventCount": 2,
+      "duplicateCount": 1,
+      "firstSeenAt": "2026-12-21T02:30:00Z",
+      "lastSeenAt": "2026-12-21T02:30:00Z",
+      "coveredByBriefingId": "brief-2",
+      "coveredBySequence": 2
+    }
+  ],
+  "externalSend": {
+    "status": "not_requested",
+    "sent": false,
+    "localViewIsNotAuthorization": true,
+    "approvalIsNotAcceptance": true,
+    "requestId": null,
+    "briefingId": null,
+    "request": null,
+    "decisionId": null,
+    "decisionSource": null,
+    "decisionStatus": null,
+    "approvalState": null,
+    "acceptanceState": null,
+    "matchOutcome": null,
+    "matchAction": null
+  },
+  "counts": {
+    "briefings": 2,
+    "sources": 4,
+    "rawEvents": 5,
+    "uniqueEvents": 4,
+    "duplicateEvents": 1,
+    "dedupeKeys": 4,
+    "coveredDedupeKeys": 3,
+    "newEntries": 2,
+    "changedEntries": 0,
+    "persistentBlockerEntries": 2,
+    "exceptions": 0
+  },
+  "exceptions": []
+}

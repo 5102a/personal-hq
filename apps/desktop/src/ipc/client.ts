@@ -11,6 +11,7 @@ import type {
   PaAcceptanceReworkDto,
   PaAdjustmentExecutionDto,
   PaBriefDto,
+  PaChangeBriefingDto,
   PaDecisionInboxDto,
   PaDeliveryAcceptanceDto,
   PaGoalDraftArgs,
@@ -147,6 +148,11 @@ export function paGetAcceptanceRework(): Promise<PaAcceptanceReworkDto> {
 /** KR1.7 D1/D2 read-only decision inbox and revocable decision ledger. */
 export function paGetDecisionInbox(): Promise<PaDecisionInboxDto> {
   return invokeCommand("pa_decision_inbox", undefined);
+}
+
+/** KR1.7 D3 read-only change-based briefing view. */
+export function paGetChangeBriefing(): Promise<PaChangeBriefingDto> {
+  return invokeCommand("pa_change_briefing", undefined);
 }
 
 /**
