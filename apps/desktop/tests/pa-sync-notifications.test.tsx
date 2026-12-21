@@ -98,6 +98,36 @@ function syncWith(overrides: Partial<PaSyncStatusDto>): PaSyncStatusDto {
   return { ...PA_SYNC_STATUS, ...overrides };
 }
 
+function syncTask(
+  taskId: string,
+  status: string,
+  reconciliation: PaSyncStatusDto["tasks"][number]["reconciliation"],
+  reconciliationReason: string,
+): PaSyncStatusDto["tasks"][number] {
+  return {
+    taskId,
+    goalId: "goal-1",
+    title: taskId,
+    owner: "codex",
+    status,
+    version: 1,
+    delegationSystem: "sf",
+    delegationFactoryId: "factory-a",
+    delegationProjectId: "proj-a",
+    exception: null,
+    observedAt: null,
+    waitingFor: [],
+    leaseState: "unknown",
+    leaseEpoch: null,
+    leaseHolder: null,
+    leaseExpiresAt: null,
+    leaseTruncated: false,
+    reconciliation,
+    reconciliationReason,
+    latestHistorySeq: null,
+  };
+}
+
 function hostileSync(): PaSyncStatusDto {
   return {
     sequence: "not-a-number",
@@ -191,40 +221,13 @@ describe("PA sync status card", () => {
   });
 
   it("separates cancel_requested, cancelled and failed labels while keeping raw status visible", () => {
-    const task = (
-      taskId: string,
-      status: string,
-      reconciliation: PaSyncStatusDto["tasks"][number]["reconciliation"],
-      reconciliationReason: string,
-    ): PaSyncStatusDto["tasks"][number] => ({
-      taskId,
-      goalId: "goal-1",
-      title: taskId,
-      owner: "codex",
-      status,
-      version: 1,
-      delegationSystem: "sf",
-      delegationFactoryId: "factory-a",
-      delegationProjectId: "proj-a",
-      exception: null,
-      observedAt: null,
-      waitingFor: [],
-      leaseState: "unknown",
-      leaseEpoch: null,
-      leaseHolder: null,
-      leaseExpiresAt: null,
-      leaseTruncated: false,
-      reconciliation,
-      reconciliationReason,
-      latestHistorySeq: null,
-    });
     const data: PaSyncStatusDto = {
       ...EMPTY_SYNC,
       sequence: 3,
       tasks: [
-        task("task-cr", "cancel_requested", "pending", "task_in_progress"),
-        task("task-c", "cancelled", "failed", "terminal_failure"),
-        task("task-f", "failed", "failed", "terminal_failure"),
+        syncTask("task-cr", "cancel_requested", "pending", "task_in_progress"),
+        syncTask("task-c", "cancelled", "failed", "terminal_failure"),
+        syncTask("task-f", "failed", "failed", "terminal_failure"),
       ],
       counts: { reconciled: 0, pending: 1, unknown: 0, failed: 2 },
     };
@@ -390,40 +393,13 @@ describe("notification derivation and scope isolation", () => {
   });
 
   it("keeps cancel_requested, cancelled and failed notifications distinct", () => {
-    const task = (
-      taskId: string,
-      status: string,
-      reconciliation: PaSyncStatusDto["tasks"][number]["reconciliation"],
-      reconciliationReason: string,
-    ): PaSyncStatusDto["tasks"][number] => ({
-      taskId,
-      goalId: "goal-1",
-      title: taskId,
-      owner: "codex",
-      status,
-      version: 1,
-      delegationSystem: "sf",
-      delegationFactoryId: "factory-a",
-      delegationProjectId: "proj-a",
-      exception: null,
-      observedAt: null,
-      waitingFor: [],
-      leaseState: "unknown",
-      leaseEpoch: null,
-      leaseHolder: null,
-      leaseExpiresAt: null,
-      leaseTruncated: false,
-      reconciliation,
-      reconciliationReason,
-      latestHistorySeq: null,
-    });
     const data: PaSyncStatusDto = {
       ...EMPTY_SYNC,
       sequence: 3,
       tasks: [
-        task("task-cr", "cancel_requested", "pending", "task_in_progress"),
-        task("task-c", "cancelled", "failed", "terminal_failure"),
-        task("task-f", "failed", "failed", "terminal_failure"),
+        syncTask("task-cr", "cancel_requested", "pending", "task_in_progress"),
+        syncTask("task-c", "cancelled", "failed", "terminal_failure"),
+        syncTask("task-f", "failed", "failed", "terminal_failure"),
       ],
       counts: { reconciled: 0, pending: 1, unknown: 0, failed: 2 },
     };
@@ -436,6 +412,7 @@ describe("notification derivation and scope isolation", () => {
     expect(requested?.title).not.toContain("同步失败");
     expect(requested?.detail).toContain("status=cancel_requested");
     expect(requested?.detail).toContain("尚未确认取消");
+    expect(requested?.detail?.split("尚未确认取消")).toHaveLength(2);
     const cancelled = items.find((item) => item.id === "pa-sync-task:task-c:1:cancelled");
     expect(cancelled?.title).toBe("任务已取消");
     expect(cancelled?.title).not.toContain("取消请求中");
@@ -445,6 +422,24 @@ describe("notification derivation and scope isolation", () => {
     expect(failed?.title).toBe("任务同步失败");
     expect(failed?.title).not.toContain("取消");
     expect(failed?.detail).toContain("status=failed");
+  });
+
+  it("keeps the unknown reconciliation notification when cancel_requested evidence is malformed", () => {
+    const data: PaSyncStatusDto = {
+      ...EMPTY_SYNC,
+      sequence: 3,
+      tasks: [
+        syncTask("task-cr-unknown", "cancel_requested", "unknown", "delegation_malformed"),
+      ],
+      counts: { reconciled: 0, pending: 0, unknown: 1, failed: 0 },
+    };
+    const items = derive({ paSyncState: { status: "ok", data } });
+    expect(items.map((item) => item.id)).toEqual(["pa-sync-task:task-cr-unknown:0:unknown"]);
+    const unknown = items[0];
+    expect(unknown?.title).toBe("任务对账状态 unknown");
+    expect(unknown?.detail).toContain("delegation_malformed");
+    expect(unknown?.detail).toContain("证据不足，不猜测");
+    expect(items.some((item) => item.id.includes(":cancel_requested"))).toBe(false);
   });
 
   it("surfaces source errors, gaps, stale brief and malformed payloads honestly", () => {

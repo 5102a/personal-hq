@@ -155,14 +155,14 @@ function syncNotifications(
     const statusDetail = statusLabel === null
       ? `status=${task.status ?? "unknown"}`
       : `status=${task.status ?? "unknown"}（${statusLabel}）`;
-    if (task.status === "cancel_requested") {
+    if (task.status === "cancel_requested" && task.reconciliation === "pending") {
       items.push({
         id: `pa-sync-task:${task.taskId}:${index}:cancel_requested`,
         severity: "warning",
         title: `任务取消请求中（尚未确认取消）${unattributed}`,
         detail: `${task.taskId} · ${statusDetail} · 原因 ${
           task.reconciliationReason ?? "unknown"
-        }（尚未确认取消）`,
+        }`,
         scope,
       });
     } else if (task.reconciliation === "pending") {
