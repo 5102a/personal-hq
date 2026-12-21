@@ -1575,3 +1575,186 @@ export interface BotCatalogDto {
 export interface SfBotCatalogArgs {
   readonly factoryId: string | null;
 }
+
+export type PaDecisionInboxOriginDto = "synthetic" | "real" | "mixed" | "unknown";
+export type PaDecisionInboxSourceDto =
+  | "user_explicit"
+  | "long_term_authorization"
+  | "supervisor_delegation"
+  | "rejection";
+export type PaDecisionInboxEnvironmentDto = "local" | "production";
+export type PaDecisionInboxRiskDto = "low" | "medium" | "high";
+export type PaDecisionInboxStatusDto =
+  | "active"
+  | "revoked"
+  | "expired"
+  | "rejected"
+  | "consumed";
+export type PaDecisionInboxApprovalStateDto = "pending" | "approved" | "rejected";
+export type PaDecisionInboxAcceptanceStateDto = "pending" | "accepted" | "rejected";
+export type PaDecisionInboxInboxSourceDto =
+  | "orca"
+  | "personal_agent"
+  | "software_factory";
+export type PaDecisionInboxKindDto =
+  | "approval_request"
+  | "blocker"
+  | "confirmation_request"
+  | "routine_request";
+export type PaDecisionInboxBucketDto =
+  | "must_user_decide"
+  | "await_user_confirmation"
+  | "autonomous";
+export type PaDecisionInboxPriorityDto = "high" | "medium" | "low";
+export type PaDecisionInboxReachabilityDto =
+  | "reachable"
+  | "unknown"
+  | "missing"
+  | "unreachable";
+export type PaDecisionInboxStateDto = "pending" | "unknown" | "missing" | "unreachable";
+export type PaDecisionInboxMatchOutcomeDto =
+  | "reuse"
+  | "object_mismatch"
+  | "purpose_mismatch"
+  | "environment_mismatch"
+  | "scope_expanded"
+  | "permission_mismatch"
+  | "risk_exceeded"
+  | "condition_unmet"
+  | "not_approved"
+  | "revoked"
+  | "expired"
+  | "one_time_consumed"
+  | "rejected"
+  | "unknown";
+export type PaDecisionInboxMatchActionDto = "reuse" | "ask_user" | "block";
+export type PaDecisionInboxExceptionKindDto =
+  | "invalid_record"
+  | "duplicate_id"
+  | "duplicate_decision"
+  | "orphan_reference"
+  | "project_mismatch"
+  | "cross_project_record"
+  | "contradictory_record";
+
+/** One aggregated decision-inbox entry (`InboxItemView`). */
+export interface PaDecisionInboxItemDto {
+  readonly id: string;
+  readonly projectId: string;
+  readonly source: PaDecisionInboxInboxSourceDto;
+  readonly kind: PaDecisionInboxKindDto;
+  readonly bucket: PaDecisionInboxBucketDto;
+  readonly title: string;
+  readonly owner: string;
+  readonly object: string;
+  readonly purpose: string;
+  readonly scope: readonly string[];
+  readonly expiresAt: string | null;
+  readonly conditions: readonly string[];
+  readonly blocking: boolean;
+  readonly blocked: boolean;
+  readonly priority: PaDecisionInboxPriorityDto;
+  readonly locator: string;
+  readonly basis: string | null;
+  readonly decisionId: string | null;
+  readonly decisionStatus: PaDecisionInboxStatusDto | "unknown" | null;
+  readonly reachability: PaDecisionInboxReachabilityDto;
+  readonly state: PaDecisionInboxStateDto;
+  readonly recordedAt: string;
+  readonly changedAt: string;
+  readonly synthetic: boolean;
+}
+
+/** Append-only decision record view (`DecisionView`). */
+export interface PaDecisionInboxDecisionDto {
+  readonly id: string;
+  readonly projectId: string;
+  readonly source: PaDecisionInboxSourceDto;
+  readonly sourceKey: string;
+  readonly object: string;
+  readonly purpose: string;
+  readonly scope: readonly string[];
+  readonly environment: PaDecisionInboxEnvironmentDto;
+  readonly permissions: readonly string[];
+  readonly risk: PaDecisionInboxRiskDto;
+  readonly expiresAt: string | null;
+  readonly conditions: readonly string[];
+  readonly oneTime: boolean;
+  readonly status: PaDecisionInboxStatusDto;
+  readonly approvalState: PaDecisionInboxApprovalStateDto;
+  readonly acceptanceState: PaDecisionInboxAcceptanceStateDto;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly revokedAt: string | null;
+  readonly consumedAt: string | null;
+  readonly reason: string | null;
+  readonly blocked: boolean;
+  readonly synthetic: boolean;
+}
+
+/** Request context carried by a decision match result. */
+export interface PaDecisionInboxRequestDto {
+  readonly object: string;
+  readonly purpose: string;
+  readonly scope: readonly string[];
+  readonly environment: PaDecisionInboxEnvironmentDto;
+  readonly permissions: readonly string[];
+  readonly risk: PaDecisionInboxRiskDto;
+  readonly conditionsSatisfied: readonly string[];
+  readonly requestedAt: string;
+}
+
+/** One evaluated decision-match outcome. */
+export interface PaDecisionInboxMatchDto {
+  readonly requestId: string;
+  readonly decisionId: string;
+  readonly outcome: PaDecisionInboxMatchOutcomeDto;
+  readonly reusable: boolean;
+  readonly action: PaDecisionInboxMatchActionDto;
+  readonly reason: string;
+  readonly request: PaDecisionInboxRequestDto;
+}
+
+export interface PaDecisionInboxCountsDto {
+  readonly items: number;
+  readonly mustUserDecide: number;
+  readonly awaitUserConfirmation: number;
+  readonly autonomous: number;
+  readonly blocking: number;
+  readonly blocked: number;
+  readonly pending: number;
+  readonly unknown: number;
+  readonly missing: number;
+  readonly unreachable: number;
+  readonly high: number;
+  readonly medium: number;
+  readonly low: number;
+  readonly decisions: number;
+  readonly activeDecisions: number;
+  readonly revokedDecisions: number;
+  readonly expiredDecisions: number;
+  readonly rejectedDecisions: number;
+  readonly consumedDecisions: number;
+  readonly matches: number;
+  readonly reusableMatches: number;
+  readonly askUserMatches: number;
+  readonly blockedMatches: number;
+}
+
+export interface PaDecisionInboxExceptionDto {
+  readonly kind: PaDecisionInboxExceptionKindDto;
+  readonly identity: string;
+  readonly message: string;
+}
+
+/** KR1.7 D1/D2 read-only decision inbox + revocable decision ledger. */
+export interface PaDecisionInboxDto {
+  readonly schema: "pa-decision-inbox/v1";
+  readonly origin: PaDecisionInboxOriginDto;
+  readonly scopeProjectId: string | null;
+  readonly items: readonly PaDecisionInboxItemDto[];
+  readonly decisions: readonly PaDecisionInboxDecisionDto[];
+  readonly matches: readonly PaDecisionInboxMatchDto[];
+  readonly counts: PaDecisionInboxCountsDto;
+  readonly exceptions: readonly PaDecisionInboxExceptionDto[];
+}

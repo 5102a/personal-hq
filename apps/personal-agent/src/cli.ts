@@ -45,7 +45,8 @@ try {
     "observation_superseded", "dependency_pending", "already_bound", "invalid_target", "read_only", "not_delegated",
     "scope_mismatch", "id_conflict", "intent_conflict", "local_only", "missing_capability",
     "proposal_mismatch", "idempotency_conflict", "invalid_acceptance",
-    "unknown_adjustment", "goal_mismatch", "unknown_deliverable"];
+    "unknown_adjustment", "goal_mismatch", "unknown_deliverable",
+    "invalid_decision", "unknown_decision"];
   const message = error instanceof Error ? error.message : "";
   process.stderr.write(JSON.stringify({ error: known.includes(message) ? message : "invalid_or_unavailable" }) + "\n");
   process.exitCode = 1;

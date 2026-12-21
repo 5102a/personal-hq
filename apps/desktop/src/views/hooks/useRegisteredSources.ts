@@ -5,6 +5,7 @@ import {
   desktopGetStatus,
   paGetAdjustmentExecution,
   paGetBrief,
+  paGetDecisionInbox,
   paGetDeliveryAcceptance,
   paGetGoalWorkspace,
   paGetOperatingView,
@@ -16,6 +17,7 @@ import {
   type DesktopSkeletonStatus,
   type PaAdjustmentExecutionDto,
   type PaBriefDto,
+  type PaDecisionInboxDto,
   type PaDeliveryAcceptanceDto,
   type PaGoalWorkspaceDto,
   type PaOperatingViewDto,
@@ -102,6 +104,16 @@ export function usePaOutcomeProgressQuery(
   return useQuery({
     queryKey: globalQueryKey("pa-outcome-progress"),
     queryFn: paGetOutcomeProgress,
+    enabled,
+  });
+}
+
+export function usePaDecisionInboxQuery(
+  enabled: boolean,
+): UseQueryResult<PaDecisionInboxDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-decision-inbox"),
+    queryFn: paGetDecisionInbox,
     enabled,
   });
 }

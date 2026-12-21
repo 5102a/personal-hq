@@ -10,6 +10,7 @@ import type {
   FlowsResponseDto,
   PaAdjustmentExecutionDto,
   PaBriefDto,
+  PaDecisionInboxDto,
   PaDeliveryAcceptanceDto,
   PaGoalDraftArgs,
   PaOutcomeProgressDto,
@@ -135,6 +136,11 @@ export function paGetDeliveryAcceptance(): Promise<PaDeliveryAcceptanceDto> {
 /** KR1.5 B3 read-only outcome-based progress snapshot. */
 export function paGetOutcomeProgress(): Promise<PaOutcomeProgressDto> {
   return invokeCommand("pa_outcome_progress", undefined);
+}
+
+/** KR1.7 D1/D2 read-only decision inbox and revocable decision ledger. */
+export function paGetDecisionInbox(): Promise<PaDecisionInboxDto> {
+  return invokeCommand("pa_decision_inbox", undefined);
 }
 
 /**

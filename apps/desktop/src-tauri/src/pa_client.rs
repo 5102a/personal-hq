@@ -48,7 +48,7 @@ pub const PA_DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const PA_HISTORY_PAGE_LIMIT: usize = 100;
 /// The complete set of read-only/preview ops this adapter may send.
 /// Anything else outside [`PA_GOAL_WRITE_OPS`] is rejected.
-pub const PA_READ_ONLY_OPS: [&str; 10] = [
+pub const PA_READ_ONLY_OPS: [&str; 11] = [
     "brief",
     "history",
     "projects",
@@ -59,6 +59,7 @@ pub const PA_READ_ONLY_OPS: [&str; 10] = [
     "adjustmentExecution",
     "deliveryAcceptance",
     "outcomeProgress",
+    "decisionInbox",
 ];
 
 /// The only explicit PA confirmation writes this adapter may send. They are
@@ -71,7 +72,7 @@ pub const PA_GOAL_WRITE_OPS: [&str; 2] = ["goalReviseConfirm", "goalProposalConf
 /// The list mirrors the `known` array in `apps/personal-agent/src/cli.ts`.
 /// Any other stderr code (including the CLI's own `invalid_or_unavailable`
 /// fallback) collapses into [`PaError::CliFailed`].
-pub const PA_CLI_ERROR_WHITELIST: [&str; 33] = [
+pub const PA_CLI_ERROR_WHITELIST: [&str; 35] = [
     "invalid_project",
     "unknown_project",
     "invalid_criteria",
@@ -105,6 +106,8 @@ pub const PA_CLI_ERROR_WHITELIST: [&str; 33] = [
     "unknown_adjustment",
     "goal_mismatch",
     "unknown_deliverable",
+    "invalid_decision",
+    "unknown_decision",
 ];
 
 /// Parent environment keys forwarded to the PA CLI child.
@@ -327,6 +330,8 @@ pub enum PaReadOnlyOp {
     DeliveryAcceptance,
     /// `{"op":"outcomeProgress"}` — read-only P1-F B3 outcome-based progress.
     OutcomeProgress,
+    /// `{"op":"decisionInbox"}` — read-only KR1.7 D1/D2 decision inbox + ledger.
+    DecisionInbox,
 }
 
 impl PaReadOnlyOp {
@@ -342,6 +347,7 @@ impl PaReadOnlyOp {
             Self::AdjustmentExecution => "adjustmentExecution",
             Self::DeliveryAcceptance => "deliveryAcceptance",
             Self::OutcomeProgress => "outcomeProgress",
+            Self::DecisionInbox => "decisionInbox",
         }
     }
 
@@ -358,6 +364,7 @@ impl PaReadOnlyOp {
             Self::AdjustmentExecution => json!({ "op": "adjustmentExecution" }).to_string(),
             Self::DeliveryAcceptance => json!({ "op": "deliveryAcceptance" }).to_string(),
             Self::OutcomeProgress => json!({ "op": "outcomeProgress" }).to_string(),
+            Self::DecisionInbox => json!({ "op": "decisionInbox" }).to_string(),
         }
     }
 }
@@ -1454,6 +1461,113 @@ fn validate_operating_view_response(value: &Value) -> Result<(), PaError> {
     validate_operating_home(required(map, "home")?)?;
     validate_operating_tree(required(map, "tree")?)?;
     Ok(())
+}
+
+fn days_in_calendar_month(year: i64, month: i64) -> i64 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Strict RFC3339 timestamp parser returning UTC epoch milliseconds.
+///
+/// Rejects invalid calendar dates (e.g. `2026-02-30`) and offsets outside
+/// `±23:59`; this is stricter than [`is_valid_timestamp`] and mirrors the PA
+/// `parseStrictTimestampMillis` contract used by the decision inbox.
+fn parse_strict_timestamp_millis(value: &str) -> Option<i64> {
+    if !value.is_ascii() {
+        return None;
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    for range in [0..4, 5..7, 8..10, 11..13, 14..16, 17..19] {
+        if !bytes[range].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+    }
+    let year = value[0..4].parse::<i64>().ok()?;
+    let month = value[5..7].parse::<i64>().ok()?;
+    let day = value[8..10].parse::<i64>().ok()?;
+    let hour = value[11..13].parse::<i64>().ok()?;
+    let minute = value[14..16].parse::<i64>().ok()?;
+    let second = value[17..19].parse::<i64>().ok()?;
+    if !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_calendar_month(year, month)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let mut rest = &value[19..];
+    let mut millis = 0i64;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || digits > 3 {
+            return None;
+        }
+        let parsed = fraction[..digits].parse::<i64>().ok()?;
+        millis = parsed * 10i64.pow(3 - digits as u32);
+        rest = &fraction[digits..];
+    }
+    let offset_ms = if rest == "Z" {
+        0i64
+    } else {
+        if rest.len() != 6 {
+            return None;
+        }
+        let offset = rest.as_bytes();
+        if (offset[0] != b'+' && offset[0] != b'-') || offset[3] != b':' {
+            return None;
+        }
+        if !offset[1].is_ascii_digit()
+            || !offset[2].is_ascii_digit()
+            || !offset[4].is_ascii_digit()
+            || !offset[5].is_ascii_digit()
+        {
+            return None;
+        }
+        let hours = rest[1..3].parse::<i64>().ok()?;
+        let minutes = rest[4..6].parse::<i64>().ok()?;
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        let sign = if offset[0] == b'+' { 1 } else { -1 };
+        sign * (hours * 60 + minutes) * 60_000
+    };
+    let days = days_from_civil(year, month, day);
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    Some(seconds * 1_000 + millis - offset_ms)
 }
 
 /// Strict RFC3339 timestamp check (UTC `Z` or `±HH:MM`, 1-3 fractional digits).
@@ -2737,6 +2851,792 @@ fn validate_delivery_acceptance_response(value: &Value) -> Result<(), PaError> {
     Ok(())
 }
 
+fn is_non_empty_inbox_text(value: &str) -> bool {
+    !value.trim().is_empty() && value.encode_utf16().count() <= 8192
+}
+
+fn validate_decision_key_array(
+    map: &Map<String, Value>,
+    key: &str,
+    allow_empty: bool,
+) -> Result<Vec<String>, PaError> {
+    let values = required_array(map, key)?;
+    if values.len() > 64 || (!allow_empty && values.is_empty()) {
+        return Err(malformed());
+    }
+    let mut parsed: Vec<String> = Vec::with_capacity(values.len());
+    for value in values {
+        let text = value.as_str().ok_or_else(malformed)?;
+        if !is_valid_key(text) || parsed.iter().any(|existing| existing.as_str() == text) {
+            return Err(malformed());
+        }
+        parsed.push(text.to_owned());
+    }
+    Ok(parsed)
+}
+
+#[derive(Debug, Clone)]
+struct DecisionInboxDecisionView {
+    id: String,
+    project_id: String,
+    source: String,
+    source_key: String,
+    object: String,
+    purpose: String,
+    scope: Vec<String>,
+    environment: String,
+    permissions: Vec<String>,
+    risk: String,
+    expires_ms: Option<i64>,
+    conditions: Vec<String>,
+    status: String,
+    approval_state: String,
+    blocked: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DecisionInboxRequestContext {
+    object: String,
+    purpose: String,
+    scope: Vec<String>,
+    environment: String,
+    permissions: Vec<String>,
+    risk: String,
+    conditions_satisfied: Vec<String>,
+    requested_ms: i64,
+}
+
+fn parse_decision_inbox_decision(value: &Value) -> Result<DecisionInboxDecisionView, PaError> {
+    let map = as_object(value)?;
+    require_keys_exact(
+        map,
+        &[
+            "id",
+            "projectId",
+            "source",
+            "sourceKey",
+            "object",
+            "purpose",
+            "scope",
+            "environment",
+            "permissions",
+            "risk",
+            "expiresAt",
+            "conditions",
+            "oneTime",
+            "status",
+            "approvalState",
+            "acceptanceState",
+            "createdAt",
+            "updatedAt",
+            "revokedAt",
+            "consumedAt",
+            "reason",
+            "blocked",
+            "synthetic",
+        ],
+    )?;
+    let id = required_key(map, "id")?;
+    let project_id = required_key(map, "projectId")?;
+    let source = required_str(map, "source")?;
+    if !matches!(
+        source.as_str(),
+        "user_explicit" | "long_term_authorization" | "supervisor_delegation" | "rejection"
+    ) {
+        return Err(malformed());
+    }
+    let source_key = required_key(map, "sourceKey")?;
+    let object = required_key(map, "object")?;
+    let purpose = required_key(map, "purpose")?;
+    let scope = validate_decision_key_array(map, "scope", false)?;
+    let environment = required_str(map, "environment")?;
+    if !matches!(environment.as_str(), "local" | "production") {
+        return Err(malformed());
+    }
+    let permissions = validate_decision_key_array(map, "permissions", false)?;
+    let risk = required_str(map, "risk")?;
+    if !matches!(risk.as_str(), "low" | "medium" | "high") {
+        return Err(malformed());
+    }
+    let expires_ms = match required(map, "expiresAt")? {
+        Value::Null => None,
+        Value::String(text) => Some(parse_strict_timestamp_millis(text).ok_or_else(malformed)?),
+        _ => return Err(malformed()),
+    };
+    let conditions = validate_decision_key_array(map, "conditions", true)?;
+    let one_time = required_bool(map, "oneTime")?;
+    let status = required_str(map, "status")?;
+    if !matches!(
+        status.as_str(),
+        "active" | "revoked" | "expired" | "rejected" | "consumed"
+    ) {
+        return Err(malformed());
+    }
+    let approval_state = required_str(map, "approvalState")?;
+    if !matches!(approval_state.as_str(), "pending" | "approved" | "rejected") {
+        return Err(malformed());
+    }
+    let acceptance_state = required_str(map, "acceptanceState")?;
+    if !matches!(
+        acceptance_state.as_str(),
+        "pending" | "accepted" | "rejected"
+    ) {
+        return Err(malformed());
+    }
+    let created_ms =
+        parse_strict_timestamp_millis(&required_str(map, "createdAt")?).ok_or_else(malformed)?;
+    let updated_ms =
+        parse_strict_timestamp_millis(&required_str(map, "updatedAt")?).ok_or_else(malformed)?;
+    if updated_ms < created_ms {
+        return Err(malformed());
+    }
+    let revoked_ms = match required(map, "revokedAt")? {
+        Value::Null => None,
+        Value::String(text) => Some(parse_strict_timestamp_millis(text).ok_or_else(malformed)?),
+        _ => return Err(malformed()),
+    };
+    let consumed_ms = match required(map, "consumedAt")? {
+        Value::Null => None,
+        Value::String(text) => Some(parse_strict_timestamp_millis(text).ok_or_else(malformed)?),
+        _ => return Err(malformed()),
+    };
+    let reason_present = match required(map, "reason")? {
+        Value::Null => false,
+        Value::String(text) if is_non_empty_inbox_text(text) => true,
+        _ => return Err(malformed()),
+    };
+    let blocked = required_bool(map, "blocked")?;
+    let _synthetic = required_bool(map, "synthetic")?;
+
+    if (source == "rejection") != (status == "rejected") {
+        return Err(malformed());
+    }
+    if (approval_state == "rejected") != (status == "rejected") {
+        return Err(malformed());
+    }
+    if acceptance_state != "pending" && approval_state != "approved" {
+        return Err(malformed());
+    }
+    match status.as_str() {
+        "rejected" => {
+            if acceptance_state != "pending"
+                || revoked_ms.is_some()
+                || consumed_ms.is_some()
+                || !reason_present
+            {
+                return Err(malformed());
+            }
+        }
+        "revoked" => {
+            let revoked = revoked_ms.ok_or_else(malformed)?;
+            if revoked < created_ms
+                || revoked > updated_ms
+                || consumed_ms.is_some()
+                || !reason_present
+            {
+                return Err(malformed());
+            }
+        }
+        "consumed" => {
+            if !one_time || approval_state != "approved" {
+                return Err(malformed());
+            }
+            let consumed = consumed_ms.ok_or_else(malformed)?;
+            if consumed < created_ms || consumed > updated_ms || revoked_ms.is_some() {
+                return Err(malformed());
+            }
+        }
+        "expired" => {
+            let expires = expires_ms.ok_or_else(malformed)?;
+            if updated_ms < expires || revoked_ms.is_some() || consumed_ms.is_some() {
+                return Err(malformed());
+            }
+        }
+        "active" => {
+            if revoked_ms.is_some() || consumed_ms.is_some() {
+                return Err(malformed());
+            }
+            if let Some(expires) = expires_ms {
+                if updated_ms >= expires {
+                    return Err(malformed());
+                }
+            }
+        }
+        _ => return Err(malformed()),
+    }
+    if status != "revoked" && revoked_ms.is_some() {
+        return Err(malformed());
+    }
+    if status != "consumed" && consumed_ms.is_some() {
+        return Err(malformed());
+    }
+    Ok(DecisionInboxDecisionView {
+        id,
+        project_id,
+        source,
+        source_key,
+        object,
+        purpose,
+        scope,
+        environment,
+        permissions,
+        risk,
+        expires_ms,
+        conditions,
+        status,
+        approval_state,
+        blocked,
+    })
+}
+
+fn parse_decision_inbox_request(value: &Value) -> Result<DecisionInboxRequestContext, PaError> {
+    let map = as_object(value)?;
+    require_keys_exact(
+        map,
+        &[
+            "object",
+            "purpose",
+            "scope",
+            "environment",
+            "permissions",
+            "risk",
+            "conditionsSatisfied",
+            "requestedAt",
+        ],
+    )?;
+    let object = required_key(map, "object")?;
+    let purpose = required_key(map, "purpose")?;
+    let scope = validate_decision_key_array(map, "scope", false)?;
+    let environment = required_str(map, "environment")?;
+    if !matches!(environment.as_str(), "local" | "production") {
+        return Err(malformed());
+    }
+    let permissions = validate_decision_key_array(map, "permissions", false)?;
+    let risk = required_str(map, "risk")?;
+    if !matches!(risk.as_str(), "low" | "medium" | "high") {
+        return Err(malformed());
+    }
+    let conditions_satisfied = validate_decision_key_array(map, "conditionsSatisfied", true)?;
+    let requested_ms =
+        parse_strict_timestamp_millis(&required_str(map, "requestedAt")?).ok_or_else(malformed)?;
+    Ok(DecisionInboxRequestContext {
+        object,
+        purpose,
+        scope,
+        environment,
+        permissions,
+        risk,
+        conditions_satisfied,
+        requested_ms,
+    })
+}
+
+fn expected_decision_match_outcome(
+    decision: &DecisionInboxDecisionView,
+    request: &DecisionInboxRequestContext,
+) -> &'static str {
+    fn risk_rank(risk: &str) -> u8 {
+        match risk {
+            "low" => 1,
+            "medium" => 2,
+            "high" => 3,
+            _ => 0,
+        }
+    }
+    if decision.blocked {
+        return "unknown";
+    }
+    if decision.source == "rejection" || decision.status == "rejected" {
+        return "rejected";
+    }
+    if decision.status == "revoked" {
+        return "revoked";
+    }
+    if decision.status == "consumed" {
+        return "one_time_consumed";
+    }
+    if decision.status == "expired" {
+        return "expired";
+    }
+    if let Some(expires_ms) = decision.expires_ms {
+        if request.requested_ms >= expires_ms {
+            return "expired";
+        }
+    }
+    if decision.approval_state != "approved" {
+        return "not_approved";
+    }
+    if decision.object != request.object {
+        return "object_mismatch";
+    }
+    if decision.purpose != request.purpose {
+        return "purpose_mismatch";
+    }
+    if decision.environment != request.environment {
+        return "environment_mismatch";
+    }
+    if request
+        .scope
+        .iter()
+        .any(|item| !decision.scope.iter().any(|granted| granted == item))
+    {
+        return "scope_expanded";
+    }
+    if request
+        .permissions
+        .iter()
+        .any(|item| !decision.permissions.iter().any(|granted| granted == item))
+    {
+        return "permission_mismatch";
+    }
+    if risk_rank(&request.risk) > risk_rank(&decision.risk) {
+        return "risk_exceeded";
+    }
+    if decision.conditions.iter().any(|condition| {
+        !request
+            .conditions_satisfied
+            .iter()
+            .any(|given| given == condition)
+    }) {
+        return "condition_unmet";
+    }
+    "reuse"
+}
+
+fn validate_decision_inbox_response(value: &Value) -> Result<(), PaError> {
+    fn bucket_for_kind(kind: &str) -> Option<&'static str> {
+        match kind {
+            "approval_request" | "blocker" => Some("must_user_decide"),
+            "confirmation_request" => Some("await_user_confirmation"),
+            "routine_request" => Some("autonomous"),
+            _ => None,
+        }
+    }
+    fn state_for_reachability(reachability: &str) -> Option<&'static str> {
+        match reachability {
+            "reachable" => Some("pending"),
+            "unknown" => Some("unknown"),
+            "missing" => Some("missing"),
+            "unreachable" => Some("unreachable"),
+            _ => None,
+        }
+    }
+    let map = as_object(value)?;
+    require_keys_exact(
+        map,
+        &[
+            "schema",
+            "origin",
+            "scopeProjectId",
+            "items",
+            "decisions",
+            "matches",
+            "counts",
+            "exceptions",
+        ],
+    )?;
+    if required_str(map, "schema")? != "pa-decision-inbox/v1" {
+        return Err(malformed());
+    }
+    validate_operating_origin(map, "origin")?;
+    let origin = required_str(map, "origin")?;
+    let scope_project_id = match required(map, "scopeProjectId")? {
+        Value::Null => None,
+        Value::String(text) if is_valid_key(text) => Some(text.clone()),
+        _ => return Err(malformed()),
+    };
+
+    let mut decisions: std::collections::HashMap<String, DecisionInboxDecisionView> =
+        std::collections::HashMap::new();
+    let mut decision_source_keys: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut status_counts: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::new();
+    for decision_value in required_array(map, "decisions")? {
+        let decision = parse_decision_inbox_decision(decision_value)?;
+        if decisions.contains_key(&decision.id) {
+            return Err(malformed());
+        }
+        if let Some(scope) = scope_project_id.as_deref() {
+            if decision.project_id != scope {
+                return Err(malformed());
+            }
+        }
+        let source_key = (decision.source.clone(), decision.source_key.clone());
+        if !decision_source_keys.insert(source_key) {
+            return Err(malformed());
+        }
+        *status_counts.entry(decision.status.clone()).or_insert(0) += 1;
+        decisions.insert(decision.id.clone(), decision);
+    }
+
+    let mut item_count = 0u64;
+    let mut must_user_decide = 0u64;
+    let mut await_user_confirmation = 0u64;
+    let mut autonomous = 0u64;
+    let mut blocking_count = 0u64;
+    let mut blocked_count = 0u64;
+    let mut pending_count = 0u64;
+    let mut unknown_count = 0u64;
+    let mut missing_count = 0u64;
+    let mut unreachable_count = 0u64;
+    let mut high_count = 0u64;
+    let mut medium_count = 0u64;
+    let mut low_count = 0u64;
+    let mut seen_item_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for item_value in required_array(map, "items")? {
+        let item = as_object(item_value)?;
+        require_keys_exact(
+            item,
+            &[
+                "id",
+                "projectId",
+                "source",
+                "kind",
+                "bucket",
+                "title",
+                "owner",
+                "object",
+                "purpose",
+                "scope",
+                "expiresAt",
+                "conditions",
+                "blocking",
+                "blocked",
+                "priority",
+                "locator",
+                "basis",
+                "decisionId",
+                "decisionStatus",
+                "reachability",
+                "state",
+                "recordedAt",
+                "changedAt",
+                "synthetic",
+            ],
+        )?;
+        let id = required_key(item, "id")?;
+        if !seen_item_ids.insert(id.clone()) {
+            return Err(malformed());
+        }
+        let project_id = required_key(item, "projectId")?;
+        if let Some(scope) = scope_project_id.as_deref() {
+            if project_id != scope {
+                return Err(malformed());
+            }
+        }
+        let source = required_str(item, "source")?;
+        if !matches!(
+            source.as_str(),
+            "orca" | "personal_agent" | "software_factory"
+        ) {
+            return Err(malformed());
+        }
+        let kind = required_str(item, "kind")?;
+        let expected_bucket = bucket_for_kind(&kind).ok_or_else(malformed)?;
+        let bucket = required_str(item, "bucket")?;
+        if bucket != expected_bucket {
+            return Err(malformed());
+        }
+        if !is_non_empty_inbox_text(&required_str(item, "title")?) {
+            return Err(malformed());
+        }
+        let _owner = required_key(item, "owner")?;
+        let _object = required_key(item, "object")?;
+        let _purpose = required_key(item, "purpose")?;
+        let _scope = validate_decision_key_array(item, "scope", false)?;
+        match required(item, "expiresAt")? {
+            Value::Null => {}
+            Value::String(text) if parse_strict_timestamp_millis(text).is_some() => {}
+            _ => return Err(malformed()),
+        }
+        let _conditions = validate_decision_key_array(item, "conditions", true)?;
+        let blocking = required_bool(item, "blocking")?;
+        let blocked = required_bool(item, "blocked")?;
+        let priority = required_str(item, "priority")?;
+        if !matches!(priority.as_str(), "high" | "medium" | "low") {
+            return Err(malformed());
+        }
+        let locator = required_str(item, "locator")?;
+        if !is_safe_artifact_locator(&locator) {
+            return Err(malformed());
+        }
+        match required(item, "basis")? {
+            Value::Null => {}
+            Value::String(text) if is_non_empty_inbox_text(text) => {}
+            _ => return Err(malformed()),
+        }
+        let decision_id = match required(item, "decisionId")? {
+            Value::Null => None,
+            Value::String(text) if is_valid_key(text) => Some(text.clone()),
+            _ => return Err(malformed()),
+        };
+        let decision_status = match required(item, "decisionStatus")? {
+            Value::Null => None,
+            Value::String(text)
+                if matches!(
+                    text.as_str(),
+                    "active" | "revoked" | "expired" | "rejected" | "consumed" | "unknown"
+                ) =>
+            {
+                Some(text.clone())
+            }
+            _ => return Err(malformed()),
+        };
+        let reachability = required_str(item, "reachability")?;
+        let expected_state = state_for_reachability(&reachability).ok_or_else(malformed)?;
+        let state = required_str(item, "state")?;
+        if state != expected_state {
+            return Err(malformed());
+        }
+        let recorded_ms = parse_strict_timestamp_millis(&required_str(item, "recordedAt")?)
+            .ok_or_else(malformed)?;
+        let changed_ms = parse_strict_timestamp_millis(&required_str(item, "changedAt")?)
+            .ok_or_else(malformed)?;
+        if changed_ms < recorded_ms {
+            return Err(malformed());
+        }
+        let _synthetic = required_bool(item, "synthetic")?;
+
+        match (&decision_id, &decision_status) {
+            (None, None) => {}
+            (Some(decision_id), Some(decision_status)) => match decisions.get(decision_id) {
+                Some(decision) if decision.project_id == project_id && !decision.blocked => {
+                    if decision_status != &decision.status {
+                        return Err(malformed());
+                    }
+                }
+                _ => {
+                    if decision_status != "unknown" {
+                        return Err(malformed());
+                    }
+                }
+            },
+            _ => return Err(malformed()),
+        }
+        let expected_blocked = blocking
+            || state != "pending"
+            || (decision_id.is_some() && decision_status.as_deref() != Some("active"));
+        if blocked != expected_blocked {
+            return Err(malformed());
+        }
+
+        item_count += 1;
+        match bucket.as_str() {
+            "must_user_decide" => must_user_decide += 1,
+            "await_user_confirmation" => await_user_confirmation += 1,
+            "autonomous" => autonomous += 1,
+            _ => return Err(malformed()),
+        }
+        if blocking {
+            blocking_count += 1;
+        }
+        if blocked {
+            blocked_count += 1;
+        }
+        match state.as_str() {
+            "pending" => pending_count += 1,
+            "unknown" => unknown_count += 1,
+            "missing" => missing_count += 1,
+            "unreachable" => unreachable_count += 1,
+            _ => return Err(malformed()),
+        }
+        match priority.as_str() {
+            "high" => high_count += 1,
+            "medium" => medium_count += 1,
+            "low" => low_count += 1,
+            _ => return Err(malformed()),
+        }
+    }
+
+    let mut match_count = 0u64;
+    let mut reusable_matches = 0u64;
+    let mut ask_user_matches = 0u64;
+    let mut blocked_matches = 0u64;
+    let mut seen_request_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for match_value in required_array(map, "matches")? {
+        let entry = as_object(match_value)?;
+        require_keys_exact(
+            entry,
+            &[
+                "requestId",
+                "decisionId",
+                "outcome",
+                "reusable",
+                "action",
+                "reason",
+                "request",
+            ],
+        )?;
+        let request_id = required_key(entry, "requestId")?;
+        if !seen_request_ids.insert(request_id) {
+            return Err(malformed());
+        }
+        let decision_id = required_key(entry, "decisionId")?;
+        let outcome = required_str(entry, "outcome")?;
+        let reusable = required_bool(entry, "reusable")?;
+        let action = required_str(entry, "action")?;
+        if !is_non_empty_inbox_text(&required_str(entry, "reason")?) {
+            return Err(malformed());
+        }
+        let request = parse_decision_inbox_request(required(entry, "request")?)?;
+        let decision = decisions.get(&decision_id).ok_or_else(malformed)?;
+        let expected_outcome = expected_decision_match_outcome(decision, &request);
+        if outcome != expected_outcome {
+            return Err(malformed());
+        }
+        if reusable != (outcome == "reuse") {
+            return Err(malformed());
+        }
+        let expected_action = if outcome == "reuse" {
+            "reuse"
+        } else if outcome == "unknown" {
+            "block"
+        } else {
+            "ask_user"
+        };
+        if action != expected_action {
+            return Err(malformed());
+        }
+        if !matches!(
+            outcome.as_str(),
+            "reuse"
+                | "object_mismatch"
+                | "purpose_mismatch"
+                | "environment_mismatch"
+                | "scope_expanded"
+                | "permission_mismatch"
+                | "risk_exceeded"
+                | "condition_unmet"
+                | "not_approved"
+                | "revoked"
+                | "expired"
+                | "one_time_consumed"
+                | "rejected"
+                | "unknown"
+        ) {
+            return Err(malformed());
+        }
+        if !matches!(action.as_str(), "reuse" | "ask_user" | "block") {
+            return Err(malformed());
+        }
+        match_count += 1;
+        if reusable {
+            reusable_matches += 1;
+        }
+        match action.as_str() {
+            "ask_user" => ask_user_matches += 1,
+            "block" => blocked_matches += 1,
+            _ => {}
+        }
+    }
+
+    let counts = as_object(required(map, "counts")?)?;
+    require_keys_exact(
+        counts,
+        &[
+            "items",
+            "mustUserDecide",
+            "awaitUserConfirmation",
+            "autonomous",
+            "blocking",
+            "blocked",
+            "pending",
+            "unknown",
+            "missing",
+            "unreachable",
+            "high",
+            "medium",
+            "low",
+            "decisions",
+            "activeDecisions",
+            "revokedDecisions",
+            "expiredDecisions",
+            "rejectedDecisions",
+            "consumedDecisions",
+            "matches",
+            "reusableMatches",
+            "askUserMatches",
+            "blockedMatches",
+        ],
+    )?;
+    let decision_count = decisions.len() as u64;
+    let expected_counts: [(&str, u64); 23] = [
+        ("items", item_count),
+        ("mustUserDecide", must_user_decide),
+        ("awaitUserConfirmation", await_user_confirmation),
+        ("autonomous", autonomous),
+        ("blocking", blocking_count),
+        ("blocked", blocked_count),
+        ("pending", pending_count),
+        ("unknown", unknown_count),
+        ("missing", missing_count),
+        ("unreachable", unreachable_count),
+        ("high", high_count),
+        ("medium", medium_count),
+        ("low", low_count),
+        ("decisions", decision_count),
+        (
+            "activeDecisions",
+            *status_counts.get("active").unwrap_or(&0),
+        ),
+        (
+            "revokedDecisions",
+            *status_counts.get("revoked").unwrap_or(&0),
+        ),
+        (
+            "expiredDecisions",
+            *status_counts.get("expired").unwrap_or(&0),
+        ),
+        (
+            "rejectedDecisions",
+            *status_counts.get("rejected").unwrap_or(&0),
+        ),
+        (
+            "consumedDecisions",
+            *status_counts.get("consumed").unwrap_or(&0),
+        ),
+        ("matches", match_count),
+        ("reusableMatches", reusable_matches),
+        ("askUserMatches", ask_user_matches),
+        ("blockedMatches", blocked_matches),
+    ];
+    for (key, expected) in expected_counts {
+        if required_u64(counts, key)? != expected {
+            return Err(malformed());
+        }
+    }
+
+    for exception_value in required_array(map, "exceptions")? {
+        let exception = as_object(exception_value)?;
+        require_keys_exact(exception, &["kind", "identity", "message"])?;
+        let kind = required_str(exception, "kind")?;
+        if !matches!(
+            kind.as_str(),
+            "invalid_record"
+                | "duplicate_id"
+                | "duplicate_decision"
+                | "orphan_reference"
+                | "project_mismatch"
+                | "cross_project_record"
+                | "contradictory_record"
+        ) {
+            return Err(malformed());
+        }
+        if !is_non_empty_inbox_text(&required_str(exception, "identity")?)
+            || !is_non_empty_inbox_text(&required_str(exception, "message")?)
+        {
+            return Err(malformed());
+        }
+    }
+
+    let has_origin_data = item_count > 0 || decision_count > 0 || match_count > 0;
+    if has_origin_data == (origin == "unknown") {
+        return Err(malformed());
+    }
+    Ok(())
+}
+
 fn validate_outcome_progress_response(value: &Value) -> Result<(), PaError> {
     fn evidence_label(status: &str) -> Option<&'static str> {
         match status {
@@ -3655,6 +4555,13 @@ impl PaClient {
         Ok(sanitize_json(&value))
     }
 
+    /// Read-only `decisionInbox`: KR1.7 D1/D2 decision inbox + traceable ledger.
+    pub async fn decision_inbox(&self) -> Result<Value, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::DecisionInbox).await?;
+        validate_decision_inbox_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
     /// Read-only A1 draft. Never persists; only `goalReviseConfirm` writes.
     pub async fn goal_draft(&self, request: &PaGoalDraftRequest) -> Result<Value, PaError> {
         request.validate()?;
@@ -3797,6 +4704,7 @@ mod tests {
                 &["op"][..],
             ),
             (PaReadOnlyOp::OutcomeProgress.to_request_json(), &["op"][..]),
+            (PaReadOnlyOp::DecisionInbox.to_request_json(), &["op"][..]),
             (
                 PaGoalDraftRequest {
                     text: "再加一条限制：不要中断已经在制的任务".to_owned(),
@@ -6035,5 +6943,329 @@ mod tests {
             "exceptions": []
         });
         validate_outcome_progress_response(&empty).expect("empty input fails closed as unknown");
+    }
+
+    #[test]
+    fn decision_inbox_validator_accepts_documented_shape_and_fails_closed() {
+        fn valid_decision_inbox() -> Value {
+            json!({
+                "schema": "pa-decision-inbox/v1",
+                "origin": "synthetic",
+                "scopeProjectId": "project-hq",
+                "items": [
+                    {
+                        "id": "item-approval", "projectId": "project-hq",
+                        "source": "orca", "kind": "approval_request",
+                        "bucket": "must_user_decide", "title": "待本人决定",
+                        "owner": "owner-synthetic", "object": "release.publish",
+                        "purpose": "release", "scope": ["project-hq"],
+                        "expiresAt": "2026-12-22T00:00:00Z",
+                        "conditions": ["manual-confirm"], "blocking": true,
+                        "blocked": true, "priority": "high",
+                        "locator": "synthetic://inbox/item-approval",
+                        "basis": "合成依据",
+                        "decisionId": "dec-active", "decisionStatus": "active",
+                        "reachability": "reachable", "state": "pending",
+                        "recordedAt": "2026-12-21T01:00:00Z",
+                        "changedAt": "2026-12-21T01:30:00Z", "synthetic": true
+                    },
+                    {
+                        "id": "item-routine", "projectId": "project-hq",
+                        "source": "software_factory", "kind": "routine_request",
+                        "bucket": "autonomous", "title": "常规重试",
+                        "owner": "owner-synthetic", "object": "build.retry",
+                        "purpose": "maintenance", "scope": ["project-hq"],
+                        "expiresAt": null, "conditions": [], "blocking": false,
+                        "blocked": false, "priority": "low",
+                        "locator": "synthetic://inbox/item-routine",
+                        "basis": null, "decisionId": null, "decisionStatus": null,
+                        "reachability": "reachable", "state": "pending",
+                        "recordedAt": "2026-12-21T01:00:00Z",
+                        "changedAt": "2026-12-21T01:00:00Z", "synthetic": true
+                    },
+                    {
+                        "id": "item-missing", "projectId": "project-hq",
+                        "source": "orca", "kind": "confirmation_request",
+                        "bucket": "await_user_confirmation", "title": "待确认",
+                        "owner": "owner-synthetic", "object": "release.publish",
+                        "purpose": "release", "scope": ["project-hq"],
+                        "expiresAt": null, "conditions": [], "blocking": false,
+                        "blocked": true, "priority": "medium",
+                        "locator": "synthetic://inbox/item-missing",
+                        "basis": null, "decisionId": null, "decisionStatus": null,
+                        "reachability": "missing", "state": "missing",
+                        "recordedAt": "2026-12-21T01:00:00Z",
+                        "changedAt": "2026-12-21T01:00:00Z", "synthetic": true
+                    }
+                ],
+                "decisions": [
+                    {
+                        "id": "dec-active", "projectId": "project-hq",
+                        "source": "user_explicit", "sourceKey": "source-active",
+                        "object": "release.publish", "purpose": "release",
+                        "scope": ["project-hq"], "environment": "local",
+                        "permissions": ["publish"], "risk": "medium",
+                        "expiresAt": "2026-12-22T00:00:00Z", "conditions": [],
+                        "oneTime": false, "status": "active",
+                        "approvalState": "approved", "acceptanceState": "pending",
+                        "createdAt": "2026-12-21T01:00:00Z",
+                        "updatedAt": "2026-12-21T01:00:00Z",
+                        "revokedAt": null, "consumedAt": null, "reason": null,
+                        "blocked": false, "synthetic": true
+                    },
+                    {
+                        "id": "dec-revoked", "projectId": "project-hq",
+                        "source": "user_explicit", "sourceKey": "source-revoked",
+                        "object": "release.publish", "purpose": "release",
+                        "scope": ["project-hq"], "environment": "local",
+                        "permissions": ["publish"], "risk": "medium",
+                        "expiresAt": null, "conditions": [],
+                        "oneTime": false, "status": "revoked",
+                        "approvalState": "approved", "acceptanceState": "pending",
+                        "createdAt": "2026-12-21T01:00:00Z",
+                        "updatedAt": "2026-12-21T01:30:00Z",
+                        "revokedAt": "2026-12-21T01:30:00Z",
+                        "consumedAt": null, "reason": "用户撤回",
+                        "blocked": false, "synthetic": true
+                    },
+                    {
+                        "id": "dec-consumed", "projectId": "project-hq",
+                        "source": "long_term_authorization", "sourceKey": "source-consumed",
+                        "object": "release.publish", "purpose": "release",
+                        "scope": ["project-hq"], "environment": "local",
+                        "permissions": ["publish"], "risk": "medium",
+                        "expiresAt": null, "conditions": [],
+                        "oneTime": true, "status": "consumed",
+                        "approvalState": "approved", "acceptanceState": "pending",
+                        "createdAt": "2026-12-21T01:00:00Z",
+                        "updatedAt": "2026-12-21T01:30:00Z",
+                        "revokedAt": null,
+                        "consumedAt": "2026-12-21T01:30:00Z", "reason": null,
+                        "blocked": false, "synthetic": true
+                    }
+                ],
+                "matches": [{
+                    "requestId": "req-reuse", "decisionId": "dec-active",
+                    "outcome": "reuse", "reusable": true, "action": "reuse",
+                    "reason": "命中：授权范围内且条件已满足",
+                    "request": {
+                        "object": "release.publish", "purpose": "release",
+                        "scope": ["project-hq"], "environment": "local",
+                        "permissions": ["publish"], "risk": "medium",
+                        "conditionsSatisfied": [],
+                        "requestedAt": "2026-12-21T02:00:00Z"
+                    }
+                }],
+                "counts": {
+                    "items": 3, "mustUserDecide": 1,
+                    "awaitUserConfirmation": 1, "autonomous": 1,
+                    "blocking": 1, "blocked": 2, "pending": 2, "unknown": 0,
+                    "missing": 1, "unreachable": 0, "high": 1, "medium": 1,
+                    "low": 1, "decisions": 3, "activeDecisions": 1,
+                    "revokedDecisions": 1, "expiredDecisions": 0,
+                    "rejectedDecisions": 0, "consumedDecisions": 1,
+                    "matches": 1, "reusableMatches": 1,
+                    "askUserMatches": 0, "blockedMatches": 0
+                },
+                "exceptions": [{
+                    "kind": "orphan_reference", "identity": "item-ghost",
+                    "message": "合成异常"
+                }]
+            })
+        }
+
+        let valid = valid_decision_inbox();
+        validate_decision_inbox_response(&valid).expect("valid decision inbox");
+        assert_eq!(
+            PaReadOnlyOp::DecisionInbox.to_request_json(),
+            "{\"op\":\"decisionInbox\"}"
+        );
+        assert!(PA_READ_ONLY_OPS.contains(&"decisionInbox"));
+
+        let mutations: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+            (
+                "schema",
+                Box::new(|doc| doc["schema"] = json!("pa-decision-inbox/v2")),
+            ),
+            (
+                "origin unknown while data exists",
+                Box::new(|doc| doc["origin"] = json!("unknown")),
+            ),
+            (
+                "origin bogus",
+                Box::new(|doc| doc["origin"] = json!("fake")),
+            ),
+            (
+                "scope mismatch",
+                Box::new(|doc| doc["scopeProjectId"] = json!("project-other")),
+            ),
+            (
+                "bucket mismatch",
+                Box::new(|doc| doc["items"][0]["bucket"] = json!("await_user_confirmation")),
+            ),
+            (
+                "state mismatch",
+                Box::new(|doc| doc["items"][2]["state"] = json!("unknown")),
+            ),
+            (
+                "blocked invariant",
+                Box::new(|doc| doc["items"][0]["blocked"] = json!(false)),
+            ),
+            (
+                "unsafe locator",
+                Box::new(|doc| doc["items"][0]["locator"] = json!("https://example.invalid/x")),
+            ),
+            (
+                "item decision status unknown on active link",
+                Box::new(|doc| doc["items"][0]["decisionStatus"] = json!("unknown")),
+            ),
+            (
+                "item status mismatch with linked decision",
+                Box::new(|doc| doc["items"][0]["decisionStatus"] = json!("revoked")),
+            ),
+            (
+                "item link blocked invariant",
+                Box::new(|doc| {
+                    doc["items"][1]["decisionId"] = json!("dec-revoked");
+                    doc["items"][1]["decisionStatus"] = json!("revoked");
+                }),
+            ),
+            (
+                "item null decision id with status",
+                Box::new(|doc| doc["items"][1]["decisionStatus"] = json!("unknown")),
+            ),
+            (
+                "decision active with revokedAt",
+                Box::new(|doc| doc["decisions"][0]["revokedAt"] = json!("2026-12-21T01:30:00Z")),
+            ),
+            (
+                "decision active expired",
+                Box::new(|doc| doc["decisions"][0]["updatedAt"] = json!("2026-12-22T00:00:00Z")),
+            ),
+            (
+                "decision revoked without reason",
+                Box::new(|doc| doc["decisions"][1]["reason"] = Value::Null),
+            ),
+            (
+                "accepted without approval",
+                Box::new(|doc| {
+                    doc["decisions"][0]["approvalState"] = json!("pending");
+                    doc["decisions"][0]["acceptanceState"] = json!("accepted");
+                }),
+            ),
+            (
+                "rejection source mismatch",
+                Box::new(|doc| doc["decisions"][0]["source"] = json!("rejection")),
+            ),
+            (
+                "consumed not one time",
+                Box::new(|doc| doc["decisions"][2]["oneTime"] = json!(false)),
+            ),
+            (
+                "duplicate decision id",
+                Box::new(|doc| {
+                    let clone = doc["decisions"][0].clone();
+                    doc["decisions"].as_array_mut().unwrap().push(clone);
+                }),
+            ),
+            (
+                "duplicate decision source key",
+                Box::new(|doc| doc["decisions"][1]["sourceKey"] = json!("source-active")),
+            ),
+            (
+                "invalid calendar timestamp",
+                Box::new(|doc| doc["decisions"][0]["createdAt"] = json!("2026-02-30T00:00:00Z")),
+            ),
+            (
+                "out of range offset",
+                Box::new(|doc| {
+                    doc["decisions"][0]["updatedAt"] = json!("2026-12-21T01:00:00+24:00")
+                }),
+            ),
+            (
+                "scope expansion tampered as reuse",
+                Box::new(|doc| {
+                    doc["matches"][0]["request"]["scope"] = json!(["project-hq", "workspace-wide"]);
+                }),
+            ),
+            (
+                "reuse with mismatched action",
+                Box::new(|doc| doc["matches"][0]["action"] = json!("ask_user")),
+            ),
+            (
+                "unknown outcome must block",
+                Box::new(|doc| {
+                    doc["matches"][0]["outcome"] = json!("unknown");
+                    doc["matches"][0]["reusable"] = json!(false);
+                    doc["matches"][0]["action"] = json!("ask_user");
+                    doc["counts"]["reusableMatches"] = json!(0);
+                    doc["counts"]["askUserMatches"] = json!(1);
+                }),
+            ),
+            (
+                "reuse with wrong reusable flag",
+                Box::new(|doc| doc["matches"][0]["reusable"] = json!(false)),
+            ),
+            (
+                "match references missing decision",
+                Box::new(|doc| doc["matches"][0]["decisionId"] = json!("dec-missing")),
+            ),
+            (
+                "requested after expiry",
+                Box::new(|doc| {
+                    doc["matches"][0]["request"]["requestedAt"] = json!("2026-12-25T00:00:00Z");
+                }),
+            ),
+            (
+                "counts tamper",
+                Box::new(|doc| doc["counts"]["blocked"] = json!(0)),
+            ),
+            (
+                "exception unknown kind",
+                Box::new(|doc| {
+                    doc["exceptions"] = json!([{
+                        "kind": "other", "identity": "x", "message": "y"
+                    }]);
+                }),
+            ),
+            (
+                "extra top level key",
+                Box::new(|doc| doc["extra"] = json!(true)),
+            ),
+        ];
+        for (label, mutate) in mutations {
+            let mut document = valid.clone();
+            mutate(&mut document);
+            assert_eq!(
+                validate_decision_inbox_response(&document),
+                Err(PaError::OutputMalformed),
+                "mutated {label} must fail closed"
+            );
+        }
+
+        let empty = json!({
+            "schema": "pa-decision-inbox/v1",
+            "origin": "unknown",
+            "scopeProjectId": null,
+            "items": [],
+            "decisions": [],
+            "matches": [],
+            "counts": {
+                "items": 0, "mustUserDecide": 0, "awaitUserConfirmation": 0,
+                "autonomous": 0, "blocking": 0, "blocked": 0, "pending": 0,
+                "unknown": 0, "missing": 0, "unreachable": 0, "high": 0,
+                "medium": 0, "low": 0, "decisions": 0, "activeDecisions": 0,
+                "revokedDecisions": 0, "expiredDecisions": 0,
+                "rejectedDecisions": 0, "consumedDecisions": 0,
+                "matches": 0, "reusableMatches": 0, "askUserMatches": 0,
+                "blockedMatches": 0
+            },
+            "exceptions": []
+        });
+        validate_decision_inbox_response(&empty).expect("empty inbox stays explicit unknown");
+
+        let mut mixed_origin = valid_decision_inbox();
+        mixed_origin["origin"] = json!("mixed");
+        validate_decision_inbox_response(&mixed_origin).expect("mixed origin allowed");
     }
 }

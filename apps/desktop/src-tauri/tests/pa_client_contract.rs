@@ -413,6 +413,7 @@ async fn read_only_ops_are_the_only_requests_the_adapter_can_send() {
         PaReadOnlyOp::AdjustmentExecution,
         PaReadOnlyOp::DeliveryAcceptance,
         PaReadOnlyOp::OutcomeProgress,
+        PaReadOnlyOp::DecisionInbox,
     ]
     .iter()
     .map(PaReadOnlyOp::as_str)
@@ -431,6 +432,7 @@ async fn read_only_ops_are_the_only_requests_the_adapter_can_send() {
                 | "adjustmentExecution"
                 | "deliveryAcceptance"
                 | "outcomeProgress"
+                | "decisionInbox"
         ));
     }
     assert_eq!(

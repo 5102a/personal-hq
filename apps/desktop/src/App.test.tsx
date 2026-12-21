@@ -13,7 +13,7 @@ import {
   type PaProjectsDto,
 } from "./ipc";
 import { createDesktopQueryClient } from "./store/queryClient";
-import { PA_ADJUSTMENT_EXECUTION, PA_DELIVERY_ACCEPTANCE, PA_OUTCOME_PROGRESS } from "../tests/fixtures/viewFixtures";
+import { PA_ADJUSTMENT_EXECUTION, PA_DECISION_INBOX, PA_DELIVERY_ACCEPTANCE, PA_OUTCOME_PROGRESS } from "../tests/fixtures/viewFixtures";
 import { globalQueryKey, scopedQueryKey } from "./store/queryKeys";
 import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "./store/workbenchStore";
 
@@ -143,6 +143,7 @@ const ROUTES: Readonly<Record<string, unknown>> = {
   pa_adjustment_execution: PA_ADJUSTMENT_EXECUTION,
   pa_delivery_acceptance: PA_DELIVERY_ACCEPTANCE,
   pa_outcome_progress: PA_OUTCOME_PROGRESS,
+  pa_decision_inbox: PA_DECISION_INBOX,
   pa_get_projects: PROJECTS,
   ad_probe_hub: AD_HUB,
   desktop_get_db_status: DB_STATUS,
