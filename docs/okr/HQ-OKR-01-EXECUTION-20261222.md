@@ -1,8 +1,8 @@
 # HQ OKR-01 阶段收尾执行快照（2026-12-22）
 
-- **快照时间**：2026-12-22 00:40 CST（Asia/Shanghai）
+- **快照时间**：2026-12-22 04:45 CST（Asia/Shanghai）
 - **范围**：Personal HQ 三维度长期 OKR（`GOAL-OKR-01`）——主线 16 条 KR / 36 项验收（`HQ-MAINLINE-20261220`），并保留原 12 条 KR 历史口径
-- **基线与来源**：本文件由 HQ Bot Home 执行记录脱敏整理；已核对的 `origin/main` 为 `65cd3047bc1f8f89fbec2272b5fdd4019f3d848d`（PR #94 合并，2026-12-21T09:45:55Z）。仓库外证据、内部会话标识、机器路径、账号与进程信息均不收录
+- **基线与来源**：本文件由 HQ Bot Home 执行记录脱敏整理；已核对的 `origin/main` 为 `936c19729388abe55a0c00f01f4373d5b8a16ce3`（PR #97 合并，2026-12-21T20:23:28Z）。仓库外证据、内部会话标识、机器路径、账号与进程信息均不收录
 - **阶段性质**：收尾快照，**不是达标声明**。16 条 KR 全部未达标，**不创建 `OKR-GOAL-COMPLETE.md`**；后续变化以 PR/commit 增量更新本文件
 - **脱敏声明**：本文只保留仓库相对路径、公开 GitHub PR/commit/run 编号与脱敏后的证据摘要；不包含个人绝对路径、邮箱、账号、令牌、进程号或内部工具地址
 
@@ -12,7 +12,7 @@
 
 判定口径沿用首席 2026-12-21 22:25 CST 裁决：每条 KR 须按原文“测量口径”给出可核验证据闭环（测量命令、真实退出码、原始数据/报告、独立复核回执）并逐项核验阶段目标；里程碑交付与独立复核只是必要证据的一部分。数字目标为待审批初稿，provisional 结论必须标注。**全部 16 条 KR 均未达标。**
 
-| KR | 名称 | 唯一主责验收 | 当前状态（2026-12-22 00:40 CST） | 当前证据 / 缺口 |
+| KR | 名称 | 唯一主责验收 | 当前状态（2026-12-22 04:45 CST） | 当前证据 / 缺口 |
 | --- | --- | --- | --- | --- |
 | KR1.1 | 桌面 App 成为日常主入口 | UI-01..UI-07 | 未达标；M1/M2 机制已合入 | M1（PR #41–#74）与 M2-01..M2-06（PR #77–#84）已合入；缺口：旧 Web Stage 2/3 退场未建；Windows Sandbox 干净环境验收需用户维护窗口启用并重启（pending_user）；真实可见 Tauri 窗口、键盘/双主题/安装重启验收 pending_user |
 | KR1.2 | 一个个人助理，多种现有执行端 | A1/A2/A3 | 未达标；A1 机制已合入 | P1-A（PR #88，merge `31a2bc00`）交付 A1 目标/需求修订、差异/限制/决定人与方向调整预览；A2 换会话继续、A3 偏好/决定复用未验证 |
@@ -20,7 +20,7 @@
 | KR1.4 | 按原要求独立验收成果 | F1/F2/F3 | 未达标；工具链 + F1/F2 机制已合入 | PR #83/#86 交付验收回执校验器与盲测入口；P1-E（PR #90，merge `f07c010f`）交付 F1 交付验收页/只读代理；P1-H（PR #94，merge `65cd3047`）交付 F2 返工与版本链；真实可见窗口、外部程序打开交付物、真机、真实用户验收/审美 pending_user；F3 未验证 |
 | KR1.5 | 全局目标、项目与进度 | B1/B2/B3 | 未达标；B1/B2/B3 本地合成闭环 | P1-B（PR #88）+ P2 整改交付 B1 经营首页与 B2 目标树/待归属/去重/跨项目隔离；P1-F（PR #91，merge `7069aac3`）交付 B3 按结果看进度四阶段/缺证/复验失败重开；真实来源 locator 深链、真实数据、可见 UI pending_user |
 | KR1.6 | 改变优先级后能核实执行 | C1/C2/C3 | 未达标；C1/C2 本地合成闭环 | P1-A/P1-C（PR #88 + P2 整改）交付 C1 方向调整预览与 C2 三态核实（确认≠开工、原单前后对照、缺写接口待同步）；真实外部写接口未接入（pending/平台受限）；C3 控制在制工作与等待条件未开始 |
-| KR1.7 | 必要例外才交给本人 | D1/D2/D3 | 未达标；D1/D2 机制已合入，D3 复核 FAIL 后整改在制 | P1-G（PR #93，merge `e33d83a4`）交付 D1 决策收件箱/常规分流/fail-closed 与 D2 可追溯可撤回决定；D3（按变化汇报）独立复核 FAIL（P0=0/P1=1/P2=5），整改 WIP 未 push/未合并（详见 §5）；真实平台/可见窗口/人工验收 pending_user |
+| KR1.7 | 必要例外才交给本人 | D1/D2/D3 | 未达标；D1/D2/D3 机制已合入 | P1-G（PR #93，merge `e33d83a4`）交付 D1 决策收件箱/常规分流/fail-closed 与 D2 可追溯可撤回决定；D3（PR #97，merge `936c1972`，实现 `1f1ff208`）交付按变化汇报 append-only 记录、纯派生、去重/链校验、fail-closed 外发阻断、只读 `changeBriefing` op/CLI、Rust IPC 严格重算与脱敏、Desktop 只读视图；首轮复核 FAIL 后整改，增量独立只读复核 PASS_WITH_NOTES（P0=0/P1=0/P2=2 非阻断，详见 §5）；真实平台/可见窗口/真实外发通道/人工验收 pending_user |
 | KR1.8 | SDK、CLI 和 App 共用业务能力 | PORT-01/PORT-02 | 未达标；新增 P0 契约已完成、P1 跨端未建设 | 只读入口契约核实与基线对齐/新快照登记已完成；SDK/CLI/App 共用业务能力（换执行端、多入口一致）未建设 |
 | KR2.1 | 冷启动与热激活 | UI-01/UI-02 | 未达标（provisional，Ref-Dev） | 冷启动基准脚本已合入，但 N=30 证据早于可见窗口门禁且门禁后未重测；热激活 N≥100 未建设；Ref-Std 未建 |
 | KR2.2 | 大列表与增量响应 | B1/B2/C1/UI-03/UI-07 | 未达标（provisional，Ref-Dev） | `bench:render` 6 场景实测存在 P95 违例 4 条；Ref-Std 未建 |
@@ -33,7 +33,7 @@
 
 ### 1.1 36 项验收唯一主责映射与当前状态
 
-口径：每项验收只有 1 个产品主责 KR；O2/O3 只引用相同场景做技术与工程复验，不重复计算。合计 **11 项机制闭环、1 项整改在制（D3）、24 项未验证/pending_user**。
+口径：每项验收只有 1 个产品主责 KR；O2/O3 只引用相同场景做技术与工程复验，不重复计算。合计 **12 项机制闭环、24 项未验证/pending_user**（无整改在制项）。
 
 | 编号 | 名称 | 主责 KR | 当前状态 / 下一步 |
 | --- | --- | --- | --- |
@@ -48,7 +48,7 @@
 | C3 | 控制在制工作与等待条件 | KR1.6 | 未验证 |
 | D1 | 集中处理需要本人判断的事 | KR1.7 | 机制闭环（P1-G，PR #93，merge `e33d83a4`：统一决策收件箱、常规分流、异常/重复/孤儿/跨项目阻断、缺失失联 fail-closed；三端一致与矛盾 payload 拒绝；异模型复核 Pass）；真实平台/真实数据/可见 UI pending_user |
 | D2 | 决定可追溯、可撤回 | KR1.7 | 机制闭环（P1-G，PR #93：来源/对象/用途/范围/环境/权限/风险/有效期/一次性、命中对照、撤回过期不沿用、审批≠验收；异模型复核 Pass）；P2-1 `scopeProjectId` 运行态未暴露已文档化非阻断 |
-| D3 | 按变化汇报 | KR1.7 | 独立复核 FAIL（P0=0/P1=1/P2=5）；整改在制 WIP，未 push/未合并，待 D3 收口后更新（详见 §5） |
+| D3 | 按变化汇报 | KR1.7 | 机制闭环（PR #97，merge `936c1972`，实现 `1f1ff208`：append-only 简报记录、纯派生、去重/链校验、fail-closed 外发阻断、只读 `changeBriefing` op/CLI、Rust IPC 严格重算与脱敏、Desktop 只读视图；首轮 FAIL（P0=0/P1=1/P2=5）→ 单提交整改 → 增量独立只读复核 PASS_WITH_NOTES（P0=0/P1=0/P2=2 非阻断）；门禁 PA 170、Desktop 469 pass/2 skipped、Rust 341 passed/1 ignored、41/41 仓库外探针）；真实可见 Tauri 窗口、真实外发通道/平台、真机与人工验收 pending_user（详见 §5） |
 | E1 | 接入已有项目 | KR1.3 | 未验证 |
 | E2 | 从需求走到可验收产物 | KR1.3 | 未验证 |
 | E3 | 中断恢复与原单对账 | KR1.3 | 本地合成闭环（P1-D，PR #89，merge `1239d073`：`cancel_requested`/`cancelled`/`failed` 中文标签分离、冻结验收适配重封、本地内存适配器 + 真实 SIGKILL 子进程重启、合成 loopback 演练；异模型复核 Pass）；真实内部平台接入/真实可见 Tauri pending（平台受限） |
@@ -105,6 +105,7 @@ O2/O3 复验引用（不重复计算验收）：KR2.1←UI-01/UI-02；KR2.2←B1
 | KR3.2 soak 传输层修复 | 保留 PA 传输 cause、读重试有界、自动选口跳过 WHATWG fetch 禁用端口；首轮 FAIL（P1 禁用端口）→ 整改 `fd3eec57` → 增量复核 Pass（阻断项 0；独立 30 次 smoke 全通过） | #92 | `5560fe0b` | `50744308986` success（10/10） |
 | P1-G（D1/D2） | 统一决策收件箱、常规分流、异常/重复/孤儿/跨项目阻断、来源/范围/有效期/一次性/命中/撤回/审批≠验收；首轮 FAIL（P1 报告计数等）→ 整改 `686bbb1` → 增量复核 Pass | #93 | `e33d83a4` | `50760986836` success（10/10） |
 | P1-H（F2） | 返工退回/新版本/复跑同反例 + 相关回归/复发重开/原标准不可改写与版本链；独立复核 PASS（P0=0/P1=0/P2=1 非阻断；独立门禁 PA 160、Desktop 460 pass + 2 skipped、Rust 340 passed + 1 ignored、44/44 红→绿探针） | #94 | `65cd3047` | `50773179561` success（10/10） |
+| P1-I（D3） | 按变化汇报：append-only 简报记录、纯派生/去重/链校验、fail-closed 外发阻断、只读 `changeBriefing` op/CLI、Rust IPC 严格重算与脱敏、Desktop 只读视图；首轮 FAIL（P0=0/P1=1/P2=5）→ 整改单提交 `1f1ff208`（27 文件 +8497/-9）→ 增量独立只读复核 PASS_WITH_NOTES（P0=0/P1=0/P2=2 非阻断；独立门禁 PA 170、Desktop 469 pass + 2 skipped、Rust 341 passed + 1 ignored、check_pr、OSS hygiene 651 files/0 findings、41/41 仓库外探针；运行时 neon 有效，回落窗口实质命令 0） | #97 | `936c1972` | `50890968637` attempt 2 success（10/10；attempt 1 因既有 flaky `apps/desktop/src/test/m2-06-packaging-contract.test.ts` P2-5 & P2-6 5000ms 超时单点失败，其余 468 passed/2 skipped，与 D3 无关；`gh run rerun --failed` 一次后 attempt 2 全绿） |
 
 ---
 
@@ -113,7 +114,7 @@ O2/O3 复验引用（不重复计算验收）：KR2.1←UI-01/UI-02；KR2.2←B1
 - **真实可见 Tauri 窗口与桌面捕获/输入**：GUI 视觉、布局、双主题、键盘操作、真实系统通知、真实桌面捕获均未验收（现有证据以 DOM/组件测试、静态校验与 Web 构建为主）。
 - **外部程序实际打开交付物**：F1 仅验证固定只读根内可达性与只读代理 fail-closed，未在真实桌面调用外部程序打开成果。
 - **真实设备/真机**：未进行真机与运营环境验收。
-- **真实平台写入/内部平台适配器**：E3 仅本地合成/内存/loopback 适配器与真实 SIGKILL crash-recovery；真实公司内部平台读写接口、受信连接器与真实外发通道未接入，按授权边界不得伪造或借用权限。
+- **真实平台写入/内部平台适配器/外发通道**：E3 仅本地合成/内存/loopback 适配器与真实 SIGKILL crash-recovery；D3 无真实外发通道（`sent` 恒为 false）；真实公司内部平台读写接口、受信连接器与真实外发通道未接入，按授权边界不得伪造或借用权限。
 - **真实用户验收/审美**：技术结论与审美分离已建模，但真实用户逐条判定、缺项退回与审美判断 pending_user。
 - **运行时模型 provider 侧自证**：configured/runtime 记录可在部分复核中核对，但 provider/网关侧独立证明缺失，保留 `unknown`。
 - **Windows Sandbox 干净环境验收**：M2-06 安装/卸载/静默启停仅在脚本与判定口径层交付；M2-06 干净环境验收需用户在 72h soak 完成后的维护窗口启用 Windows Sandbox 并重启，pending_user。
@@ -135,24 +136,25 @@ O2/O3 复验引用（不重复计算验收）：KR2.1←UI-01/UI-02；KR2.2←B1
 - **P1-F（B3）**：首轮 P1-1/P2-1..3 整改后增量复核 P0/P1/P2=0。
 - **P1-G（D1/D2）**：P2-1 `scopeProjectId` 跨项目隔离只在 PA 纯函数可触发；CLI 不接收 scope 参数，Rust/Desktop 运行态始终传 `null`，页面无法触发 `cross_project_record`（`project_mismatch` 仍会阻断）；已文档化为非阻断后续项。
 - **P1-H（F2）**：P2=1——实现报告 §2 仅列部分 Rust 测试计数，未列全量合计（复核实测 340 passed / 0 failed / 1 ignored）；数据无矛盾，属报告摘要不完整。
-- **D3**：复核 P2=5，见 §5。
+- **D3**：增量独立只读复核 P2=2（非阻断）：(1) P2-1a PA 记录哈希未覆盖 `synthetic` 标记，派生层翻转该标记不会 fail-closed；阻断视图 `origin` 无法按空 records 重算（保留阻断前计数）。(2) P2-3a Rust/TS 对 `decisionSource=user_explicit` 且 `matchOutcome=unknown/not_approved` 时未校验 `decisionStatus`，revoked/expired/consumed 与 awaiting_separate_authorization 矛盾组合可通过二级校验。详见 §5。
 - **KR3.2 soak 传输层修复**：P2-1 超时链残余经复核接受为残余（非阻断）；自动选口跳过 WHATWG 82 项 fetch 禁用端口，显式 port 语义不变。
 - **历史 M1/M2 切片**：M1-00b 安全复核残余 P2（socket 清理/测试覆盖等）、M1-02 R4 4 项非阻断 P2、M1-08 整改后残留 P2（导航白名单 scheme/端口、`detected_node` 脱敏覆盖、ESLint 动态成员名、key fail-closed 可用性风险等）均保留记录，不阻断后续阶段。
 
 ---
 
-## 5. D3（按变化汇报，KR1.7）当前状态（2026-12-22 00:13 CST 复核结论）
+## 5. D3（按变化汇报，KR1.7）已合入状态（2026-12-22 04:45 CST）
 
-- **对象**：分支 `5102a/hq-p1-i-d3`，基线 `65cd3047`，实现提交 `eab7ebe`（27 文件，仅 `apps/personal-agent/**` 与 `apps/desktop/**`，未 push/未建 PR/未合并）。
-- **复核有效性**：独立异模型只读复核按首席 2026-12-21 22:25 CST 修订判据重新裁定**有效**——模型短暂回落窗口内 tool-call 数为 0、实质验证命令数为 0，全部门禁/探针/变异验证均在 neon 窗口完成并已披露。
-- **复核结论**：**FAIL（P0=0、P1=1、P2=5）**。
-  - **P1-1**：Rust/TS 二次校验接受伪造的 `authorized_not_sent`——二级 validator 仅校验 DTO 自洽字段，不验证决策记录引用证明，可让 UI 展示“已获单独授权但未发送”（无真实发送通道，最终 `sent` 仍为 false，故非 P0）。
-  - **P2-1**：`origin`（合成/真实来源标记）被篡改后仍通过 Rust/TS 校验（仅枚举校验，未按 records 重算）。
-  - **P2-2**：`scopeProjectId` 与 records 的跨端一致性未校验（非空 records + `scopeProjectId=null`、空 records + 非空 scope 均被接受）。
-  - **P2-3**：PA 对 `rejection` 决策的映射与文档不一致（输出 `awaiting_separate_authorization` 而非 `rejected`；仍阻断不发送）。
-  - **P2-4**：已解除阻塞仍保留 `durationMs`（3 小时），UI 标签可能误显示“已持续”。
-  - **P2-5**：TS/Rust 在 `externalSend.requestId` 与 `acceptanceState` 上存在跨端校验不一致（TS 接受 request 缺 requestId；`sent=false` 仍接受 `acceptanceState=accepted`）。
-- **整改状态**：已派同实现者原会话按复核意见整改（未 push、未合并，工作树 WIP）。**最终状态以 D3 收口后的增量复核结论为准；本节待 D3 收口更新。**
+- **对象与提交**：分支 `5102a/hq-p1-i-d3`，基线 `65cd3047`，整改提交 `1f1ff2082835424f194ad0a8e07fc649390c7ae7`（27 文件，+8497/-9，仅 `apps/personal-agent/**` 与 `apps/desktop/**`）；PR #97，merge commit `936c19729388abe55a0c00f01f4373d5b8a16ce3`（2026-12-21T20:23:28Z），状态 **已合入 main**。
+- **复核轨迹**：
+  - 初轮独立只读复核 **FAIL（P0=0、P1=1、P2=5）**：唯一 P1 为 Rust/TS 二次校验接受伪造 `authorized_not_sent`（无真实发送路径，`sent` 仍为 false）；P2 为 `origin` 篡改、`scopeProjectId` 跨端一致性、`rejection` 映射、已解除阻塞仍保留 `durationMs`、`requestId`/`acceptanceState` 跨端不一致。
+  - 整改为单提交 `1f1ff208` 后，增量独立只读复核 **PASS_WITH_NOTES（P0=0、P1=0、P2=2）**：P1-1 与 P2-2/P2-4/P2-5 闭环，P2-1/P2-3 主路径闭环并留有 2 项非阻断残余。
+  - **复核有效性**：独立复核全部实质验证在 neon 运行时完成，回落窗口内实质命令数为 0，已按 2026-12-21 22:25 CST 修订判据裁定有效并完整披露。
+- **独立复跑门禁**：PA 170 pass；Desktop 469 pass / 2 skipped；Rust 341 passed / 1 ignored；`check_pr.py` 通过；OSS hygiene 651 files / 0 findings；仓库外红→绿探针 41/41。
+- **合并与 CI**：PR #97 在 10/10 required checks 全绿后普通 merge；main push CI run `50890968637` attempt 1 因既有 flaky 用例 `apps/desktop/src/test/m2-06-packaging-contract.test.ts` P2-5 & P2-6 5000ms 超时单点失败（其余 468 passed/2 skipped，与 D3 无关），`gh run rerun --failed` 一次后 attempt 2 completed/conclusion=success（10/10 jobs，含 Desktop (Windows) 与 CI Complete，2026-12-21T20:35:34Z）。
+- **残余 P2（非阻断，如实保留）**：
+  - **P2-1a**：PA 记录哈希未覆盖 `synthetic` 标记，派生层翻转该标记不会 fail-closed；阻断视图 `origin` 无法按空 records 重算（文档已披露保留阻断前计数）。仅影响来源元数据标签/审计，不影响来源内容哈希、条目回溯或外发授权。
+  - **P2-3a**：Rust/TS 对 `decisionSource=user_explicit` 且 `matchOutcome=unknown/not_approved` 时未校验 `decisionStatus`，`revoked`/`expired`/`consumed` 与 `awaiting_separate_authorization` 矛盾组合可通过二级校验；PA 自身映射正确；不显示“已授权/已发送”，不触发真实外发。
+- **未验证 / pending_user（不变）**：真实可见 Tauri 窗口、真实外发通道/平台、真机与人工验收、运行时模型 provider 侧自证 `unknown`。
 
 ---
 
@@ -165,10 +167,10 @@ O2/O3 复验引用（不重复计算验收）：KR2.1←UI-01/UI-02；KR2.2←B1
 
 ---
 
-## 7. 无遗留清点（截至 2026-12-22 00:40 CST）
+## 7. 无遗留清点（截至 2026-12-22 04:45 CST）
 
-- **main 与 worktree**：`origin/main` = `65cd3047bc1f8f89fbec2272b5fdd4019f3d848d`；已核对本地与远端引用。当前无 HQ 其他在制重型 worker（仅 D3 整改在制）。
-- **未合入 main 的本地分支（14 条）**：
+- **main 与 worktree**：`origin/main` = `936c19729388abe55a0c00f01f4373d5b8a16ce3`（PR #97 merge）；已核对本地与远端引用。当前无 HQ 在制重型 worker（D3 已合入收口；KR3.2 r4 soak 为独立后台任务，运行中未满 72h）。
+- **未合入 main 的本地分支（12 条）**：
 
 | 分支 | 未合入原因 / 处置 |
 | --- | --- |
@@ -178,8 +180,6 @@ O2/O3 复验引用（不重复计算验收）：KR2.1←UI-01/UI-02；KR2.2←B1
 | `5102a/goal-okr-m0-o3-baseline` | O3 工程基线报告快照（未合入） |
 | `5102a/hq-m1-01-review` | 旧 M1-01 复核报告快照（未合入） |
 | `5102a/hq-p1-f-b3-review` | B3 复核快照（头 `94f6d0e`，已被 PR #91 实现提交 `2fb9e05` 与 merge `7069aac3` 取代） |
-| `5102a/hq-p1-i-d3` | D3 在制分支（实现头 `eab7ebe` 复核 FAIL 后整改 WIP，工作树有未提交改动；未 push/未合并） |
-| `5102a/hq-p1-i-d3-review` | D3 复核 worktree 分支（头同 `eab7ebe`，仅复核快照，无新增提交） |
 | `5102a/hq-win-ci-fix-review-4e4721e` | Windows CI 复核报告快照（未合入） |
 | `archive/private-main` | 历史私有 main 归档分支（明确归档保留，不合入） |
 | `docs/review-m1-00b` | M1-00b R2 安全复核记录（仅 review 文档快照） |
@@ -187,15 +187,16 @@ O2/O3 复验引用（不重复计算验收）：KR2.1←UI-01/UI-02；KR2.2←B1
 | `factory/example-greet-20261213144147-f6c616` | 工厂示例 WIP 分支（非主线，未复核） |
 | `feat/runtime-trace-replay` | 运行 trace 回放 WIP（未完成复核/未提 PR，不属本阶段主线） |
 
-- **未复核或未通过改动未混入 main**：上述本地分支均未合入；D3 的 FAIL 实现与在制整改未 push、未合并。`origin` 上另有 9 个 Dependabot 依赖升级 Open PR 与若干历史 `feat/*` 远端分支，非本阶段主线交付，未纳入本次 14 条本地分支清点。
-- **旧 review/审计 worktree**：仅存在未跟踪的复核报告笔记（主要为 `docs/reviews/*.md`，另有少量根目录审计报告），均未提交、未合入、**不删除，保留现场**。其余已登记主线 worktree 工作树干净（除 D3 在制 worktree 的未提交整改改动）。
-- **本阶段收尾文档**：仅新增本快照文档，不改代码、不写评测、不创建 `OKR-GOAL-COMPLETE.md`。
+- **未复核或未通过改动未混入 main**：上述本地分支均未合入；D3 已通过增量独立只读复核（P2=2 非阻断）并随 PR #97 合入 main，原 FAIL 实现提交 `eab7ebe` 未单独进入 main。`origin` 上另有 9 个 Dependabot 依赖升级 Open PR 与若干历史 `feat/*` 远端分支，非本阶段主线交付，未纳入本次 12 条本地分支清点。
+- **旧 review/审计 worktree**：仅存在未跟踪的复核报告笔记（主要为 `docs/reviews/*.md`，另有少量根目录审计报告），均未提交、未合入、**不删除，保留现场**。其余已登记主线 worktree 工作树干净（D3 已合入收口，临时复核分支与探针改动未污染仓库）。
+- **本阶段收尾文档**：本次仅更新本快照文档，不改代码、不写评测、不创建 `OKR-GOAL-COMPLETE.md`。
 
 ---
 
 ## 8. 如何更新与验证
 
-- 本文件是 **2026-12-22 00:40 CST 阶段收尾快照**；后续进展以 PR/commit 增量更新本文件或新增同目录快照，不覆盖历史结论。
+- 本文件是 **2026-12-22 04:45 CST 阶段收尾快照**（PR #97 后更新）；后续进展以 PR/commit 增量更新本文件或新增同目录快照，不覆盖历史结论。
+- **下一步（暂停待命）**：D3 收口后阶段进入暂停待命，不新开主线切片、不创建 `OKR-GOAL-COMPLETE.md`、不代签 pending_user；待 KR3.2 r4 soak 自然完成（预计 2026-12-24 15:20:44 CST，未满 72h 不宣称达标）后由一次性复核自动化只读核对，并在用户维护窗口处理 Windows Sandbox 干净环境验收等 pending_user 项。
 - 更新前先核对：`origin/main` 最新提交、相关 PR 的 required checks 与 main push CI 结论、独立复核报告是否 Pass 且 P0/P1 已闭环；任何未复核或未通过的改动不得写入“已合入/已验收”。
 - 提交前在仓库根目录运行：
   ```bash
