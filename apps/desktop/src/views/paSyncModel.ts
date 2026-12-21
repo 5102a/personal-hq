@@ -196,7 +196,31 @@ export function readSyncSnapshot(data: unknown): SyncSnapshotView {
   };
 }
 
-export function reconciliationLabel(state: PaSyncReconciliationState): string {
+const SYNC_TASK_STATUS_LABELS: Readonly<Record<string, string>> = {
+  cancel_requested: "取消请求中，尚未确认取消",
+  cancelled: "已取消",
+  failed: "同步失败",
+};
+
+/**
+ * Chinese label for the raw PA task statuses that must not be conflated.
+ * Unknown statuses return `null` instead of being guessed or merged.
+ */
+export function syncTaskStatusLabel(status: string | null): string | null {
+  return status === null ? null : (SYNC_TASK_STATUS_LABELS[status] ?? null);
+}
+
+/** Keeps the raw status visible next to its Chinese label. */
+export function formatSyncTaskStatus(status: string | null): string {
+  const raw = status ?? "unknown";
+  const label = syncTaskStatusLabel(status);
+  return label === null ? raw : `${raw}（${label}）`;
+}
+
+export function reconciliationLabel(
+  state: PaSyncReconciliationState,
+  status: string | null = null,
+): string {
   switch (state) {
     case "reconciled":
       return "已对账";
@@ -205,6 +229,9 @@ export function reconciliationLabel(state: PaSyncReconciliationState): string {
     case "unknown":
       return "unknown";
     case "failed":
-      return "同步失败/取消";
+      if (status === "cancelled") return "终态已取消";
+      if (status === "failed") return "同步失败";
+      if (status === "cancel_requested") return "取消请求中，尚未确认取消";
+      return "终态失败（原始状态未知）";
   }
 }

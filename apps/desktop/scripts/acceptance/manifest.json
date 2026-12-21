@@ -1,7 +1,7 @@
 {
   "schema": "sf-holdout-manifest/v1",
   "manifestId": "desktop-product-acceptance-v1",
-  "frozenAt": "2026-12-20T14:25:19.490Z",
+  "frozenAt": "2026-12-21T00:54:10.186Z",
   "isolation": "synthetic",
   "cases": [
     {
@@ -53,11 +53,11 @@
       "id": "pa-sync-notify",
       "taskType": "product",
       "complexity": "standard",
-      "smokeSha256": "d126ff7a3d72776bcafd05408507d8d7ab1df882b2808a298f260236f3e57c5b",
+      "smokeSha256": "ff5d72cd688239d9d23d8a2699f77aafcffab8e1e076dfbb7e6413cd5717fd57",
       "holdoutSha256": "b341ecc8da93fe3feb4ccdeb0a30031f6ce8a72108b2f7cc4e87b281d333681b",
       "checkFlags": [],
       "checkTimeoutSec": 60
     }
   ],
-  "contentSha256": "3d02652ea89762c8029d2fda2dcd1bd40890618895db336bc9ea5103b4a1411b"
+  "contentSha256": "24d8d466e43f5c4419bb7754cd158872604ff8d99bd6b73bbb20768310801f5b"
 }

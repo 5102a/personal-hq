@@ -21,7 +21,13 @@ import ShellWorkbench from "../src/layout/ShellWorkbench";
 import { createDesktopQueryClient } from "../src/store/queryClient";
 import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "../src/store/workbenchStore";
 import { PaReconciliationView } from "../src/views/PaReconciliationView";
-import { describeSyncGap, readSyncSnapshot } from "../src/views/paSyncModel";
+import {
+  describeSyncGap,
+  formatSyncTaskStatus,
+  readSyncSnapshot,
+  reconciliationLabel,
+  syncTaskStatusLabel,
+} from "../src/views/paSyncModel";
 import {
   AD_HUB,
   DB_STATUS,
@@ -170,7 +176,10 @@ describe("PA sync status card", () => {
       "pending（待对账）",
     );
     expect(screen.getByTestId("pa-sync-task-task-b-reconciliation")).toHaveTextContent(
-      "failed（同步失败/取消）",
+      "failed（同步失败）",
+    );
+    expect(screen.getByTestId("pa-sync-task-task-b-status")).toHaveTextContent(
+      "failed（同步失败）",
     );
     expect(screen.getByTestId("pa-sync-task-task-b-lease")).toHaveTextContent("known");
     expect(screen.getByTestId("pa-sync-task-task-b")).toHaveTextContent("2");
@@ -179,6 +188,86 @@ describe("PA sync status card", () => {
     );
     expect(screen.getByTestId("pa-sync-record-2")).toHaveTextContent("sync");
     expect(screen.getByTestId("pa-sync-record-1")).toHaveTextContent("transfer");
+  });
+
+  it("separates cancel_requested, cancelled and failed labels while keeping raw status visible", () => {
+    const task = (
+      taskId: string,
+      status: string,
+      reconciliation: PaSyncStatusDto["tasks"][number]["reconciliation"],
+      reconciliationReason: string,
+    ): PaSyncStatusDto["tasks"][number] => ({
+      taskId,
+      goalId: "goal-1",
+      title: taskId,
+      owner: "codex",
+      status,
+      version: 1,
+      delegationSystem: "sf",
+      delegationFactoryId: "factory-a",
+      delegationProjectId: "proj-a",
+      exception: null,
+      observedAt: null,
+      waitingFor: [],
+      leaseState: "unknown",
+      leaseEpoch: null,
+      leaseHolder: null,
+      leaseExpiresAt: null,
+      leaseTruncated: false,
+      reconciliation,
+      reconciliationReason,
+      latestHistorySeq: null,
+    });
+    const data: PaSyncStatusDto = {
+      ...EMPTY_SYNC,
+      sequence: 3,
+      tasks: [
+        task("task-cr", "cancel_requested", "pending", "task_in_progress"),
+        task("task-c", "cancelled", "failed", "terminal_failure"),
+        task("task-f", "failed", "failed", "terminal_failure"),
+      ],
+      counts: { reconciled: 0, pending: 1, unknown: 0, failed: 2 },
+    };
+    render(
+      <PaReconciliationView
+        briefState={{ status: "ok", data: PA_BRIEF }}
+        projectsState={{ status: "ok", data: PA_PROJECTS }}
+        syncStatusState={{ status: "ok", data }}
+      />,
+    );
+
+    const requested = screen.getByTestId("pa-sync-task-task-cr-status");
+    expect(requested).toHaveTextContent("cancel_requested（取消请求中，尚未确认取消）");
+    expect(requested).not.toHaveTextContent("已取消");
+    expect(requested).not.toHaveTextContent("同步失败");
+    const cancelled = screen.getByTestId("pa-sync-task-task-c-status");
+    expect(cancelled).toHaveTextContent("cancelled（已取消）");
+    expect(cancelled).not.toHaveTextContent("取消请求中");
+    expect(cancelled).not.toHaveTextContent("同步失败");
+    const failed = screen.getByTestId("pa-sync-task-task-f-status");
+    expect(failed).toHaveTextContent("failed（同步失败）");
+    expect(failed).not.toHaveTextContent("取消请求中");
+    expect(failed).not.toHaveTextContent("已取消");
+    expect(screen.getByTestId("pa-sync-task-task-cr-reconciliation")).toHaveTextContent(
+      "pending（待对账）",
+    );
+    expect(screen.getByTestId("pa-sync-task-task-c-reconciliation")).toHaveTextContent(
+      "failed（终态已取消）",
+    );
+    expect(screen.getByTestId("pa-sync-task-task-f-reconciliation")).toHaveTextContent(
+      "failed（同步失败）",
+    );
+    expect(screen.getByTestId("pa-sync-counts")).toHaveTextContent("按 status 区分");
+    expect(formatSyncTaskStatus("cancel_requested")).toBe(
+      "cancel_requested（取消请求中，尚未确认取消）",
+    );
+    expect(syncTaskStatusLabel("cancelled")).toBe("已取消");
+    expect(syncTaskStatusLabel("failed")).toBe("同步失败");
+    expect(syncTaskStatusLabel("invented")).toBeNull();
+    expect(formatSyncTaskStatus("invented")).toBe("invented");
+    expect(reconciliationLabel("failed", "cancelled")).toBe("终态已取消");
+    expect(reconciliationLabel("failed", "failed")).toBe("同步失败");
+    expect(reconciliationLabel("failed", "invented")).toBe("终态失败（原始状态未知）");
   });
 
   it("degrades unexpected enum values and mistyped fields to unknown", () => {
@@ -298,6 +387,64 @@ describe("notification derivation and scope isolation", () => {
 
     const noScope = filterNotificationsForScope(all, null);
     expect(noScope.map((item) => item.id)).toEqual(["pa-sync-task:task-global:2:unknown"]);
+  });
+
+  it("keeps cancel_requested, cancelled and failed notifications distinct", () => {
+    const task = (
+      taskId: string,
+      status: string,
+      reconciliation: PaSyncStatusDto["tasks"][number]["reconciliation"],
+      reconciliationReason: string,
+    ): PaSyncStatusDto["tasks"][number] => ({
+      taskId,
+      goalId: "goal-1",
+      title: taskId,
+      owner: "codex",
+      status,
+      version: 1,
+      delegationSystem: "sf",
+      delegationFactoryId: "factory-a",
+      delegationProjectId: "proj-a",
+      exception: null,
+      observedAt: null,
+      waitingFor: [],
+      leaseState: "unknown",
+      leaseEpoch: null,
+      leaseHolder: null,
+      leaseExpiresAt: null,
+      leaseTruncated: false,
+      reconciliation,
+      reconciliationReason,
+      latestHistorySeq: null,
+    });
+    const data: PaSyncStatusDto = {
+      ...EMPTY_SYNC,
+      sequence: 3,
+      tasks: [
+        task("task-cr", "cancel_requested", "pending", "task_in_progress"),
+        task("task-c", "cancelled", "failed", "terminal_failure"),
+        task("task-f", "failed", "failed", "terminal_failure"),
+      ],
+      counts: { reconciled: 0, pending: 1, unknown: 0, failed: 2 },
+    };
+    const items = derive({ paSyncState: { status: "ok", data } });
+    const requested = items.find(
+      (item) => item.id === "pa-sync-task:task-cr:0:cancel_requested",
+    );
+    expect(requested?.title).toBe("任务取消请求中（尚未确认取消）");
+    expect(requested?.title).not.toContain("任务已取消");
+    expect(requested?.title).not.toContain("同步失败");
+    expect(requested?.detail).toContain("status=cancel_requested");
+    expect(requested?.detail).toContain("尚未确认取消");
+    const cancelled = items.find((item) => item.id === "pa-sync-task:task-c:1:cancelled");
+    expect(cancelled?.title).toBe("任务已取消");
+    expect(cancelled?.title).not.toContain("取消请求中");
+    expect(cancelled?.title).not.toContain("同步失败");
+    expect(cancelled?.detail).toContain("status=cancelled");
+    const failed = items.find((item) => item.id === "pa-sync-task:task-f:2:failed");
+    expect(failed?.title).toBe("任务同步失败");
+    expect(failed?.title).not.toContain("取消");
+    expect(failed?.detail).toContain("status=failed");
   });
 
   it("surfaces source errors, gaps, stale brief and malformed payloads honestly", () => {
