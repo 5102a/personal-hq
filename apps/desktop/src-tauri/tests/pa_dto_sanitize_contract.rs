@@ -107,7 +107,7 @@ fn every_outward_string_field_and_array_is_sanitized_at_the_dto_boundary() {
 
         let task = serde_json::to_value(PaTaskDto::from(PaTask {
             id: raw.clone(),
-            goal_id: raw.clone(),
+            goal_id: Some(raw.clone()),
             title: raw.clone(),
             owner: raw.clone(),
             depends_on: vec![raw.clone(), "t0".to_owned()],
@@ -221,7 +221,7 @@ fn normal_business_identifiers_and_timestamps_are_preserved() {
 
     let task = serde_json::to_value(PaTaskDto::from(PaTask {
         id: "task_1".to_owned(),
-        goal_id: "goal_main".to_owned(),
+        goal_id: Some("goal_main".to_owned()),
         title: "Task".to_owned(),
         owner: "hq".to_owned(),
         depends_on: vec!["task_0".to_owned()],

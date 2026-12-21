@@ -445,7 +445,7 @@ impl From<pa_client::PaDecision> for PaDecisionDto {
 #[serde(rename_all = "camelCase")]
 pub struct PaTaskDto {
     pub id: String,
-    pub goal_id: String,
+    pub goal_id: Option<String>,
     pub title: String,
     pub owner: String,
     pub depends_on: Vec<String>,
@@ -463,7 +463,7 @@ impl From<pa_client::PaTask> for PaTaskDto {
     fn from(task: pa_client::PaTask) -> Self {
         Self {
             id: sanitize_text(&task.id),
-            goal_id: sanitize_text(&task.goal_id),
+            goal_id: sanitize_optional_text(task.goal_id),
             title: sanitize_text(&task.title),
             owner: sanitize_text(&task.owner),
             depends_on: sanitize_string_list(task.depends_on),
@@ -667,6 +667,134 @@ async fn pa_get_projects(
         .projects()
         .await
         .map(PaProjectsDto::from)
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
+async fn pa_goal_workspace(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .goal_workspace()
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
+async fn pa_get_operating_view(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .operating_view()
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
+async fn pa_adjustment_execution(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .adjustment_execution()
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
+async fn pa_goal_draft(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+    text: String,
+    decider: String,
+    goal_id: Option<String>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .goal_draft(&pa_client::PaGoalDraftRequest {
+            text,
+            decider,
+            goal_id,
+        })
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
+async fn pa_goal_revise_confirm(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+    goal_id: String,
+    text: String,
+    decider: String,
+    idempotency_key: String,
+    confirm_digest: String,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .goal_revise_confirm(&pa_client::PaGoalReviseConfirmRequest {
+            goal_id,
+            text,
+            decider,
+            idempotency_key,
+            confirm_digest,
+        })
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
+async fn pa_goal_proposal_preview(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+    goal_id: String,
+    text: String,
+    decider: String,
+    proposal_id: Option<String>,
+    acceptance_change: Option<String>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .goal_proposal_preview(&pa_client::PaGoalProposalPreviewRequest {
+            goal_id,
+            text,
+            decider,
+            proposal_id,
+            acceptance_change,
+        })
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
+async fn pa_goal_proposal_confirm(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+    goal_id: String,
+    text: String,
+    decider: String,
+    idempotency_key: String,
+    confirm_digest: String,
+    proposal_id: Option<String>,
+    acceptance_change: Option<String>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .goal_proposal_confirm(&pa_client::PaGoalProposalConfirmRequest {
+            goal_id,
+            text,
+            decider,
+            idempotency_key,
+            confirm_digest,
+            proposal_id,
+            acceptance_change,
+        })
+        .await
         .map_err(IpcCommandError::from_pa)
 }
 
@@ -980,12 +1108,23 @@ macro_rules! registered_ipc_handler {
             desktop_window_hide,
             desktop_app_quit,
             // M1-04b read-only surface: PA brief/history/projects, AD Hub probe,
-            // desktop.sqlite status. No write/mutation command is registered.
+            // desktop.sqlite status.
             pa_get_brief,
             pa_get_history,
             pa_get_projects,
+            // KR1.5 read-only operating home + goal tree (B1/B2).
+            pa_get_operating_view,
+            // KR1.6 read-only C2 three-state adjustment verification.
+            pa_adjustment_execution,
             // M2-04 read-only PA sync reconciliation snapshot.
             pa_get_sync_status,
+            // A1/C1 goal revisions + direction adjustment: draft/preview/workspace
+            // are read-only; confirm commands are explicit, digest-gated writes.
+            pa_goal_workspace,
+            pa_goal_draft,
+            pa_goal_revise_confirm,
+            pa_goal_proposal_preview,
+            pa_goal_proposal_confirm,
             ad_probe_hub,
             desktop_get_db_status,
             // M2-01 controlled write surface: two-step preflight + confirm.
@@ -1944,14 +2083,53 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 18] = [
+        let commands: [(&str, serde_json::Value); 25] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
             ("pa_get_brief", json!({})),
             ("pa_get_history", json!({"after": 0})),
             ("pa_get_projects", json!({})),
+            ("pa_get_operating_view", json!({})),
+            ("pa_adjustment_execution", json!({})),
             ("pa_get_sync_status", json!({})),
+            ("pa_goal_workspace", json!({})),
+            (
+                "pa_goal_draft",
+                json!({"text": "x", "decider": "user-synthetic", "goalId": null}),
+            ),
+            (
+                "pa_goal_revise_confirm",
+                json!({
+                    "goalId": "g1",
+                    "text": "x",
+                    "decider": "user-synthetic",
+                    "idempotencyKey": "rev-1",
+                    "confirmDigest": "a".repeat(64)
+                }),
+            ),
+            (
+                "pa_goal_proposal_preview",
+                json!({
+                    "goalId": "g1",
+                    "text": "x",
+                    "decider": "user-synthetic",
+                    "proposalId": null,
+                    "acceptanceChange": null
+                }),
+            ),
+            (
+                "pa_goal_proposal_confirm",
+                json!({
+                    "goalId": "g1",
+                    "text": "x",
+                    "decider": "user-synthetic",
+                    "idempotencyKey": "dir-1",
+                    "confirmDigest": "a".repeat(64),
+                    "proposalId": null,
+                    "acceptanceChange": null
+                }),
+            ),
             ("ad_probe_hub", json!({})),
             ("desktop_get_db_status", json!({})),
             (
@@ -2383,6 +2561,450 @@ exit /b !PHQ_EXIT_CODE!\r\n";
                     "detectedNode": "v24.11.0"
                 }))
             );
+        }
+
+        #[test]
+        fn pa_goal_ipc_commands_round_trip_draft_preview_and_confirm() {
+            let (directory, host) = fixture();
+            let root = directory.path();
+            let app = mock_ipc_app(host);
+            let window = mock_window(&app, "main");
+            std::fs::write(root.join("version.txt"), "v24.12.0\r\n").expect("version");
+
+            let revision_doc = |revision: u64, previous: Option<u64>, title: &str, source: &str| {
+                json!({
+                    "id": "goal-1",
+                    "revision": revision,
+                    "previousRevision": previous,
+                    "title": title,
+                    "owner": "owner-a",
+                    "acceptance": "Original acceptance",
+                    "priority": 1,
+                    "constraints": ["c1"],
+                    "decider": "user-synthetic",
+                    "source": source,
+                    "recordedAt": "2026-01-01T00:00:00Z"
+                })
+            };
+            let rev1 = revision_doc(1, None, "Synthetic goal", "goal_record");
+            let rev2 = revision_doc(2, Some(1), "Synthetic goal", "natural_language_draft");
+            let workspace = json!({
+                "goals": [{
+                    "id": "goal-1",
+                    "revision": 1,
+                    "previousRevision": null,
+                    "title": "Synthetic goal",
+                    "owner": "owner-a",
+                    "acceptance": "Original acceptance",
+                    "priority": 1,
+                    "constraints": ["c1"],
+                    "decider": "hq",
+                    "source": "goal_record",
+                    "recordedAt": "2026-01-01T00:00:00Z",
+                    "revisions": [rev1],
+                    "adjustments": []
+                }]
+            });
+            std::fs::write(root.join("stdout.txt"), workspace.to_string()).expect("workspace");
+            let workspace = invoke_ipc(&window, "pa_goal_workspace", json!({})).expect("workspace");
+            assert_eq!(workspace["goals"][0]["revision"], 1);
+            assert_eq!(
+                workspace["goals"][0]["revisions"].as_array().map(Vec::len),
+                Some(1)
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                "{\"op\":\"goalWorkspace\"}"
+            );
+
+            let answer = |extra: Value| {
+                let mut answer = json!({
+                    "status": "unknown",
+                    "sourceRefs": [],
+                    "sources": []
+                });
+                for (key, value) in extra.as_object().expect("object") {
+                    answer
+                        .as_object_mut()
+                        .expect("object")
+                        .insert(key.clone(), value.clone());
+                }
+                answer
+            };
+            let operating = json!({
+                "schema": "pa-operating-view/v1",
+                "origin": "unknown",
+                "home": {
+                    "origin": "unknown",
+                    "currentGoal": answer(json!({
+                        "goalId": null,
+                        "title": "Bearer synthetic-operating-secret",
+                        "owner": null
+                    })),
+                    "focusDelivery": answer(json!({
+                        "focusId": null, "taskId": null, "title": null, "owner": null
+                    })),
+                    "progressEvidence": answer(json!({ "items": [] })),
+                    "blocker": answer(json!({
+                        "blockerId": null, "title": null, "blocks": null, "owner": null
+                    })),
+                    "nextStep": answer(json!({ "text": null })),
+                    "owner": answer(json!({ "owners": [] })),
+                    "pendingDecision": answer(json!({
+                        "decisionId": null, "title": null, "sourceRef": null
+                    })),
+                    "staleSources": []
+                },
+                "tree": {
+                    "origin": "unknown",
+                    "goals": [],
+                    "unassignedTasks": [],
+                    "associations": {
+                        "strategy": "project_scoped_stable_id",
+                        "unique": [],
+                        "duplicateReferences": 0
+                    },
+                    "exceptions": [],
+                    "counts": {
+                        "goals": 0, "projects": 0, "keyResults": 0, "acceptanceItems": 0,
+                        "tasks": 0, "artifacts": 0, "unassigned": 0,
+                        "uniqueAssociations": 0, "duplicateReferences": 0
+                    }
+                }
+            });
+            std::fs::write(root.join("stdout.txt"), operating.to_string()).expect("operating view");
+            let operating_view =
+                invoke_ipc(&window, "pa_get_operating_view", json!({})).expect("operating view");
+            assert_eq!(operating_view["schema"], "pa-operating-view/v1");
+            assert!(
+                !operating_view
+                    .to_string()
+                    .contains("synthetic-operating-secret"),
+                "operating view secrets must be redacted at the IPC boundary"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                "{\"op\":\"operatingView\"}"
+            );
+
+            let execution = json!({
+                "schema": "pa-adjustment-execution/v1",
+                "origin": "synthetic",
+                "writeInterface": [{
+                    "channel": "delivery", "state": "available", "available": true,
+                    "reason": null, "checkedAt": "2026-12-21T00:00:00Z",
+                    "sourceRef": "source-interface-synthetic", "origin": "synthetic"
+                }, {
+                    "channel": "order_update", "state": "available", "available": true,
+                    "reason": null, "checkedAt": "2026-12-21T00:00:00Z",
+                    "sourceRef": "source-interface-synthetic", "origin": "synthetic"
+                }, {
+                    "channel": "execution", "state": "available", "available": true,
+                    "reason": null, "checkedAt": "2026-12-21T00:00:00Z",
+                    "sourceRef": "source-interface-synthetic", "origin": "synthetic"
+                }],
+                "items": [{
+                    "adjustmentId": "adj-synthetic", "goalId": "goal-1",
+                    "goalTitle": "Bearer synthetic-adjustment-secret",
+                    "decider": "user-synthetic", "decidedAt": "2026-12-21T00:00:00Z",
+                    "confirmationKind": "recorded", "baseRevision": 1, "resultRevision": 2,
+                    "origin": "synthetic",
+                    "delivered": {
+                        "state": "verified", "verified": true,
+                        "receipt": {
+                            "id": "delivery-receipt", "recipient": "owner-synthetic",
+                            "deliveredAt": "2026-12-21T00:01:00Z",
+                            "sourceRef": "source-delivery-synthetic", "origin": "synthetic"
+                        },
+                        "reason": null
+                    },
+                    "orderUpdated": {
+                        "state": "verified", "verified": true,
+                        "update": {
+                            "id": "update-receipt",
+                            "before": {
+                                "title": "目标", "owner": "owner-synthetic", "acceptance": "验收",
+                                "priority": 10, "constraints": ["c1"]
+                            },
+                            "after": {
+                                "title": "目标", "owner": "owner-synthetic", "acceptance": "验收",
+                                "priority": 10, "constraints": ["c1", "c2"], "priorityNote": "优先"
+                            },
+                            "changedFields": ["constraints", "priorityNote"],
+                            "updatedAt": "2026-12-21T00:02:00Z", "decider": "user-synthetic",
+                            "sourceRef": "source-update-synthetic",
+                            "beforeRevision": 1, "afterRevision": 2, "origin": "synthetic"
+                        },
+                        "reason": null
+                    },
+                    "execution": {
+                        "state": "verified", "verified": true,
+                        "receipt": {
+                            "id": "exec-receipt", "taskId": "task-synthetic", "taskTitle": "任务",
+                            "owner": "worker-synthetic", "plan": "计划", "status": "accepted",
+                            "acceptedAt": "2026-12-21T00:03:00Z",
+                            "sourceRef": "source-exec-synthetic", "origin": "synthetic"
+                        },
+                        "reason": null
+                    },
+                    "pendingSync": { "pending": false, "reasons": [] }
+                }],
+                "counts": {
+                    "adjustments": 1, "delivered": 1, "orderUpdated": 1,
+                    "executionVerified": 1, "pendingSync": 0
+                },
+                "exceptions": []
+            });
+            std::fs::write(root.join("stdout.txt"), execution.to_string()).expect("execution");
+            let execution =
+                invoke_ipc(&window, "pa_adjustment_execution", json!({})).expect("execution view");
+            assert_eq!(execution["schema"], "pa-adjustment-execution/v1");
+            assert_eq!(execution["counts"]["executionVerified"], 1);
+            assert_eq!(execution["items"][0]["delivered"]["verified"], json!(true));
+            assert!(
+                !execution
+                    .to_string()
+                    .contains("synthetic-adjustment-secret"),
+                "adjustment execution secrets must be redacted at the IPC boundary"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                "{\"op\":\"adjustmentExecution\"}"
+            );
+
+            let digest = "a".repeat(64);
+            let diff = json!({
+                "changedFields": ["constraints"],
+                "unchangedFields": ["priorityNote", "title", "owner", "acceptance", "priority"],
+                "diffLines": ["constraints +1"],
+                "title": { "before": "Goal One", "after": "Goal One", "changed": false },
+                "owner": { "before": "owner-a", "after": "owner-a", "changed": false },
+                "acceptance": { "before": "Acceptance", "after": "Acceptance", "changed": false },
+                "priority": { "before": 1, "after": 1, "changed": false },
+                "priorityNote": { "before": null, "after": null, "changed": false },
+                "constraints": {
+                    "before": ["c1"],
+                    "after": ["c1", "c2"],
+                    "added": ["c2"],
+                    "removed": [],
+                    "changed": true
+                }
+            });
+            let draft_doc = json!({
+                "kind": "draft",
+                "goalId": "goal-1",
+                "baseRevision": 1,
+                "proposedRevision": 2,
+                "noChange": false,
+                "draft": {
+                    "id": "goal-1",
+                    "title": "Bearer synthetic-draft-secret",
+                    "owner": "owner-a",
+                    "acceptance": "Original acceptance",
+                    "priority": 1,
+                    "constraints": ["c1", "c2"],
+                    "decider": "user-synthetic",
+                    "source": "natural_language_draft"
+                },
+                "diff": diff,
+                "diffLines": ["constraints +1"],
+                "confirmDigest": digest
+            });
+            std::fs::write(root.join("stdout.txt"), draft_doc.to_string()).expect("draft");
+            let draft = invoke_ipc(
+                &window,
+                "pa_goal_draft",
+                json!({
+                    "text": "Add constraint: do not interrupt in-flight tasks",
+                    "decider": "user-synthetic",
+                    "goalId": "goal-1"
+                }),
+            )
+            .expect("draft");
+            assert_eq!(draft["kind"], "draft");
+            assert_eq!(draft["confirmDigest"], digest);
+            assert!(!draft.to_string().contains("synthetic-draft-secret"));
+            let draft_stdin: Value = serde_json::from_str(
+                &std::fs::read_to_string(root.join("stdin.txt")).expect("stdin"),
+            )
+            .expect("stdin json");
+            assert_eq!(draft_stdin["op"], "goalDraft");
+            assert_eq!(draft_stdin["goalId"], "goal-1");
+            assert!(draft_stdin.get("confirmDigest").is_none());
+
+            let revised_doc = json!({
+                "kind": "revised",
+                "goalId": "goal-1",
+                "revision": 2,
+                "previousRevision": 1,
+                "adjustmentId": "adj-1",
+                "decider": "user-synthetic",
+                "source": "natural_language_draft",
+                "recordedAt": "2026-01-01T00:00:01Z",
+                "replayed": false,
+                "revisionData": rev2,
+                "draft": draft_doc["draft"],
+                "diff": diff,
+                "diffLines": ["constraints +1"]
+            });
+            std::fs::write(root.join("stdout.txt"), revised_doc.to_string()).expect("revised");
+            let revised = invoke_ipc(
+                &window,
+                "pa_goal_revise_confirm",
+                json!({
+                    "goalId": "goal-1",
+                    "text": "Add constraint: do not interrupt in-flight tasks",
+                    "decider": "user-synthetic",
+                    "idempotencyKey": "rev-1",
+                    "confirmDigest": digest
+                }),
+            )
+            .expect("revise confirm");
+            assert_eq!(revised["kind"], "revised");
+            assert_eq!(revised["revision"], 2);
+            let revised_stdin: Value = serde_json::from_str(
+                &std::fs::read_to_string(root.join("stdin.txt")).expect("stdin"),
+            )
+            .expect("stdin json");
+            assert_eq!(revised_stdin["op"], "goalReviseConfirm");
+            assert_eq!(revised_stdin["confirmDigest"], digest);
+            assert_eq!(revised_stdin["idempotencyKey"], "rev-1");
+
+            let preserved = json!({
+                "core": "core: local AV + later AD stream",
+                "items": ["core: local AV + later AD stream", "original acceptance kept"],
+                "originalAcceptance": "Original acceptance",
+                "originalAcceptanceRef": "goal-1@1",
+                "acceptance": {
+                    "original": "Original acceptance",
+                    "proposed": "Original acceptance",
+                    "originalRef": "goal-1@1",
+                    "changed": false
+                }
+            });
+            let affected = json!([{
+                "objectId": "goal-1",
+                "objectType": "goal",
+                "effect": "adjust",
+                "impact": "continue local AV first"
+            }]);
+            let preview_digest = "b".repeat(64);
+            let preview_doc = json!({
+                "kind": "preview",
+                "proposalId": "prop-1",
+                "goalId": "goal-1",
+                "baseRevision": 1,
+                "decider": "user-synthetic",
+                "text": "Local AV first, defer AD stream",
+                "continue": ["pico-local-av"],
+                "pause": ["ad-stream-wait-new-sdk"],
+                "keepOriginalOrder": ["pico-local-av keep order"],
+                "resumeCondition": ["new AD SDK ready"],
+                "preserved": preserved,
+                "affected": affected,
+                "unaffected": ["pico-local-av completed", "original acceptance"],
+                "onBack": "plan unchanged",
+                "acceptanceChange": null,
+                "proposed": {
+                    "title": "Synthetic goal",
+                    "owner": "owner-a",
+                    "acceptance": "Original acceptance",
+                    "priority": 1,
+                    "constraints": ["c1", "c2"]
+                },
+                "noChange": false,
+                "confirmDigest": preview_digest
+            });
+            std::fs::write(root.join("stdout.txt"), preview_doc.to_string()).expect("preview");
+            let preview = invoke_ipc(
+                &window,
+                "pa_goal_proposal_preview",
+                json!({
+                    "goalId": "goal-1",
+                    "text": "Local AV first, defer AD stream",
+                    "decider": "user-synthetic",
+                    "proposalId": null,
+                    "acceptanceChange": null
+                }),
+            )
+            .expect("preview");
+            assert_eq!(preview["kind"], "preview");
+            assert_eq!(preview["continue"], json!(["pico-local-av"]));
+            assert_eq!(preview["confirmDigest"], preview_digest);
+            let preview_stdin: Value = serde_json::from_str(
+                &std::fs::read_to_string(root.join("stdin.txt")).expect("stdin"),
+            )
+            .expect("stdin json");
+            assert_eq!(preview_stdin["op"], "goalProposalPreview");
+            assert!(preview_stdin.get("confirmDigest").is_none());
+
+            let revision = revision_doc(2, Some(1), "Synthetic goal", "direction_adjustment");
+            let recorded_doc = json!({
+                "kind": "recorded",
+                "adjustmentId": "adj-2",
+                "proposalId": "prop-1",
+                "goalId": "goal-1",
+                "baseRevision": 1,
+                "resultRevision": 2,
+                "previousRevision": 1,
+                "decider": "user-synthetic",
+                "decidedAt": "2026-01-01T00:00:02Z",
+                "recorded": ["impact", "decider user-synthetic", "decided at"],
+                "affected": affected,
+                "unaffected": ["pico-local-av completed", "original acceptance"],
+                "continue": ["pico-local-av"],
+                "pause": ["ad-stream-wait-new-sdk"],
+                "keepOriginalOrder": ["pico-local-av keep order"],
+                "resumeCondition": ["new AD SDK ready"],
+                "preserved": preserved,
+                "acceptanceChange": null,
+                "originalAcceptanceRef": "goal-1@1",
+                "onBack": "plan unchanged",
+                "replayed": false,
+                "revision": revision
+            });
+            std::fs::write(root.join("stdout.txt"), recorded_doc.to_string()).expect("recorded");
+            let recorded = invoke_ipc(
+                &window,
+                "pa_goal_proposal_confirm",
+                json!({
+                    "goalId": "goal-1",
+                    "text": "Local AV first, defer AD stream",
+                    "decider": "user-synthetic",
+                    "idempotencyKey": "dir-1",
+                    "confirmDigest": preview_digest,
+                    "proposalId": "prop-1",
+                    "acceptanceChange": null
+                }),
+            )
+            .expect("proposal confirm");
+            assert_eq!(recorded["kind"], "recorded");
+            assert_eq!(recorded["resultRevision"], 2);
+            let recorded_stdin: Value = serde_json::from_str(
+                &std::fs::read_to_string(root.join("stdin.txt")).expect("stdin"),
+            )
+            .expect("stdin json");
+            assert_eq!(recorded_stdin["op"], "goalProposalConfirm");
+            assert_eq!(recorded_stdin["confirmDigest"], preview_digest);
+            assert_eq!(recorded_stdin["proposalId"], "prop-1");
+
+            let error = invoke_ipc(
+                &window,
+                "pa_goal_draft",
+                json!({
+                    "text": "x",
+                    "decider": "bad decider",
+                    "goalId": null
+                }),
+            )
+            .expect_err("invalid request must fail before spawn");
+            assert_eq!(error, json!({"code": "PA_REQUEST_INVALID"}));
         }
 
         /// End-to-end IPC boundary proof: the mock Tauri runtime, the fake Node

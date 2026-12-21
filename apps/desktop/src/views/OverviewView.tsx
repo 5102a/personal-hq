@@ -1,5 +1,9 @@
 import { StatePanel } from "../components/StatePanel";
-import type { DesktopSkeletonStatus, IpcErrorPresentation } from "../ipc";
+import type {
+  DesktopSkeletonStatus,
+  IpcErrorPresentation,
+  PaOperatingViewDto,
+} from "../ipc";
 import { gateOnHost, type ViewState } from "./data/state";
 import { formatUnknown } from "./format";
 import {
@@ -7,8 +11,10 @@ import {
   useDbStatusQuery,
   useHostConnection,
   usePaBriefQuery,
+  usePaOperatingViewQuery,
   usePaProjectsQuery,
 } from "./hooks/useRegisteredSources";
+import { OperatingHomeCard } from "./OperatingPanels";
 
 export interface ReachabilityItem {
   readonly key: string;
@@ -28,6 +34,8 @@ export interface OverviewViewProps {
   readonly offline: boolean;
   readonly onRetryHost?: () => void;
   readonly onRetryErrors?: () => void;
+  readonly operatingState?: ViewState<PaOperatingViewDto>;
+  readonly onRetryOperating?: () => void;
 }
 
 export function OverviewView({
@@ -37,6 +45,8 @@ export function OverviewView({
   offline,
   onRetryHost,
   onRetryErrors,
+  operatingState,
+  onRetryOperating,
 }: OverviewViewProps) {
   return (
     <div className="hq-view" data-testid="overview-view">
@@ -53,6 +63,10 @@ export function OverviewView({
           降级只读：{recentErrors.length} 个只读来源不可用或阻断，详见下方最近错误。
         </div>
       ) : null}
+
+      {operatingState !== undefined && (
+        <OperatingHomeCard state={operatingState} onRetry={onRetryOperating} />
+      )}
 
       <section className="hq-wb-card" data-testid="overview-host-card">
         <h3 className="hq-wb-card-title">宿主状态</h3>
@@ -128,6 +142,7 @@ export function OverviewView({
 export default function OverviewSection() {
   const host = useHostConnection();
   const paBriefQuery = usePaBriefQuery(host.connected);
+  const paOperatingQuery = usePaOperatingViewQuery(host.connected);
   const paProjectsQuery = usePaProjectsQuery(host.connected);
   const adHubQuery = useAdHubQuery(host.connected);
   const dbQuery = useDbStatusQuery(host.connected);
@@ -142,6 +157,7 @@ export default function OverviewSection() {
   ];
 
   const paBriefState = gateOnHost(hostState, paBriefQuery);
+  const paOperatingState = gateOnHost(hostState, paOperatingQuery);
   const paProjectsState = gateOnHost(hostState, paProjectsQuery);
   const adHubState = gateOnHost(hostState, adHubQuery);
   const dbState = gateOnHost(hostState, dbQuery);
@@ -156,6 +172,7 @@ export default function OverviewSection() {
     }
   };
   collect("PA brief", paBriefState);
+  collect("PA 经营首页与目标树", paOperatingState);
   collect("PA 项目目录", paProjectsState);
   collect("AetherDesk Hub", adHubState);
   collect("desktop.sqlite", dbState);
@@ -170,10 +187,13 @@ export default function OverviewSection() {
       onRetryErrors={() => {
         void host.query.refetch();
         void paBriefQuery.refetch();
+        void paOperatingQuery.refetch();
         void paProjectsQuery.refetch();
         void adHubQuery.refetch();
         void dbQuery.refetch();
       }}
+      operatingState={paOperatingState}
+      onRetryOperating={() => void paOperatingQuery.refetch()}
     />
   );
 }

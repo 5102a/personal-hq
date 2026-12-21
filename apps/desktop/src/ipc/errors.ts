@@ -114,6 +114,14 @@ const ERROR_SPECS: Readonly<Record<string, ErrorSpec>> = {
     detail: "只读请求体超过宿主上限；不重放、不截断重试。",
     allowsManualRetry: false,
   },
+  PA_REQUEST_INVALID: {
+    kind: "blocked",
+    source: "host",
+    title: "PA 请求被阻断：字段校验失败",
+    detail:
+      "确认或草案请求字段在宿主侧预检失败（空文本、非法标识或摘要格式错误）；未启动 CLI、未写入。",
+    allowsManualRetry: false,
+  },
   PA_CLI_SPAWN_FAILED: {
     kind: "unavailable",
     source: "host",
@@ -167,7 +175,8 @@ const ERROR_SPECS: Readonly<Record<string, ErrorSpec>> = {
     kind: "blocked",
     source: "host",
     title: "PA 请求被拒绝",
-    detail: "CLI 返回白名单错误码；不自动重放，先对账。",
+    detail:
+      "CLI 返回白名单错误码（如 proposal_mismatch / idempotency_conflict / invalid_acceptance）；不自动重放，先对账。",
     allowsManualRetry: false,
   },
   PA_CLI_FAILED: {

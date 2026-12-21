@@ -69,7 +69,7 @@ export interface PaDecisionDto {
 /** `PaTaskDto`. */
 export interface PaTaskDto {
   readonly id: string;
-  readonly goalId: string;
+  readonly goalId: string | null;
   readonly title: string;
   readonly owner: string;
   readonly dependsOn: readonly string[];
@@ -123,6 +123,573 @@ export interface PaProjectsDto {
 }
 
 // ---------------------------------------------------------------------------
+// A1/C1 goal revisions + direction adjustment DTOs (`goal-adjustments.ts`)
+// ---------------------------------------------------------------------------
+
+/** Shared editable goal fields (PA `GoalFields`). */
+export interface PaGoalFieldsDto {
+  readonly title: string;
+  readonly owner: string;
+  readonly acceptance: string;
+  readonly priority: number;
+  readonly constraints: readonly string[];
+  readonly priorityNote?: string | null;
+}
+
+/** One append-only goal revision (`GoalRevision`). */
+export interface PaGoalRevisionDto extends PaGoalFieldsDto {
+  readonly id: string;
+  readonly revision: number;
+  readonly previousRevision: number | null;
+  readonly decider: string;
+  readonly source: string;
+  readonly recordedAt: string | null;
+}
+
+/** One recorded revision/direction adjustment (`goal_adjustments` row). */
+export interface PaGoalAdjustmentDto {
+  readonly kind: string;
+  readonly goalId: string;
+  readonly baseRevision: number;
+  readonly resultRevision: number;
+  readonly decider: string;
+  readonly createdAt: string;
+  readonly result: JsonValue;
+}
+
+/** Current goal plus its full append-only revision/adjustment history. */
+export interface PaGoalWorkspaceGoalDto extends PaGoalRevisionDto {
+  readonly revisions: readonly PaGoalRevisionDto[];
+  readonly adjustments: readonly PaGoalAdjustmentDto[];
+}
+
+/** `pa_goal_workspace`. */
+export interface PaGoalWorkspaceDto {
+  readonly goals: readonly PaGoalWorkspaceGoalDto[];
+}
+
+// ---------------------------------------------------------------------------
+// KR1.5 read-only operating home + goal/OKR tree (`pa_get_operating_view`)
+// ---------------------------------------------------------------------------
+
+export type PaOperatingOriginDto = "synthetic" | "real" | "mixed" | "unknown";
+export type PaOperatingAnswerStatusDto = "known" | "stale" | "unknown";
+export type PaOperatingSourceStateDto = "fresh" | "stale" | "unreachable" | "unknown";
+
+export interface PaOperatingSourceSnapshotDto {
+  readonly id: string;
+  readonly found: boolean;
+  readonly label: string | null;
+  readonly kind: string | null;
+  readonly goalId: string | null;
+  readonly locator: string | null;
+  readonly state: PaOperatingSourceStateDto;
+  readonly lastCheckedAt: string | null;
+  readonly synthetic: boolean | null;
+  readonly origin: "synthetic" | "real" | "unknown";
+}
+
+interface PaOperatingAnswerBaseDto {
+  readonly status: PaOperatingAnswerStatusDto;
+  readonly sourceRefs: readonly string[];
+  readonly sources: readonly PaOperatingSourceSnapshotDto[];
+}
+
+export interface PaOperatingHomeDto {
+  readonly origin: PaOperatingOriginDto;
+  readonly currentGoal: PaOperatingAnswerBaseDto & {
+    readonly goalId: string | null;
+    readonly title: string | null;
+    readonly owner: string | null;
+  };
+  readonly focusDelivery: PaOperatingAnswerBaseDto & {
+    readonly focusId: string | null;
+    readonly taskId: string | null;
+    readonly title: string | null;
+    readonly owner: string | null;
+  };
+  readonly progressEvidence: PaOperatingAnswerBaseDto & {
+    readonly items: readonly string[];
+  };
+  readonly blocker: PaOperatingAnswerBaseDto & {
+    readonly blockerId: string | null;
+    readonly title: string | null;
+    readonly blocks: string | null;
+    readonly owner: string | null;
+  };
+  readonly nextStep: PaOperatingAnswerBaseDto & { readonly text: string | null };
+  readonly owner: PaOperatingAnswerBaseDto & {
+    readonly owners: readonly {
+      readonly owner: string;
+      readonly roles: readonly string[];
+      readonly sourceRefs: readonly string[];
+    }[];
+  };
+  readonly pendingDecision: PaOperatingAnswerBaseDto & {
+    readonly decisionId: string | null;
+    readonly title: string | null;
+    readonly sourceRef: string | null;
+  };
+  readonly staleSources: readonly PaOperatingSourceSnapshotDto[];
+}
+
+export interface PaOperatingTaskArtifactDto {
+  readonly id: string;
+  readonly kind: string;
+  readonly identity: string;
+  readonly synthetic: boolean;
+}
+
+export interface PaOperatingTreeTaskDto {
+  readonly identity: string;
+  readonly id: string;
+  readonly title: string;
+  readonly owner: string;
+  readonly status: string;
+  readonly goalId: string | null;
+  readonly projectId: string | null;
+  readonly keyResultId: string | null;
+  readonly dependsOn: readonly string[];
+  readonly artifactRefs: readonly string[];
+  readonly artifacts: readonly PaOperatingTaskArtifactDto[];
+  readonly synthetic: boolean;
+}
+
+export interface PaOperatingAcceptanceDto {
+  readonly id: string;
+  readonly title: string;
+  readonly keyResultId: string;
+  readonly tasks: readonly PaOperatingTreeTaskDto[];
+}
+
+export interface PaOperatingKeyResultDto {
+  readonly id: string;
+  readonly title: string;
+  readonly projectId: string;
+  readonly acceptance: PaOperatingAcceptanceDto;
+  readonly synthetic: boolean;
+}
+
+export interface PaOperatingProjectDto {
+  readonly identity: string;
+  readonly id: string;
+  readonly goalId: string;
+  readonly title: string;
+  readonly owner: string;
+  readonly keyResults: readonly PaOperatingKeyResultDto[];
+  readonly unlinkedTasks: readonly PaOperatingTreeTaskDto[];
+  readonly synthetic: boolean;
+}
+
+export interface PaOperatingGoalDto {
+  readonly id: string;
+  readonly title: string;
+  readonly owner: string;
+  readonly priority: number;
+  readonly revision: number;
+  readonly projects: readonly PaOperatingProjectDto[];
+  readonly unlinkedTasks: readonly PaOperatingTreeTaskDto[];
+}
+
+export interface PaOperatingUnassignedTaskDto extends PaOperatingTreeTaskDto {
+  readonly reason: "unassigned_goal";
+}
+
+export interface PaOperatingAssociationDto {
+  readonly identity: string;
+  readonly projectId: string | null;
+  readonly taskId: string;
+  readonly artifactId: string;
+  readonly occurrences: number;
+}
+
+export type PaOperatingExceptionKindDto =
+  | "unassigned_task"
+  | "duplicate_reference"
+  | "cross_project_same_title"
+  | "missing_artifact"
+  | "missing_task"
+  | "task_unknown_goal"
+  | "task_unknown_project"
+  | "task_unknown_key_result"
+  | "task_project_mismatch"
+  | "project_unknown_goal"
+  | "key_result_unknown_project";
+
+export interface PaOperatingExceptionDto {
+  readonly kind: PaOperatingExceptionKindDto;
+  readonly identity: string;
+  readonly message: string;
+  readonly taskId: string | null;
+  readonly artifactId: string | null;
+  readonly projectId: string | null;
+  readonly title: string | null;
+  readonly occurrences: number | null;
+  readonly identities: readonly string[];
+}
+
+export interface PaOperatingCountsDto {
+  readonly goals: number;
+  readonly projects: number;
+  readonly keyResults: number;
+  readonly acceptanceItems: number;
+  readonly tasks: number;
+  readonly artifacts: number;
+  readonly unassigned: number;
+  readonly uniqueAssociations: number;
+  readonly duplicateReferences: number;
+}
+
+export interface PaOperatingTreeDto {
+  readonly origin: PaOperatingOriginDto;
+  readonly goals: readonly PaOperatingGoalDto[];
+  readonly unassignedTasks: readonly PaOperatingUnassignedTaskDto[];
+  readonly associations: {
+    readonly strategy: "project_scoped_stable_id";
+    readonly unique: readonly PaOperatingAssociationDto[];
+    readonly duplicateReferences: number;
+  };
+  readonly exceptions: readonly PaOperatingExceptionDto[];
+  readonly counts: PaOperatingCountsDto;
+}
+
+export interface PaOperatingViewDto {
+  readonly schema: "pa-operating-view/v1";
+  readonly origin: PaOperatingOriginDto;
+  readonly home: PaOperatingHomeDto;
+  readonly tree: PaOperatingTreeDto;
+}
+
+// ---------------------------------------------------------------------------
+// KR1.6 C2 three-state adjustment execution verification
+// (`pa_adjustment_execution` / `pa-adjustment-execution/v1`)
+// ---------------------------------------------------------------------------
+
+export type PaAdjustmentRecordOriginDto = "synthetic" | "real" | "unknown";
+export type PaAdjustmentStageStateDto = "verified" | "pending_sync" | "unknown" | "error";
+export type PaAdjustmentWriteChannelDto = "delivery" | "order_update" | "execution";
+export type PaAdjustmentPendingReasonDto =
+  | "write_interface_unavailable"
+  | "write_interface_unknown"
+  | "delivery_receipt_missing"
+  | "order_update_receipt_missing"
+  | "execution_receipt_missing"
+  | "execution_acceptance_missing";
+export type PaAdjustmentErrorReasonDto =
+  | "recipient_not_owner"
+  | "goal_mismatch"
+  | "order_update_no_change"
+  | "order_update_revision_mismatch"
+  | "task_not_found"
+  | "task_owner_mismatch"
+  | "task_goal_mismatch"
+  | "execution_receipt_invalid";
+export type PaAdjustmentStageReasonDto =
+  | PaAdjustmentPendingReasonDto
+  | PaAdjustmentErrorReasonDto;
+export type PaAdjustmentExceptionKindDto =
+  | "unknown_adjustment"
+  | PaAdjustmentErrorReasonDto;
+
+export interface PaAdjustmentWriteInterfaceDto {
+  readonly channel: PaAdjustmentWriteChannelDto;
+  readonly state: "available" | "unavailable" | "unknown";
+  readonly available: boolean | null;
+  readonly reason: string | null;
+  readonly checkedAt: string | null;
+  readonly sourceRef: string | null;
+  readonly origin: PaAdjustmentRecordOriginDto;
+}
+
+export interface PaAdjustmentDeliveryReceiptDto {
+  readonly id: string;
+  readonly recipient: string;
+  readonly deliveredAt: string;
+  readonly sourceRef: string;
+  readonly origin: PaAdjustmentRecordOriginDto;
+}
+
+export interface PaAdjustmentOrderUpdateDto {
+  readonly id: string;
+  readonly before: PaGoalFieldsDto;
+  readonly after: PaGoalFieldsDto;
+  readonly changedFields: readonly string[];
+  readonly updatedAt: string;
+  readonly decider: string;
+  readonly sourceRef: string;
+  readonly beforeRevision: number | null;
+  readonly afterRevision: number | null;
+  readonly origin: PaAdjustmentRecordOriginDto;
+}
+
+export interface PaAdjustmentExecutionReceiptDto {
+  readonly id: string;
+  readonly taskId: string;
+  readonly taskTitle: string | null;
+  readonly owner: string;
+  readonly plan: string;
+  readonly status: "assigned" | "accepted" | "started";
+  readonly acceptedAt: string | null;
+  readonly sourceRef: string;
+  readonly origin: PaAdjustmentRecordOriginDto;
+}
+
+export interface PaAdjustmentDeliveryStageDto {
+  readonly state: PaAdjustmentStageStateDto;
+  readonly verified: boolean;
+  readonly receipt: PaAdjustmentDeliveryReceiptDto | null;
+  readonly reason: PaAdjustmentStageReasonDto | null;
+}
+
+export interface PaAdjustmentOrderUpdateStageDto {
+  readonly state: PaAdjustmentStageStateDto;
+  readonly verified: boolean;
+  readonly update: PaAdjustmentOrderUpdateDto | null;
+  readonly reason: PaAdjustmentStageReasonDto | null;
+}
+
+export interface PaAdjustmentExecutionStageDto {
+  readonly state: PaAdjustmentStageStateDto;
+  readonly verified: boolean;
+  readonly receipt: PaAdjustmentExecutionReceiptDto | null;
+  readonly reason: PaAdjustmentStageReasonDto | null;
+}
+
+export interface PaAdjustmentExecutionItemDto {
+  readonly adjustmentId: string;
+  readonly goalId: string;
+  readonly goalTitle: string | null;
+  readonly decider: string;
+  readonly decidedAt: string;
+  readonly confirmationKind: "recorded" | "unchanged";
+  readonly baseRevision: number;
+  readonly resultRevision: number;
+  readonly origin: PaOperatingOriginDto;
+  readonly delivered: PaAdjustmentDeliveryStageDto;
+  readonly orderUpdated: PaAdjustmentOrderUpdateStageDto;
+  readonly execution: PaAdjustmentExecutionStageDto;
+  readonly pendingSync: {
+    readonly pending: boolean;
+    readonly reasons: readonly PaAdjustmentPendingReasonDto[];
+  };
+}
+
+export interface PaAdjustmentExecutionExceptionDto {
+  readonly kind: PaAdjustmentExceptionKindDto;
+  readonly identity: string;
+  readonly message: string;
+  readonly adjustmentId: string | null;
+  readonly receiptId: string | null;
+}
+
+export interface PaAdjustmentExecutionCountsDto {
+  readonly adjustments: number;
+  readonly delivered: number;
+  readonly orderUpdated: number;
+  readonly executionVerified: number;
+  readonly pendingSync: number;
+}
+
+export interface PaAdjustmentExecutionDto {
+  readonly schema: "pa-adjustment-execution/v1";
+  readonly origin: PaOperatingOriginDto;
+  readonly writeInterface: readonly PaAdjustmentWriteInterfaceDto[];
+  readonly items: readonly PaAdjustmentExecutionItemDto[];
+  readonly counts: PaAdjustmentExecutionCountsDto;
+  readonly exceptions: readonly PaAdjustmentExecutionExceptionDto[];
+}
+
+/** One field diff (`GoalFieldDiff`). */
+export interface PaGoalFieldDiffDto {
+  readonly before: string | number | readonly string[] | null;
+  readonly after: string | number | readonly string[] | null;
+  readonly changed: boolean;
+}
+
+/** Structured goal diff (`GoalDiff`). */
+export interface PaGoalDiffDto {
+  readonly title: PaGoalFieldDiffDto;
+  readonly owner: PaGoalFieldDiffDto;
+  readonly acceptance: PaGoalFieldDiffDto;
+  readonly priority: PaGoalFieldDiffDto;
+  readonly constraints: {
+    readonly before: readonly string[];
+    readonly after: readonly string[];
+    readonly added: readonly string[];
+    readonly removed: readonly string[];
+    readonly changed: boolean;
+  };
+  readonly priorityNote: PaGoalFieldDiffDto;
+  readonly changedFields: readonly string[];
+  readonly unchangedFields: readonly string[];
+  readonly diffLines: readonly string[];
+}
+
+/** Clarification response: one question, zero writes. */
+export interface PaGoalClarifyDto {
+  readonly kind: "clarify";
+  readonly question: string;
+  readonly missing: string;
+  readonly goalId?: string;
+  readonly candidates?: readonly { readonly id: string; readonly title: string }[];
+}
+
+/** A1 read-only draft (`kind: "draft"`). */
+export interface PaGoalDraftDto {
+  readonly kind: "draft";
+  readonly goalId: string;
+  readonly baseRevision: number;
+  readonly proposedRevision: number;
+  readonly noChange: boolean;
+  readonly draft: PaGoalFieldsDto & {
+    readonly id: string;
+    readonly decider: string;
+    readonly source: string;
+  };
+  readonly diff: PaGoalDiffDto;
+  readonly diffLines: readonly string[];
+  readonly confirmDigest: string;
+}
+
+/** `pa_goal_draft` result. */
+export type PaGoalDraftResultDto = PaGoalClarifyDto | PaGoalDraftDto;
+
+/** `pa_goal_revise_confirm` result (append-only confirmation). */
+export interface PaGoalReviseConfirmDto {
+  readonly kind: "revised" | "unchanged";
+  readonly goalId: string;
+  readonly revision: number;
+  readonly previousRevision: number;
+  readonly adjustmentId: string;
+  readonly decider: string;
+  readonly source: string;
+  readonly recordedAt: string;
+  readonly diff: PaGoalDiffDto;
+  readonly diffLines: readonly string[];
+  readonly revisionData?: PaGoalRevisionDto;
+  readonly draft?: PaGoalFieldsDto & {
+    readonly id: string;
+    readonly decider: string;
+    readonly source: string;
+  };
+  readonly replayed: boolean;
+}
+
+/** Acceptance comparison; original acceptance stays referenced. */
+export interface PaGoalProposalAcceptanceDto {
+  readonly original: string;
+  readonly proposed: string;
+  readonly originalRef: string;
+  readonly changed: boolean;
+}
+
+/** What a direction adjustment preserves. */
+export interface PaGoalProposalPreservedDto {
+  readonly core: string;
+  readonly items: readonly string[];
+  readonly originalAcceptance: string;
+  readonly originalAcceptanceRef: string;
+  readonly acceptance: PaGoalProposalAcceptanceDto;
+}
+
+/** One affected object in a C1 preview. */
+export interface PaGoalProposalAffectedDto {
+  readonly objectId: string;
+  readonly objectType: "goal" | "task";
+  readonly effect: "adjust" | "continue" | "pause";
+  readonly impact: string;
+}
+
+/** C1 read-only preview (`kind: "preview"`). */
+export interface PaGoalProposalPreviewDto {
+  readonly kind: "preview";
+  readonly proposalId: string;
+  readonly goalId: string;
+  readonly baseRevision: number;
+  readonly decider: string;
+  readonly text: string;
+  readonly continue: readonly string[];
+  readonly pause: readonly string[];
+  readonly keepOriginalOrder: readonly string[];
+  readonly resumeCondition: readonly string[];
+  readonly preserved: PaGoalProposalPreservedDto;
+  readonly affected: readonly PaGoalProposalAffectedDto[];
+  readonly unaffected: readonly string[];
+  readonly onBack: string;
+  readonly acceptanceChange: PaGoalProposalAcceptanceDto | null;
+  readonly proposed: PaGoalFieldsDto;
+  readonly noChange: boolean;
+  readonly confirmDigest: string;
+}
+
+/** `pa_goal_proposal_preview` result. */
+export type PaGoalProposalPreviewResultDto =
+  | PaGoalClarifyDto
+  | PaGoalProposalPreviewDto;
+
+/** `pa_goal_proposal_confirm` result (append-only confirmation). */
+export interface PaGoalProposalConfirmDto {
+  readonly kind: "recorded" | "unchanged";
+  readonly adjustmentId: string;
+  readonly proposalId: string;
+  readonly goalId: string;
+  readonly baseRevision: number;
+  readonly resultRevision: number;
+  readonly previousRevision: number;
+  readonly decider: string;
+  readonly decidedAt: string;
+  readonly recorded: readonly string[];
+  readonly affected: readonly PaGoalProposalAffectedDto[];
+  readonly unaffected: readonly string[];
+  readonly continue: readonly string[];
+  readonly pause: readonly string[];
+  readonly keepOriginalOrder: readonly string[];
+  readonly resumeCondition: readonly string[];
+  readonly preserved: PaGoalProposalPreservedDto;
+  readonly acceptanceChange: PaGoalProposalAcceptanceDto | null;
+  readonly originalAcceptanceRef: string;
+  readonly onBack: string;
+  readonly replayed: boolean;
+  readonly revision: PaGoalRevisionDto;
+}
+
+/** Arguments for `pa_goal_draft`. */
+export interface PaGoalDraftArgs {
+  readonly text: string;
+  readonly decider: string;
+  readonly goalId?: string | null;
+}
+
+/** Arguments for `pa_goal_revise_confirm`. */
+export interface PaGoalReviseConfirmArgs {
+  readonly goalId: string;
+  readonly text: string;
+  readonly decider: string;
+  readonly idempotencyKey: string;
+  readonly confirmDigest: string;
+}
+
+/** Arguments for `pa_goal_proposal_preview`. */
+export interface PaGoalProposalPreviewArgs {
+  readonly goalId: string;
+  readonly text: string;
+  readonly decider: string;
+  readonly proposalId?: string | null;
+  readonly acceptanceChange?: string | null;
+}
+
+/** Arguments for `pa_goal_proposal_confirm`. */
+export interface PaGoalProposalConfirmArgs {
+  readonly goalId: string;
+  readonly text: string;
+  readonly decider: string;
+  readonly idempotencyKey: string;
+  readonly confirmDigest: string;
+  readonly proposalId?: string | null;
+  readonly acceptanceChange?: string | null;
+}
+
+// ---------------------------------------------------------------------------
 // M2-04 read-only PA sync / reconciliation DTOs (`pa_sync.rs`)
 // ---------------------------------------------------------------------------
 
@@ -132,7 +699,7 @@ export type PaSyncReconciliationState = "reconciled" | "pending" | "unknown" | "
 /** `PaSyncTaskDto` — one task joined with bounded history lease evidence. */
 export interface PaSyncTaskDto {
   readonly taskId: string;
-  readonly goalId: string;
+  readonly goalId: string | null;
   readonly title: string;
   readonly owner: string;
   readonly status: string;

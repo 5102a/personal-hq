@@ -8,8 +8,15 @@ import {
   desktopGetStatus,
   desktopWindowHide,
   isDesktopIpcError,
+  paGetAdjustmentExecution,
   paGetBrief,
+  paGetGoalWorkspace,
+  paGoalDraft,
+  paGoalProposalConfirm,
+  paGoalProposalPreview,
+  paGoalReviseConfirm,
   paGetHistory,
+  paGetOperatingView,
   paGetProjects,
   paGetSyncStatus,
   sfBotCatalog,
@@ -46,6 +53,38 @@ const CONFIRM_ARGS = {
   expectedSnapshot: null,
 };
 
+const PA_DRAFT_ARGS = {
+  text: "再加一条限制：不要中断已经在制的任务",
+  decider: "user-synthetic",
+  goalId: "goal-1",
+};
+
+const PA_REVISE_CONFIRM_ARGS = {
+  goalId: "goal-1",
+  text: PA_DRAFT_ARGS.text,
+  decider: "user-synthetic",
+  idempotencyKey: "rev-1",
+  confirmDigest: "b".repeat(64),
+};
+
+const PA_PREVIEW_ARGS = {
+  goalId: "goal-1",
+  text: "本地影音优先，AD 串流等待新版 AD",
+  decider: "user-synthetic",
+  proposalId: null,
+  acceptanceChange: null,
+};
+
+const PA_PROPOSAL_CONFIRM_ARGS = {
+  goalId: "goal-1",
+  text: PA_PREVIEW_ARGS.text,
+  decider: "user-synthetic",
+  idempotencyKey: "dir-1",
+  confirmDigest: "c".repeat(64),
+  proposalId: "prop-1",
+  acceptanceChange: "显式新验收",
+};
+
 /** Command name paired with the wrapper and the exact payload it must send. */
 const COMMAND_WRAPPERS: readonly (readonly [string, () => Promise<unknown>, readonly unknown[]])[] = [
   ["desktop_get_status", desktopGetStatus, []],
@@ -54,7 +93,26 @@ const COMMAND_WRAPPERS: readonly (readonly [string, () => Promise<unknown>, read
   ["pa_get_brief", paGetBrief, []],
   ["pa_get_history", async () => paGetHistory(0), [{ after: 0 }]],
   ["pa_get_projects", paGetProjects, []],
+  ["pa_get_operating_view", paGetOperatingView, []],
+  ["pa_adjustment_execution", paGetAdjustmentExecution, []],
   ["pa_get_sync_status", paGetSyncStatus, []],
+  ["pa_goal_workspace", paGetGoalWorkspace, []],
+  ["pa_goal_draft", async () => paGoalDraft(PA_DRAFT_ARGS), [PA_DRAFT_ARGS]],
+  [
+    "pa_goal_revise_confirm",
+    async () => paGoalReviseConfirm(PA_REVISE_CONFIRM_ARGS),
+    [PA_REVISE_CONFIRM_ARGS],
+  ],
+  [
+    "pa_goal_proposal_preview",
+    async () => paGoalProposalPreview(PA_PREVIEW_ARGS),
+    [PA_PREVIEW_ARGS],
+  ],
+  [
+    "pa_goal_proposal_confirm",
+    async () => paGoalProposalConfirm(PA_PROPOSAL_CONFIRM_ARGS),
+    [PA_PROPOSAL_CONFIRM_ARGS],
+  ],
   ["ad_probe_hub", adProbeHub, []],
   ["desktop_get_db_status", desktopGetDbStatus, []],
   ["sf_write_preflight", async () => sfWritePreflight(PREFLIGHT_ARGS), [PREFLIGHT_ARGS]],
@@ -175,6 +233,16 @@ describe("typed IPC client with a Tauri runtime", () => {
     const error = await rejectionOf(paGetBrief());
     expect(error.view.code).toBe("PA_CLI_REJECTED");
     expect(error.view.cliCode).toBe("lease_expired");
+    expect(error.view.opaque).toBe(false);
+  });
+
+  it("normalizes the host-side PA request validation rejection", async () => {
+    enableTauriRuntime();
+    mockedInvoke.mockRejectedValueOnce({ code: "PA_REQUEST_INVALID" });
+    const error = await rejectionOf(
+      paGoalDraft({ text: "x", decider: "bad decider", goalId: null }),
+    );
+    expect(error.view.code).toBe("PA_REQUEST_INVALID");
     expect(error.view.opaque).toBe(false);
   });
 

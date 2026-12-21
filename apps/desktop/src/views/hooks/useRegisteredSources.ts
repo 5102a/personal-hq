@@ -3,13 +3,19 @@ import {
   adProbeHub,
   desktopGetDbStatus,
   desktopGetStatus,
+  paGetAdjustmentExecution,
   paGetBrief,
+  paGetGoalWorkspace,
+  paGetOperatingView,
   paGetProjects,
   paGetSyncStatus,
   type AdHubSummaryDto,
   type DesktopDbStatus,
   type DesktopSkeletonStatus,
+  type PaAdjustmentExecutionDto,
   type PaBriefDto,
+  type PaGoalWorkspaceDto,
+  type PaOperatingViewDto,
   type PaProjectsDto,
   type PaSyncStatusDto,
 } from "../../ipc";
@@ -58,10 +64,36 @@ export function usePaProjectsQuery(enabled: boolean): UseQueryResult<PaProjectsD
   });
 }
 
+export function usePaOperatingViewQuery(enabled: boolean): UseQueryResult<PaOperatingViewDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-operating-view"),
+    queryFn: paGetOperatingView,
+    enabled,
+  });
+}
+
+export function usePaAdjustmentExecutionQuery(
+  enabled: boolean,
+): UseQueryResult<PaAdjustmentExecutionDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-adjustment-execution"),
+    queryFn: paGetAdjustmentExecution,
+    enabled,
+  });
+}
+
 export function usePaSyncStatusQuery(enabled: boolean): UseQueryResult<PaSyncStatusDto> {
   return useQuery({
     queryKey: globalQueryKey("pa-sync-status"),
     queryFn: paGetSyncStatus,
+    enabled,
+  });
+}
+
+export function usePaGoalWorkspaceQuery(enabled: boolean): UseQueryResult<PaGoalWorkspaceDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-goal-workspace"),
+    queryFn: paGetGoalWorkspace,
     enabled,
   });
 }

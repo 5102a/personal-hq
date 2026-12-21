@@ -66,10 +66,23 @@ describe("IPC command contract", () => {
     expect(blocks.some((names) => sameNames(names, contract))).toBe(true);
   });
 
-  it("declares exactly the two M2-01 controlled write commands as mutations", () => {
-    expect(MUTATION_IPC_COMMANDS).toEqual(["sf_write_preflight", "sf_write_confirm"]);
+  it("declares exactly the explicit confirmation/write commands as mutations", () => {
+    expect(MUTATION_IPC_COMMANDS).toEqual([
+      "sf_write_preflight",
+      "sf_write_confirm",
+      "pa_goal_revise_confirm",
+      "pa_goal_proposal_confirm",
+    ]);
     for (const name of MUTATION_IPC_COMMANDS) {
       expect(contract, name).toContain(name);
+    }
+    for (const readOnly of [
+      "pa_goal_workspace",
+      "pa_goal_draft",
+      "pa_goal_proposal_preview",
+      "pa_adjustment_execution",
+    ]) {
+      expect(MUTATION_IPC_COMMANDS).not.toContain(readOnly);
     }
   });
 });

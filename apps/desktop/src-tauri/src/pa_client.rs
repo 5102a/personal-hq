@@ -45,15 +45,30 @@ pub const PA_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PA_DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 /// Server-side `history` page cap (`LIMIT 100` in `store.ts`).
 pub const PA_HISTORY_PAGE_LIMIT: usize = 100;
-/// The complete set of ops this adapter may send. Anything else is a write.
-pub const PA_READ_ONLY_OPS: [&str; 3] = ["brief", "history", "projects"];
+/// The complete set of read-only/preview ops this adapter may send.
+/// Anything else outside [`PA_GOAL_WRITE_OPS`] is rejected.
+pub const PA_READ_ONLY_OPS: [&str; 8] = [
+    "brief",
+    "history",
+    "projects",
+    "goalWorkspace",
+    "goalDraft",
+    "goalProposalPreview",
+    "operatingView",
+    "adjustmentExecution",
+];
+
+/// The only explicit PA confirmation writes this adapter may send. They are
+/// never reachable through [`PaReadOnlyOp`]; each requires a typed request
+/// carrying the preview's `confirmDigest` and an idempotency key.
+pub const PA_GOAL_WRITE_OPS: [&str; 2] = ["goalReviseConfirm", "goalProposalConfirm"];
 
 /// `cli.ts` error codes that may be passed through to the UI.
 ///
 /// The list mirrors the `known` array in `apps/personal-agent/src/cli.ts`.
 /// Any other stderr code (including the CLI's own `invalid_or_unavailable`
 /// fallback) collapses into [`PaError::CliFailed`].
-pub const PA_CLI_ERROR_WHITELIST: [&str; 27] = [
+pub const PA_CLI_ERROR_WHITELIST: [&str; 32] = [
     "invalid_project",
     "unknown_project",
     "invalid_criteria",
@@ -81,6 +96,11 @@ pub const PA_CLI_ERROR_WHITELIST: [&str; 27] = [
     "intent_conflict",
     "local_only",
     "missing_capability",
+    "proposal_mismatch",
+    "idempotency_conflict",
+    "invalid_acceptance",
+    "unknown_adjustment",
+    "goal_mismatch",
 ];
 
 /// Parent environment keys forwarded to the PA CLI child.
@@ -208,6 +228,8 @@ pub enum PaError {
     CliScriptMissing,
     /// The serialized request exceeds the CLI stdin limit.
     RequestTooLarge,
+    /// A typed request field failed host-side validation before spawn.
+    RequestInvalid,
     /// The child process could not be spawned.
     SpawnFailed,
     /// The process manager failed for a reason other than spawn/timeout.
@@ -237,6 +259,7 @@ impl PaError {
             Self::RuntimeIncompatible { .. } => "PA_RUNTIME_INCOMPATIBLE",
             Self::CliScriptMissing => "PA_CLI_SCRIPT_MISSING",
             Self::RequestTooLarge => "PA_REQUEST_TOO_LARGE",
+            Self::RequestInvalid => "PA_REQUEST_INVALID",
             Self::SpawnFailed => "PA_CLI_SPAWN_FAILED",
             Self::ProcessFailed => "PA_CLI_PROCESS_FAILED",
             Self::Timeout => "PA_CLI_TIMEOUT",
@@ -286,6 +309,16 @@ pub enum PaReadOnlyOp {
     History { after: u64 },
     /// `{"op":"projects"}` — the project catalog summary.
     Projects,
+    /// `{"op":"goalWorkspace"}` — goals with append-only revisions/adjustments.
+    GoalWorkspace,
+    /// `{"op":"goalDraft"}` — read-only natural-language draft (never persists).
+    GoalDraft,
+    /// `{"op":"goalProposalPreview"}` — read-only direction adjustment preview.
+    GoalProposalPreview,
+    /// `{"op":"operatingView"}` — read-only B1 operating home + B2 goal tree.
+    OperatingView,
+    /// `{"op":"adjustmentExecution"}` — read-only C2 three-state verification.
+    AdjustmentExecution,
 }
 
 impl PaReadOnlyOp {
@@ -294,6 +327,11 @@ impl PaReadOnlyOp {
             Self::Brief => "brief",
             Self::History { .. } => "history",
             Self::Projects => "projects",
+            Self::GoalWorkspace => "goalWorkspace",
+            Self::GoalDraft => "goalDraft",
+            Self::GoalProposalPreview => "goalProposalPreview",
+            Self::OperatingView => "operatingView",
+            Self::AdjustmentExecution => "adjustmentExecution",
         }
     }
 
@@ -303,7 +341,181 @@ impl PaReadOnlyOp {
             Self::Brief => json!({ "op": "brief" }).to_string(),
             Self::History { after } => json!({ "op": "history", "after": after }).to_string(),
             Self::Projects => json!({ "op": "projects" }).to_string(),
+            Self::GoalWorkspace => json!({ "op": "goalWorkspace" }).to_string(),
+            Self::GoalDraft => json!({ "op": "goalDraft" }).to_string(),
+            Self::GoalProposalPreview => json!({ "op": "goalProposalPreview" }).to_string(),
+            Self::OperatingView => json!({ "op": "operatingView" }).to_string(),
+            Self::AdjustmentExecution => json!({ "op": "adjustmentExecution" }).to_string(),
         }
+    }
+}
+
+fn validate_request_text(value: &str) -> Result<(), PaError> {
+    if value.trim().is_empty() || value.encode_utf16().count() > 8192 {
+        return Err(PaError::RequestInvalid);
+    }
+    Ok(())
+}
+
+fn validate_request_key(value: &str) -> Result<(), PaError> {
+    if is_valid_key(value) {
+        Ok(())
+    } else {
+        Err(PaError::RequestInvalid)
+    }
+}
+
+fn validate_optional_key(value: &Option<String>) -> Result<(), PaError> {
+    if let Some(value) = value {
+        validate_request_key(value)?;
+    }
+    Ok(())
+}
+
+fn validate_optional_text(value: &Option<String>) -> Result<(), PaError> {
+    if let Some(value) = value {
+        validate_request_text(value)?;
+    }
+    Ok(())
+}
+
+fn validate_confirm_digest(value: &str) -> Result<(), PaError> {
+    let valid = value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if valid {
+        Ok(())
+    } else {
+        Err(PaError::RequestInvalid)
+    }
+}
+
+/// A1 draft request (`goalDraft`). Drafts are read-only: they never persist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaGoalDraftRequest {
+    pub text: String,
+    pub decider: String,
+    pub goal_id: Option<String>,
+}
+
+impl PaGoalDraftRequest {
+    pub fn validate(&self) -> Result<(), PaError> {
+        validate_request_text(&self.text)?;
+        validate_request_key(&self.decider)?;
+        validate_optional_key(&self.goal_id)
+    }
+
+    pub fn to_request_json(&self) -> String {
+        json!({
+            "op": "goalDraft",
+            "text": self.text,
+            "decider": self.decider,
+            "goalId": self.goal_id,
+        })
+        .to_string()
+    }
+}
+
+/// A1 explicit confirmation request (`goalReviseConfirm`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaGoalReviseConfirmRequest {
+    pub goal_id: String,
+    pub text: String,
+    pub decider: String,
+    pub idempotency_key: String,
+    pub confirm_digest: String,
+}
+
+impl PaGoalReviseConfirmRequest {
+    pub fn validate(&self) -> Result<(), PaError> {
+        validate_request_key(&self.goal_id)?;
+        validate_request_text(&self.text)?;
+        validate_request_key(&self.decider)?;
+        validate_request_key(&self.idempotency_key)?;
+        validate_confirm_digest(&self.confirm_digest)
+    }
+
+    pub fn to_request_json(&self) -> String {
+        json!({
+            "op": "goalReviseConfirm",
+            "goalId": self.goal_id,
+            "text": self.text,
+            "decider": self.decider,
+            "idempotencyKey": self.idempotency_key,
+            "confirmDigest": self.confirm_digest,
+        })
+        .to_string()
+    }
+}
+
+/// C1 read-only direction adjustment preview request (`goalProposalPreview`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaGoalProposalPreviewRequest {
+    pub goal_id: String,
+    pub text: String,
+    pub decider: String,
+    pub proposal_id: Option<String>,
+    pub acceptance_change: Option<String>,
+}
+
+impl PaGoalProposalPreviewRequest {
+    pub fn validate(&self) -> Result<(), PaError> {
+        validate_request_key(&self.goal_id)?;
+        validate_request_text(&self.text)?;
+        validate_request_key(&self.decider)?;
+        validate_optional_key(&self.proposal_id)?;
+        validate_optional_text(&self.acceptance_change)
+    }
+
+    pub fn to_request_json(&self) -> String {
+        json!({
+            "op": "goalProposalPreview",
+            "goalId": self.goal_id,
+            "text": self.text,
+            "decider": self.decider,
+            "proposalId": self.proposal_id,
+            "acceptanceChange": self.acceptance_change,
+        })
+        .to_string()
+    }
+}
+
+/// C1 explicit confirmation request (`goalProposalConfirm`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaGoalProposalConfirmRequest {
+    pub goal_id: String,
+    pub text: String,
+    pub decider: String,
+    pub idempotency_key: String,
+    pub confirm_digest: String,
+    pub proposal_id: Option<String>,
+    pub acceptance_change: Option<String>,
+}
+
+impl PaGoalProposalConfirmRequest {
+    pub fn validate(&self) -> Result<(), PaError> {
+        validate_request_key(&self.goal_id)?;
+        validate_request_text(&self.text)?;
+        validate_request_key(&self.decider)?;
+        validate_request_key(&self.idempotency_key)?;
+        validate_confirm_digest(&self.confirm_digest)?;
+        validate_optional_key(&self.proposal_id)?;
+        validate_optional_text(&self.acceptance_change)
+    }
+
+    pub fn to_request_json(&self) -> String {
+        json!({
+            "op": "goalProposalConfirm",
+            "goalId": self.goal_id,
+            "text": self.text,
+            "decider": self.decider,
+            "idempotencyKey": self.idempotency_key,
+            "confirmDigest": self.confirm_digest,
+            "proposalId": self.proposal_id,
+            "acceptanceChange": self.acceptance_change,
+        })
+        .to_string()
     }
 }
 
@@ -444,7 +656,7 @@ pub struct PaDecision {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaTask {
     pub id: String,
-    pub goal_id: String,
+    pub goal_id: Option<String>,
     pub title: String,
     pub owner: String,
     pub depends_on: Vec<String>,
@@ -607,7 +819,11 @@ fn parse_task(value: &Value) -> Result<PaTask, PaError> {
     let map = as_object(value)?;
     Ok(PaTask {
         id: required_key(map, "id")?,
-        goal_id: required_key(map, "goalId")?,
+        goal_id: match required(map, "goalId")? {
+            Value::Null => None,
+            Value::String(value) if is_valid_key(value) => Some(value.clone()),
+            _ => return Err(malformed()),
+        },
         title: required_str(map, "title")?,
         owner: required_key(map, "owner")?,
         depends_on: key_array(map, "dependsOn")?,
@@ -698,6 +914,1191 @@ pub fn parse_projects(value: &Value) -> Result<PaProjects, PaError> {
             .map(parse_project)
             .collect::<Result<Vec<_>, _>>()?,
     })
+}
+
+fn required_bool(map: &Map<String, Value>, key: &str) -> Result<bool, PaError> {
+    required(map, key)?.as_bool().ok_or_else(malformed)
+}
+
+fn validate_goal_fields(map: &Map<String, Value>, require_id: bool) -> Result<(), PaError> {
+    if require_id {
+        required_key(map, "id")?;
+    }
+    required_str(map, "title")?;
+    required_str(map, "owner")?;
+    required_str(map, "acceptance")?;
+    required_i64(map, "priority")?;
+    string_array(map, "constraints")?;
+    Ok(())
+}
+
+fn validate_goal_revision(map: &Map<String, Value>) -> Result<(), PaError> {
+    validate_goal_fields(map, true)?;
+    required_u64(map, "revision")?;
+    match required(map, "previousRevision")? {
+        Value::Null => {}
+        value if value.as_u64().is_some() => {}
+        _ => return Err(malformed()),
+    }
+    required_str(map, "decider")?;
+    required_str(map, "source")?;
+    match required(map, "recordedAt")? {
+        Value::Null | Value::String(_) => {}
+        _ => return Err(malformed()),
+    }
+    Ok(())
+}
+
+fn validate_goal_text_diff(
+    map: &Map<String, Value>,
+    key: &str,
+    allow_null: bool,
+) -> Result<(), PaError> {
+    let diff = as_object(required(map, key)?)?;
+    for bound in ["before", "after"] {
+        match required(diff, bound)? {
+            Value::String(_) => {}
+            Value::Null if allow_null => {}
+            _ => return Err(malformed()),
+        }
+    }
+    required_bool(diff, "changed")?;
+    Ok(())
+}
+
+fn validate_goal_number_diff(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    let diff = as_object(required(map, key)?)?;
+    required_i64(diff, "before")?;
+    required_i64(diff, "after")?;
+    required_bool(diff, "changed")?;
+    Ok(())
+}
+
+fn validate_goal_diff(map: &Map<String, Value>) -> Result<(), PaError> {
+    string_array(map, "changedFields")?;
+    string_array(map, "unchangedFields")?;
+    string_array(map, "diffLines")?;
+    validate_goal_text_diff(map, "title", false)?;
+    validate_goal_text_diff(map, "owner", false)?;
+    validate_goal_text_diff(map, "acceptance", false)?;
+    validate_goal_number_diff(map, "priority")?;
+    validate_goal_text_diff(map, "priorityNote", true)?;
+    let constraints = as_object(required(map, "constraints")?)?;
+    string_array(constraints, "before")?;
+    string_array(constraints, "after")?;
+    string_array(constraints, "added")?;
+    string_array(constraints, "removed")?;
+    required_bool(constraints, "changed")?;
+    Ok(())
+}
+
+fn validate_acceptance(map: &Map<String, Value>) -> Result<(), PaError> {
+    required_str(map, "original")?;
+    required_str(map, "proposed")?;
+    required_str(map, "originalRef")?;
+    required_bool(map, "changed")?;
+    Ok(())
+}
+
+fn validate_preserved(map: &Map<String, Value>) -> Result<(), PaError> {
+    required_str(map, "core")?;
+    string_array(map, "items")?;
+    required_str(map, "originalAcceptance")?;
+    required_str(map, "originalAcceptanceRef")?;
+    validate_acceptance(as_object(required(map, "acceptance")?)?)
+}
+
+fn validate_affected(map: &Map<String, Value>) -> Result<(), PaError> {
+    for item in required_array(map, "affected")? {
+        let item = as_object(item)?;
+        required_key(item, "objectId")?;
+        required_str(item, "objectType")?;
+        required_str(item, "effect")?;
+        required_str(item, "impact")?;
+    }
+    Ok(())
+}
+
+fn validate_confirm_digest_field(map: &Map<String, Value>) -> Result<(), PaError> {
+    let digest = required_str(map, "confirmDigest")?;
+    validate_confirm_digest(&digest).map_err(|_| malformed())
+}
+
+fn validate_goal_draft_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    match required_str(map, "kind")?.as_str() {
+        "clarify" => {
+            required_str(map, "question")?;
+            required_str(map, "missing")?;
+            Ok(())
+        }
+        "draft" => {
+            required_key(map, "goalId")?;
+            required_u64(map, "baseRevision")?;
+            required_u64(map, "proposedRevision")?;
+            required_bool(map, "noChange")?;
+            let draft = as_object(required(map, "draft")?)?;
+            validate_goal_fields(draft, true)?;
+            required_str(draft, "decider")?;
+            required_str(draft, "source")?;
+            validate_goal_diff(as_object(required(map, "diff")?)?)?;
+            string_array(map, "diffLines")?;
+            validate_confirm_digest_field(map)
+        }
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_goal_revise_confirm_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    match required_str(map, "kind")?.as_str() {
+        "revised" => {
+            required_key(map, "goalId")?;
+            required_u64(map, "revision")?;
+            required_u64(map, "previousRevision")?;
+            required_key(map, "adjustmentId")?;
+            required_str(map, "decider")?;
+            required_str(map, "source")?;
+            required_str(map, "recordedAt")?;
+            required_bool(map, "replayed")?;
+            validate_goal_revision(as_object(required(map, "revisionData")?)?)?;
+            as_object(required(map, "draft")?)?;
+            validate_goal_diff(as_object(required(map, "diff")?)?)?;
+            string_array(map, "diffLines")?;
+            Ok(())
+        }
+        "unchanged" => {
+            required_key(map, "goalId")?;
+            required_u64(map, "revision")?;
+            required_u64(map, "previousRevision")?;
+            required_key(map, "adjustmentId")?;
+            required_str(map, "decider")?;
+            required_str(map, "source")?;
+            required_str(map, "recordedAt")?;
+            required_bool(map, "replayed")?;
+            validate_goal_diff(as_object(required(map, "diff")?)?)?;
+            string_array(map, "diffLines")?;
+            Ok(())
+        }
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_goal_proposal_preview_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    match required_str(map, "kind")?.as_str() {
+        "clarify" => {
+            required_str(map, "question")?;
+            required_str(map, "missing")?;
+            Ok(())
+        }
+        "preview" => {
+            required_key(map, "proposalId")?;
+            required_key(map, "goalId")?;
+            required_u64(map, "baseRevision")?;
+            required_str(map, "decider")?;
+            required_str(map, "text")?;
+            string_array(map, "continue")?;
+            string_array(map, "pause")?;
+            string_array(map, "keepOriginalOrder")?;
+            string_array(map, "resumeCondition")?;
+            string_array(map, "unaffected")?;
+            validate_preserved(as_object(required(map, "preserved")?)?)?;
+            validate_affected(map)?;
+            required_str(map, "onBack")?;
+            match required(map, "acceptanceChange")? {
+                Value::Null => {}
+                other => validate_acceptance(as_object(other)?)?,
+            }
+            validate_goal_fields(as_object(required(map, "proposed")?)?, false)?;
+            required_bool(map, "noChange")?;
+            validate_confirm_digest_field(map)
+        }
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_goal_proposal_confirm_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    match required_str(map, "kind")?.as_str() {
+        "recorded" | "unchanged" => {
+            required_key(map, "adjustmentId")?;
+            required_key(map, "proposalId")?;
+            required_key(map, "goalId")?;
+            required_u64(map, "baseRevision")?;
+            required_u64(map, "resultRevision")?;
+            required_u64(map, "previousRevision")?;
+            required_str(map, "decider")?;
+            required_str(map, "decidedAt")?;
+            string_array(map, "recorded")?;
+            string_array(map, "unaffected")?;
+            string_array(map, "continue")?;
+            string_array(map, "pause")?;
+            string_array(map, "keepOriginalOrder")?;
+            string_array(map, "resumeCondition")?;
+            validate_affected(map)?;
+            validate_preserved(as_object(required(map, "preserved")?)?)?;
+            required_str(map, "originalAcceptanceRef")?;
+            required_str(map, "onBack")?;
+            required_bool(map, "replayed")?;
+            match required(map, "acceptanceChange")? {
+                Value::Null => {}
+                other => validate_acceptance(as_object(other)?)?,
+            }
+            validate_goal_revision(as_object(required(map, "revision")?)?)
+        }
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_goal_workspace_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    for goal in required_array(map, "goals")? {
+        let goal = as_object(goal)?;
+        validate_goal_revision(goal)?;
+        for revision in required_array(goal, "revisions")? {
+            validate_goal_revision(as_object(revision)?)?;
+        }
+        for adjustment in required_array(goal, "adjustments")? {
+            let adjustment = as_object(adjustment)?;
+            required_str(adjustment, "kind")?;
+            required_key(adjustment, "goalId")?;
+            required_u64(adjustment, "baseRevision")?;
+            required_u64(adjustment, "resultRevision")?;
+            required_str(adjustment, "decider")?;
+            required_str(adjustment, "createdAt")?;
+            as_object(required(adjustment, "result")?)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_operating_origin(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required_str(map, key)?.as_str() {
+        "synthetic" | "real" | "mixed" | "unknown" => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_nullable_str(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required(map, key)? {
+        Value::Null | Value::String(_) => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_nullable_bool(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required(map, key)? {
+        Value::Null | Value::Bool(_) => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_nullable_u64(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required(map, key)? {
+        Value::Null => Ok(()),
+        value if value.as_u64().is_some() => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn is_safe_locator(value: &str) -> bool {
+    if value.is_empty() || value.encode_utf16().count() > 512 || value.trim() != value {
+        return false;
+    }
+    if let Some(rest) = value.strip_prefix("https://") {
+        return !rest.is_empty() && !rest.chars().any(char::is_whitespace);
+    }
+    if let Some(rest) = value.strip_prefix("http://") {
+        return !rest.is_empty() && !rest.chars().any(char::is_whitespace);
+    }
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-'))
+}
+
+fn validate_operating_source_snapshot(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    required_str(map, "id")?;
+    required_bool(map, "found")?;
+    validate_nullable_str(map, "label")?;
+    validate_nullable_str(map, "kind")?;
+    validate_nullable_str(map, "goalId")?;
+    match required(map, "locator")? {
+        Value::Null => {}
+        Value::String(locator) if is_safe_locator(locator) => {}
+        _ => return Err(malformed()),
+    }
+    match required_str(map, "state")?.as_str() {
+        "fresh" | "stale" | "unreachable" | "unknown" => {}
+        _ => return Err(malformed()),
+    }
+    validate_nullable_str(map, "lastCheckedAt")?;
+    validate_nullable_bool(map, "synthetic")?;
+    validate_operating_origin(map, "origin")
+}
+
+fn validate_operating_answer_base(map: &Map<String, Value>) -> Result<(), PaError> {
+    match required_str(map, "status")?.as_str() {
+        "known" | "stale" | "unknown" => {}
+        _ => return Err(malformed()),
+    }
+    string_array(map, "sourceRefs")?;
+    for snapshot in required_array(map, "sources")? {
+        validate_operating_source_snapshot(snapshot)?;
+    }
+    Ok(())
+}
+
+fn validate_operating_home(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    validate_operating_origin(map, "origin")?;
+
+    let current_goal = as_object(required(map, "currentGoal")?)?;
+    validate_operating_answer_base(current_goal)?;
+    validate_nullable_str(current_goal, "goalId")?;
+    validate_nullable_str(current_goal, "title")?;
+    validate_nullable_str(current_goal, "owner")?;
+
+    let focus_delivery = as_object(required(map, "focusDelivery")?)?;
+    validate_operating_answer_base(focus_delivery)?;
+    validate_nullable_str(focus_delivery, "focusId")?;
+    validate_nullable_str(focus_delivery, "taskId")?;
+    validate_nullable_str(focus_delivery, "title")?;
+    validate_nullable_str(focus_delivery, "owner")?;
+
+    let progress = as_object(required(map, "progressEvidence")?)?;
+    validate_operating_answer_base(progress)?;
+    string_array(progress, "items")?;
+
+    let blocker = as_object(required(map, "blocker")?)?;
+    validate_operating_answer_base(blocker)?;
+    validate_nullable_str(blocker, "blockerId")?;
+    validate_nullable_str(blocker, "title")?;
+    validate_nullable_str(blocker, "blocks")?;
+    validate_nullable_str(blocker, "owner")?;
+
+    let next_step = as_object(required(map, "nextStep")?)?;
+    validate_operating_answer_base(next_step)?;
+    validate_nullable_str(next_step, "text")?;
+
+    let owner = as_object(required(map, "owner")?)?;
+    validate_operating_answer_base(owner)?;
+    for entry in required_array(owner, "owners")? {
+        let entry = as_object(entry)?;
+        required_str(entry, "owner")?;
+        string_array(entry, "roles")?;
+        string_array(entry, "sourceRefs")?;
+    }
+
+    let decision = as_object(required(map, "pendingDecision")?)?;
+    validate_operating_answer_base(decision)?;
+    validate_nullable_str(decision, "decisionId")?;
+    validate_nullable_str(decision, "title")?;
+    validate_nullable_str(decision, "sourceRef")?;
+
+    for stale in required_array(map, "staleSources")? {
+        validate_operating_source_snapshot(stale)?;
+    }
+    Ok(())
+}
+
+fn validate_operating_task(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    required_str(map, "identity")?;
+    required_str(map, "id")?;
+    required_str(map, "title")?;
+    required_str(map, "owner")?;
+    required_str(map, "status")?;
+    validate_nullable_str(map, "goalId")?;
+    validate_nullable_str(map, "projectId")?;
+    validate_nullable_str(map, "keyResultId")?;
+    string_array(map, "dependsOn")?;
+    string_array(map, "artifactRefs")?;
+    for artifact in required_array(map, "artifacts")? {
+        let artifact = as_object(artifact)?;
+        required_str(artifact, "id")?;
+        required_str(artifact, "kind")?;
+        required_str(artifact, "identity")?;
+        required_bool(artifact, "synthetic")?;
+    }
+    required_bool(map, "synthetic")?;
+    Ok(())
+}
+
+fn validate_operating_tree(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    validate_operating_origin(map, "origin")?;
+    for goal in required_array(map, "goals")? {
+        let goal = as_object(goal)?;
+        required_str(goal, "id")?;
+        required_str(goal, "title")?;
+        required_str(goal, "owner")?;
+        required_i64(goal, "priority")?;
+        required_u64(goal, "revision")?;
+        for project in required_array(goal, "projects")? {
+            let project = as_object(project)?;
+            required_str(project, "identity")?;
+            required_str(project, "id")?;
+            required_str(project, "goalId")?;
+            required_str(project, "title")?;
+            required_str(project, "owner")?;
+            required_bool(project, "synthetic")?;
+            for key_result in required_array(project, "keyResults")? {
+                let key_result = as_object(key_result)?;
+                required_str(key_result, "id")?;
+                required_str(key_result, "title")?;
+                required_str(key_result, "projectId")?;
+                required_bool(key_result, "synthetic")?;
+                let acceptance = as_object(required(key_result, "acceptance")?)?;
+                required_str(acceptance, "id")?;
+                required_str(acceptance, "title")?;
+                required_str(acceptance, "keyResultId")?;
+                for task in required_array(acceptance, "tasks")? {
+                    validate_operating_task(task)?;
+                }
+            }
+            for task in required_array(project, "unlinkedTasks")? {
+                validate_operating_task(task)?;
+            }
+        }
+        for task in required_array(goal, "unlinkedTasks")? {
+            validate_operating_task(task)?;
+        }
+    }
+    for task in required_array(map, "unassignedTasks")? {
+        validate_operating_task(task)?;
+        let task = as_object(task)?;
+        if required_str(task, "reason")? != "unassigned_goal" {
+            return Err(malformed());
+        }
+    }
+    let associations = as_object(required(map, "associations")?)?;
+    if required_str(associations, "strategy")? != "project_scoped_stable_id" {
+        return Err(malformed());
+    }
+    for association in required_array(associations, "unique")? {
+        let association = as_object(association)?;
+        required_str(association, "identity")?;
+        validate_nullable_str(association, "projectId")?;
+        required_str(association, "taskId")?;
+        required_str(association, "artifactId")?;
+        required_u64(association, "occurrences")?;
+    }
+    required_u64(associations, "duplicateReferences")?;
+    for exception in required_array(map, "exceptions")? {
+        let exception = as_object(exception)?;
+        if !matches!(
+            required_str(exception, "kind")?.as_str(),
+            "unassigned_task"
+                | "duplicate_reference"
+                | "cross_project_same_title"
+                | "missing_artifact"
+                | "missing_task"
+                | "task_unknown_goal"
+                | "task_unknown_project"
+                | "task_unknown_key_result"
+                | "task_project_mismatch"
+                | "project_unknown_goal"
+                | "key_result_unknown_project"
+        ) {
+            return Err(malformed());
+        }
+        required_str(exception, "identity")?;
+        required_str(exception, "message")?;
+        validate_nullable_str(exception, "taskId")?;
+        validate_nullable_str(exception, "artifactId")?;
+        validate_nullable_str(exception, "projectId")?;
+        validate_nullable_str(exception, "title")?;
+        validate_nullable_u64(exception, "occurrences")?;
+        string_array(exception, "identities")?;
+    }
+    let counts = as_object(required(map, "counts")?)?;
+    for key in [
+        "goals",
+        "projects",
+        "keyResults",
+        "acceptanceItems",
+        "tasks",
+        "artifacts",
+        "unassigned",
+        "uniqueAssociations",
+        "duplicateReferences",
+    ] {
+        required_u64(counts, key)?;
+    }
+    Ok(())
+}
+
+fn validate_operating_view_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    if required_str(map, "schema")? != "pa-operating-view/v1" {
+        return Err(malformed());
+    }
+    validate_operating_origin(map, "origin")?;
+    validate_operating_home(required(map, "home")?)?;
+    validate_operating_tree(required(map, "tree")?)?;
+    Ok(())
+}
+
+/// Strict RFC3339 timestamp check (UTC `Z` or `±HH:MM`, 1-3 fractional digits).
+fn is_valid_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 20 {
+        return false;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return false;
+    }
+    for range in [0..4, 5..7, 8..10, 11..13, 14..16, 17..19] {
+        if !bytes[range].iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+    }
+    let number = |range: std::ops::Range<usize>| -> u32 {
+        value[range]
+            .parse::<u32>()
+            .expect("ascii digits checked above")
+    };
+    let month = number(5..7);
+    let day = number(8..10);
+    let hour = number(11..13);
+    let minute = number(14..16);
+    let second = number(17..19);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return false;
+    }
+    let mut rest = &value[19..];
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || digits > 3 {
+            return false;
+        }
+        rest = &fraction[digits..];
+    }
+    if rest == "Z" {
+        return true;
+    }
+    if rest.len() != 6 {
+        return false;
+    }
+    let offset = rest.as_bytes();
+    if (offset[0] != b'+' && offset[0] != b'-') || offset[3] != b':' {
+        return false;
+    }
+    if !offset[1].is_ascii_digit()
+        || !offset[2].is_ascii_digit()
+        || !offset[4].is_ascii_digit()
+        || !offset[5].is_ascii_digit()
+    {
+        return false;
+    }
+    let hours = rest[1..3].parse::<u32>().unwrap_or(99);
+    let minutes = rest[4..6].parse::<u32>().unwrap_or(99);
+    hours <= 23 && minutes <= 59
+}
+
+fn validate_timestamp_field(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    if !is_valid_timestamp(&required_str(map, key)?) {
+        return Err(malformed());
+    }
+    Ok(())
+}
+
+fn validate_nullable_timestamp_field(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required(map, key)? {
+        Value::Null => Ok(()),
+        Value::String(text) if is_valid_timestamp(text) => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn nullable_positive_u64(map: &Map<String, Value>, key: &str) -> Result<Option<u64>, PaError> {
+    match required(map, key)? {
+        Value::Null => Ok(None),
+        value => match value.as_u64() {
+            Some(number) if number >= 1 => Ok(Some(number)),
+            _ => Err(malformed()),
+        },
+    }
+}
+
+fn validate_positive_u64(map: &Map<String, Value>, key: &str) -> Result<u64, PaError> {
+    match required_u64(map, key)? {
+        number if number >= 1 => Ok(number),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_adjustment_origin(map: &Map<String, Value>, key: &str) -> Result<(), PaError> {
+    match required_str(map, key)?.as_str() {
+        "synthetic" | "real" | "unknown" => Ok(()),
+        _ => Err(malformed()),
+    }
+}
+
+fn validate_adjustment_goal_fields(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    if !["title", "owner", "acceptance", "priority", "constraints"]
+        .iter()
+        .all(|key| map.contains_key(*key))
+    {
+        return Err(malformed());
+    }
+    for key in map.keys() {
+        if ![
+            "title",
+            "owner",
+            "acceptance",
+            "priority",
+            "constraints",
+            "priorityNote",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(malformed());
+        }
+    }
+    required_str(map, "title")?;
+    required_key(map, "owner")?;
+    required_str(map, "acceptance")?;
+    required_i64(map, "priority")?;
+    string_array(map, "constraints")?;
+    match map.get("priorityNote") {
+        None | Some(Value::Null) | Some(Value::String(_)) => {}
+        _ => return Err(malformed()),
+    }
+    Ok(())
+}
+
+fn validate_adjustment_delivery_receipt(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    required_key(map, "id")?;
+    required_key(map, "recipient")?;
+    validate_timestamp_field(map, "deliveredAt")?;
+    required_key(map, "sourceRef")?;
+    validate_adjustment_origin(map, "origin")?;
+    Ok(())
+}
+
+struct AdjustmentOrderUpdate {
+    changed_fields: Vec<String>,
+    before_revision: Option<u64>,
+    after_revision: Option<u64>,
+}
+
+fn adjustment_order_update_changed_fields(
+    before: &Map<String, Value>,
+    after: &Map<String, Value>,
+) -> Vec<String> {
+    let constraints = |map: &Map<String, Value>| -> Vec<String> {
+        map.get("constraints")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut changed = Vec::new();
+    let before_constraints = constraints(before);
+    let after_constraints = constraints(after);
+    let constraints_changed = after_constraints
+        .iter()
+        .any(|item| !before_constraints.contains(item))
+        || before_constraints
+            .iter()
+            .any(|item| !after_constraints.contains(item));
+    if constraints_changed {
+        changed.push("constraints".to_owned());
+    }
+    let note = |map: &Map<String, Value>| -> Option<String> {
+        match map.get("priorityNote") {
+            Some(Value::String(text)) => Some(text.clone()),
+            _ => None,
+        }
+    };
+    if note(before) != note(after) {
+        changed.push("priorityNote".to_owned());
+    }
+    for key in ["title", "owner", "acceptance"] {
+        if before.get(key).and_then(Value::as_str) != after.get(key).and_then(Value::as_str) {
+            changed.push(key.to_owned());
+        }
+    }
+    if before.get("priority").and_then(Value::as_i64)
+        != after.get("priority").and_then(Value::as_i64)
+    {
+        changed.push("priority".to_owned());
+    }
+    changed
+}
+
+fn validate_adjustment_order_update(value: &Value) -> Result<AdjustmentOrderUpdate, PaError> {
+    let map = as_object(value)?;
+    required_key(map, "id")?;
+    let before_value = required(map, "before")?;
+    validate_adjustment_goal_fields(before_value)?;
+    let before = as_object(before_value)?;
+    let after_value = required(map, "after")?;
+    validate_adjustment_goal_fields(after_value)?;
+    let after = as_object(after_value)?;
+    let changed = string_array(map, "changedFields")?;
+    // `changedFields` is the PA's derived diff, not a free-form claim: it must
+    // equal the recomputed diff in the same canonical field order.
+    if changed != adjustment_order_update_changed_fields(before, after) {
+        return Err(malformed());
+    }
+    validate_timestamp_field(map, "updatedAt")?;
+    required_key(map, "decider")?;
+    required_key(map, "sourceRef")?;
+    let before_revision = nullable_positive_u64(map, "beforeRevision")?;
+    let after_revision = nullable_positive_u64(map, "afterRevision")?;
+    validate_adjustment_origin(map, "origin")?;
+    Ok(AdjustmentOrderUpdate {
+        changed_fields: changed,
+        before_revision,
+        after_revision,
+    })
+}
+
+fn validate_adjustment_execution_receipt(value: &Value) -> Result<String, PaError> {
+    let map = as_object(value)?;
+    required_key(map, "id")?;
+    required_key(map, "taskId")?;
+    validate_nullable_str(map, "taskTitle")?;
+    required_key(map, "owner")?;
+    required_str(map, "plan")?;
+    let status = required_str(map, "status")?;
+    if !matches!(status.as_str(), "assigned" | "accepted" | "started") {
+        return Err(malformed());
+    }
+    match required(map, "acceptedAt")? {
+        Value::Null => {
+            if status != "assigned" {
+                return Err(malformed());
+            }
+        }
+        Value::String(text) => {
+            if status == "assigned" || !is_valid_timestamp(text) {
+                return Err(malformed());
+            }
+        }
+        _ => return Err(malformed()),
+    }
+    required_key(map, "sourceRef")?;
+    validate_adjustment_origin(map, "origin")?;
+    Ok(status)
+}
+
+fn adjustment_stage_allows_reason(stage: &str, state: &str, reason: &str) -> bool {
+    match state {
+        "pending_sync" => match stage {
+            "delivery" => matches!(
+                reason,
+                "write_interface_unavailable"
+                    | "write_interface_unknown"
+                    | "delivery_receipt_missing"
+            ),
+            "order_update" => matches!(
+                reason,
+                "write_interface_unavailable"
+                    | "write_interface_unknown"
+                    | "order_update_receipt_missing"
+            ),
+            "execution" => matches!(
+                reason,
+                "write_interface_unavailable"
+                    | "write_interface_unknown"
+                    | "execution_receipt_missing"
+                    | "execution_acceptance_missing"
+            ),
+            _ => false,
+        },
+        "error" => match stage {
+            "delivery" => matches!(reason, "recipient_not_owner" | "goal_mismatch"),
+            "order_update" => matches!(
+                reason,
+                "goal_mismatch" | "order_update_no_change" | "order_update_revision_mismatch"
+            ),
+            "execution" => matches!(
+                reason,
+                "goal_mismatch"
+                    | "task_not_found"
+                    | "task_owner_mismatch"
+                    | "task_goal_mismatch"
+                    | "execution_receipt_invalid"
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn missing_receipt_reason(stage: &str) -> &'static str {
+    match stage {
+        "delivery" => "delivery_receipt_missing",
+        "order_update" => "order_update_receipt_missing",
+        _ => "execution_receipt_missing",
+    }
+}
+
+/// Validates one stage and returns `(state, reason, has_evidence)`.
+fn validate_adjustment_stage(
+    value: &Value,
+    stage: &str,
+    interface_state: &str,
+    revisions: Option<(&str, u64, u64)>,
+) -> Result<(String, Option<String>, bool), PaError> {
+    let map = as_object(value)?;
+    let state = required_str(map, "state")?;
+    if !matches!(
+        state.as_str(),
+        "verified" | "pending_sync" | "unknown" | "error"
+    ) {
+        return Err(malformed());
+    }
+    let verified = required_bool(map, "verified")?;
+    if verified != (state == "verified") {
+        return Err(malformed());
+    }
+    let reason = match required(map, "reason")? {
+        Value::Null => None,
+        Value::String(text) => Some(text.clone()),
+        _ => return Err(malformed()),
+    };
+    let evidence_key = if stage == "order_update" {
+        "update"
+    } else {
+        "receipt"
+    };
+    let evidence = required(map, evidence_key)?;
+    let has_evidence = !evidence.is_null();
+    match state.as_str() {
+        "verified" => {
+            if reason.is_some() || !has_evidence {
+                return Err(malformed());
+            }
+        }
+        "pending_sync" => {
+            let pending_reason = reason.as_deref().ok_or_else(malformed)?;
+            if !adjustment_stage_allows_reason(stage, "pending_sync", pending_reason) {
+                return Err(malformed());
+            }
+            let acceptance_pending =
+                stage == "execution" && pending_reason == "execution_acceptance_missing";
+            if has_evidence != acceptance_pending {
+                return Err(malformed());
+            }
+            if !has_evidence {
+                let expected = match interface_state {
+                    "unavailable" => "write_interface_unavailable",
+                    "unknown" => "write_interface_unknown",
+                    "available" => missing_receipt_reason(stage),
+                    _ => return Err(malformed()),
+                };
+                if pending_reason != expected {
+                    return Err(malformed());
+                }
+            }
+        }
+        "error" => {
+            let error_reason = reason.as_deref().ok_or_else(malformed)?;
+            if !adjustment_stage_allows_reason(stage, "error", error_reason) || !has_evidence {
+                return Err(malformed());
+            }
+        }
+        "unknown" => {
+            if reason.is_some() || has_evidence {
+                return Err(malformed());
+            }
+        }
+        _ => unreachable!(),
+    }
+    if has_evidence {
+        let evidence_map = as_object(evidence)?;
+        match stage {
+            "delivery" => validate_adjustment_delivery_receipt(evidence)?,
+            "order_update" => {
+                let update = validate_adjustment_order_update(evidence)?;
+                if state == "verified" {
+                    let (confirmation_kind, base_revision, result_revision) =
+                        revisions.ok_or_else(malformed)?;
+                    let revisions_match = match (update.before_revision, update.after_revision) {
+                        (Some(before), Some(after)) => {
+                            before < after && before == base_revision && after == result_revision
+                        }
+                        _ => false,
+                    };
+                    if update.changed_fields.is_empty()
+                        || confirmation_kind != "recorded"
+                        || !revisions_match
+                    {
+                        return Err(malformed());
+                    }
+                }
+                if reason.as_deref() == Some("order_update_no_change") {
+                    let (confirmation_kind, _, _) = revisions.ok_or_else(malformed)?;
+                    if confirmation_kind == "recorded" && !update.changed_fields.is_empty() {
+                        return Err(malformed());
+                    }
+                }
+            }
+            "execution" => {
+                let status = validate_adjustment_execution_receipt(evidence)?;
+                if state == "verified" && status == "assigned" {
+                    return Err(malformed());
+                }
+                if reason.as_deref() == Some("execution_acceptance_missing") && status != "assigned"
+                {
+                    return Err(malformed());
+                }
+            }
+            _ => return Err(malformed()),
+        }
+        if required_str(evidence_map, "origin")?.is_empty() {
+            return Err(malformed());
+        }
+    }
+    Ok((state, reason, has_evidence))
+}
+
+fn validate_adjustment_write_interface(value: &Value) -> Result<(String, String), PaError> {
+    let map = as_object(value)?;
+    let channel = required_str(map, "channel")?;
+    if !matches!(channel.as_str(), "delivery" | "order_update" | "execution") {
+        return Err(malformed());
+    }
+    let state = required_str(map, "state")?;
+    if !matches!(state.as_str(), "available" | "unavailable" | "unknown") {
+        return Err(malformed());
+    }
+    match required(map, "available")? {
+        Value::Null => {
+            if state != "unknown" {
+                return Err(malformed());
+            }
+        }
+        Value::Bool(flag) => {
+            let flag = *flag;
+            if (state == "available" && !flag)
+                || (state == "unavailable" && flag)
+                || state == "unknown"
+            {
+                return Err(malformed());
+            }
+        }
+        _ => return Err(malformed()),
+    }
+    validate_nullable_str(map, "reason")?;
+    validate_nullable_timestamp_field(map, "checkedAt")?;
+    match required(map, "sourceRef")? {
+        Value::Null => {
+            if state != "unknown" {
+                return Err(malformed());
+            }
+        }
+        Value::String(text) => {
+            if !is_valid_key(text) || state == "unknown" {
+                return Err(malformed());
+            }
+        }
+        _ => return Err(malformed()),
+    }
+    let origin = required_str(map, "origin")?;
+    if state == "unknown" {
+        if origin != "unknown" {
+            return Err(malformed());
+        }
+        if !matches!(required(map, "reason")?, Value::Null)
+            || !matches!(required(map, "checkedAt")?, Value::Null)
+            || !matches!(required(map, "sourceRef")?, Value::Null)
+        {
+            return Err(malformed());
+        }
+    } else {
+        if !matches!(origin.as_str(), "synthetic" | "real") {
+            return Err(malformed());
+        }
+        if !matches!(required(map, "checkedAt")?, Value::String(_))
+            || !matches!(required(map, "sourceRef")?, Value::String(_))
+        {
+            return Err(malformed());
+        }
+    }
+    Ok((channel, state))
+}
+
+fn validate_adjustment_execution_response(value: &Value) -> Result<(), PaError> {
+    let map = as_object(value)?;
+    if required_str(map, "schema")? != "pa-adjustment-execution/v1" {
+        return Err(malformed());
+    }
+    validate_operating_origin(map, "origin")?;
+
+    let write_interfaces = required_array(map, "writeInterface")?;
+    if write_interfaces.len() != 3 {
+        return Err(malformed());
+    }
+    let mut interface_states = Vec::new();
+    for entry in write_interfaces {
+        let (channel, state) = validate_adjustment_write_interface(entry)?;
+        if interface_states
+            .iter()
+            .any(|(existing, _)| existing == &channel)
+        {
+            return Err(malformed());
+        }
+        interface_states.push((channel, state));
+    }
+    let interface_state = |channel: &str| -> Result<String, PaError> {
+        interface_states
+            .iter()
+            .find(|(name, _)| name == channel)
+            .map(|(_, state)| state.clone())
+            .ok_or_else(malformed)
+    };
+
+    let items = required_array(map, "items")?;
+    let mut delivered_count = 0u64;
+    let mut updated_count = 0u64;
+    let mut execution_count = 0u64;
+    let mut pending_count = 0u64;
+    for item in items {
+        let item_map = as_object(item)?;
+        required_key(item_map, "adjustmentId")?;
+        required_key(item_map, "goalId")?;
+        validate_nullable_str(item_map, "goalTitle")?;
+        required_key(item_map, "decider")?;
+        validate_timestamp_field(item_map, "decidedAt")?;
+        let confirmation_kind = required_str(item_map, "confirmationKind")?;
+        if !matches!(confirmation_kind.as_str(), "recorded" | "unchanged") {
+            return Err(malformed());
+        }
+        let base_revision = validate_positive_u64(item_map, "baseRevision")?;
+        let result_revision = validate_positive_u64(item_map, "resultRevision")?;
+        if confirmation_kind == "unchanged" {
+            if result_revision != base_revision {
+                return Err(malformed());
+            }
+        } else if result_revision <= base_revision {
+            return Err(malformed());
+        }
+        validate_operating_origin(item_map, "origin")?;
+
+        let item_revisions = Some((confirmation_kind.as_str(), base_revision, result_revision));
+        let delivered = validate_adjustment_stage(
+            required(item_map, "delivered")?,
+            "delivery",
+            &interface_state("delivery")?,
+            item_revisions,
+        )?;
+        let order_updated = validate_adjustment_stage(
+            required(item_map, "orderUpdated")?,
+            "order_update",
+            &interface_state("order_update")?,
+            item_revisions,
+        )?;
+        let execution = validate_adjustment_stage(
+            required(item_map, "execution")?,
+            "execution",
+            &interface_state("execution")?,
+            item_revisions,
+        )?;
+
+        let pending_sync = as_object(required(item_map, "pendingSync")?)?;
+        let pending = required_bool(pending_sync, "pending")?;
+        let reasons = string_array(pending_sync, "reasons")?;
+        let mut expected_reasons: Vec<String> = Vec::new();
+        for (state, reason, _) in [&delivered, &order_updated, &execution] {
+            if state == "pending_sync" {
+                let reason = reason.as_ref().ok_or_else(malformed)?.clone();
+                if !expected_reasons.contains(&reason) {
+                    expected_reasons.push(reason);
+                }
+            }
+        }
+        if pending != !expected_reasons.is_empty() || reasons != expected_reasons {
+            return Err(malformed());
+        }
+        if reasons.iter().any(|reason| {
+            !matches!(
+                reason.as_str(),
+                "write_interface_unavailable"
+                    | "write_interface_unknown"
+                    | "delivery_receipt_missing"
+                    | "order_update_receipt_missing"
+                    | "execution_receipt_missing"
+                    | "execution_acceptance_missing"
+            )
+        }) {
+            return Err(malformed());
+        }
+
+        if delivered.0 == "verified" {
+            delivered_count += 1;
+        }
+        if order_updated.0 == "verified" {
+            updated_count += 1;
+        }
+        if execution.0 == "verified" {
+            execution_count += 1;
+        }
+        if pending {
+            pending_count += 1;
+        }
+    }
+
+    let counts = as_object(required(map, "counts")?)?;
+    if required_u64(counts, "adjustments")? != items.len() as u64
+        || required_u64(counts, "delivered")? != delivered_count
+        || required_u64(counts, "orderUpdated")? != updated_count
+        || required_u64(counts, "executionVerified")? != execution_count
+        || required_u64(counts, "pendingSync")? != pending_count
+    {
+        return Err(malformed());
+    }
+
+    for exception in required_array(map, "exceptions")? {
+        let exception = as_object(exception)?;
+        if !matches!(
+            required_str(exception, "kind")?.as_str(),
+            "unknown_adjustment"
+                | "recipient_not_owner"
+                | "goal_mismatch"
+                | "order_update_no_change"
+                | "order_update_revision_mismatch"
+                | "task_not_found"
+                | "task_owner_mismatch"
+                | "task_goal_mismatch"
+                | "execution_receipt_invalid"
+        ) {
+            return Err(malformed());
+        }
+        if required_str(exception, "identity")?.is_empty()
+            || required_str(exception, "message")?.is_empty()
+        {
+            return Err(malformed());
+        }
+        validate_nullable_str(exception, "adjustmentId")?;
+        validate_nullable_str(exception, "receiptId")?;
+    }
+    Ok(())
 }
 
 /// How the adapter reaches the PA CLI.
@@ -831,9 +2232,9 @@ impl PaClient {
             return;
         };
         let message = if code.is_some() {
-            "pa cli read-only call failed"
+            "pa cli call failed"
         } else {
-            "pa cli read-only call completed"
+            "pa cli call completed"
         };
         let mut record = LogRecord::new(level, LogLayer::Proxy, op, correlation_id, message)
             .with_duration_ms(ms);
@@ -895,16 +2296,16 @@ impl PaClient {
         }
     }
 
-    async fn run_readonly(&self, op: PaReadOnlyOp) -> Result<Value, PaError> {
+    async fn run_logged(&self, op: &'static str, request: String) -> Result<Value, PaError> {
         let correlation_id = uuid::Uuid::new_v4().to_string();
         let started = Instant::now();
-        let result = self.run_readonly_inner(op).await;
+        let result = self.run_cli_request(op, request).await;
         let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match &result {
-            Ok(_) => self.log(LogLevel::Info, op.as_str(), &correlation_id, None, elapsed),
+            Ok(_) => self.log(LogLevel::Info, op, &correlation_id, None, elapsed),
             Err(error) => self.log(
                 LogLevel::Error,
-                op.as_str(),
+                op,
                 &correlation_id,
                 Some(error.code()),
                 elapsed,
@@ -913,13 +2314,26 @@ impl PaClient {
         result
     }
 
-    async fn run_readonly_inner(&self, op: PaReadOnlyOp) -> Result<Value, PaError> {
-        debug_assert!(PA_READ_ONLY_OPS.contains(&op.as_str()));
+    async fn run_readonly(&self, op: PaReadOnlyOp) -> Result<Value, PaError> {
+        self.run_logged(op.as_str(), op.to_request_json()).await
+    }
+
+    async fn run_goal_op(&self, op: &'static str, request: String) -> Result<Value, PaError> {
+        debug_assert!(
+            PA_READ_ONLY_OPS.contains(&op) || PA_GOAL_WRITE_OPS.contains(&op),
+            "unregistered PA goal op {op}"
+        );
+        self.run_logged(op, request).await
+    }
+
+    async fn run_cli_request(&self, op: &'static str, request: String) -> Result<Value, PaError> {
+        if !PA_READ_ONLY_OPS.contains(&op) && !PA_GOAL_WRITE_OPS.contains(&op) {
+            return Err(PaError::RequestInvalid);
+        }
         self.ensure_runtime().await?;
         if !self.config.cli_script.is_file() {
             return Err(PaError::CliScriptMissing);
         }
-        let request = op.to_request_json();
         if request.len() > PA_MAX_REQUEST_BYTES {
             return Err(PaError::RequestTooLarge);
         }
@@ -966,6 +2380,76 @@ impl PaClient {
     pub async fn projects(&self) -> Result<PaProjects, PaError> {
         let value = self.run_readonly(PaReadOnlyOp::Projects).await?;
         parse_projects(&value)
+    }
+
+    /// Read-only `goalWorkspace`: goals with append-only revisions and adjustments.
+    pub async fn goal_workspace(&self) -> Result<Value, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::GoalWorkspace).await?;
+        validate_goal_workspace_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
+    /// Read-only `operatingView`: B1 operating home and B2 goal tree.
+    pub async fn operating_view(&self) -> Result<Value, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::OperatingView).await?;
+        validate_operating_view_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
+    /// Read-only `adjustmentExecution`: C2 three-state adjustment verification.
+    pub async fn adjustment_execution(&self) -> Result<Value, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::AdjustmentExecution).await?;
+        validate_adjustment_execution_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
+    /// Read-only A1 draft. Never persists; only `goalReviseConfirm` writes.
+    pub async fn goal_draft(&self, request: &PaGoalDraftRequest) -> Result<Value, PaError> {
+        request.validate()?;
+        let value = self
+            .run_goal_op("goalDraft", request.to_request_json())
+            .await?;
+        validate_goal_draft_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
+    /// Explicit A1 confirmation write (`goalReviseConfirm`).
+    pub async fn goal_revise_confirm(
+        &self,
+        request: &PaGoalReviseConfirmRequest,
+    ) -> Result<Value, PaError> {
+        request.validate()?;
+        let value = self
+            .run_goal_op("goalReviseConfirm", request.to_request_json())
+            .await?;
+        validate_goal_revise_confirm_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
+    /// Read-only C1 preview. Never persists; only `goalProposalConfirm` writes.
+    pub async fn goal_proposal_preview(
+        &self,
+        request: &PaGoalProposalPreviewRequest,
+    ) -> Result<Value, PaError> {
+        request.validate()?;
+        let value = self
+            .run_goal_op("goalProposalPreview", request.to_request_json())
+            .await?;
+        validate_goal_proposal_preview_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
+    /// Explicit C1 confirmation write (`goalProposalConfirm`).
+    pub async fn goal_proposal_confirm(
+        &self,
+        request: &PaGoalProposalConfirmRequest,
+    ) -> Result<Value, PaError> {
+        request.validate()?;
+        let value = self
+            .run_goal_op("goalProposalConfirm", request.to_request_json())
+            .await?;
+        validate_goal_proposal_confirm_response(&value)?;
+        Ok(sanitize_json(&value))
     }
 }
 
@@ -1044,25 +2528,238 @@ mod tests {
     #[test]
     fn read_only_requests_only_ever_contain_whitelisted_ops() {
         let requests = [
-            PaReadOnlyOp::Brief.to_request_json(),
-            PaReadOnlyOp::History { after: 7 }.to_request_json(),
-            PaReadOnlyOp::Projects.to_request_json(),
+            (PaReadOnlyOp::Brief.to_request_json(), &["op"][..]),
+            (
+                PaReadOnlyOp::History { after: 7 }.to_request_json(),
+                &["op", "after"][..],
+            ),
+            (PaReadOnlyOp::Projects.to_request_json(), &["op"][..]),
+            (PaReadOnlyOp::GoalWorkspace.to_request_json(), &["op"][..]),
+            (PaReadOnlyOp::OperatingView.to_request_json(), &["op"][..]),
+            (
+                PaReadOnlyOp::AdjustmentExecution.to_request_json(),
+                &["op"][..],
+            ),
+            (
+                PaGoalDraftRequest {
+                    text: "再加一条限制：不要中断已经在制的任务".to_owned(),
+                    decider: "user-synthetic".to_owned(),
+                    goal_id: Some("goal-1".to_owned()),
+                }
+                .to_request_json(),
+                &["op", "text", "decider", "goalId"][..],
+            ),
+            (
+                PaGoalProposalPreviewRequest {
+                    goal_id: "goal-1".to_owned(),
+                    text: "本地影音优先，AD 串流等待新版 AD".to_owned(),
+                    decider: "user-synthetic".to_owned(),
+                    proposal_id: None,
+                    acceptance_change: None,
+                }
+                .to_request_json(),
+                &[
+                    "op",
+                    "goalId",
+                    "text",
+                    "decider",
+                    "proposalId",
+                    "acceptanceChange",
+                ][..],
+            ),
         ];
-        for request in requests {
+        for (request, allowed) in requests {
             let value: Value = serde_json::from_str(&request).expect("json");
             let map = value.as_object().expect("object");
             let op = map.get("op").and_then(Value::as_str).expect("op");
-            assert!(PA_READ_ONLY_OPS.contains(&op));
+            assert!(
+                PA_READ_ONLY_OPS.contains(&op),
+                "unexpected read-only op {op}"
+            );
+            assert!(!PA_GOAL_WRITE_OPS.contains(&op));
             for key in map.keys() {
                 assert!(
-                    matches!(key.as_str(), "op" | "after"),
-                    "unexpected request field {key}"
+                    allowed.contains(&key.as_str()),
+                    "unexpected request field {key} for {op}"
                 );
             }
         }
         assert_eq!(
             PaReadOnlyOp::History { after: 7 }.to_request_json(),
             "{\"after\":7,\"op\":\"history\"}"
+        );
+        for op in PA_GOAL_WRITE_OPS {
+            assert!(!PA_READ_ONLY_OPS.contains(&op));
+        }
+    }
+
+    #[test]
+    fn goal_write_requests_are_typed_and_carry_confirm_digest() {
+        let digest = "a".repeat(64);
+        let request = PaGoalReviseConfirmRequest {
+            goal_id: "goal-1".to_owned(),
+            text: "再加一条限制：不要中断已经在制的任务".to_owned(),
+            decider: "user-synthetic".to_owned(),
+            idempotency_key: "rev-1".to_owned(),
+            confirm_digest: digest.clone(),
+        };
+        request.validate().expect("valid request");
+        let value: Value = serde_json::from_str(&request.to_request_json()).expect("json");
+        assert_eq!(value["op"], "goalReviseConfirm");
+        assert_eq!(value["confirmDigest"], digest);
+        assert!(value.get("confirmToken").is_none());
+        assert!(PA_GOAL_WRITE_OPS.contains(&"goalReviseConfirm"));
+
+        let proposal = PaGoalProposalConfirmRequest {
+            goal_id: "goal-1".to_owned(),
+            text: "本地影音优先，AD 串流等待新版 AD".to_owned(),
+            decider: "user-synthetic".to_owned(),
+            idempotency_key: "dir-1".to_owned(),
+            confirm_digest: digest.clone(),
+            proposal_id: Some("prop-1".to_owned()),
+            acceptance_change: Some("新验收".to_owned()),
+        };
+        proposal.validate().expect("valid proposal");
+        let value: Value = serde_json::from_str(&proposal.to_request_json()).expect("json");
+        assert_eq!(value["op"], "goalProposalConfirm");
+        assert_eq!(value["confirmDigest"], digest);
+        assert_eq!(value["proposalId"], "prop-1");
+        assert_eq!(value["acceptanceChange"], "新验收");
+
+        let bad_key = PaGoalDraftRequest {
+            text: "x".to_owned(),
+            decider: "bad decider".to_owned(),
+            goal_id: None,
+        };
+        assert_eq!(bad_key.validate(), Err(PaError::RequestInvalid));
+        let empty_text = PaGoalDraftRequest {
+            text: "   ".to_owned(),
+            decider: "user-synthetic".to_owned(),
+            goal_id: None,
+        };
+        assert_eq!(empty_text.validate(), Err(PaError::RequestInvalid));
+        let bad_digest = PaGoalReviseConfirmRequest {
+            confirm_digest: "not-a-digest".to_owned(),
+            ..request
+        };
+        assert_eq!(bad_digest.validate(), Err(PaError::RequestInvalid));
+    }
+
+    #[test]
+    fn goal_response_validators_fail_closed_and_sanitize_output() {
+        let digest = "b".repeat(64);
+        let draft = json!({
+            "kind": "draft",
+            "goalId": "goal-1",
+            "baseRevision": 1,
+            "proposedRevision": 2,
+            "noChange": false,
+            "draft": {
+                "id": "goal-1",
+                "title": "Synthetic goal",
+                "owner": "owner-a",
+                "acceptance": "Acceptance",
+                "priority": 1,
+                "constraints": ["c1"],
+                "decider": "user-synthetic",
+                "source": "natural_language_draft"
+            },
+            "diff": {
+                "changedFields": ["constraints"],
+                "unchangedFields": ["priorityNote", "title", "owner", "acceptance", "priority"],
+                "diffLines": ["constraints +1"],
+                "title": { "before": "Synthetic goal", "after": "Synthetic goal", "changed": false },
+                "owner": { "before": "owner-a", "after": "owner-a", "changed": false },
+                "acceptance": { "before": "Acceptance", "after": "Acceptance", "changed": false },
+                "priority": { "before": 1, "after": 1, "changed": false },
+                "priorityNote": { "before": null, "after": null, "changed": false },
+                "constraints": {
+                    "before": [],
+                    "after": ["c1"],
+                    "added": ["c1"],
+                    "removed": [],
+                    "changed": true
+                }
+            },
+            "diffLines": ["constraints +1"],
+            "confirmDigest": digest
+        });
+        validate_goal_draft_response(&draft).expect("valid draft");
+        let sanitized = sanitize_json(&draft);
+        assert_eq!(sanitized["confirmDigest"], digest);
+        assert!(validate_goal_draft_response(&sanitized).is_ok());
+
+        let mut redacted = draft.clone();
+        redacted["draft"]["auth_token"] = json!("synthetic-secret-token");
+        let sanitized = sanitize_json(&redacted);
+        assert_eq!(sanitized["draft"]["auth_token"], "REDACTED");
+        assert!(!sanitized.to_string().contains("synthetic-secret-token"));
+
+        let mut missing_digest = draft.clone();
+        missing_digest
+            .as_object_mut()
+            .expect("obj")
+            .remove("confirmDigest");
+        assert_eq!(
+            validate_goal_draft_response(&missing_digest),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_digest = draft.clone();
+        bad_digest["confirmDigest"] = json!("a".repeat(64).to_uppercase());
+        assert_eq!(
+            validate_goal_draft_response(&bad_digest),
+            Err(PaError::OutputMalformed)
+        );
+        assert_eq!(
+            validate_goal_workspace_response(&json!({ "goals": [{ "id": "goal-1" }] })),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_changed_fields = draft.clone();
+        bad_changed_fields["diff"]["changedFields"] = json!(1);
+        assert_eq!(
+            validate_goal_draft_response(&bad_changed_fields),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_unchanged_fields = draft.clone();
+        bad_unchanged_fields["diff"]["unchangedFields"] = json!("title");
+        assert_eq!(
+            validate_goal_draft_response(&bad_unchanged_fields),
+            Err(PaError::OutputMalformed)
+        );
+        let mut missing_field_diff = draft.clone();
+        missing_field_diff["diff"]
+            .as_object_mut()
+            .expect("diff")
+            .remove("title");
+        assert_eq!(
+            validate_goal_draft_response(&missing_field_diff),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_priority_diff = draft.clone();
+        bad_priority_diff["diff"]["priority"]["after"] = json!("high");
+        assert_eq!(
+            validate_goal_draft_response(&bad_priority_diff),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_priority_note = draft.clone();
+        bad_priority_note["diff"]["priorityNote"]["before"] = json!(1);
+        assert_eq!(
+            validate_goal_draft_response(&bad_priority_note),
+            Err(PaError::OutputMalformed)
+        );
+        let mut bad_changed_flag = draft.clone();
+        bad_changed_flag["diff"]["owner"]["changed"] = json!("no");
+        assert_eq!(
+            validate_goal_draft_response(&bad_changed_flag),
+            Err(PaError::OutputMalformed)
+        );
+        assert_eq!(
+            validate_goal_proposal_preview_response(&json!({ "kind": "clarify" })),
+            Err(PaError::OutputMalformed)
+        );
+        assert_eq!(
+            validate_goal_proposal_confirm_response(&json!({ "kind": "recorded" })),
+            Err(PaError::OutputMalformed)
         );
     }
 
@@ -1082,6 +2779,7 @@ mod tests {
         );
         assert_eq!(PaError::CliScriptMissing.code(), "PA_CLI_SCRIPT_MISSING");
         assert_eq!(PaError::RequestTooLarge.code(), "PA_REQUEST_TOO_LARGE");
+        assert_eq!(PaError::RequestInvalid.code(), "PA_REQUEST_INVALID");
         assert_eq!(PaError::SpawnFailed.code(), "PA_CLI_SPAWN_FAILED");
         assert_eq!(PaError::ProcessFailed.code(), "PA_CLI_PROCESS_FAILED");
         assert_eq!(PaError::Timeout.code(), "PA_CLI_TIMEOUT");
@@ -1118,6 +2816,18 @@ mod tests {
         assert!(PaCliCode::from_whitelisted("invalid_or_unavailable").is_none());
         assert!(PaCliCode::from_whitelisted("").is_none());
         assert!(PaCliCode::from_whitelisted("rm -rf").is_none());
+        for code in [
+            "proposal_mismatch",
+            "idempotency_conflict",
+            "invalid_acceptance",
+            "unknown_adjustment",
+            "goal_mismatch",
+        ] {
+            assert_eq!(
+                PaCliCode::from_whitelisted(code).map(|code| code.as_str()),
+                Some(code)
+            );
+        }
     }
 
     #[test]
@@ -1424,5 +3134,857 @@ mod tests {
         assert!(is_valid_key("t0_1.2-3:4"));
         assert!(!is_valid_key("_leading"));
         assert!(!is_valid_key("has/slash"));
+    }
+
+    #[test]
+    fn request_text_limit_counts_utf16_code_units_like_the_pa_cli() {
+        assert!(validate_request_text(&"中".repeat(8192)).is_ok());
+        assert_eq!(
+            validate_request_text(&"中".repeat(8193)),
+            Err(PaError::RequestInvalid)
+        );
+        assert!(validate_request_text(&"😀".repeat(4096)).is_ok());
+        assert_eq!(
+            validate_request_text(&"😀".repeat(4097)),
+            Err(PaError::RequestInvalid)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_cli_request_rejects_unregistered_ops_before_spawning_cli() {
+        let client = PaClient::new(PaClientConfig::new(
+            "missing-node-binary",
+            "missing-cli.mjs",
+        ));
+        assert_eq!(
+            client
+                .run_cli_request("unregisteredOp", "{}".to_owned())
+                .await,
+            Err(PaError::RequestInvalid)
+        );
+    }
+
+    #[test]
+    fn task_goal_id_may_be_null_for_unassigned_tasks() {
+        let task = |goal_id: Value| {
+            json!({
+                "id": "t1", "goalId": goal_id, "title": "无归属任务", "owner": "hq",
+                "dependsOn": [], "version": 1, "status": "ready",
+                "evidence": [], "waitingFor": []
+            })
+        };
+        let unassigned = parse_task(&task(Value::Null)).expect("null goalId is allowed");
+        assert_eq!(unassigned.goal_id, None);
+        let assigned = parse_task(&task(json!("g1"))).expect("string goalId is allowed");
+        assert_eq!(assigned.goal_id.as_deref(), Some("g1"));
+        for malformed in [json!("_bad"), json!(7), json!([]), json!({})] {
+            assert_eq!(
+                parse_task(&task(malformed.clone())),
+                Err(PaError::OutputMalformed),
+                "goalId {malformed:?} must fail closed"
+            );
+        }
+        let mut missing = task(json!("g1"));
+        missing.as_object_mut().expect("object").remove("goalId");
+        assert_eq!(parse_task(&missing), Err(PaError::OutputMalformed));
+    }
+
+    fn operating_view_fixture() -> Value {
+        let empty_answer = |extra: Value| {
+            let mut answer = json!({
+                "status": "unknown",
+                "sourceRefs": [],
+                "sources": []
+            });
+            for (key, value) in extra.as_object().expect("object") {
+                answer
+                    .as_object_mut()
+                    .expect("object")
+                    .insert(key.clone(), value.clone());
+            }
+            answer
+        };
+        json!({
+            "schema": "pa-operating-view/v1",
+            "origin": "synthetic",
+            "home": {
+                "origin": "unknown",
+                "currentGoal": empty_answer(json!({ "goalId": null, "title": null, "owner": null })),
+                "focusDelivery": empty_answer(json!({ "focusId": null, "taskId": null, "title": null, "owner": null })),
+                "progressEvidence": empty_answer(json!({ "items": [] })),
+                "blocker": empty_answer(json!({ "blockerId": null, "title": null, "blocks": null, "owner": null })),
+                "nextStep": empty_answer(json!({ "text": null })),
+                "owner": empty_answer(json!({ "owners": [] })),
+                "pendingDecision": empty_answer(json!({ "decisionId": null, "title": null, "sourceRef": null })),
+                "staleSources": [{
+                    "id": "synthetic-device-farm", "found": true, "label": "设备农场",
+                    "kind": "device_farm_synthetic", "goalId": null, "locator": null, "state": "stale",
+                    "lastCheckedAt": "2026-12-20T08:00:00Z", "synthetic": true, "origin": "synthetic"
+                }]
+            },
+            "tree": {
+                "origin": "synthetic",
+                "goals": [],
+                "unassignedTasks": [{
+                    "identity": "unassigned:none:task:t1", "id": "t1", "title": "任务",
+                    "owner": "hq", "status": "ready", "goalId": null, "projectId": null,
+                    "keyResultId": null, "dependsOn": [], "artifactRefs": [],
+                    "artifacts": [], "synthetic": true, "reason": "unassigned_goal"
+                }],
+                "associations": {
+                    "strategy": "project_scoped_stable_id",
+                    "unique": [{
+                        "identity": "association:project:p:t:artifact:a",
+                        "projectId": "p", "taskId": "t", "artifactId": "a", "occurrences": 2
+                    }],
+                    "duplicateReferences": 1
+                },
+                "exceptions": [{
+                    "kind": "duplicate_reference", "identity": "duplicate-reference:p:t:a",
+                    "message": "重复引用", "taskId": "t", "artifactId": "a",
+                    "projectId": "p", "title": null, "occurrences": 2, "identities": []
+                }],
+                "counts": {
+                    "goals": 0, "projects": 0, "keyResults": 0, "acceptanceItems": 0,
+                    "tasks": 1, "artifacts": 1, "unassigned": 1,
+                    "uniqueAssociations": 1, "duplicateReferences": 1
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn operating_view_validator_accepts_documented_shape_and_fails_closed() {
+        let valid = operating_view_fixture();
+        validate_operating_view_response(&valid).expect("valid operating view");
+        let sanitized = sanitize_json(&valid);
+        validate_operating_view_response(&sanitized).expect("sanitized operating view");
+
+        for (path, mutate) in [
+            ("schema", "schema"),
+            ("origin", "origin"),
+            ("home", "home"),
+            ("tree", "tree"),
+        ] {
+            let mut broken = valid.clone();
+            let map = broken.as_object_mut().expect("object");
+            match path {
+                "schema" => {
+                    map.insert("schema".to_owned(), json!("pa-operating-view/v2"));
+                }
+                "origin" => {
+                    map.insert("origin".to_owned(), json!("unknown-origin"));
+                }
+                "home" => {
+                    map.insert("home".to_owned(), json!([]));
+                }
+                _ => {
+                    map.insert("tree".to_owned(), json!({}));
+                }
+            }
+            assert_eq!(
+                validate_operating_view_response(&broken),
+                Err(PaError::OutputMalformed),
+                "mutated {mutate} must fail closed"
+            );
+        }
+
+        for locator in [
+            json!("https://example.invalid/device-farm"),
+            json!("receipts/device-farm"),
+        ] {
+            let mut with_locator = valid.clone();
+            with_locator["home"]["staleSources"][0]["locator"] = locator;
+            validate_operating_view_response(&with_locator).expect("safe locator accepted");
+        }
+
+        for (label, pointer, replacement) in [
+            ("home origin", "/home/origin", json!("invalid")),
+            (
+                "answer status",
+                "/home/currentGoal/status",
+                json!("unknownish"),
+            ),
+            ("source shape", "/home/staleSources/0/found", json!("yes")),
+            (
+                "source locator type",
+                "/home/staleSources/0/locator",
+                json!(3),
+            ),
+            (
+                "source locator scheme",
+                "/home/staleSources/0/locator",
+                json!("javascript:alert(1)"),
+            ),
+            (
+                "source locator whitespace",
+                "/home/staleSources/0/locator",
+                json!("https://example.invalid/a b"),
+            ),
+            ("focus delivery shape", "/home/focusDelivery", json!([])),
+            (
+                "focus delivery title",
+                "/home/focusDelivery/title",
+                json!(7),
+            ),
+            ("nullable goalId", "/home/currentGoal/goalId", json!(3)),
+            (
+                "progress items",
+                "/home/progressEvidence/items",
+                json!("item"),
+            ),
+            ("owner entries", "/home/owner/owners", json!({})),
+            (
+                "unassigned reason",
+                "/tree/unassignedTasks/0/reason",
+                json!("other"),
+            ),
+            (
+                "unassigned task status",
+                "/tree/unassignedTasks/0/status",
+                json!(null),
+            ),
+            (
+                "association type",
+                "/tree/associations/unique/0/occurrences",
+                json!("2"),
+            ),
+            (
+                "association strategy",
+                "/tree/associations/strategy",
+                json!("other"),
+            ),
+            (
+                "exception kind enum",
+                "/tree/exceptions/0/kind",
+                json!("other"),
+            ),
+            (
+                "exception identity",
+                "/tree/exceptions/0/identities",
+                json!("t"),
+            ),
+            ("counts value", "/tree/counts/tasks", json!("1")),
+            (
+                "counts missing",
+                "/tree/counts/duplicateReferences",
+                Value::Null,
+            ),
+        ] {
+            let mut broken = valid.clone();
+            let target = broken
+                .pointer_mut(pointer)
+                .unwrap_or_else(|| panic!("pointer {pointer} exists"));
+            *target = replacement;
+            if label == "counts missing" {
+                broken
+                    .pointer_mut("/tree/counts")
+                    .expect("counts")
+                    .as_object_mut()
+                    .expect("counts object")
+                    .remove("duplicateReferences");
+            }
+            assert_eq!(
+                validate_operating_view_response(&broken),
+                Err(PaError::OutputMalformed),
+                "mutated {label} must fail closed"
+            );
+        }
+    }
+
+    fn adjustment_execution_fixture() -> Value {
+        let receipt = |name: &str| {
+            json!({
+                "id": format!("{name}-receipt"),
+                "recipient": "owner-synthetic",
+                "deliveredAt": "2026-12-21T00:01:00Z",
+                "sourceRef": format!("source-{name}-synthetic"),
+                "origin": "synthetic"
+            })
+        };
+        let update = json!({
+            "id": "update-receipt",
+            "before": {
+                "title": "目标",
+                "owner": "owner-synthetic",
+                "acceptance": "验收",
+                "priority": 10,
+                "constraints": ["c1"]
+            },
+            "after": {
+                "title": "目标",
+                "owner": "owner-synthetic",
+                "acceptance": "验收",
+                "priority": 10,
+                "constraints": ["c1", "c2"],
+                "priorityNote": "优先"
+            },
+            "changedFields": ["constraints", "priorityNote"],
+            "updatedAt": "2026-12-21T00:02:00Z",
+            "decider": "user-synthetic",
+            "sourceRef": "source-update-synthetic",
+            "beforeRevision": 1,
+            "afterRevision": 2,
+            "origin": "synthetic"
+        });
+        let execution = json!({
+            "id": "exec-receipt",
+            "taskId": "task-synthetic",
+            "taskTitle": "任务",
+            "owner": "worker-synthetic",
+            "plan": "计划",
+            "status": "accepted",
+            "acceptedAt": "2026-12-21T00:03:00Z",
+            "sourceRef": "source-exec-synthetic",
+            "origin": "synthetic"
+        });
+        let interface = |channel: &str, state: &str, available: Value| {
+            json!({
+                "channel": channel,
+                "state": state,
+                "available": available,
+                "reason": null,
+                "checkedAt": "2026-12-21T00:00:00Z",
+                "sourceRef": "source-interface-synthetic",
+                "origin": "synthetic"
+            })
+        };
+        json!({
+            "schema": "pa-adjustment-execution/v1",
+            "origin": "synthetic",
+            "writeInterface": [
+                interface("delivery", "available", json!(true)),
+                interface("order_update", "available", json!(true)),
+                interface("execution", "available", json!(true))
+            ],
+            "items": [
+                {
+                    "adjustmentId": "adj-synthetic",
+                    "goalId": "goal-1",
+                    "goalTitle": "目标",
+                    "decider": "user-synthetic",
+                    "decidedAt": "2026-12-21T00:00:00Z",
+                    "confirmationKind": "recorded",
+                    "baseRevision": 1,
+                    "resultRevision": 2,
+                    "origin": "synthetic",
+                    "delivered": {
+                        "state": "verified",
+                        "verified": true,
+                        "receipt": receipt("delivery"),
+                        "reason": null
+                    },
+                    "orderUpdated": {
+                        "state": "verified",
+                        "verified": true,
+                        "update": update,
+                        "reason": null
+                    },
+                    "execution": {
+                        "state": "verified",
+                        "verified": true,
+                        "receipt": execution,
+                        "reason": null
+                    },
+                    "pendingSync": { "pending": false, "reasons": [] }
+                },
+                {
+                    "adjustmentId": "adj-pending",
+                    "goalId": "goal-1",
+                    "goalTitle": "目标",
+                    "decider": "user-synthetic",
+                    "decidedAt": "2026-12-21T00:00:00Z",
+                    "confirmationKind": "recorded",
+                    "baseRevision": 1,
+                    "resultRevision": 2,
+                    "origin": "unknown",
+                    "delivered": {
+                        "state": "pending_sync",
+                        "verified": false,
+                        "receipt": null,
+                        "reason": "delivery_receipt_missing"
+                    },
+                    "orderUpdated": {
+                        "state": "pending_sync",
+                        "verified": false,
+                        "update": null,
+                        "reason": "order_update_receipt_missing"
+                    },
+                    "execution": {
+                        "state": "pending_sync",
+                        "verified": false,
+                        "receipt": null,
+                        "reason": "execution_receipt_missing"
+                    },
+                    "pendingSync": {
+                        "pending": true,
+                        "reasons": [
+                            "delivery_receipt_missing",
+                            "order_update_receipt_missing",
+                            "execution_receipt_missing"
+                        ]
+                    }
+                }
+            ],
+            "counts": {
+                "adjustments": 2,
+                "delivered": 1,
+                "orderUpdated": 1,
+                "executionVerified": 1,
+                "pendingSync": 1
+            },
+            "exceptions": [{
+                "kind": "unknown_adjustment",
+                "identity": "deliveryReceipt:orphan-synthetic",
+                "message": "证据引用了未确认的调整",
+                "adjustmentId": "adj-missing",
+                "receiptId": "orphan-synthetic"
+            }]
+        })
+    }
+
+    #[test]
+    fn adjustment_execution_validator_accepts_documented_shape_and_mutations() {
+        let valid = adjustment_execution_fixture();
+        validate_adjustment_execution_response(&valid).expect("valid adjustment execution");
+        let sanitized = sanitize_json(&valid);
+        validate_adjustment_execution_response(&sanitized).expect("sanitized execution view");
+
+        // Pending stage that already carries an assigned receipt is valid.
+        let mut assigned_pending = valid.clone();
+        assigned_pending["items"][1]["execution"] = json!({
+            "state": "pending_sync",
+            "verified": false,
+            "receipt": {
+                "id": "exec-assigned",
+                "taskId": "task-synthetic",
+                "taskTitle": "任务",
+                "owner": "worker-synthetic",
+                "plan": "计划",
+                "status": "assigned",
+                "acceptedAt": null,
+                "sourceRef": "source-exec-synthetic",
+                "origin": "synthetic"
+            },
+            "reason": "execution_acceptance_missing"
+        });
+        assigned_pending["items"][1]["pendingSync"]["reasons"] = json!([
+            "delivery_receipt_missing",
+            "order_update_receipt_missing",
+            "execution_acceptance_missing"
+        ]);
+        validate_adjustment_execution_response(&assigned_pending)
+            .expect("assigned execution receipt pending acceptance is valid");
+
+        // Unchanged adjustments never accept a verified order update; a
+        // supplied update is surfaced as an order_update_no_change error.
+        let mut unchanged_error = valid.clone();
+        unchanged_error["items"][0]["confirmationKind"] = json!("unchanged");
+        unchanged_error["items"][0]["resultRevision"] = json!(1);
+        unchanged_error["items"][0]["orderUpdated"]["state"] = json!("error");
+        unchanged_error["items"][0]["orderUpdated"]["verified"] = json!(false);
+        unchanged_error["items"][0]["orderUpdated"]["reason"] = json!("order_update_no_change");
+        unchanged_error["counts"]["orderUpdated"] = json!(0);
+        validate_adjustment_execution_response(&unchanged_error)
+            .expect("unchanged adjustment with an order update error is valid");
+
+        let mutations: Vec<(&str, Value, Box<dyn Fn(&mut Value)>)> = vec![
+            (
+                "schema",
+                valid.clone(),
+                Box::new(|doc| doc["schema"] = json!("pa-adjustment-execution/v2")),
+            ),
+            (
+                "origin enum",
+                valid.clone(),
+                Box::new(|doc| doc["origin"] = json!("local")),
+            ),
+            (
+                "write interface count",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["writeInterface"].as_array_mut().unwrap().pop();
+                }),
+            ),
+            (
+                "write interface duplicate channel",
+                valid.clone(),
+                Box::new(|doc| doc["writeInterface"][1]["channel"] = json!("delivery")),
+            ),
+            (
+                "write interface state/available mismatch",
+                valid.clone(),
+                Box::new(|doc| doc["writeInterface"][0]["available"] = json!(false)),
+            ),
+            (
+                "write interface unknown origin",
+                valid.clone(),
+                Box::new(|doc| doc["writeInterface"][0]["origin"] = json!("unknown")),
+            ),
+            (
+                "write interface missing timestamp",
+                valid.clone(),
+                Box::new(|doc| doc["writeInterface"][0]["checkedAt"] = json!("not-a-timestamp")),
+            ),
+            (
+                "item timestamp",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["decidedAt"] = json!("2026-13-40T99:00:00Z")),
+            ),
+            (
+                "item confirmation kind",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["confirmationKind"] = json!("accepted")),
+            ),
+            (
+                "item revision consistency",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["confirmationKind"] = json!("unchanged");
+                }),
+            ),
+            (
+                "item origin enum",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["origin"] = json!("local")),
+            ),
+            (
+                "stage verified bool mismatch",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["delivered"]["verified"] = json!(false)),
+            ),
+            (
+                "verified stage with reason",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["reason"] = json!("delivery_receipt_missing");
+                }),
+            ),
+            (
+                "verified stage missing receipt",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["execution"]["receipt"] = Value::Null),
+            ),
+            (
+                "pending reason disagrees with interface",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["writeInterface"][0]["state"] = json!("unavailable");
+                    doc["writeInterface"][0]["available"] = json!(false);
+                }),
+            ),
+            (
+                "error stage missing evidence",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["state"] = json!("error");
+                    doc["items"][0]["delivered"]["verified"] = json!(false);
+                    doc["items"][0]["delivered"]["reason"] = json!("recipient_not_owner");
+                    doc["items"][0]["delivered"]["receipt"] = Value::Null;
+                }),
+            ),
+            (
+                "error stage wrong reason family",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["state"] = json!("error");
+                    doc["items"][0]["delivered"]["verified"] = json!(false);
+                    doc["items"][0]["delivered"]["reason"] = json!("task_not_found");
+                }),
+            ),
+            (
+                "pendingSync pending mismatch",
+                valid.clone(),
+                Box::new(|doc| doc["items"][1]["pendingSync"]["pending"] = json!(false)),
+            ),
+            (
+                "pendingSync reasons mismatch",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][1]["pendingSync"]["reasons"] =
+                        json!(["delivery_receipt_missing", "order_update_receipt_missing"]);
+                }),
+            ),
+            (
+                "pendingSync unknown reason",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][1]["pendingSync"]["reasons"] = json!(["other_reason"]);
+                }),
+            ),
+            (
+                "counts delivered mismatch",
+                valid.clone(),
+                Box::new(|doc| doc["counts"]["delivered"] = json!(2)),
+            ),
+            (
+                "counts missing",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["counts"].as_object_mut().unwrap().remove("pendingSync");
+                }),
+            ),
+            (
+                "exception kind",
+                valid.clone(),
+                Box::new(|doc| doc["exceptions"][0]["kind"] = json!("other")),
+            ),
+            (
+                "exception empty identity",
+                valid.clone(),
+                Box::new(|doc| doc["exceptions"][0]["identity"] = json!("")),
+            ),
+            (
+                "delivery receipt timestamp",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["receipt"]["deliveredAt"] =
+                        json!("2026-12-21 00:01:00");
+                }),
+            ),
+            (
+                "delivery receipt recipient key",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["receipt"]["recipient"] = json!("bad recipient");
+                }),
+            ),
+            (
+                "delivery receipt origin enum",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["receipt"]["origin"] = json!("mixed");
+                }),
+            ),
+            (
+                "update before missing field",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["before"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("acceptance");
+                }),
+            ),
+            (
+                "update changedFields invalid",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] =
+                        json!(["unknownField"]);
+                }),
+            ),
+            (
+                "verified update empty changedFields",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] = json!([]);
+                }),
+            ),
+            (
+                "verified update after equals before",
+                valid.clone(),
+                Box::new(|doc| {
+                    let before = doc["items"][0]["orderUpdated"]["update"]["before"].clone();
+                    doc["items"][0]["orderUpdated"]["update"]["after"] = before;
+                }),
+            ),
+            (
+                "verified update changedFields wrong field",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] = json!(["title"]);
+                }),
+            ),
+            (
+                "verified update changedFields missing diff",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] =
+                        json!(["constraints"]);
+                }),
+            ),
+            (
+                "verified update changedFields order mismatch",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] =
+                        json!(["priorityNote", "constraints"]);
+                }),
+            ),
+            (
+                "verified update changedFields extra unchanged",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["changedFields"] =
+                        json!(["constraints", "priorityNote", "title"]);
+                }),
+            ),
+            (
+                "verified update beforeRevision mismatch",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["beforeRevision"] = json!(2);
+                    doc["items"][0]["orderUpdated"]["update"]["afterRevision"] = json!(3);
+                }),
+            ),
+            (
+                "verified update afterRevision mismatch",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["afterRevision"] = json!(3);
+                }),
+            ),
+            (
+                "verified update beforeRevision null",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["beforeRevision"] = Value::Null;
+                }),
+            ),
+            (
+                "verified update on unchanged item",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["confirmationKind"] = json!("unchanged");
+                    doc["items"][0]["resultRevision"] = json!(1);
+                    doc["items"][0]["orderUpdated"]["update"]["beforeRevision"] = json!(1);
+                    doc["items"][0]["orderUpdated"]["update"]["afterRevision"] = json!(1);
+                }),
+            ),
+            (
+                "error no_change with actual changes",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["state"] = json!("error");
+                    doc["items"][0]["orderUpdated"]["verified"] = json!(false);
+                    doc["items"][0]["orderUpdated"]["reason"] = json!("order_update_no_change");
+                }),
+            ),
+            (
+                "update beforeRevision zero",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["beforeRevision"] = json!(0);
+                }),
+            ),
+            (
+                "execution receipt status accepted null acceptedAt",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["acceptedAt"] = Value::Null;
+                }),
+            ),
+            (
+                "execution receipt assigned with acceptedAt",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["status"] = json!("assigned");
+                }),
+            ),
+            (
+                "verified execution assigned",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["status"] = json!("assigned");
+                    doc["items"][0]["execution"]["receipt"]["acceptedAt"] = Value::Null;
+                }),
+            ),
+            (
+                "execution taskId key",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["taskId"] = json!("bad task");
+                }),
+            ),
+            (
+                "execution taskTitle type",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["taskTitle"] = json!(3);
+                }),
+            ),
+            (
+                "execution origin enum",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["execution"]["receipt"]["origin"] = json!("mixed");
+                }),
+            ),
+            (
+                "execution pending acceptance missing receipt",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][1]["execution"]["reason"] = json!("execution_acceptance_missing");
+                    doc["items"][1]["pendingSync"]["reasons"] = json!([
+                        "delivery_receipt_missing",
+                        "order_update_receipt_missing",
+                        "execution_acceptance_missing"
+                    ]);
+                }),
+            ),
+            (
+                "item goalTitle type",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["goalTitle"] = json!(7)),
+            ),
+            (
+                "item adjustmentId key",
+                valid.clone(),
+                Box::new(|doc| doc["items"][0]["adjustmentId"] = json!("bad id")),
+            ),
+            (
+                "item missing execution stage",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0].as_object_mut().unwrap().remove("execution");
+                }),
+            ),
+            (
+                "item missing pendingSync",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("pendingSync");
+                }),
+            ),
+            (
+                "delivery receipt missing sourceRef",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["delivered"]["receipt"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("sourceRef");
+                }),
+            ),
+            (
+                "update after extra key",
+                valid.clone(),
+                Box::new(|doc| {
+                    doc["items"][0]["orderUpdated"]["update"]["after"]["unexpected"] = json!("x");
+                }),
+            ),
+            (
+                "write interface reason type",
+                valid.clone(),
+                Box::new(|doc| doc["writeInterface"][0]["reason"] = json!(3)),
+            ),
+            (
+                "exception receiptId type",
+                valid.clone(),
+                Box::new(|doc| doc["exceptions"][0]["receiptId"] = json!(9)),
+            ),
+        ];
+        for (label, mut document, mutate) in mutations {
+            mutate(&mut document);
+            assert_eq!(
+                validate_adjustment_execution_response(&document),
+                Err(PaError::OutputMalformed),
+                "mutated {label} must fail closed"
+            );
+        }
     }
 }

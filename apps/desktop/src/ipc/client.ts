@@ -8,8 +8,19 @@ import type {
   DesktopSkeletonStatus,
   FlowRunsResponseDto,
   FlowsResponseDto,
+  PaAdjustmentExecutionDto,
   PaBriefDto,
+  PaGoalDraftArgs,
+  PaGoalDraftResultDto,
+  PaGoalProposalConfirmArgs,
+  PaGoalProposalConfirmDto,
+  PaGoalProposalPreviewArgs,
+  PaGoalProposalPreviewResultDto,
+  PaGoalReviseConfirmArgs,
+  PaGoalReviseConfirmDto,
+  PaGoalWorkspaceDto,
   PaHistoryPageDto,
+  PaOperatingViewDto,
   PaProjectsDto,
   PaSyncStatusDto,
   SfWriteConfirmArgs,
@@ -104,12 +115,53 @@ export function paGetProjects(): Promise<PaProjectsDto> {
   return invokeCommand("pa_get_projects", undefined);
 }
 
+/** KR1.5 read-only operating home (B1) and goal/OKR tree (B2). */
+export function paGetOperatingView(): Promise<PaOperatingViewDto> {
+  return invokeCommand("pa_get_operating_view", undefined);
+}
+
+/** KR1.6 read-only C2 three-state adjustment execution verification. */
+export function paGetAdjustmentExecution(): Promise<PaAdjustmentExecutionDto> {
+  return invokeCommand("pa_adjustment_execution", undefined);
+}
+
 /**
  * M2-04 read-only PA sync reconciliation snapshot. Composed on the host from
  * `brief` plus one bounded `history` window; no write op or daemon start.
  */
 export function paGetSyncStatus(): Promise<PaSyncStatusDto> {
   return invokeCommand("pa_get_sync_status", undefined);
+}
+
+/** Read-only PA goal workspace with append-only revisions and adjustments. */
+export function paGetGoalWorkspace(): Promise<PaGoalWorkspaceDto> {
+  return invokeCommand("pa_goal_workspace", undefined);
+}
+
+/** A1 read-only draft; never persists until `paGoalReviseConfirm`. */
+export function paGoalDraft(args: PaGoalDraftArgs): Promise<PaGoalDraftResultDto> {
+  return invokeCommand("pa_goal_draft", args);
+}
+
+/** A1 explicit, digest-gated confirmation of a goal revision draft. */
+export function paGoalReviseConfirm(
+  args: PaGoalReviseConfirmArgs,
+): Promise<PaGoalReviseConfirmDto> {
+  return invokeCommand("pa_goal_revise_confirm", args);
+}
+
+/** C1 read-only direction adjustment preview; never persists until confirm. */
+export function paGoalProposalPreview(
+  args: PaGoalProposalPreviewArgs,
+): Promise<PaGoalProposalPreviewResultDto> {
+  return invokeCommand("pa_goal_proposal_preview", args);
+}
+
+/** C1 explicit, digest-gated confirmation of a direction adjustment. */
+export function paGoalProposalConfirm(
+  args: PaGoalProposalConfirmArgs,
+): Promise<PaGoalProposalConfirmDto> {
+  return invokeCommand("pa_goal_proposal_confirm", args);
 }
 
 export function adProbeHub(): Promise<AdHubSummaryDto> {
