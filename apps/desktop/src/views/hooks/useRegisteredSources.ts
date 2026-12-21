@@ -8,6 +8,7 @@ import {
   paGetDeliveryAcceptance,
   paGetGoalWorkspace,
   paGetOperatingView,
+  paGetOutcomeProgress,
   paGetProjects,
   paGetSyncStatus,
   type AdHubSummaryDto,
@@ -18,6 +19,7 @@ import {
   type PaDeliveryAcceptanceDto,
   type PaGoalWorkspaceDto,
   type PaOperatingViewDto,
+  type PaOutcomeProgressDto,
   type PaProjectsDto,
   type PaSyncStatusDto,
 } from "../../ipc";
@@ -90,6 +92,16 @@ export function usePaDeliveryAcceptanceQuery(
   return useQuery({
     queryKey: globalQueryKey("pa-delivery-acceptance"),
     queryFn: paGetDeliveryAcceptance,
+    enabled,
+  });
+}
+
+export function usePaOutcomeProgressQuery(
+  enabled: boolean,
+): UseQueryResult<PaOutcomeProgressDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-outcome-progress"),
+    queryFn: paGetOutcomeProgress,
     enabled,
   });
 }

@@ -52,6 +52,16 @@ import {
   type DeliverableRecord,
   type DeliveryAcceptanceView,
 } from "./delivery-acceptance.ts";
+import {
+  deriveOutcomeProgress,
+  isOutcomeEvidenceKind,
+  isOutcomeRawEvidenceStatus,
+  type OutcomeEvidenceRecord,
+  type OutcomeItemRecord,
+  type OutcomeProgressView,
+  type OutcomeVerificationRecord,
+  type OutcomeWorkOrderRecord,
+} from "./outcome-progress.ts";
 
 type Decision = BusinessDecision;
 export type SfLink = {
@@ -87,6 +97,11 @@ type AcceptanceRecord =
   | DeliverableRecord
   | DeliverableCriterionRecord
   | AcceptanceToolReceiptRecord;
+type OutcomeRecord =
+  | OutcomeWorkOrderRecord
+  | OutcomeItemRecord
+  | OutcomeEvidenceRecord
+  | OutcomeVerificationRecord;
 type Kind =
   | "goal"
   | "task"
@@ -103,7 +118,11 @@ type Kind =
   | "writeInterface"
   | "deliverable"
   | "deliverableCriterion"
-  | "acceptanceToolReceipt";
+  | "acceptanceToolReceipt"
+  | "workOrder"
+  | "outcomeItem"
+  | "outcomeEvidence"
+  | "outcomeVerification";
 
 export function check(ok: unknown, reason = "invalid_input"): asserts ok {
   if (!ok) throw new Error(reason);
@@ -823,7 +842,8 @@ export class Store {
       | Task
       | BusinessRecord
       | AdjustmentEvidenceRecord
-      | AcceptanceRecord,
+      | AcceptanceRecord
+      | OutcomeRecord,
     action: string,
     lease?: LeaseInfo,
     at = new Date().toISOString(),
@@ -883,7 +903,8 @@ export class Store {
           | Decision
           | BusinessRecord
           | AdjustmentEvidenceRecord
-          | AcceptanceRecord,
+          | AcceptanceRecord
+          | OutcomeRecord,
       ) => {
         const prior = this.row(kind, id);
         if (!prior) return this.save(kind, recordValue, "created");
@@ -1156,6 +1177,104 @@ export class Store {
           recordedAt: requiredTimestamp(input.recordedAt),
         });
       }
+      if (op === "workOrder") {
+        fields(input, [
+          "op", "id", "projectId", "title", "owner", "acceptedAt", "status",
+          "changedAt", "synthetic",
+        ]);
+        check(
+          input.status === "open" || input.status === "closed",
+          "invalid_acceptance",
+        );
+        const owner =
+          input.owner === undefined || input.owner === null ? null : key(input.owner);
+        return saveNew("workOrder", {
+          id,
+          projectId: key(input.projectId),
+          title: text(input.title),
+          owner,
+          acceptedAt: timestamp(input.acceptedAt),
+          status: input.status,
+          changedAt: requiredTimestamp(input.changedAt),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "outcomeItem") {
+        fields(input, [
+          "op", "id", "workOrderId", "projectId", "title", "requiresRealDevice",
+          "changedAt", "synthetic",
+        ]);
+        const workOrderId = key(input.workOrderId);
+        const workOrderRow = this.row("workOrder", workOrderId);
+        check(workOrderRow, "invalid_dependency");
+        const projectId = key(input.projectId);
+        const workOrder = JSON.parse(String(workOrderRow.data)) as OutcomeWorkOrderRecord;
+        check(workOrder.projectId === projectId, "invalid_dependency");
+        check(typeof input.requiresRealDevice === "boolean", "invalid_acceptance");
+        return saveNew("outcomeItem", {
+          id,
+          workOrderId,
+          projectId,
+          title: text(input.title),
+          requiresRealDevice: input.requiresRealDevice,
+          changedAt: requiredTimestamp(input.changedAt),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "outcomeEvidence") {
+        fields(input, [
+          "op", "id", "itemId", "kind", "status", "recordedAt", "changedAt", "synthetic",
+        ]);
+        const itemId = key(input.itemId);
+        check(this.row("outcomeItem", itemId), "invalid_dependency");
+        check(isOutcomeEvidenceKind(input.kind), "invalid_acceptance");
+        check(isOutcomeRawEvidenceStatus(input.status), "invalid_acceptance");
+        return saveNew("outcomeEvidence", {
+          id,
+          itemId,
+          kind: input.kind,
+          status: input.status,
+          recordedAt: requiredTimestamp(input.recordedAt),
+          changedAt: requiredTimestamp(input.changedAt),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "outcomeVerification") {
+        fields(input, [
+          "op", "id", "itemId", "attempt", "result", "verifiedAt", "synthetic",
+        ]);
+        const itemId = key(input.itemId);
+        check(this.row("outcomeItem", itemId), "invalid_dependency");
+        check(
+          typeof input.attempt === "number" &&
+            Number.isSafeInteger(input.attempt) &&
+            input.attempt >= 1,
+          "invalid_acceptance",
+        );
+        check(
+          input.result === "passed" || input.result === "failed",
+          "invalid_acceptance",
+        );
+        const attempt = input.attempt;
+        const existing = this.db
+          .prepare("SELECT data FROM records WHERE kind='outcomeVerification' ORDER BY rowid")
+          .all();
+        for (const row of existing) {
+          const record = JSON.parse(String(row.data)) as OutcomeVerificationRecord;
+          check(
+            !(record.itemId === itemId && record.attempt === attempt),
+            "invalid_acceptance",
+          );
+        }
+        return saveNew("outcomeVerification", {
+          id,
+          itemId,
+          attempt,
+          result: input.result,
+          verifiedAt: requiredTimestamp(input.verifiedAt),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
       if (op === "unassignedTask") {
         fields(input, [
           "op", "id", "title", "owner", "dependsOn", "projectId", "goalId", "synthetic",
@@ -1288,6 +1407,26 @@ export class Store {
           toolReceipts: rows<AcceptanceToolReceiptRecord>("acceptanceToolReceipt"),
         },
         { artifactRoot: this.deliveriesRoot },
+      );
+    }, false);
+  }
+
+  outcomeProgress(scopeProjectId: string | null = null): OutcomeProgressView {
+    check(!this.#lease, "lease_invalid");
+    return this.transaction(() => {
+      const rows = <T>(kind: Kind): T[] =>
+        this.db
+          .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid")
+          .all(kind)
+          .map((row) => JSON.parse(String(row.data)) as T);
+      return deriveOutcomeProgress(
+        {
+          workOrders: rows<OutcomeWorkOrderRecord>("workOrder"),
+          items: rows<OutcomeItemRecord>("outcomeItem"),
+          evidence: rows<OutcomeEvidenceRecord>("outcomeEvidence"),
+          verifications: rows<OutcomeVerificationRecord>("outcomeVerification"),
+        },
+        { scopeProjectId },
       );
     }, false);
   }

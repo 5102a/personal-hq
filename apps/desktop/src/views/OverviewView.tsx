@@ -3,6 +3,7 @@ import type {
   DesktopSkeletonStatus,
   IpcErrorPresentation,
   PaOperatingViewDto,
+  PaOutcomeProgressDto,
 } from "../ipc";
 import { gateOnHost, type ViewState } from "./data/state";
 import { formatUnknown } from "./format";
@@ -12,9 +13,11 @@ import {
   useHostConnection,
   usePaBriefQuery,
   usePaOperatingViewQuery,
+  usePaOutcomeProgressQuery,
   usePaProjectsQuery,
 } from "./hooks/useRegisteredSources";
 import { OperatingHomeCard } from "./OperatingPanels";
+import { OutcomeProgressCard } from "./OutcomeProgressView";
 
 export interface ReachabilityItem {
   readonly key: string;
@@ -36,6 +39,8 @@ export interface OverviewViewProps {
   readonly onRetryErrors?: () => void;
   readonly operatingState?: ViewState<PaOperatingViewDto>;
   readonly onRetryOperating?: () => void;
+  readonly outcomeState?: ViewState<PaOutcomeProgressDto>;
+  readonly onRetryOutcome?: () => void;
 }
 
 export function OverviewView({
@@ -47,6 +52,8 @@ export function OverviewView({
   onRetryErrors,
   operatingState,
   onRetryOperating,
+  outcomeState,
+  onRetryOutcome,
 }: OverviewViewProps) {
   return (
     <div className="hq-view" data-testid="overview-view">
@@ -66,6 +73,14 @@ export function OverviewView({
 
       {operatingState !== undefined && (
         <OperatingHomeCard state={operatingState} onRetry={onRetryOperating} />
+      )}
+
+      {outcomeState !== undefined && (
+        <OutcomeProgressCard
+          state={outcomeState}
+          onRetry={onRetryOutcome}
+          testId="overview-outcome-progress"
+        />
       )}
 
       <section className="hq-wb-card" data-testid="overview-host-card">
@@ -143,6 +158,7 @@ export default function OverviewSection() {
   const host = useHostConnection();
   const paBriefQuery = usePaBriefQuery(host.connected);
   const paOperatingQuery = usePaOperatingViewQuery(host.connected);
+  const paOutcomeQuery = usePaOutcomeProgressQuery(host.connected);
   const paProjectsQuery = usePaProjectsQuery(host.connected);
   const adHubQuery = useAdHubQuery(host.connected);
   const dbQuery = useDbStatusQuery(host.connected);
@@ -158,6 +174,7 @@ export default function OverviewSection() {
 
   const paBriefState = gateOnHost(hostState, paBriefQuery);
   const paOperatingState = gateOnHost(hostState, paOperatingQuery);
+  const paOutcomeState = gateOnHost(hostState, paOutcomeQuery);
   const paProjectsState = gateOnHost(hostState, paProjectsQuery);
   const adHubState = gateOnHost(hostState, adHubQuery);
   const dbState = gateOnHost(hostState, dbQuery);
@@ -173,6 +190,7 @@ export default function OverviewSection() {
   };
   collect("PA brief", paBriefState);
   collect("PA 经营首页与目标树", paOperatingState);
+  collect("PA 按结果看进度", paOutcomeState);
   collect("PA 项目目录", paProjectsState);
   collect("AetherDesk Hub", adHubState);
   collect("desktop.sqlite", dbState);
@@ -188,12 +206,15 @@ export default function OverviewSection() {
         void host.query.refetch();
         void paBriefQuery.refetch();
         void paOperatingQuery.refetch();
+        void paOutcomeQuery.refetch();
         void paProjectsQuery.refetch();
         void adHubQuery.refetch();
         void dbQuery.refetch();
       }}
       operatingState={paOperatingState}
       onRetryOperating={() => void paOperatingQuery.refetch()}
+      outcomeState={paOutcomeState}
+      onRetryOutcome={() => void paOutcomeQuery.refetch()}
     />
   );
 }

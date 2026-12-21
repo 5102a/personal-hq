@@ -48,7 +48,7 @@ pub const PA_DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const PA_HISTORY_PAGE_LIMIT: usize = 100;
 /// The complete set of read-only/preview ops this adapter may send.
 /// Anything else outside [`PA_GOAL_WRITE_OPS`] is rejected.
-pub const PA_READ_ONLY_OPS: [&str; 9] = [
+pub const PA_READ_ONLY_OPS: [&str; 10] = [
     "brief",
     "history",
     "projects",
@@ -58,6 +58,7 @@ pub const PA_READ_ONLY_OPS: [&str; 9] = [
     "operatingView",
     "adjustmentExecution",
     "deliveryAcceptance",
+    "outcomeProgress",
 ];
 
 /// The only explicit PA confirmation writes this adapter may send. They are
@@ -324,6 +325,8 @@ pub enum PaReadOnlyOp {
     AdjustmentExecution,
     /// `{"op":"deliveryAcceptance"}` — read-only P1-E F1 delivery acceptance.
     DeliveryAcceptance,
+    /// `{"op":"outcomeProgress"}` — read-only P1-F B3 outcome-based progress.
+    OutcomeProgress,
 }
 
 impl PaReadOnlyOp {
@@ -338,6 +341,7 @@ impl PaReadOnlyOp {
             Self::OperatingView => "operatingView",
             Self::AdjustmentExecution => "adjustmentExecution",
             Self::DeliveryAcceptance => "deliveryAcceptance",
+            Self::OutcomeProgress => "outcomeProgress",
         }
     }
 
@@ -353,6 +357,7 @@ impl PaReadOnlyOp {
             Self::OperatingView => json!({ "op": "operatingView" }).to_string(),
             Self::AdjustmentExecution => json!({ "op": "adjustmentExecution" }).to_string(),
             Self::DeliveryAcceptance => json!({ "op": "deliveryAcceptance" }).to_string(),
+            Self::OutcomeProgress => json!({ "op": "outcomeProgress" }).to_string(),
         }
     }
 }
@@ -2732,6 +2737,608 @@ fn validate_delivery_acceptance_response(value: &Value) -> Result<(), PaError> {
     Ok(())
 }
 
+fn validate_outcome_progress_response(value: &Value) -> Result<(), PaError> {
+    fn evidence_label(status: &str) -> Option<&'static str> {
+        match status {
+            "valid" => Some("有效"),
+            "missing" => Some("缺失"),
+            "expired" => Some("已失效"),
+            "untested" => Some("未测"),
+            "failed" => Some("未通过"),
+            "unreachable" => Some("不可达"),
+            "unknown" => Some("未知"),
+            _ => None,
+        }
+    }
+    fn evidence_index(status: &str) -> Option<usize> {
+        match status {
+            "valid" => Some(0),
+            "missing" => Some(1),
+            "untested" => Some(2),
+            "expired" => Some(3),
+            "failed" => Some(4),
+            "unreachable" => Some(5),
+            "unknown" => Some(6),
+            _ => None,
+        }
+    }
+    fn acceptance_label(state: &str) -> Option<&'static str> {
+        match state {
+            "pending" => Some("待验收"),
+            "passed" => Some("通过"),
+            "reopened" => Some("已重新打开（待复验）"),
+            _ => None,
+        }
+    }
+    fn final_label(verdict: &str) -> Option<&'static str> {
+        match verdict {
+            "passed" => Some("通过"),
+            "pending" => Some("进行中（未全部验收通过）"),
+            "reopened" => Some("已重新打开（复验失败待处理）"),
+            "unknown" => Some("未知（数据不可信，不判通过）"),
+            _ => None,
+        }
+    }
+    fn require_evidence_pair(
+        map: &Map<String, Value>,
+        status_key: &str,
+        label_key: &str,
+    ) -> Result<String, PaError> {
+        let status = required_str(map, status_key)?;
+        let label = required_str(map, label_key)?;
+        if evidence_label(&status) != Some(label.as_str()) {
+            return Err(malformed());
+        }
+        Ok(status)
+    }
+    fn expected_worst(counts: &[u64; 7], force_unknown: bool) -> &'static str {
+        const STATUSES: [&str; 7] = [
+            "valid",
+            "missing",
+            "untested",
+            "expired",
+            "failed",
+            "unreachable",
+            "unknown",
+        ];
+        if force_unknown {
+            return "unknown";
+        }
+        for index in (0..7).rev() {
+            if counts[index] > 0 {
+                return STATUSES[index];
+            }
+        }
+        "unknown"
+    }
+
+    let map = as_object(value)?;
+    require_keys_exact(
+        map,
+        &[
+            "schema",
+            "origin",
+            "scopeProjectId",
+            "stages",
+            "finalResult",
+            "items",
+            "reopenHistory",
+            "counts",
+            "exceptions",
+        ],
+    )?;
+    if required_str(map, "schema")? != "pa-outcome-progress/v1" {
+        return Err(malformed());
+    }
+    validate_operating_origin(map, "origin")?;
+    match required(map, "scopeProjectId")? {
+        Value::Null => {}
+        Value::String(text) if !text.is_empty() => {}
+        _ => return Err(malformed()),
+    }
+
+    let items = required_array(map, "items")?;
+    let denominator = items.len() as u64;
+    let stages = required_array(map, "stages")?;
+    if stages.len() != 4 {
+        return Err(malformed());
+    }
+    let expected_stages = [
+        ("accepted", "已接手"),
+        ("development", "开发进度"),
+        ("acceptance", "验收进度"),
+        ("final", "最终结果"),
+    ];
+    let mut stage_numerators = [0u64; 4];
+    let mut stage_denominators = [0u64; 4];
+    let mut stage_evidence_statuses: Vec<String> = Vec::with_capacity(4);
+    let mut stage_evidence_counts: Vec<[u64; 7]> = Vec::with_capacity(4);
+    let mut final_stage_verdict = String::new();
+    let mut final_stage_label = String::new();
+    let mut final_stage_changed_at = Value::Null;
+    for (index, stage_value) in stages.iter().enumerate() {
+        let stage = as_object(stage_value)?;
+        require_keys_exact(
+            stage,
+            &[
+                "id",
+                "label",
+                "numerator",
+                "denominator",
+                "evidenceStatus",
+                "evidenceLabel",
+                "evidenceCounts",
+                "changedAt",
+                "verdict",
+                "verdictLabel",
+            ],
+        )?;
+        if required_str(stage, "id")? != expected_stages[index].0
+            || required_str(stage, "label")? != expected_stages[index].1
+        {
+            return Err(malformed());
+        }
+        let numerator = required_u64(stage, "numerator")?;
+        let stage_denominator = required_u64(stage, "denominator")?;
+        if numerator > stage_denominator || stage_denominator != denominator {
+            return Err(malformed());
+        }
+        let status = require_evidence_pair(stage, "evidenceStatus", "evidenceLabel")?;
+        if evidence_index(&status).is_none() {
+            return Err(malformed());
+        }
+        let counts_map = as_object(required(stage, "evidenceCounts")?)?;
+        require_keys_exact(
+            counts_map,
+            &[
+                "valid",
+                "missing",
+                "expired",
+                "untested",
+                "failed",
+                "unreachable",
+                "unknown",
+            ],
+        )?;
+        let mut counts = [0u64; 7];
+        let keys_by_index = [
+            "valid",
+            "missing",
+            "untested",
+            "expired",
+            "failed",
+            "unreachable",
+            "unknown",
+        ];
+        let mut sum = 0u64;
+        for (count_index, key) in keys_by_index.iter().enumerate() {
+            let count = required_u64(counts_map, key)?;
+            counts[count_index] = count;
+            sum = sum.checked_add(count).ok_or_else(malformed)?;
+        }
+        if sum != stage_denominator {
+            return Err(malformed());
+        }
+        validate_nullable_timestamp_field(stage, "changedAt")?;
+        let changed_at = required(stage, "changedAt")?;
+        if denominator == 0 && !changed_at.is_null() {
+            return Err(malformed());
+        }
+        if index < 3 {
+            if !required(stage, "verdict")?.is_null() || !required(stage, "verdictLabel")?.is_null()
+            {
+                return Err(malformed());
+            }
+        } else {
+            let verdict = required_str(stage, "verdict")?;
+            let verdict_label = required_str(stage, "verdictLabel")?;
+            if final_label(&verdict) != Some(verdict_label.as_str()) {
+                return Err(malformed());
+            }
+            final_stage_verdict = verdict;
+            final_stage_label = verdict_label;
+            final_stage_changed_at = changed_at.clone();
+        }
+        if !changed_at.is_null() && !changed_at.is_string() {
+            return Err(malformed());
+        }
+        stage_numerators[index] = numerator;
+        stage_denominators[index] = stage_denominator;
+        stage_evidence_statuses.push(status);
+        stage_evidence_counts.push(counts);
+    }
+
+    let mut expected_counts = [[0u64; 7]; 4];
+    let mut accepted_count = 0u64;
+    let mut development_done = 0u64;
+    let mut acceptance_passed = 0u64;
+    let mut reopened_count = 0u64;
+    let mut any_item_blocked = false;
+    let mut seen_item_ids: std::collections::HashMap<String, ()> = std::collections::HashMap::new();
+    let mut item_reopens: std::collections::HashMap<String, Vec<u64>> =
+        std::collections::HashMap::new();
+
+    for item_value in items {
+        let item = as_object(item_value)?;
+        require_keys_exact(
+            item,
+            &[
+                "id",
+                "workOrderId",
+                "projectId",
+                "title",
+                "owner",
+                "origin",
+                "accepted",
+                "acceptedAt",
+                "developmentStatus",
+                "developmentCounted",
+                "acceptanceState",
+                "acceptanceLabel",
+                "evidenceStatus",
+                "evidenceLabel",
+                "blocked",
+                "evidenceChangedAt",
+                "changedAt",
+                "latestAttempt",
+                "reopenCount",
+                "lastReopenedAt",
+                "reopens",
+            ],
+        )?;
+        let id = required_key(item, "id")?;
+        if seen_item_ids.insert(id.clone(), ()).is_some() {
+            return Err(malformed());
+        }
+        required_key(item, "workOrderId")?;
+        required_key(item, "projectId")?;
+        if required_str(item, "title")?.trim().is_empty() {
+            return Err(malformed());
+        }
+        validate_nullable_str(item, "owner")?;
+        let owner = match required(item, "owner")? {
+            Value::Null => None,
+            Value::String(text) if !text.is_empty() && is_valid_key(text) => Some(text.clone()),
+            _ => return Err(malformed()),
+        };
+        validate_operating_origin(item, "origin")?;
+        let accepted = required_bool(item, "accepted")?;
+        validate_nullable_timestamp_field(item, "acceptedAt")?;
+        let accepted_at_present = !required(item, "acceptedAt")?.is_null();
+        if accepted != (owner.is_some() && accepted_at_present) {
+            return Err(malformed());
+        }
+        let development_status = required_str(item, "developmentStatus")?;
+        if !matches!(development_status.as_str(), "open" | "closed" | "unknown") {
+            return Err(malformed());
+        }
+        let development_counted = required_bool(item, "developmentCounted")?;
+        if development_counted != (development_status == "closed") {
+            return Err(malformed());
+        }
+        if development_status == "unknown" && (accepted || owner.is_some() || accepted_at_present) {
+            return Err(malformed());
+        }
+        let acceptance_state = required_str(item, "acceptanceState")?;
+        let acceptance_label_text = required_str(item, "acceptanceLabel")?;
+        if acceptance_label(&acceptance_state) != Some(acceptance_label_text.as_str()) {
+            return Err(malformed());
+        }
+        let evidence_status = require_evidence_pair(item, "evidenceStatus", "evidenceLabel")?;
+        if evidence_index(&evidence_status).is_none() {
+            return Err(malformed());
+        }
+        let blocked = required_bool(item, "blocked")?;
+        if blocked && acceptance_state != "pending" {
+            return Err(malformed());
+        }
+        if acceptance_state == "passed" && (blocked || evidence_status != "valid") {
+            return Err(malformed());
+        }
+        validate_nullable_timestamp_field(item, "evidenceChangedAt")?;
+        validate_timestamp_field(item, "changedAt")?;
+        let latest_attempt = match required(item, "latestAttempt")? {
+            Value::Null => None,
+            Value::Number(_) => {
+                let attempt = required_u64(item, "latestAttempt")?;
+                if attempt == 0 {
+                    return Err(malformed());
+                }
+                Some(attempt)
+            }
+            _ => return Err(malformed()),
+        };
+        let reopen_count = required_u64(item, "reopenCount")?;
+        validate_nullable_timestamp_field(item, "lastReopenedAt")?;
+        let last_reopened = match required(item, "lastReopenedAt")? {
+            Value::Null => None,
+            Value::String(text) => Some(text.clone()),
+            _ => return Err(malformed()),
+        };
+        let mut reopens_count = 0u64;
+        let mut previous_attempt = 0u64;
+        let mut reopen_attempts: Vec<u64> = Vec::new();
+        let mut last_reopen: Option<(u64, String)> = None;
+        for reopen_value in required_array(item, "reopens")? {
+            let reopen = as_object(reopen_value)?;
+            require_keys_exact(reopen, &["attempt", "verifiedAt"])?;
+            let attempt = required_u64(reopen, "attempt")?;
+            if attempt == 0 || attempt <= previous_attempt {
+                return Err(malformed());
+            }
+            previous_attempt = attempt;
+            validate_timestamp_field(reopen, "verifiedAt")?;
+            let verified_at = required_str(reopen, "verifiedAt")?;
+            reopen_attempts.push(attempt);
+            last_reopen = Some((attempt, verified_at));
+            reopens_count += 1;
+        }
+        if reopens_count != reopen_count {
+            return Err(malformed());
+        }
+        if reopen_count == 0 {
+            if last_reopened.is_some() {
+                return Err(malformed());
+            }
+        } else {
+            let Some((last_attempt, last_verified_at)) = last_reopen else {
+                return Err(malformed());
+            };
+            if last_reopened.as_deref() != Some(last_verified_at.as_str()) {
+                return Err(malformed());
+            }
+            let Some(latest) = latest_attempt else {
+                return Err(malformed());
+            };
+            if latest < last_attempt {
+                return Err(malformed());
+            }
+            if acceptance_state == "reopened" && latest != last_attempt {
+                return Err(malformed());
+            }
+            if acceptance_state == "passed" && latest <= last_attempt {
+                return Err(malformed());
+            }
+        }
+        if acceptance_state == "reopened" && reopen_count == 0 {
+            return Err(malformed());
+        }
+        if acceptance_state == "passed" && latest_attempt.is_none() {
+            return Err(malformed());
+        }
+        item_reopens.insert(id.clone(), reopen_attempts);
+
+        if accepted {
+            accepted_count += 1;
+        }
+        if development_counted {
+            development_done += 1;
+        }
+        if acceptance_state == "passed" {
+            acceptance_passed += 1;
+        }
+        if acceptance_state == "reopened" {
+            reopened_count += 1;
+        }
+        if blocked {
+            any_item_blocked = true;
+        }
+
+        let accepted_status = if development_status == "unknown" {
+            "unknown"
+        } else if accepted {
+            "valid"
+        } else {
+            "missing"
+        };
+        let development_status_evidence = if development_status == "unknown" {
+            "unknown"
+        } else if development_counted {
+            "valid"
+        } else {
+            "missing"
+        };
+        let final_item_status = if acceptance_state == "passed" {
+            "valid"
+        } else if blocked {
+            "unknown"
+        } else {
+            evidence_status.as_str()
+        };
+        let stage_statuses = [
+            accepted_status,
+            development_status_evidence,
+            evidence_status.as_str(),
+            final_item_status,
+        ];
+        for (stage_index, status) in stage_statuses.iter().enumerate() {
+            let Some(status_index) = evidence_index(status) else {
+                return Err(malformed());
+            };
+            expected_counts[stage_index][status_index] += 1;
+        }
+    }
+
+    if accepted_count != stage_numerators[0]
+        || development_done != stage_numerators[1]
+        || acceptance_passed != stage_numerators[2]
+        || acceptance_passed != stage_numerators[3]
+    {
+        return Err(malformed());
+    }
+    for index in 0..4 {
+        if stage_denominators[index] != denominator
+            || stage_evidence_counts[index] != expected_counts[index]
+        {
+            return Err(malformed());
+        }
+        let force_unknown =
+            index == 3 && (any_item_blocked || !required_array(map, "exceptions")?.is_empty());
+        let expected_status = expected_worst(&expected_counts[index], force_unknown);
+        if stage_evidence_statuses[index] != expected_status {
+            return Err(malformed());
+        }
+    }
+
+    let final_result = as_object(required(map, "finalResult")?)?;
+    require_keys_exact(
+        final_result,
+        &[
+            "verdict",
+            "verdictLabel",
+            "numerator",
+            "denominator",
+            "blocked",
+            "reopenedCount",
+            "changedAt",
+        ],
+    )?;
+    let final_verdict = required_str(final_result, "verdict")?;
+    let final_verdict_label = required_str(final_result, "verdictLabel")?;
+    if final_label(&final_verdict) != Some(final_verdict_label.as_str()) {
+        return Err(malformed());
+    }
+    if final_verdict != final_stage_verdict || final_verdict_label != final_stage_label {
+        return Err(malformed());
+    }
+    let final_numerator = required_u64(final_result, "numerator")?;
+    let final_denominator = required_u64(final_result, "denominator")?;
+    let blocked = required_bool(final_result, "blocked")?;
+    let final_reopened_count = required_u64(final_result, "reopenedCount")?;
+    validate_nullable_timestamp_field(final_result, "changedAt")?;
+    if required(final_result, "changedAt")? != &final_stage_changed_at {
+        return Err(malformed());
+    }
+    if final_numerator != acceptance_passed
+        || final_numerator != stage_numerators[3]
+        || final_denominator != denominator
+        || final_reopened_count != reopened_count
+        || final_reopened_count > final_denominator
+    {
+        return Err(malformed());
+    }
+    if denominator == 0 && !required(final_result, "changedAt")?.is_null() {
+        return Err(malformed());
+    }
+
+    let counts = as_object(required(map, "counts")?)?;
+    require_keys_exact(
+        counts,
+        &[
+            "items",
+            "accepted",
+            "developmentDone",
+            "acceptancePassed",
+            "reopened",
+        ],
+    )?;
+    if required_u64(counts, "items")? != denominator
+        || required_u64(counts, "accepted")? != accepted_count
+        || required_u64(counts, "developmentDone")? != development_done
+        || required_u64(counts, "acceptancePassed")? != acceptance_passed
+        || required_u64(counts, "reopened")? != reopened_count
+    {
+        return Err(malformed());
+    }
+
+    let reopen_history = required_array(map, "reopenHistory")?;
+    let mut history_tally: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::new();
+    let mut seen_history_entries: std::collections::HashSet<(String, u64)> =
+        std::collections::HashSet::new();
+    for entry_value in reopen_history {
+        let entry = as_object(entry_value)?;
+        require_keys_exact(entry, &["itemId", "attempt", "verifiedAt"])?;
+        let item_id = required_key(entry, "itemId")?;
+        let attempt = required_u64(entry, "attempt")?;
+        if attempt == 0 {
+            return Err(malformed());
+        }
+        validate_timestamp_field(entry, "verifiedAt")?;
+        let Some(expected_attempts) = item_reopens.get(&item_id) else {
+            return Err(malformed());
+        };
+        if !expected_attempts.contains(&attempt)
+            || !seen_history_entries.insert((item_id.clone(), attempt))
+        {
+            return Err(malformed());
+        }
+        *history_tally.entry(item_id).or_insert(0) += 1;
+    }
+    let total_reopens: u64 = item_reopens
+        .values()
+        .map(|attempts| attempts.len() as u64)
+        .sum();
+    if reopen_history.len() as u64 != total_reopens
+        || item_reopens.iter().any(|(item_id, attempts)| {
+            history_tally.get(item_id).copied().unwrap_or(0) != attempts.len() as u64
+        })
+    {
+        return Err(malformed());
+    }
+
+    let exceptions = required_array(map, "exceptions")?;
+    for exception_value in exceptions {
+        let exception = as_object(exception_value)?;
+        require_keys_exact(exception, &["kind", "identity", "message"])?;
+        if !matches!(
+            required_str(exception, "kind")?.as_str(),
+            "invalid_record"
+                | "duplicate_id"
+                | "orphan_reference"
+                | "project_mismatch"
+                | "cross_project_record"
+                | "duplicate_attempt"
+                | "unreachable_evidence"
+        ) {
+            return Err(malformed());
+        }
+        if required_str(exception, "identity")?.is_empty()
+            || required_str(exception, "message")?.is_empty()
+        {
+            return Err(malformed());
+        }
+    }
+
+    let computed_blocked = !exceptions.is_empty() || items.is_empty() || any_item_blocked;
+    if blocked != computed_blocked {
+        return Err(malformed());
+    }
+    if blocked {
+        if final_verdict != "unknown" || stage_evidence_statuses[3] != "unknown" {
+            return Err(malformed());
+        }
+    } else {
+        if denominator == 0 {
+            return Err(malformed());
+        }
+        let stages_complete = stage_numerators
+            .iter()
+            .all(|numerator| *numerator == denominator);
+        if final_verdict == "passed" {
+            if !stages_complete
+                || acceptance_passed != denominator
+                || final_reopened_count != 0
+                || final_numerator != denominator
+            {
+                return Err(malformed());
+            }
+        } else if final_verdict == "reopened" {
+            if stages_complete || reopened_count == 0 {
+                return Err(malformed());
+            }
+        } else if final_verdict == "pending" {
+            if stages_complete || reopened_count != 0 {
+                return Err(malformed());
+            }
+        } else {
+            return Err(malformed());
+        }
+    }
+
+    Ok(())
+}
+
 /// How the adapter reaches the PA CLI.
 #[derive(Debug, Clone)]
 pub struct PaClientConfig {
@@ -3041,6 +3648,13 @@ impl PaClient {
         Ok(sanitize_json(&value))
     }
 
+    /// Read-only `outcomeProgress`: P1-F B3 outcome-based progress view.
+    pub async fn outcome_progress(&self) -> Result<Value, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::OutcomeProgress).await?;
+        validate_outcome_progress_response(&value)?;
+        Ok(sanitize_json(&value))
+    }
+
     /// Read-only A1 draft. Never persists; only `goalReviseConfirm` writes.
     pub async fn goal_draft(&self, request: &PaGoalDraftRequest) -> Result<Value, PaError> {
         request.validate()?;
@@ -3178,6 +3792,11 @@ mod tests {
                 PaReadOnlyOp::AdjustmentExecution.to_request_json(),
                 &["op"][..],
             ),
+            (
+                PaReadOnlyOp::DeliveryAcceptance.to_request_json(),
+                &["op"][..],
+            ),
+            (PaReadOnlyOp::OutcomeProgress.to_request_json(), &["op"][..]),
             (
                 PaGoalDraftRequest {
                     text: "再加一条限制：不要中断已经在制的任务".to_owned(),
@@ -5151,5 +5770,270 @@ mod tests {
             validate_delivery_acceptance_response(&unreachable_removed),
             Err(PaError::OutputMalformed)
         );
+    }
+
+    #[test]
+    fn outcome_progress_validator_accepts_documented_shape_and_fails_closed() {
+        fn valid_outcome_progress() -> Value {
+            let counts = json!({
+                "valid": 1, "missing": 0, "expired": 0, "untested": 0,
+                "failed": 0, "unreachable": 0, "unknown": 0
+            });
+            json!({
+                "schema": "pa-outcome-progress/v1",
+                "origin": "synthetic",
+                "scopeProjectId": null,
+                "stages": [
+                    {
+                        "id": "accepted", "label": "已接手", "numerator": 1,
+                        "denominator": 1, "evidenceStatus": "valid",
+                        "evidenceLabel": "有效", "evidenceCounts": counts,
+                        "changedAt": "2026-12-21T02:00:00Z",
+                        "verdict": null, "verdictLabel": null
+                    },
+                    {
+                        "id": "development", "label": "开发进度", "numerator": 1,
+                        "denominator": 1, "evidenceStatus": "valid",
+                        "evidenceLabel": "有效", "evidenceCounts": counts,
+                        "changedAt": "2026-12-21T02:00:00Z",
+                        "verdict": null, "verdictLabel": null
+                    },
+                    {
+                        "id": "acceptance", "label": "验收进度", "numerator": 1,
+                        "denominator": 1, "evidenceStatus": "valid",
+                        "evidenceLabel": "有效", "evidenceCounts": counts,
+                        "changedAt": "2026-12-21T04:00:00Z",
+                        "verdict": null, "verdictLabel": null
+                    },
+                    {
+                        "id": "final", "label": "最终结果", "numerator": 1,
+                        "denominator": 1, "evidenceStatus": "valid",
+                        "evidenceLabel": "有效", "evidenceCounts": counts,
+                        "changedAt": "2026-12-21T04:00:00Z",
+                        "verdict": "passed", "verdictLabel": "通过"
+                    }
+                ],
+                "finalResult": {
+                    "verdict": "passed", "verdictLabel": "通过", "numerator": 1,
+                    "denominator": 1, "blocked": false, "reopenedCount": 0,
+                    "changedAt": "2026-12-21T04:00:00Z"
+                },
+                "items": [{
+                    "id": "item-a", "workOrderId": "wo-a", "projectId": "project-hq",
+                    "title": "验收项", "owner": "owner-synthetic", "origin": "synthetic",
+                    "accepted": true, "acceptedAt": "2026-12-21T01:00:00Z",
+                    "developmentStatus": "closed", "developmentCounted": true,
+                    "acceptanceState": "passed", "acceptanceLabel": "通过",
+                    "evidenceStatus": "valid", "evidenceLabel": "有效", "blocked": false,
+                    "evidenceChangedAt": "2026-12-21T03:00:00Z",
+                    "changedAt": "2026-12-21T04:00:00Z",
+                    "latestAttempt": 1, "reopenCount": 0, "lastReopenedAt": null,
+                    "reopens": []
+                }],
+                "reopenHistory": [],
+                "counts": {
+                    "items": 1, "accepted": 1, "developmentDone": 1,
+                    "acceptancePassed": 1, "reopened": 0
+                },
+                "exceptions": []
+            })
+        }
+
+        let valid = valid_outcome_progress();
+        validate_outcome_progress_response(&valid).expect("valid outcome progress");
+        assert_eq!(
+            PaReadOnlyOp::OutcomeProgress.to_request_json(),
+            "{\"op\":\"outcomeProgress\"}"
+        );
+        assert!(PA_READ_ONLY_OPS.contains(&"outcomeProgress"));
+
+        let mutations: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+            (
+                "schema",
+                Box::new(|doc| doc["schema"] = json!("pa-outcome-progress/v2")),
+            ),
+            ("origin", Box::new(|doc| doc["origin"] = json!("bogus"))),
+            (
+                "scope project type",
+                Box::new(|doc| doc["scopeProjectId"] = json!(3)),
+            ),
+            (
+                "stage label",
+                Box::new(|doc| doc["stages"][0]["label"] = json!("接手")),
+            ),
+            (
+                "stage order",
+                Box::new(|doc| {
+                    doc["stages"][0]["id"] = json!("development");
+                    doc["stages"][0]["label"] = json!("开发进度");
+                }),
+            ),
+            (
+                "numerator over denominator",
+                Box::new(|doc| doc["stages"][2]["numerator"] = json!(2)),
+            ),
+            (
+                "evidence count sum",
+                Box::new(|doc| doc["stages"][0]["evidenceCounts"]["missing"] = json!(1)),
+            ),
+            (
+                "evidence label mismatch",
+                Box::new(|doc| doc["stages"][0]["evidenceLabel"] = json!("未知")),
+            ),
+            (
+                "non-final verdict present",
+                Box::new(|doc| doc["stages"][0]["verdict"] = json!("passed")),
+            ),
+            (
+                "final stage verdict mismatch",
+                Box::new(|doc| doc["stages"][3]["verdict"] = json!("pending")),
+            ),
+            (
+                "passed with expired evidence",
+                Box::new(|doc| {
+                    doc["items"][0]["evidenceStatus"] = json!("expired");
+                    doc["items"][0]["evidenceLabel"] = json!("已失效");
+                    doc["stages"][2]["evidenceStatus"] = json!("expired");
+                    doc["stages"][2]["evidenceLabel"] = json!("已失效");
+                    doc["stages"][2]["evidenceCounts"] = json!({
+                        "valid": 0, "missing": 0, "expired": 1, "untested": 0,
+                        "failed": 0, "unreachable": 0, "unknown": 0
+                    });
+                    doc["stages"][3]["evidenceStatus"] = json!("expired");
+                    doc["stages"][3]["evidenceLabel"] = json!("已失效");
+                    doc["stages"][3]["evidenceCounts"] = json!({
+                        "valid": 0, "missing": 0, "expired": 1, "untested": 0,
+                        "failed": 0, "unreachable": 0, "unknown": 0
+                    });
+                }),
+            ),
+            (
+                "closed work order forged as passed without verification",
+                Box::new(|doc| {
+                    doc["items"][0]["latestAttempt"] = Value::Null;
+                }),
+            ),
+            (
+                "reopen count mismatch",
+                Box::new(|doc| doc["items"][0]["reopenCount"] = json!(1)),
+            ),
+            (
+                "passed with latest attempt in reopen history",
+                Box::new(|doc| {
+                    doc["items"][0]["reopenCount"] = json!(1);
+                    doc["items"][0]["lastReopenedAt"] = json!("2026-12-21T05:00:00Z");
+                    doc["items"][0]["reopens"] = json!([{
+                        "attempt": 1, "verifiedAt": "2026-12-21T05:00:00Z"
+                    }]);
+                    doc["reopenHistory"] = json!([{
+                        "itemId": "item-a", "attempt": 1, "verifiedAt": "2026-12-21T05:00:00Z"
+                    }]);
+                }),
+            ),
+            (
+                "reopen history orphan",
+                Box::new(|doc| {
+                    doc["reopenHistory"] = json!([{
+                        "itemId": "item-a", "attempt": 1, "verifiedAt": "2026-12-21T05:00:00Z"
+                    }]);
+                }),
+            ),
+            (
+                "item closed mismatch",
+                Box::new(|doc| doc["items"][0]["developmentCounted"] = json!(false)),
+            ),
+            (
+                "item accepted without owner",
+                Box::new(|doc| doc["items"][0]["owner"] = Value::Null),
+            ),
+            (
+                "counts tamper",
+                Box::new(|doc| doc["counts"]["accepted"] = json!(0)),
+            ),
+            (
+                "final result blocked tamper",
+                Box::new(|doc| doc["finalResult"]["blocked"] = json!(true)),
+            ),
+            (
+                "exception unknown kind",
+                Box::new(|doc| {
+                    doc["exceptions"] = json!([{
+                        "kind": "other", "identity": "x", "message": "y"
+                    }]);
+                }),
+            ),
+            (
+                "blocked verdict must be unknown",
+                Box::new(|doc| {
+                    doc["items"][0]["blocked"] = json!(true);
+                    doc["items"][0]["acceptanceState"] = json!("pending");
+                    doc["items"][0]["acceptanceLabel"] = json!("待验收");
+                }),
+            ),
+        ];
+        for (label, mutate) in mutations {
+            let mut document = valid.clone();
+            mutate(&mut document);
+            assert_eq!(
+                validate_outcome_progress_response(&document),
+                Err(PaError::OutputMalformed),
+                "mutated {label} must fail closed"
+            );
+        }
+
+        let mut recovered = valid_outcome_progress();
+        recovered["items"][0]["reopenCount"] = json!(1);
+        recovered["items"][0]["lastReopenedAt"] = json!("2026-12-21T05:00:00Z");
+        recovered["items"][0]["reopens"] = json!([{
+            "attempt": 1, "verifiedAt": "2026-12-21T05:00:00Z"
+        }]);
+        recovered["items"][0]["latestAttempt"] = json!(2);
+        recovered["reopenHistory"] = json!([{
+            "itemId": "item-a", "attempt": 1, "verifiedAt": "2026-12-21T05:00:00Z"
+        }]);
+        validate_outcome_progress_response(&recovered)
+            .expect("later passing attempt after reopen stays valid");
+
+        let empty_counts = json!({
+            "valid": 0, "missing": 0, "expired": 0, "untested": 0,
+            "failed": 0, "unreachable": 0, "unknown": 0
+        });
+        let empty_stage = |id: &str, label: &str| {
+            json!({
+                "id": id, "label": label, "numerator": 0, "denominator": 0,
+                "evidenceStatus": "unknown", "evidenceLabel": "未知",
+                "evidenceCounts": empty_counts, "changedAt": null,
+                "verdict": null, "verdictLabel": null
+            })
+        };
+        let empty = json!({
+            "schema": "pa-outcome-progress/v1",
+            "origin": "unknown",
+            "scopeProjectId": null,
+            "stages": [
+                empty_stage("accepted", "已接手"),
+                empty_stage("development", "开发进度"),
+                empty_stage("acceptance", "验收进度"),
+                {
+                    "id": "final", "label": "最终结果", "numerator": 0, "denominator": 0,
+                    "evidenceStatus": "unknown", "evidenceLabel": "未知",
+                    "evidenceCounts": empty_counts, "changedAt": null,
+                    "verdict": "unknown", "verdictLabel": "未知（数据不可信，不判通过）"
+                }
+            ],
+            "finalResult": {
+                "verdict": "unknown", "verdictLabel": "未知（数据不可信，不判通过）",
+                "numerator": 0, "denominator": 0, "blocked": true,
+                "reopenedCount": 0, "changedAt": null
+            },
+            "items": [],
+            "reopenHistory": [],
+            "counts": {
+                "items": 0, "accepted": 0, "developmentDone": 0,
+                "acceptancePassed": 0, "reopened": 0
+            },
+            "exceptions": []
+        });
+        validate_outcome_progress_response(&empty).expect("empty input fails closed as unknown");
     }
 }

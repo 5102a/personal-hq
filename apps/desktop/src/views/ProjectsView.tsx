@@ -5,6 +5,7 @@ import type {
   FlowRunsResponseDto,
   FlowsResponseDto,
   PaOperatingViewDto,
+  PaOutcomeProgressDto,
   PaProjectsDto,
 } from "../ipc";
 import type { ScopeSelector } from "../store/queryKeys";
@@ -16,9 +17,11 @@ import { useSelectedScope } from "./hooks/useSelectedScope";
 import {
   useHostConnection,
   usePaOperatingViewQuery,
+  usePaOutcomeProgressQuery,
   usePaProjectsQuery,
 } from "./hooks/useRegisteredSources";
 import { OperatingTreeCard } from "./OperatingPanels";
+import { OutcomeProgressCard } from "./OutcomeProgressView";
 import {
   useCheckpointsViewState,
   useFlowRunsViewState,
@@ -41,6 +44,8 @@ export interface ProjectsViewProps {
   readonly onRetryCheckpoints?: () => void;
   readonly operatingState?: ViewState<PaOperatingViewDto>;
   readonly onRetryOperating?: () => void;
+  readonly outcomeState?: ViewState<PaOutcomeProgressDto>;
+  readonly onRetryOutcome?: () => void;
 }
 
 function CheckpointStageCell({
@@ -80,11 +85,20 @@ export function ProjectsView({
   onRetryCheckpoints,
   operatingState,
   onRetryOperating,
+  outcomeState,
+  onRetryOutcome,
 }: ProjectsViewProps) {
   return (
     <div className="hq-view" data-testid="projects-view">
       {operatingState !== undefined && (
         <OperatingTreeCard state={operatingState} onRetry={onRetryOperating} />
+      )}
+      {outcomeState !== undefined && (
+        <OutcomeProgressCard
+          state={outcomeState}
+          onRetry={onRetryOutcome}
+          testId="projects-outcome-progress"
+        />
       )}
       <section className="hq-wb-card" data-testid="projects-catalog-card">
         <h3 className="hq-wb-card-title">项目列表</h3>
@@ -310,6 +324,7 @@ export default function ProjectsSection() {
   const host = useHostConnection();
   const projectsQuery = usePaProjectsQuery(host.connected);
   const operatingQuery = usePaOperatingViewQuery(host.connected);
+  const outcomeQuery = usePaOutcomeProgressQuery(host.connected);
   const scope = useSelectedScope();
   const selectProject = useWorkbenchStore((state) => state.selectProject);
   const pipelines = usePipelinesViewState(scope);
@@ -318,6 +333,7 @@ export default function ProjectsSection() {
   const checkpoints = useCheckpointsViewState(scope);
   const projectsState = gateOnHost(host.state, projectsQuery);
   const operatingState = gateOnHost(host.state, operatingQuery);
+  const outcomeState = gateOnHost(host.state, outcomeQuery);
 
   return (
     <ProjectsView
@@ -335,6 +351,8 @@ export default function ProjectsSection() {
       onRetryCheckpoints={checkpoints.retry}
       operatingState={operatingState}
       onRetryOperating={() => void operatingQuery.refetch()}
+      outcomeState={outcomeState}
+      onRetryOutcome={() => void outcomeQuery.refetch()}
     />
   );
 }
