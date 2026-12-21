@@ -12,6 +12,9 @@ interface Options {
   port?: number;
   grants: () => PaGrant[];
   handle: (request: any, allowed: string[]) => unknown;
+  // Opt-in for short-lived embedded servers: reply with Connection: close so
+  // clients do not pool keep-alive sockets across server restarts/port reuse.
+  keepAlive?: boolean;
 }
 
 function authenticate(req: IncomingMessage, options: Options): PaGrant | undefined {
@@ -38,7 +41,11 @@ async function readRequest(req: IncomingMessage): Promise<PaMessage> {
 
 async function dispatch(req: IncomingMessage, res: ServerResponse, options: Options) {
   function send(status: number, payload: unknown = { error: "request_rejected" }) {
-    res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.writeHead(status, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      ...(options.keepAlive === false ? { Connection: "close" } : {}),
+    });
     res.end(JSON.stringify(payload));
   }
   if (!authenticate(req, options)) return send(401);
@@ -84,7 +91,10 @@ async function dispatch(req: IncomingMessage, res: ServerResponse, options: Opti
 export async function startPaServer(options: Options) {
   const server = createServer({ requestTimeout: 30_000 }, (req, res) => {
     void dispatch(req, res, options).catch(() => {
-      if (!res.headersSent) res.writeHead(503);
+      if (!res.headersSent) {
+        if (options.keepAlive === false) res.writeHead(503, { Connection: "close" });
+        else res.writeHead(503);
+      }
       res.end();
     });
   });

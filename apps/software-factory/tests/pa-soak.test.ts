@@ -66,6 +66,107 @@ test("failed worker leaves a failed report and no credited samples", async t => 
   assert.equal(status().rounds, 0);
   assert.equal(status().qualified72h, false);
   assert.match(status().error, /http\.js/);
+  assert.equal(fs.readFileSync(path.join(out, "status.json"), "utf8").includes(dir), false);
+});
+
+function tempSoakRoots() {
+  return new Set(fs.readdirSync(os.tmpdir()).filter(name => name.startsWith("pa-soak-")));
+}
+
+function writeFakeDist(dir: string, realDist: string, faultCondition: string) {
+  const fakeDist = path.join(dir, "fake-dist");
+  fs.mkdirSync(path.join(fakeDist, "src", "engine"), { recursive: true });
+  fs.mkdirSync(path.join(fakeDist, "src", "pa"), { recursive: true });
+  fs.writeFileSync(path.join(fakeDist, "package.json"), JSON.stringify({ type: "module" }));
+  fs.writeFileSync(path.join(fakeDist, "src", "engine", "gate.js"),
+    `export { writeJsonAtomic } from ${JSON.stringify(realDist + "src/engine/gate.js")};\n`);
+  fs.writeFileSync(path.join(fakeDist, "src", "pa", "http.js"),
+    `export { startPaServer } from ${JSON.stringify(realDist + "src/pa/http.js")};\n`);
+  fs.writeFileSync(path.join(fakeDist, "src", "pa", "ledger.js"),
+    `export { PaLedger } from ${JSON.stringify(realDist + "src/pa/ledger.js")};\n`);
+  fs.writeFileSync(path.join(fakeDist, "src", "pa", "protocol.js"),
+    `export * from ${JSON.stringify(realDist + "src/pa/protocol.js")};\n`);
+  fs.writeFileSync(path.join(fakeDist, "src", "pa", "client.js"), [
+    `import { createPaClient as realCreatePaClient } from ${JSON.stringify(realDist + "src/pa/client.js")};`,
+    "export function createPaClient(options) {",
+    "  if (options.fetch) return realCreatePaClient(options);",
+    "  return realCreatePaClient({",
+    "    ...options,",
+    "    fetch: async (url, init) => {",
+    '      const body = JSON.parse(String(init?.body ?? "{}")).body ?? {};',
+    `      if (${faultCondition}) {`,
+    '        throw new TypeError("fetch failed", { cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }) });',
+    "      }",
+    "      return fetch(url, init);",
+    "    },",
+    "  });",
+    "}",
+    "",
+  ].join("\n"));
+  return pathToFileURL(fakeDist + path.sep).href;
+}
+
+test("soak records failure context, keeps the failed round out of rounds.jsonl and cleans the temp root", { timeout: 20_000 }, async t => {
+  const { dir, out, status } = fixture(t);
+  const beforeRoots = tempSoakRoots();
+  const fakeDist = writeFakeDist(dir, dist, "true");
+  const error = await runSoak("smoke", out, fakeDist).then(() => assert.fail("expected rejection"), (err: any) => err);
+  assert.match(error.message, /^PA connection interrupted/);
+  assert.equal(error.code, "ECONNRESET");
+  const current = status();
+  assert.equal(current.status, "failed");
+  assert.equal(current.qualified72h, false);
+  assert.equal(current.rounds, 0);
+  assert.equal(current.failedRound, 1);
+  assert.equal(current.failedPhase, "anchor");
+  assert.equal(current.failedOp, "capabilities");
+  assert.equal(current.errorCode, "PA_CONNECTION_INTERRUPTED");
+  assert.equal(current.errorCause, "ECONNRESET");
+  assert.equal(current.failedAttempt, 3);
+  assert.match(current.error, /^PA connection interrupted/);
+  assert.equal(fs.existsSync(path.join(out, "rounds.jsonl")), false);
+  const failures = fs.readFileSync(path.join(out, "failures.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].round, 1);
+  assert.equal(failures[0].phase, "anchor");
+  assert.equal(failures[0].op, "capabilities");
+  assert.equal(failures[0].attempt, 3);
+  assert.equal(failures[0].causeCode, "ECONNRESET");
+  assert.ok(Number.isFinite(Date.parse(failures[0].at)));
+  assert.equal(JSON.stringify(current).includes(dir), false);
+  assert.equal(JSON.stringify(failures).includes(dir), false);
+  assert.deepEqual([...tempSoakRoots()].filter(name => !beforeRoots.has(name)), []);
+});
+
+test("soak appends only completed rounds and records the failing round separately", { timeout: 20_000 }, async t => {
+  const { dir, out, status } = fixture(t);
+  const beforeRoots = tempSoakRoots();
+  const fakeDist = writeFakeDist(dir, dist, 'body.requirementId === "probe-2"');
+  const error = await runSoak("smoke", out, fakeDist).then(() => assert.fail("expected rejection"), (err: any) => err);
+  assert.match(error.message, /^PA connection interrupted/);
+  assert.equal(error.code, "ECONNRESET");
+  const current = status();
+  assert.equal(current.status, "failed");
+  assert.equal(current.qualified72h, false);
+  assert.equal(current.rounds, 1);
+  assert.equal(current.failedRound, 2);
+  assert.equal(current.failedPhase, "before");
+  assert.equal(current.failedOp, "get");
+  assert.equal(current.errorCode, "PA_CONNECTION_INTERRUPTED");
+  assert.equal(current.errorCause, "ECONNRESET");
+  assert.equal(current.failedAttempt, 3);
+  const rounds = fs.readFileSync(path.join(out, "rounds.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(rounds.length, 1);
+  assert.equal(rounds[0].round, 1);
+  const failures = fs.readFileSync(path.join(out, "failures.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].round, 2);
+  assert.equal(failures[0].phase, "before");
+  assert.equal(failures[0].op, "get");
+  assert.equal(failures[0].attempt, 3);
+  assert.equal(failures[0].causeCode, "ECONNRESET");
+  assert.ok(Number.isFinite(Date.parse(failures[0].at)));
+  assert.deepEqual([...tempSoakRoots()].filter(name => !beforeRoots.has(name)), []);
 });
 
 test("stalls, wall clock jumps, suspension and skipped samples cannot count as continuous observation", () => {
