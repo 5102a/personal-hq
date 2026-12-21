@@ -1,5 +1,6 @@
 import { StatePanel } from "../components/StatePanel";
 import type {
+  PaAcceptanceReworkDto,
   PaDeliverableDto,
   PaDeliveryAcceptanceDto,
   PaDeliveryAcceptanceOriginDto,
@@ -21,8 +22,13 @@ import type {
   PaDeliveryVerdictDto,
   PaDeliverableOriginDto,
 } from "../ipc";
+import { AcceptanceReworkView } from "./AcceptanceReworkView";
 import { gateOnHost, type ViewState } from "./data/state";
-import { useHostConnection, usePaDeliveryAcceptanceQuery } from "./hooks/useRegisteredSources";
+import {
+  useHostConnection,
+  usePaAcceptanceReworkQuery,
+  usePaDeliveryAcceptanceQuery,
+} from "./hooks/useRegisteredSources";
 
 const VIEW_ORIGINS: readonly PaDeliveryAcceptanceOriginDto[] = [
   "synthetic",
@@ -605,10 +611,20 @@ function DeliverableCard({ deliverable }: { readonly deliverable: PaDeliverableD
 export function DeliveryAcceptanceView({
   state,
   onRetry,
+  reworkState,
+  onReworkRetry,
 }: {
   readonly state: ViewState<PaDeliveryAcceptanceDto>;
   readonly onRetry?: () => void;
+  readonly reworkState?: ViewState<PaAcceptanceReworkDto>;
+  readonly onReworkRetry?: () => void;
 }) {
+  const rework = (
+    <AcceptanceReworkView
+      state={reworkState ?? { status: "loading" }}
+      onRetry={onReworkRetry}
+    />
+  );
   if (state.status !== "ok") {
     return (
       <section className="hq-view" data-testid="pa-delivery-acceptance-view">
@@ -616,6 +632,7 @@ export function DeliveryAcceptanceView({
           <h3 className="hq-wb-card-title">交付验收（KR1.4 F1）</h3>
           <StatePanel testId="pa-delivery-acceptance-state" state={state} onRetry={onRetry} />
         </section>
+        {rework}
       </section>
     );
   }
@@ -642,6 +659,7 @@ export function DeliveryAcceptanceView({
             )}
           </div>
         </section>
+        {rework}
       </section>
     );
   }
@@ -758,6 +776,7 @@ export function DeliveryAcceptanceView({
           </ul>
         )}
       </section>
+      {rework}
     </section>
   );
 }
@@ -766,5 +785,14 @@ export default function DeliveryAcceptanceSection() {
   const host = useHostConnection();
   const query = usePaDeliveryAcceptanceQuery(host.connected);
   const state = gateOnHost(host.state, query);
-  return <DeliveryAcceptanceView state={state} onRetry={() => void query.refetch()} />;
+  const reworkQuery = usePaAcceptanceReworkQuery(host.connected);
+  const reworkState = gateOnHost(host.state, reworkQuery);
+  return (
+    <DeliveryAcceptanceView
+      state={state}
+      onRetry={() => void query.refetch()}
+      reworkState={reworkState}
+      onReworkRetry={() => void reworkQuery.refetch()}
+    />
+  );
 }

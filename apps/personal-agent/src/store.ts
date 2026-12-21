@@ -63,6 +63,22 @@ import {
   type OutcomeWorkOrderRecord,
 } from "./outcome-progress.ts";
 import {
+  computeStandardContentSha256,
+  deriveReworkTracking,
+  isReworkEvidenceKind,
+  isReworkEvidenceStatus,
+  isReworkResult,
+  type AcceptanceStandardRecord,
+  type FailedSampleRecord,
+  type ReworkItemRecord,
+  type ReworkRecurrenceRecord,
+  type ReworkRegressionRunRecord,
+  type ReworkRetestRecord,
+  type ReworkReturnRecord,
+  type ReworkTrackingView,
+  type ReworkVersionRecord,
+} from "./rework-tracking.ts";
+import {
   deriveDecisionInbox,
   parseDecisionConsumption,
   parseDecisionExpiry,
@@ -126,6 +142,14 @@ type DecisionInboxRecord =
   | DecisionExpiryRecord
   | DecisionRequestRecord
   | InboxItemRecord;
+type ReworkRecord =
+  | AcceptanceStandardRecord
+  | FailedSampleRecord
+  | ReworkItemRecord
+  | ReworkReturnRecord
+  | ReworkVersionRecord
+  | ReworkRetestRecord
+  | ReworkRecurrenceRecord;
 type Kind =
   | "goal"
   | "task"
@@ -152,7 +176,14 @@ type Kind =
   | "decisionConsumption"
   | "decisionExpiry"
   | "decisionRequest"
-  | "inboxItem";
+  | "inboxItem"
+  | "acceptanceStandard"
+  | "failedSample"
+  | "reworkItem"
+  | "reworkReturn"
+  | "reworkVersion"
+  | "reworkRetest"
+  | "reworkRecurrence";
 
 export function check(ok: unknown, reason = "invalid_input"): asserts ok {
   if (!ok) throw new Error(reason);
@@ -247,6 +278,33 @@ function requiredTimestamp(value: unknown): string {
 function optionalPositiveInt(value: unknown): number | null {
   if (value === undefined || value === null) return null;
   check(typeof value === "number" && Number.isSafeInteger(value) && value >= 1);
+  return value;
+}
+
+function parseHex64(value: unknown): string {
+  check(typeof value === "string" && /^[0-9a-f]{64}$/.test(value), "invalid_acceptance");
+  return value;
+}
+
+function parseReworkRef(value: unknown): string {
+  check(
+    typeof value === "string" &&
+      /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,511}$/.test(value) &&
+      !value.includes(".."),
+    "invalid_acceptance",
+  );
+  return value;
+}
+
+function parseReworkRefList(value: unknown): string[] {
+  check(Array.isArray(value) && value.length >= 1 && value.length <= 64, "invalid_acceptance");
+  const refs = value.map(parseReworkRef);
+  check(new Set(refs).size === refs.length, "invalid_acceptance");
+  return refs;
+}
+
+function parsePositiveInt(value: unknown): number {
+  check(typeof value === "number" && Number.isSafeInteger(value) && value >= 1, "invalid_acceptance");
   return value;
 }
 
@@ -874,7 +932,8 @@ export class Store {
       | AdjustmentEvidenceRecord
       | AcceptanceRecord
       | OutcomeRecord
-      | DecisionInboxRecord,
+      | DecisionInboxRecord
+      | ReworkRecord,
     action: string,
     lease?: LeaseInfo,
     at = new Date().toISOString(),
@@ -950,7 +1009,8 @@ export class Store {
           | AdjustmentEvidenceRecord
           | AcceptanceRecord
           | OutcomeRecord
-          | DecisionInboxRecord,
+          | DecisionInboxRecord
+          | ReworkRecord,
       ) => {
         const prior = this.row(kind, id);
         if (!prior) return this.save(kind, recordValue, "created");
@@ -1492,6 +1552,364 @@ export class Store {
         check(parsed.ok, "invalid_decision");
         return saveNew("inboxItem", parsed.value);
       }
+      if (op === "acceptanceStandard") {
+        fields(input, [
+          "op", "id", "standardId", "projectId", "goalId", "revision",
+          "previousRevision", "previousSha256", "title", "acceptance", "criteria",
+          "changeReason", "contentSha256", "decider", "recordedAt", "synthetic",
+        ]);
+        const standardId = key(input.standardId);
+        const projectId = key(input.projectId);
+        const goalId = key(input.goalId);
+        const revision = parsePositiveInt(input.revision);
+        const previousRevision =
+          input.previousRevision === undefined || input.previousRevision === null
+            ? null
+            : parsePositiveInt(input.previousRevision);
+        const previousSha256 =
+          input.previousSha256 === undefined || input.previousSha256 === null
+            ? null
+            : parseHex64(input.previousSha256);
+        const criteria = parseTextList(input.criteria, "invalid_acceptance");
+        check(criteria.length >= 1, "invalid_acceptance");
+        check(new Set(criteria).size === criteria.length, "invalid_acceptance");
+        const title = text(input.title);
+        const acceptance = text(input.acceptance);
+        const changeReason = text(input.changeReason);
+        const decider = key(input.decider);
+        const recordedAt = requiredTimestamp(input.recordedAt);
+        const recordedSha = parseHex64(input.contentSha256);
+        const expectedSha = computeStandardContentSha256({
+          standardId,
+          projectId,
+          goalId,
+          revision,
+          previousRevision,
+          previousSha256,
+          title,
+          acceptance,
+          criteria,
+        });
+        check(recordedSha === expectedSha, "invalid_acceptance");
+        const existingStandards = this.db
+          .prepare("SELECT data FROM records WHERE kind='acceptanceStandard' ORDER BY rowid")
+          .all()
+          .map((row) => JSON.parse(String(row.data)) as AcceptanceStandardRecord);
+        check(
+          !existingStandards.some(
+            (record) =>
+              record.standardId === standardId &&
+              record.revision === revision &&
+              record.id !== id,
+          ),
+          "invalid_acceptance",
+        );
+        if (revision === 1) {
+          check(previousRevision === null && previousSha256 === null, "invalid_acceptance");
+        } else {
+          const previous = existingStandards.find(
+            (record) => record.standardId === standardId && record.revision === revision - 1,
+          );
+          check(
+            previous !== undefined &&
+              previousRevision === previous.revision &&
+              previousSha256 === previous.contentSha256,
+            "invalid_acceptance",
+          );
+        }
+        return saveNew("acceptanceStandard", {
+          id,
+          standardId,
+          projectId,
+          goalId,
+          revision,
+          previousRevision,
+          previousSha256,
+          title,
+          acceptance,
+          criteria,
+          changeReason,
+          contentSha256: recordedSha,
+          decider,
+          recordedAt,
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "failedSample") {
+        fields(input, [
+          "op", "id", "projectId", "counterexampleRef", "failureSummary", "evidenceRef",
+          "recordedAt", "synthetic",
+        ]);
+        return saveNew("failedSample", {
+          id,
+          projectId: key(input.projectId),
+          counterexampleRef: parseReworkRef(input.counterexampleRef),
+          failureSummary: text(input.failureSummary),
+          evidenceRef: parseReworkRef(input.evidenceRef),
+          recordedAt: requiredTimestamp(input.recordedAt),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "reworkItem") {
+        fields(input, [
+          "op", "id", "projectId", "goalId", "standardId", "standardRevision",
+          "standardSha256", "sourceDeliverableId", "sourceItemId", "title", "owner",
+          "failedSampleId", "relatedRegressionRefs", "openedAt", "synthetic",
+        ]);
+        const projectId = key(input.projectId);
+        const goalId = key(input.goalId);
+        const standardId = key(input.standardId);
+        const standardRevision = parsePositiveInt(input.standardRevision);
+        const standardSha256 = parseHex64(input.standardSha256);
+        const standardRow = this.db
+          .prepare("SELECT data FROM records WHERE kind='acceptanceStandard' ORDER BY rowid")
+          .all()
+          .map((row) => JSON.parse(String(row.data)) as AcceptanceStandardRecord)
+          .find(
+            (record) =>
+              record.standardId === standardId && record.revision === standardRevision,
+          );
+        check(
+          standardRow !== undefined &&
+            standardRow.contentSha256 === standardSha256 &&
+            standardRow.projectId === projectId &&
+            standardRow.goalId === goalId,
+          "invalid_acceptance",
+        );
+        const failedSampleId = key(input.failedSampleId);
+        const sampleRow = this.row("failedSample", failedSampleId);
+        check(sampleRow, "invalid_acceptance");
+        const sample = JSON.parse(String(sampleRow.data)) as FailedSampleRecord;
+        check(sample.projectId === projectId, "invalid_acceptance");
+        const sourceDeliverableId = optionalKey(input.sourceDeliverableId) ?? null;
+        return saveNew("reworkItem", {
+          id,
+          projectId,
+          goalId,
+          standardId,
+          standardRevision,
+          standardSha256,
+          sourceDeliverableId,
+          sourceItemId: key(input.sourceItemId),
+          title: text(input.title),
+          owner: key(input.owner),
+          failedSampleId,
+          relatedRegressionRefs: parseReworkRefList(input.relatedRegressionRefs),
+          openedAt: requiredTimestamp(input.openedAt),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "reworkReturn") {
+        fields(input, [
+          "op", "id", "itemId", "returnNumber", "reason", "failedSampleId",
+          "standardId", "standardRevision", "standardSha256", "owner", "returnedBy",
+          "returnedAt", "synthetic",
+        ]);
+        const itemId = key(input.itemId);
+        const itemRow = this.row("reworkItem", itemId);
+        check(itemRow, "invalid_acceptance");
+        const item = JSON.parse(String(itemRow.data)) as ReworkItemRecord;
+        const returnNumber = parsePositiveInt(input.returnNumber);
+        const owner = key(input.owner);
+        const failedSampleId = key(input.failedSampleId);
+        const standardId = key(input.standardId);
+        const standardRevision = parsePositiveInt(input.standardRevision);
+        const standardSha256 = parseHex64(input.standardSha256);
+        check(
+          owner === item.owner &&
+            failedSampleId === item.failedSampleId &&
+            standardId === item.standardId &&
+            standardRevision === item.standardRevision &&
+            standardSha256 === item.standardSha256,
+          "invalid_acceptance",
+        );
+        const returns = this.db
+          .prepare("SELECT data FROM records WHERE kind='reworkReturn' ORDER BY rowid")
+          .all()
+          .map((row) => JSON.parse(String(row.data)) as ReworkReturnRecord)
+          .filter((record) => record.itemId === itemId && record.id !== id);
+        check(
+          !returns.some((record) => record.returnNumber === returnNumber),
+          "invalid_acceptance",
+        );
+        check(returnNumber === returns.length + 1, "invalid_acceptance");
+        return saveNew("reworkReturn", {
+          id,
+          itemId,
+          returnNumber,
+          reason: text(input.reason),
+          failedSampleId,
+          standardId,
+          standardRevision,
+          standardSha256,
+          owner,
+          returnedBy: key(input.returnedBy),
+          returnedAt: requiredTimestamp(input.returnedAt),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "reworkVersion") {
+        fields(input, [
+          "op", "id", "itemId", "projectId", "owner", "versionNumber",
+          "previousVersionId", "artifactRef", "evidenceRefs", "submittedAt", "synthetic",
+        ]);
+        const itemId = key(input.itemId);
+        const itemRow = this.row("reworkItem", itemId);
+        check(itemRow, "invalid_acceptance");
+        const item = JSON.parse(String(itemRow.data)) as ReworkItemRecord;
+        const projectId = key(input.projectId);
+        const owner = key(input.owner);
+        check(projectId === item.projectId && owner === item.owner, "invalid_acceptance");
+        const versionNumber = parsePositiveInt(input.versionNumber);
+        const previousVersionId =
+          input.previousVersionId === undefined || input.previousVersionId === null
+            ? null
+            : key(input.previousVersionId);
+        const versions = this.db
+          .prepare("SELECT data FROM records WHERE kind='reworkVersion' ORDER BY rowid")
+          .all()
+          .map((row) => JSON.parse(String(row.data)) as ReworkVersionRecord)
+          .filter((record) => record.itemId === itemId && record.id !== id);
+        check(
+          !versions.some((record) => record.versionNumber === versionNumber),
+          "invalid_acceptance",
+        );
+        check(versionNumber === versions.length + 1, "invalid_acceptance");
+        if (versionNumber === 1) {
+          check(previousVersionId === null, "invalid_acceptance");
+        } else {
+          const previous = versions.find(
+            (record) => record.versionNumber === versionNumber - 1,
+          );
+          check(
+            previous !== undefined && previousVersionId === previous.id,
+            "invalid_acceptance",
+          );
+        }
+        const artifactRef = parseReworkRef(input.artifactRef);
+        const evidenceRefs = parseReworkRefList(input.evidenceRefs);
+        return saveNew("reworkVersion", {
+          id,
+          itemId,
+          projectId,
+          owner,
+          versionNumber,
+          previousVersionId,
+          artifactRef,
+          evidenceRefs,
+          submittedAt: requiredTimestamp(input.submittedAt),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "reworkRetest") {
+        fields(input, [
+          "op", "id", "itemId", "versionId", "attempt", "counterexampleRef",
+          "counterexampleResult", "regressionRuns", "evidenceKind", "evidenceStatus",
+          "evidenceRef", "retestedAt", "synthetic",
+        ]);
+        const itemId = key(input.itemId);
+        check(this.row("reworkItem", itemId), "invalid_acceptance");
+        const versionId = key(input.versionId);
+        const versionRow = this.row("reworkVersion", versionId);
+        check(versionRow, "invalid_acceptance");
+        const version = JSON.parse(String(versionRow.data)) as ReworkVersionRecord;
+        check(version.itemId === itemId, "invalid_acceptance");
+        const attempt = parsePositiveInt(input.attempt);
+        check(isReworkResult(input.counterexampleResult), "invalid_acceptance");
+        check(isReworkEvidenceKind(input.evidenceKind), "invalid_acceptance");
+        check(isReworkEvidenceStatus(input.evidenceStatus), "invalid_acceptance");
+        check(Array.isArray(input.regressionRuns) && input.regressionRuns.length >= 1 &&
+          input.regressionRuns.length <= 64, "invalid_acceptance");
+        const regressionRuns: ReworkRegressionRunRecord[] = input.regressionRuns.map(
+          (entry: unknown) => {
+            fields(entry, ["ref", "result"]);
+            const run = entry as Record<string, unknown>;
+            check(isReworkResult(run.result), "invalid_acceptance");
+            return { ref: parseReworkRef(run.ref), result: run.result };
+          },
+        );
+        check(
+          new Set(regressionRuns.map((run) => run.ref)).size === regressionRuns.length,
+          "invalid_acceptance",
+        );
+        const retests = this.db
+          .prepare("SELECT data FROM records WHERE kind='reworkRetest' ORDER BY rowid")
+          .all()
+          .map((row) => JSON.parse(String(row.data)) as ReworkRetestRecord)
+          .filter((record) => record.itemId === itemId && record.id !== id);
+        check(
+          !retests.some((record) => record.attempt === attempt),
+          "invalid_acceptance",
+        );
+        check(attempt === retests.length + 1, "invalid_acceptance");
+        return saveNew("reworkRetest", {
+          id,
+          itemId,
+          versionId,
+          attempt,
+          counterexampleRef: parseReworkRef(input.counterexampleRef),
+          counterexampleResult: input.counterexampleResult,
+          regressionRuns,
+          evidenceKind: input.evidenceKind,
+          evidenceStatus: input.evidenceStatus,
+          evidenceRef: parseReworkRef(input.evidenceRef),
+          retestedAt: requiredTimestamp(input.retestedAt),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
+      if (op === "reworkRecurrence") {
+        fields(input, [
+          "op", "id", "itemId", "projectId", "versionId", "versionNumber",
+          "failedSampleId", "counterexampleRef", "recurrenceNumber", "afterAttempt",
+          "description", "detectedBy", "detectedAt", "synthetic",
+        ]);
+        const itemId = key(input.itemId);
+        const itemRow = this.row("reworkItem", itemId);
+        check(itemRow, "invalid_acceptance");
+        const item = JSON.parse(String(itemRow.data)) as ReworkItemRecord;
+        const projectId = key(input.projectId);
+        check(projectId === item.projectId, "invalid_acceptance");
+        const versionId = key(input.versionId);
+        const versionRow = this.row("reworkVersion", versionId);
+        check(versionRow, "invalid_acceptance");
+        const version = JSON.parse(String(versionRow.data)) as ReworkVersionRecord;
+        const versionNumber = parsePositiveInt(input.versionNumber);
+        check(version.itemId === itemId && version.versionNumber === versionNumber, "invalid_acceptance");
+        const failedSampleId = key(input.failedSampleId);
+        check(failedSampleId === item.failedSampleId, "invalid_acceptance");
+        const sampleRow = this.row("failedSample", failedSampleId);
+        check(sampleRow, "invalid_acceptance");
+        const sample = JSON.parse(String(sampleRow.data)) as FailedSampleRecord;
+        const counterexampleRef = parseReworkRef(input.counterexampleRef);
+        check(counterexampleRef === sample.counterexampleRef, "invalid_acceptance");
+        const recurrenceNumber = parsePositiveInt(input.recurrenceNumber);
+        const afterAttempt = parsePositiveInt(input.afterAttempt);
+        const recurrences = this.db
+          .prepare("SELECT data FROM records WHERE kind='reworkRecurrence' ORDER BY rowid")
+          .all()
+          .map((row) => JSON.parse(String(row.data)) as ReworkRecurrenceRecord)
+          .filter((record) => record.itemId === itemId && record.id !== id);
+        check(
+          !recurrences.some((record) => record.recurrenceNumber === recurrenceNumber),
+          "invalid_acceptance",
+        );
+        check(recurrenceNumber === recurrences.length + 1, "invalid_acceptance");
+        return saveNew("reworkRecurrence", {
+          id,
+          itemId,
+          projectId,
+          versionId,
+          versionNumber,
+          failedSampleId,
+          counterexampleRef,
+          recurrenceNumber,
+          afterAttempt,
+          description: text(input.description),
+          detectedBy: key(input.detectedBy),
+          detectedAt: requiredTimestamp(input.detectedAt),
+          synthetic: optionalBool(input.synthetic),
+        });
+      }
       if (op === "unassignedTask") {
         fields(input, [
           "op", "id", "title", "owner", "dependsOn", "projectId", "goalId", "synthetic",
@@ -1642,6 +2060,29 @@ export class Store {
           items: rows<OutcomeItemRecord>("outcomeItem"),
           evidence: rows<OutcomeEvidenceRecord>("outcomeEvidence"),
           verifications: rows<OutcomeVerificationRecord>("outcomeVerification"),
+        },
+        { scopeProjectId },
+      );
+    }, false);
+  }
+
+  acceptanceRework(scopeProjectId: string | null = null): ReworkTrackingView {
+    check(!this.#lease, "lease_invalid");
+    return this.transaction(() => {
+      const rows = <T>(kind: Kind): T[] =>
+        this.db
+          .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid")
+          .all(kind)
+          .map((row) => JSON.parse(String(row.data)) as T);
+      return deriveReworkTracking(
+        {
+          standards: rows<AcceptanceStandardRecord>("acceptanceStandard"),
+          failedSamples: rows<FailedSampleRecord>("failedSample"),
+          items: rows<ReworkItemRecord>("reworkItem"),
+          returns: rows<ReworkReturnRecord>("reworkReturn"),
+          versions: rows<ReworkVersionRecord>("reworkVersion"),
+          retests: rows<ReworkRetestRecord>("reworkRetest"),
+          recurrences: rows<ReworkRecurrenceRecord>("reworkRecurrence"),
         },
         { scopeProjectId },
       );

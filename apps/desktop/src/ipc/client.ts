@@ -8,6 +8,7 @@ import type {
   DesktopSkeletonStatus,
   FlowRunsResponseDto,
   FlowsResponseDto,
+  PaAcceptanceReworkDto,
   PaAdjustmentExecutionDto,
   PaBriefDto,
   PaDecisionInboxDto,
@@ -136,6 +137,11 @@ export function paGetDeliveryAcceptance(): Promise<PaDeliveryAcceptanceDto> {
 /** KR1.5 B3 read-only outcome-based progress snapshot. */
 export function paGetOutcomeProgress(): Promise<PaOutcomeProgressDto> {
   return invokeCommand("pa_outcome_progress", undefined);
+}
+
+/** KR1.4 F2 read-only rework/recurrence tracking view. */
+export function paGetAcceptanceRework(): Promise<PaAcceptanceReworkDto> {
+  return invokeCommand("pa_acceptance_rework", undefined);
 }
 
 /** KR1.7 D1/D2 read-only decision inbox and revocable decision ledger. */

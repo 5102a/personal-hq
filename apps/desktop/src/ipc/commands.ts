@@ -1,6 +1,7 @@
 import type {
   AdHubSummaryDto,
   BotCatalogDto,
+  PaAcceptanceReworkDto,
   PaAdjustmentExecutionDto,
   PaDecisionInboxDto,
   PaDeliveryAcceptanceDto,
@@ -52,6 +53,7 @@ export const IPC_COMMAND_NAMES = [
   "pa_adjustment_execution",
   "pa_delivery_acceptance",
   "pa_outcome_progress",
+  "pa_acceptance_rework",
   "pa_decision_inbox",
   "pa_get_sync_status",
   "pa_goal_workspace",
@@ -92,6 +94,7 @@ export interface IpcCommandMap {
   pa_adjustment_execution: { args: NoArgs; result: PaAdjustmentExecutionDto };
   pa_delivery_acceptance: { args: NoArgs; result: PaDeliveryAcceptanceDto };
   pa_outcome_progress: { args: NoArgs; result: PaOutcomeProgressDto };
+  pa_acceptance_rework: { args: NoArgs; result: PaAcceptanceReworkDto };
   pa_decision_inbox: { args: NoArgs; result: PaDecisionInboxDto };
   pa_get_sync_status: { args: NoArgs; result: PaSyncStatusDto };
   pa_goal_workspace: { args: NoArgs; result: PaGoalWorkspaceDto };

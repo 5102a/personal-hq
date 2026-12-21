@@ -39,6 +39,7 @@ pub mod sf_client;
 pub mod stream_buffer;
 
 // M1-04 module stubs (do not modify lib.rs in parallel tasks)
+pub mod acceptance_rework;
 pub mod ad_probe;
 pub mod bot_config;
 pub mod desktop_db;
@@ -731,6 +732,18 @@ async fn pa_outcome_progress(
 }
 
 #[tauri::command]
+async fn pa_acceptance_rework(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .acceptance_rework()
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
 async fn pa_decision_inbox(
     _guard: MainWindowGuard,
     host: State<'_, HostPaths>,
@@ -1156,6 +1169,8 @@ macro_rules! registered_ipc_handler {
             pa_delivery_acceptance,
             // KR1.5 B3 read-only outcome-based progress view.
             pa_outcome_progress,
+            // KR1.4 F2 read-only rework/recurrence tracking view.
+            pa_acceptance_rework,
             // KR1.7 D1/D2 read-only decision inbox + revocable decision ledger.
             pa_decision_inbox,
             // M2-04 read-only PA sync reconciliation snapshot.
@@ -2125,7 +2140,7 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 28] = [
+        let commands: [(&str, serde_json::Value); 29] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
@@ -2136,6 +2151,7 @@ mod tests {
             ("pa_adjustment_execution", json!({})),
             ("pa_delivery_acceptance", json!({})),
             ("pa_outcome_progress", json!({})),
+            ("pa_acceptance_rework", json!({})),
             ("pa_decision_inbox", json!({})),
             ("pa_get_sync_status", json!({})),
             ("pa_goal_workspace", json!({})),
@@ -2975,6 +2991,26 @@ exit /b !PHQ_EXIT_CODE!\r\n";
                     .expect("stdin")
                     .trim(),
                 "{\"op\":\"outcomeProgress\"}"
+            );
+
+            let rework = crate::acceptance_rework::test_fixture::valid_view(
+                "返工项 Bearer synthetic-rework-secret",
+            );
+            std::fs::write(root.join("stdout.txt"), rework.to_string()).expect("rework");
+            let rework =
+                invoke_ipc(&window, "pa_acceptance_rework", json!({})).expect("acceptance rework");
+            assert_eq!(rework["schema"], "pa-rework-tracking/v1");
+            assert_eq!(rework["items"][0]["status"], "passed");
+            assert_eq!(rework["finalResult"]["verdict"], "passed");
+            assert!(
+                !rework.to_string().contains("synthetic-rework-secret"),
+                "rework secrets must be redacted at the IPC boundary"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                "{\"op\":\"acceptanceRework\"}"
             );
 
             let decision_inbox = json!({

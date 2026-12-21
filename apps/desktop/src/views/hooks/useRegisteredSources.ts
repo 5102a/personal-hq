@@ -3,6 +3,7 @@ import {
   adProbeHub,
   desktopGetDbStatus,
   desktopGetStatus,
+  paGetAcceptanceRework,
   paGetAdjustmentExecution,
   paGetBrief,
   paGetDecisionInbox,
@@ -15,6 +16,7 @@ import {
   type AdHubSummaryDto,
   type DesktopDbStatus,
   type DesktopSkeletonStatus,
+  type PaAcceptanceReworkDto,
   type PaAdjustmentExecutionDto,
   type PaBriefDto,
   type PaDecisionInboxDto,
@@ -104,6 +106,16 @@ export function usePaOutcomeProgressQuery(
   return useQuery({
     queryKey: globalQueryKey("pa-outcome-progress"),
     queryFn: paGetOutcomeProgress,
+    enabled,
+  });
+}
+
+export function usePaAcceptanceReworkQuery(
+  enabled: boolean,
+): UseQueryResult<PaAcceptanceReworkDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-acceptance-rework"),
+    queryFn: paGetAcceptanceRework,
     enabled,
   });
 }

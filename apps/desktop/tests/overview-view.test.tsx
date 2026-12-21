@@ -9,6 +9,7 @@ import {
   HOST_STATUS,
   PA_ADJUSTMENT_EXECUTION,
   PA_DECISION_INBOX,
+  PA_ACCEPTANCE_REWORK,
   PA_DELIVERY_ACCEPTANCE,
   PA_OPERATING_VIEW,
   PA_OUTCOME_PROGRESS,
@@ -35,6 +36,7 @@ function installHost(overrides: Readonly<Record<string, () => unknown>> = {}): v
     pa_adjustment_execution: PA_ADJUSTMENT_EXECUTION,
     pa_delivery_acceptance: PA_DELIVERY_ACCEPTANCE,
     pa_outcome_progress: PA_OUTCOME_PROGRESS,
+  pa_acceptance_rework: PA_ACCEPTANCE_REWORK,
     pa_decision_inbox: PA_DECISION_INBOX,
     pa_get_projects: { projects: [] },
     ad_probe_hub: {
