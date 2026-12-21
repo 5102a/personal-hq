@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
+import { DaemonLockError, acquireDaemonLock } from "../src/daemon/lock.js";
 import { PaLedger } from "../src/pa/ledger.js";
 
 const samples = JSON.parse(fs.readFileSync(new URL("../../docs/examples/pa-v0.11.json", import.meta.url), "utf8"));
@@ -176,4 +177,116 @@ test("a resumable run blocks revision until terminal, cancellation is scoped to 
   assert.equal(ledger.finish(scope, id, 1, "first", { status: "cancelled" }), false);
   assert.equal(ledger.finish(scope, id, 2, "second", { status: "cancelled" }), true);
   assert.equal(ledger.claimCancellation(scope, id, 2, "second"), false);
+});
+
+test("same-process lock holder longer than one second is waited for instead of failing as a daemon conflict", { timeout: 15000 }, async t => {
+  const { root, ledger, send } = setup(t);
+  send(body);
+  const lockPath = path.join(root, "pa-v0.11", "daemon.lock");
+  const holder = {
+    pid: process.pid,
+    nonce: "same-process-holder",
+    startedAt: new Date().toISOString(),
+    version: "pa-v0.11",
+  };
+  fs.writeFileSync(lockPath, JSON.stringify(holder, null, 2) + "\n", "utf8");
+  const releaser = new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    const fs = require("node:fs");
+    setTimeout(() => {
+      try { fs.unlinkSync(workerData.lockPath); parentPort.postMessage("released"); }
+      catch (error) { parentPort.postMessage({ error: String(error && error.message || error) }); }
+    }, workerData.holdMs);
+  `, { eval: true, workerData: { lockPath, holdMs: 1300 } });
+  t.after(async () => { await releaser.terminate(); });
+  const released = new Promise<any>((resolve, reject) => {
+    releaser.once("message", resolve);
+    releaser.once("error", reject);
+  });
+  assert.equal(ledger.claim(scope, id, 1, "owner-after-wait"), true);
+  assert.equal(await released, "released");
+  assert.equal(ledger.get(scope, id).runId, "owner-after-wait");
+  assert.equal(fs.existsSync(lockPath), false);
+});
+
+test("release retries transient unlink failures and removes its own lock", t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-lock-release-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const lock = acquireDaemonLock(path.join(tmp, "home"), { version: "pa-v0.11" });
+  const lockPath = lock.lockPath;
+  const originalUnlink = fs.unlinkSync;
+  let attempts = 0;
+  fs.unlinkSync = ((target: Parameters<typeof originalUnlink>[0]) => {
+    if (String(target) === lockPath && attempts++ < 3) {
+      const error = new Error("simulated sharing violation") as NodeJS.ErrnoException;
+      error.code = "EBUSY";
+      throw error;
+    }
+    return originalUnlink(target);
+  }) as typeof fs.unlinkSync;
+  t.after(() => { fs.unlinkSync = originalUnlink; });
+  try {
+    lock.release();
+  } finally {
+    fs.unlinkSync = originalUnlink;
+  }
+  assert.equal(attempts, 4);
+  assert.equal(fs.existsSync(lockPath), false);
+});
+
+test("persistent release failure raises a clear DaemonLockError instead of silently leaving a live self-lock", t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pa-lock-release-fail-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const lock = acquireDaemonLock(path.join(tmp, "home"), { version: "pa-v0.11" });
+  const lockPath = lock.lockPath;
+  const originalUnlink = fs.unlinkSync;
+  let attempts = 0;
+  fs.unlinkSync = ((target: Parameters<typeof originalUnlink>[0]) => {
+    if (String(target) === lockPath) {
+      attempts++;
+      const error = new Error("simulated persistent sharing violation") as NodeJS.ErrnoException;
+      error.code = "EPERM";
+      throw error;
+    }
+    return originalUnlink(target);
+  }) as typeof fs.unlinkSync;
+  try {
+    assert.throws(() => lock.release(), (err: unknown) =>
+      err instanceof DaemonLockError &&
+      /Failed to release daemon lock/.test(err.message) &&
+      /EPERM/.test(err.message));
+  } finally {
+    fs.unlinkSync = originalUnlink;
+  }
+  assert.ok(attempts > 1, "release must retry transient unlink failures");
+  assert.equal(fs.existsSync(lockPath), true, "lock remains while the filesystem rejects removal");
+  const record = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  assert.equal(record.pid, process.pid);
+  // A later release retry clears the lock once the filesystem recovers.
+  lock.release();
+  assert.equal(fs.existsSync(lockPath), false);
+});
+
+test("ledger write survives a transient release failure and leaves no self-pid lock", t => {
+  const { root, ledger, send } = setup(t);
+  send(body);
+  const lockPath = path.join(root, "pa-v0.11", "daemon.lock");
+  const originalUnlink = fs.unlinkSync;
+  let failed = 0;
+  fs.unlinkSync = ((target: Parameters<typeof originalUnlink>[0]) => {
+    if (String(target) === lockPath && failed < 2) {
+      failed++;
+      const error = new Error("simulated transient sharing violation") as NodeJS.ErrnoException;
+      error.code = "EACCES";
+      throw error;
+    }
+    return originalUnlink(target);
+  }) as typeof fs.unlinkSync;
+  try {
+    assert.equal(ledger.claim(scope, id, 1, "owner"), true);
+  } finally {
+    fs.unlinkSync = originalUnlink;
+  }
+  assert.equal(failed, 2);
+  assert.equal(fs.existsSync(lockPath), false);
 });

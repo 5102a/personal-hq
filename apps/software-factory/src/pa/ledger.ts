@@ -6,6 +6,12 @@ import { acquireDaemonLock, DaemonLockError } from "../daemon/lock.js";
 import { writeJsonAtomic } from "../engine/gate.js";
 import type { PaScope as Scope, PaMessage } from "./protocol.js";
 
+const lockRetryPause = new Int32Array(new SharedArrayBuffer(4));
+const foreignLockWaitMs = 1000;
+// Worker threads in one process share a pid, so the cross-process daemon lock
+// reports them as a live daemon. Wait longer for a same-process holder to finish.
+const sameProcessLockWaitMs = 10_000;
+
 type Revision = {
   revision: number;
   intent: any;
@@ -151,15 +157,17 @@ export class PaLedger {
   }
 
   private write<T>(fn: (db: Store, unchanged: () => void) => T): T {
-    const deadline = performance.now() + 1000;
+    const startedAt = performance.now();
     let lock;
     for (;;) {
       try {
         lock = acquireDaemonLock(path.dirname(this.file), { version: "pa-v0.11" });
         break;
       } catch (err) {
-        if (!(err instanceof DaemonLockError) || performance.now() >= deadline) throw err;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        if (!(err instanceof DaemonLockError)) throw err;
+        const waitMs = err.existingLock?.pid === process.pid ? sameProcessLockWaitMs : foreignLockWaitMs;
+        if (performance.now() - startedAt >= waitMs) throw err;
+        Atomics.wait(lockRetryPause, 0, 0, 10);
       }
     }
     try {
