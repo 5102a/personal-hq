@@ -18,7 +18,11 @@ import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "../src/store/workben
 import DeliveryAcceptanceSection, {
   DeliveryAcceptanceView,
 } from "../src/views/DeliveryAcceptanceView";
-import { HOST_STATUS, PA_DELIVERY_ACCEPTANCE } from "./fixtures/viewFixtures";
+import {
+  HOST_STATUS,
+  PA_ACCEPTANCE_REWORK,
+  PA_DELIVERY_ACCEPTANCE,
+} from "./fixtures/viewFixtures";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 
@@ -52,6 +56,8 @@ function installHost(
         return Promise.resolve(HOST_STATUS);
       case "pa_delivery_acceptance":
         return Promise.resolve(typeof acceptance === "function" ? acceptance() : acceptance);
+      case "pa_acceptance_rework":
+        return Promise.resolve(PA_ACCEPTANCE_REWORK);
       default:
         return Promise.reject(new Error(`unexpected command: ${command}`));
     }

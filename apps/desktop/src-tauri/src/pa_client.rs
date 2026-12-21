@@ -48,7 +48,7 @@ pub const PA_DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 pub const PA_HISTORY_PAGE_LIMIT: usize = 100;
 /// The complete set of read-only/preview ops this adapter may send.
 /// Anything else outside [`PA_GOAL_WRITE_OPS`] is rejected.
-pub const PA_READ_ONLY_OPS: [&str; 11] = [
+pub const PA_READ_ONLY_OPS: [&str; 12] = [
     "brief",
     "history",
     "projects",
@@ -59,6 +59,7 @@ pub const PA_READ_ONLY_OPS: [&str; 11] = [
     "adjustmentExecution",
     "deliveryAcceptance",
     "outcomeProgress",
+    "acceptanceRework",
     "decisionInbox",
 ];
 
@@ -330,6 +331,8 @@ pub enum PaReadOnlyOp {
     DeliveryAcceptance,
     /// `{"op":"outcomeProgress"}` — read-only P1-F B3 outcome-based progress.
     OutcomeProgress,
+    /// `{"op":"acceptanceRework"}` — read-only KR1.4 F2 rework/recurrence view.
+    AcceptanceRework,
     /// `{"op":"decisionInbox"}` — read-only KR1.7 D1/D2 decision inbox + ledger.
     DecisionInbox,
 }
@@ -347,6 +350,7 @@ impl PaReadOnlyOp {
             Self::AdjustmentExecution => "adjustmentExecution",
             Self::DeliveryAcceptance => "deliveryAcceptance",
             Self::OutcomeProgress => "outcomeProgress",
+            Self::AcceptanceRework => "acceptanceRework",
             Self::DecisionInbox => "decisionInbox",
         }
     }
@@ -364,6 +368,7 @@ impl PaReadOnlyOp {
             Self::AdjustmentExecution => json!({ "op": "adjustmentExecution" }).to_string(),
             Self::DeliveryAcceptance => json!({ "op": "deliveryAcceptance" }).to_string(),
             Self::OutcomeProgress => json!({ "op": "outcomeProgress" }).to_string(),
+            Self::AcceptanceRework => json!({ "op": "acceptanceRework" }).to_string(),
             Self::DecisionInbox => json!({ "op": "decisionInbox" }).to_string(),
         }
     }
@@ -4555,6 +4560,14 @@ impl PaClient {
         Ok(sanitize_json(&value))
     }
 
+    /// Read-only `acceptanceRework`: KR1.4 F2 rework/recurrence tracking.
+    pub async fn acceptance_rework(&self) -> Result<Value, PaError> {
+        let value = self.run_readonly(PaReadOnlyOp::AcceptanceRework).await?;
+        crate::acceptance_rework::validate_rework_tracking_response(&value)
+            .map_err(|_| malformed())?;
+        Ok(sanitize_json(&value))
+    }
+
     /// Read-only `decisionInbox`: KR1.7 D1/D2 decision inbox + traceable ledger.
     pub async fn decision_inbox(&self) -> Result<Value, PaError> {
         let value = self.run_readonly(PaReadOnlyOp::DecisionInbox).await?;
@@ -4704,6 +4717,10 @@ mod tests {
                 &["op"][..],
             ),
             (PaReadOnlyOp::OutcomeProgress.to_request_json(), &["op"][..]),
+            (
+                PaReadOnlyOp::AcceptanceRework.to_request_json(),
+                &["op"][..],
+            ),
             (PaReadOnlyOp::DecisionInbox.to_request_json(), &["op"][..]),
             (
                 PaGoalDraftRequest {
@@ -7267,5 +7284,58 @@ mod tests {
         let mut mixed_origin = valid_decision_inbox();
         mixed_origin["origin"] = json!("mixed");
         validate_decision_inbox_response(&mixed_origin).expect("mixed origin allowed");
+    }
+
+    #[test]
+    fn rework_validator_accepts_valid_view_and_fails_closed() {
+        let valid = crate::acceptance_rework::test_fixture::valid_view("返工项");
+        crate::acceptance_rework::validate_rework_tracking_response(&valid)
+            .expect("valid rework view");
+        assert_eq!(
+            PaReadOnlyOp::AcceptanceRework.to_request_json(),
+            "{\"op\":\"acceptanceRework\"}"
+        );
+        assert!(PA_READ_ONLY_OPS.contains(&"acceptanceRework"));
+
+        let mut skip_counterexample = valid.clone();
+        skip_counterexample["items"][0]["retests"][0]["counterexampleResult"] = json!("failed");
+        assert!(
+            crate::acceptance_rework::validate_rework_tracking_response(&skip_counterexample)
+                .is_err()
+        );
+
+        let mut stale_evidence = valid.clone();
+        stale_evidence["items"][0]["retests"][0]["evidenceStatus"] = json!("missing");
+        assert!(
+            crate::acceptance_rework::validate_rework_tracking_response(&stale_evidence).is_err()
+        );
+
+        let mut rewritten_standard = valid.clone();
+        rewritten_standard["standards"][0]["acceptance"] = json!("新要求改写原标准");
+        assert!(
+            crate::acceptance_rework::validate_rework_tracking_response(&rewritten_standard)
+                .is_err()
+        );
+
+        let mut broken_chain = valid.clone();
+        broken_chain["items"][0]["versions"]
+            .as_array_mut()
+            .expect("versions")
+            .push(json!({
+                "id": "version-2",
+                "versionNumber": 2,
+                "previousVersionId": null,
+                "owner": "owner-1",
+                "artifactRef": "synthetic://artifacts/version-2.zip",
+                "evidenceRefs": ["synthetic://evidence/version-2.log"],
+                "submittedAt": "2026-12-21T04:00:00Z"
+            }));
+        broken_chain["items"][0]["versionCount"] = json!(2);
+        broken_chain["items"][0]["latestVersionId"] = json!("version-2");
+        broken_chain["items"][0]["latestVersionNumber"] = json!(2);
+        broken_chain["counts"]["versions"] = json!(2);
+        assert!(
+            crate::acceptance_rework::validate_rework_tracking_response(&broken_chain).is_err()
+        );
     }
 }

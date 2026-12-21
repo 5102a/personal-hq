@@ -62,6 +62,10 @@ export async function execute(store: Store, input: Record<string, unknown>) {
     fields(input, ["op"]);
     return store.outcomeProgress();
   }
+  if (op === "acceptanceRework") {
+    fields(input, ["op"]);
+    return store.acceptanceRework();
+  }
   if (op === "decisionInbox") {
     fields(input, ["op"]);
     return store.decisionInbox();
@@ -93,7 +97,10 @@ export async function execute(store: Store, input: Record<string, unknown>) {
     op === "outcomeVerification" || op === "decisionRecord" ||
     op === "decisionRevoke" || op === "decisionConsume" ||
     op === "decisionExpire" || op === "decisionRequest" ||
-    op === "inboxItem"
+    op === "inboxItem" || op === "acceptanceStandard" ||
+    op === "failedSample" || op === "reworkItem" ||
+    op === "reworkReturn" || op === "reworkVersion" ||
+    op === "reworkRetest" || op === "reworkRecurrence"
   ) {
     return store.record(input);
   }

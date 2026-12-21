@@ -784,6 +784,214 @@ export interface PaOutcomeProgressDto {
   readonly exceptions: readonly PaOutcomeExceptionDto[];
 }
 
+export type PaReworkOriginDto = "synthetic" | "real" | "mixed" | "unknown";
+export type PaReworkEvidenceKindDto = "offline_test" | "real_device" | "screenshot" | "manual";
+export type PaReworkEvidenceStatusDto = "valid" | "missing" | "invalid";
+export type PaReworkResultDto = "passed" | "failed";
+export type PaReworkStatusDto = "returned" | "passed" | "recurred" | "unknown";
+export type PaReworkRecoveryStatusDto =
+  | "not_needed"
+  | "recurred"
+  | "recovering"
+  | "recovered"
+  | "unknown";
+export type PaReworkFinalVerdictDto = "passed" | "returned" | "recurred" | "unknown";
+export type PaReworkExceptionKindDto =
+  | "invalid_record"
+  | "duplicate_id"
+  | "orphan_reference"
+  | "project_mismatch"
+  | "cross_project_record"
+  | "owner_mismatch"
+  | "missing_failed_sample"
+  | "missing_return"
+  | "return_sequence_broken"
+  | "duplicate_return"
+  | "standard_missing"
+  | "standard_hash_mismatch"
+  | "standard_chain_broken"
+  | "duplicate_version"
+  | "version_chain_broken"
+  | "duplicate_attempt"
+  | "attempt_sequence_broken"
+  | "counterexample_mismatch"
+  | "missing_regression"
+  | "invalid_machine_evidence"
+  | "duplicate_recurrence"
+  | "recurrence_sequence_broken"
+  | "recurrence_without_fix"
+  | "recurrence_link_mismatch"
+  | "contradictory_record";
+
+export interface PaReworkStandardDto {
+  readonly standardId: string;
+  readonly projectId: string;
+  readonly goalId: string;
+  readonly revision: number;
+  readonly previousRevision: number | null;
+  readonly previousSha256: string | null;
+  readonly title: string;
+  readonly acceptance: string;
+  readonly criteria: readonly string[];
+  readonly contentSha256: string;
+  readonly changeReason: string;
+  readonly decider: string;
+  readonly recordedAt: string;
+  readonly isOriginal: boolean;
+}
+
+export interface PaReworkBoundStandardDto {
+  readonly standardId: string;
+  readonly revision: number;
+  readonly contentSha256: string;
+  readonly goalId: string;
+  readonly title: string;
+  readonly acceptance: string;
+  readonly criteria: readonly string[];
+}
+
+export interface PaReworkFailedSampleDto {
+  readonly id: string;
+  readonly projectId: string;
+  readonly counterexampleRef: string;
+  readonly failureSummary: string;
+  readonly evidenceRef: string;
+  readonly recordedAt: string;
+}
+
+export interface PaReworkReturnDto {
+  readonly id: string;
+  readonly returnNumber: number;
+  readonly reason: string;
+  readonly failedSampleId: string;
+  readonly standardId: string;
+  readonly standardRevision: number;
+  readonly standardSha256: string;
+  readonly owner: string;
+  readonly returnedBy: string;
+  readonly returnedAt: string;
+}
+
+export interface PaReworkVersionDto {
+  readonly id: string;
+  readonly versionNumber: number;
+  readonly previousVersionId: string | null;
+  readonly owner: string;
+  readonly artifactRef: string;
+  readonly evidenceRefs: readonly string[];
+  readonly submittedAt: string;
+}
+
+export interface PaReworkRegressionRunDto {
+  readonly ref: string;
+  readonly result: PaReworkResultDto;
+}
+
+export interface PaReworkRetestDto {
+  readonly id: string;
+  readonly attempt: number;
+  readonly versionId: string;
+  readonly versionNumber: number;
+  readonly counterexampleRef: string;
+  readonly counterexampleResult: PaReworkResultDto;
+  readonly regressionRuns: readonly PaReworkRegressionRunDto[];
+  readonly evidenceKind: PaReworkEvidenceKindDto;
+  readonly evidenceStatus: PaReworkEvidenceStatusDto;
+  readonly evidenceRef: string;
+  readonly retestedAt: string;
+  readonly qualified: boolean;
+}
+
+export interface PaReworkRecurrenceDto {
+  readonly id: string;
+  readonly recurrenceNumber: number;
+  readonly versionId: string;
+  readonly versionNumber: number;
+  readonly failedSampleId: string;
+  readonly counterexampleRef: string;
+  readonly afterAttempt: number;
+  readonly description: string;
+  readonly detectedBy: string;
+  readonly detectedAt: string;
+}
+
+export interface PaReworkItemDto {
+  readonly id: string;
+  readonly projectId: string;
+  readonly goalId: string;
+  readonly title: string;
+  readonly owner: string;
+  readonly origin: PaReworkOriginDto;
+  readonly sourceDeliverableId: string | null;
+  readonly sourceItemId: string;
+  readonly blocked: boolean;
+  readonly status: PaReworkStatusDto;
+  readonly statusLabel: string;
+  readonly recoveryStatus: PaReworkRecoveryStatusDto;
+  readonly recoveryLabel: string;
+  readonly boundStandard: PaReworkBoundStandardDto | null;
+  readonly failedSample: PaReworkFailedSampleDto | null;
+  readonly relatedRegressionRefs: readonly string[];
+  readonly openedAt: string;
+  readonly passed: boolean;
+  readonly latestVersionId: string | null;
+  readonly latestVersionNumber: number | null;
+  readonly latestRetestAttempt: number | null;
+  readonly latestRetestQualified: boolean;
+  readonly returnCount: number;
+  readonly versionCount: number;
+  readonly retestCount: number;
+  readonly failedRetestCount: number;
+  readonly recurrenceCount: number;
+  readonly reopenCount: number;
+  readonly returns: readonly PaReworkReturnDto[];
+  readonly versions: readonly PaReworkVersionDto[];
+  readonly retests: readonly PaReworkRetestDto[];
+  readonly recurrences: readonly PaReworkRecurrenceDto[];
+}
+
+export interface PaReworkCountsDto {
+  readonly items: number;
+  readonly passed: number;
+  readonly returned: number;
+  readonly recurred: number;
+  readonly unknown: number;
+  readonly standards: number;
+  readonly returns: number;
+  readonly versions: number;
+  readonly retests: number;
+  readonly failedRetests: number;
+  readonly recurrences: number;
+  readonly reopened: number;
+}
+
+export interface PaReworkFinalResultDto {
+  readonly verdict: PaReworkFinalVerdictDto;
+  readonly verdictLabel: string;
+  readonly numerator: number;
+  readonly denominator: number;
+  readonly blocked: boolean;
+  readonly reopenedCount: number;
+}
+
+export interface PaReworkExceptionDto {
+  readonly kind: PaReworkExceptionKindDto;
+  readonly identity: string;
+  readonly message: string;
+}
+
+/** KR1.4 F2 read-only rework/recurrence tracking view. */
+export interface PaAcceptanceReworkDto {
+  readonly schema: "pa-rework-tracking/v1";
+  readonly origin: PaReworkOriginDto;
+  readonly scopeProjectId: string | null;
+  readonly standards: readonly PaReworkStandardDto[];
+  readonly items: readonly PaReworkItemDto[];
+  readonly counts: PaReworkCountsDto;
+  readonly finalResult: PaReworkFinalResultDto;
+  readonly exceptions: readonly PaReworkExceptionDto[];
+}
+
 /** One field diff (`GoalFieldDiff`). */
 export interface PaGoalFieldDiffDto {
   readonly before: string | number | readonly string[] | null;
