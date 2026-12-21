@@ -891,13 +891,23 @@ const DELIVERY_AESTHETIC = {
 
 const DELIVERY_TECHNICAL_NOTE = "技术结论由交付证据与逐条判定派生，不包含本人审美判断。";
 
-const DELIVERY_OPEN_ARTIFACT = {
-  ref: "synthetic://artifacts/pico-local-av-v1",
+const DELIVERY_REACHABLE_ARTIFACT = {
+  ref: "pico-local-av-v1/manifest.json",
   kind: "app_build",
   summary: "合成交付物",
   openable: true,
-  openMode: "synthetic_preview" as const,
+  openMode: "read_only_locator" as const,
   reason: null,
+  readOnly: true as const,
+};
+
+const DELIVERY_SYNTHETIC_ARTIFACT = {
+  ref: "synthetic://artifacts/pico-local-av-v1-screenshot",
+  kind: "app_build",
+  summary: "合成交付物（未落盘）",
+  openable: false,
+  openMode: "synthetic_preview" as const,
+  reason: "synthetic_artifact_not_materialized" as const,
   readOnly: true as const,
 };
 
@@ -911,7 +921,7 @@ export const PA_DELIVERY_ACCEPTANCE: PaDeliveryAcceptanceDto = {
       owner: "worker-synthetic",
       goalId: "goal-1",
       origin: "synthetic",
-      artifact: { ...DELIVERY_OPEN_ARTIFACT },
+      artifact: { ...DELIVERY_REACHABLE_ARTIFACT },
       verdict: "passed",
       verdictLabel: "通过",
       missingItems: [],
@@ -970,7 +980,7 @@ export const PA_DELIVERY_ACCEPTANCE: PaDeliveryAcceptanceDto = {
       owner: "worker-synthetic",
       goalId: "goal-1",
       origin: "synthetic",
-      artifact: { ...DELIVERY_OPEN_ARTIFACT },
+      artifact: { ...DELIVERY_REACHABLE_ARTIFACT },
       verdict: "rejected",
       verdictLabel: "退回缺项（未通过）",
       missingItems: [
@@ -1046,7 +1056,7 @@ export const PA_DELIVERY_ACCEPTANCE: PaDeliveryAcceptanceDto = {
       owner: "worker-synthetic",
       goalId: "goal-1",
       origin: "synthetic",
-      artifact: { ...DELIVERY_OPEN_ARTIFACT },
+      artifact: { ...DELIVERY_SYNTHETIC_ARTIFACT },
       verdict: "pending_verification",
       verdictLabel: "待验证",
       missingItems: [],

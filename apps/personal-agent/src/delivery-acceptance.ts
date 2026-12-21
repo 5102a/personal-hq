@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { closeSync, fstatSync, openSync, realpathSync, statSync } from "node:fs";
+import { resolve, sep } from "node:path";
 
 /**
  * P1-E F1 delivery-acceptance derivation (read-only).
@@ -108,7 +110,27 @@ export type DeliveryAcceptanceInputs = {
 };
 
 export type ArtifactOpenMode = "synthetic_preview" | "read_only_locator" | "unavailable";
-export type ArtifactOpenReason = "unsafe_artifact_locator" | "missing_artifact_metadata";
+export type ArtifactOpenReason =
+  | "unsafe_artifact_locator"
+  | "missing_artifact_metadata"
+  | "synthetic_artifact_not_materialized"
+  | "artifact_out_of_root"
+  | "artifact_unreachable";
+
+export const ARTIFACT_OPEN_REASONS: readonly ArtifactOpenReason[] = [
+  "unsafe_artifact_locator",
+  "missing_artifact_metadata",
+  "synthetic_artifact_not_materialized",
+  "artifact_out_of_root",
+  "artifact_unreachable",
+];
+
+/**
+ * Fixed allowlisted root for relative artifact locators: `<PA_HOME>/deliveries`
+ * (the same directory `deliverBundle` writes to). No user-supplied absolute
+ * paths are accepted.
+ */
+export const ARTIFACT_ROOT_DIR = "deliveries";
 
 export type ArtifactView = {
   ref: string;
@@ -701,41 +723,116 @@ const AESTHETIC_NOTE = "审美判断由本人给出；技术结论不替代本�
 const TOOL_EVIDENCE_NOTE =
   "工具证据来自验收运行器与回执校验器（sf-acceptance-receipt/v1），仅作工具链参考；不计入产品验收页的交付物判定与计数，证据文件字节校验仍由 scripts/verify_acceptance_receipt.py 完成。";
 
-function artifactView(record: DeliverableRecord): ArtifactView {
+type ArtifactReachability = {
+  openable: boolean;
+  openMode: ArtifactOpenMode;
+  reason: ArtifactOpenReason | null;
+};
+
+const ARTIFACT_REACHABLE: ArtifactReachability = {
+  openable: true,
+  openMode: "read_only_locator",
+  reason: null,
+};
+const ARTIFACT_UNREACHABLE: ArtifactReachability = {
+  openable: false,
+  openMode: "unavailable",
+  reason: "artifact_unreachable",
+};
+const ARTIFACT_OUT_OF_ROOT: ArtifactReachability = {
+  openable: false,
+  openMode: "unavailable",
+  reason: "artifact_out_of_root",
+};
+
+function isWithinRoot(root: string, target: string): boolean {
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return process.platform === "win32"
+    ? target.toLowerCase().startsWith(prefix.toLowerCase())
+    : target.startsWith(prefix);
+}
+
+/**
+ * Read-only reachability probe for a relative artifact ref inside the fixed
+ * allowlisted root. It canonicalizes the root and candidate (blocking lexical
+ * traversal and symlink/junction escapes), requires a regular file, and opens
+ * it read-only only to prove readability. It never reads file bytes, never
+ * writes, never spawns processes, and never returns paths or file contents.
+ */
+function artifactReachability(
+  ref: string,
+  artifactRoot: string | null | undefined,
+): ArtifactReachability {
+  if (typeof artifactRoot !== "string" || artifactRoot.length === 0) return ARTIFACT_UNREACHABLE;
+  let root: string;
+  try {
+    root = realpathSync.native(artifactRoot);
+    if (!statSync(root).isDirectory()) return ARTIFACT_UNREACHABLE;
+  } catch {
+    return ARTIFACT_UNREACHABLE;
+  }
+  let candidate: string;
+  try {
+    candidate = resolve(root, ...ref.split("/"));
+  } catch {
+    return ARTIFACT_UNREACHABLE;
+  }
+  if (!isWithinRoot(root, candidate)) return ARTIFACT_OUT_OF_ROOT;
+  let target: string;
+  try {
+    target = realpathSync.native(candidate);
+  } catch {
+    return ARTIFACT_UNREACHABLE;
+  }
+  if (!isWithinRoot(root, target)) return ARTIFACT_OUT_OF_ROOT;
+  let fd: number;
+  try {
+    fd = openSync(target, "r");
+  } catch {
+    return ARTIFACT_UNREACHABLE;
+  }
+  try {
+    if (!fstatSync(fd).isFile()) return ARTIFACT_UNREACHABLE;
+  } catch {
+    return ARTIFACT_UNREACHABLE;
+  } finally {
+    closeSync(fd);
+  }
+  return ARTIFACT_REACHABLE;
+}
+
+function artifactView(record: DeliverableRecord, artifactRoot: string | null): ArtifactView {
   const ref = typeof record.artifactRef === "string" ? record.artifactRef : "";
   const kind = typeof record.artifactKind === "string" ? record.artifactKind : "";
   const summary = typeof record.artifactSummary === "string" ? record.artifactSummary : "";
+  const base = { ref, kind, summary, readOnly: true as const };
   if (!isSafeArtifactRef(ref)) {
     return {
-      ref,
-      kind,
-      summary,
+      ...base,
       openable: false,
       openMode: "unavailable",
       reason: "unsafe_artifact_locator",
-      readOnly: true,
     };
   }
   if (kind.trim().length === 0 || summary.trim().length === 0) {
     return {
-      ref,
-      kind,
-      summary,
+      ...base,
       openable: false,
       openMode: "unavailable",
       reason: "missing_artifact_metadata",
-      readOnly: true,
     };
   }
-  return {
-    ref,
-    kind,
-    summary,
-    openable: true,
-    openMode: ref.startsWith("synthetic://") ? "synthetic_preview" : "read_only_locator",
-    reason: null,
-    readOnly: true,
-  };
+  if (ref.startsWith("synthetic://")) {
+    // Synthetic locators are not materialized files: keep explicit synthetic
+    // semantics and never claim real reachability.
+    return {
+      ...base,
+      openable: false,
+      openMode: "synthetic_preview",
+      reason: "synthetic_artifact_not_materialized",
+    };
+  }
+  return { ...base, ...artifactReachability(ref, artifactRoot) };
 }
 
 function evidenceItem(
@@ -833,6 +930,7 @@ function criterionItem(criterion: DeliverableCriterionRecord): AcceptanceItemVie
 function deriveDeliverable(
   record: DeliverableRecord,
   criteria: DeliverableCriterionRecord[],
+  artifactRoot: string | null,
 ): DeliverableView {
   const origin = isAcceptanceOrigin(record.origin) ? record.origin : "unknown";
   const onlyScreenshot = record.onlyScreenshot === true;
@@ -908,7 +1006,7 @@ function deriveDeliverable(
   } else {
     verdict = "passed";
   }
-  const artifact = artifactView(record);
+  const artifact = artifactView(record, artifactRoot);
   // Fail closed: a screenshot-only or unopenable deliverable can never pass.
   if (verdict === "passed" && (onlyScreenshot || !artifact.openable)) {
     verdict = "pending_verification";
@@ -953,8 +1051,17 @@ function deriveViewOrigin(origins: AcceptanceOrigin[]): AcceptanceViewOrigin {
   return "mixed";
 }
 
+export type DeliveryAcceptanceOptions = {
+  /**
+   * Fixed allowlisted root for relative artifact reachability checks. When
+   * omitted, relative artifacts fail closed as `artifact_unreachable`.
+   */
+  artifactRoot?: string | null;
+};
+
 export function deriveDeliveryAcceptance(
   inputs: DeliveryAcceptanceInputs,
+  options: DeliveryAcceptanceOptions = {},
 ): DeliveryAcceptanceView {
   const exceptions: DeliveryAcceptanceException[] = [];
   const deliverableIds = new Set(inputs.deliverables.map((item) => item.id));
@@ -973,8 +1080,9 @@ export function deriveDeliveryAcceptance(
     criteriaByDeliverable.set(criterion.deliverableId, list);
   }
 
+  const artifactRoot = options.artifactRoot ?? null;
   const deliverables = inputs.deliverables.map((record) =>
-    deriveDeliverable(record, criteriaByDeliverable.get(record.id) ?? []),
+    deriveDeliverable(record, criteriaByDeliverable.get(record.id) ?? [], artifactRoot),
   );
 
   const counts: DeliveryAcceptanceCounts = {

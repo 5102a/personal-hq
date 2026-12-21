@@ -28,6 +28,7 @@ use crate::logging::{LogLayer, LogLevel, LogRecord, Logger};
 use crate::proc::{CancellationToken, ProcError, ProcessSpec, SilentProcessManager, Termination};
 use crate::sanitize::sanitize_json;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -2180,40 +2181,72 @@ fn validate_delivery_artifact(value: &Value) -> Result<bool, PaError> {
     if !required_bool(map, "readOnly")? {
         return Err(malformed());
     }
+    let safe = is_safe_artifact_locator(&artifact_ref);
+    let is_synthetic = artifact_ref.starts_with("synthetic://");
+    let has_metadata = !kind.trim().is_empty() && !summary.trim().is_empty();
     if openable {
-        if !is_safe_artifact_locator(&artifact_ref)
-            || kind.trim().is_empty()
-            || summary.trim().is_empty()
+        // Only a relative locator verified inside the fixed allowlisted root
+        // (`<PA_HOME>/deliveries`) may be openable. Synthetic locators are not
+        // materialized files and can never masquerade as reachable.
+        if !safe
+            || is_synthetic
+            || !has_metadata
+            || mode != "read_only_locator"
+            || !reason.is_null()
         {
             return Err(malformed());
         }
-        let expected_mode = if artifact_ref.starts_with("synthetic://") {
-            "synthetic_preview"
-        } else {
-            "read_only_locator"
-        };
-        if mode != expected_mode || !reason.is_null() {
-            return Err(malformed());
-        }
-    } else {
-        if mode != "unavailable" {
-            return Err(malformed());
-        }
-        match reason {
-            Value::String(text)
-                if matches!(
-                    text.as_str(),
-                    "unsafe_artifact_locator" | "missing_artifact_metadata"
-                ) => {}
-            _ => return Err(malformed()),
-        }
+        return Ok(true);
     }
-    Ok(openable)
+    let reason_text = match reason {
+        Value::String(text) => text.as_str(),
+        _ => return Err(malformed()),
+    };
+    match reason_text {
+        "unsafe_artifact_locator" => {
+            if mode != "unavailable" || safe {
+                return Err(malformed());
+            }
+        }
+        "missing_artifact_metadata" => {
+            if mode != "unavailable" || !safe || has_metadata {
+                return Err(malformed());
+            }
+        }
+        "synthetic_artifact_not_materialized" => {
+            if mode != "synthetic_preview" || !safe || !is_synthetic || !has_metadata {
+                return Err(malformed());
+            }
+        }
+        "artifact_out_of_root" | "artifact_unreachable" => {
+            if mode != "unavailable" || !safe || is_synthetic || !has_metadata {
+                return Err(malformed());
+            }
+        }
+        _ => return Err(malformed()),
+    }
+    Ok(false)
+}
+
+/// Mirrors the PA evidence-item derivation for the three mandatory evidence
+/// items so forged responses cannot disagree with their `evidence` fields.
+fn expected_evidence_result(status: &str, kind: &str, only_screenshot: bool) -> &'static str {
+    if kind == "real_device" && only_screenshot {
+        return "pending_verification";
+    }
+    match status {
+        "passed" => "passed",
+        "failed" if kind == "dev_complete" => "pending_verification",
+        "failed" => "failed",
+        _ => "pending_verification",
+    }
 }
 
 struct DeliveryItemCheck {
     id: String,
     result: String,
+    evidence_kind: String,
+    source: String,
 }
 
 fn validate_delivery_item(value: &Value) -> Result<DeliveryItemCheck, PaError> {
@@ -2278,10 +2311,8 @@ fn validate_delivery_item(value: &Value) -> Result<DeliveryItemCheck, PaError> {
             ) => {}
         _ => return Err(malformed()),
     }
-    if !matches!(
-        required_str(map, "source")?.as_str(),
-        "evidence" | "criterion"
-    ) {
+    let source = required_str(map, "source")?;
+    if !matches!(source.as_str(), "evidence" | "criterion") {
         return Err(malformed());
     }
     // Fail-closed invariants: non-machine evidence can never be `passed`.
@@ -2302,7 +2333,12 @@ fn validate_delivery_item(value: &Value) -> Result<DeliveryItemCheck, PaError> {
             return Err(malformed());
         }
     }
-    Ok(DeliveryItemCheck { id, result })
+    Ok(DeliveryItemCheck {
+        id,
+        result,
+        evidence_kind: kind,
+        source,
+    })
 }
 
 fn validate_delivery_tool_evidence(value: &Value) -> Result<(u64, u64, u64), PaError> {
@@ -2485,13 +2521,17 @@ fn validate_delivery_acceptance_response(value: &Value) -> Result<(), PaError> {
                 "onlyScreenshot",
             ],
         )?;
-        for key in ["devComplete", "offlineTests", "realDeviceVerification"] {
-            if !matches!(
-                required_str(evidence, key)?.as_str(),
-                "passed" | "failed" | "unknown"
-            ) {
+        let mut statuses: [String; 3] = [String::new(), String::new(), String::new()];
+        for (slot, key) in
+            statuses
+                .iter_mut()
+                .zip(["devComplete", "offlineTests", "realDeviceVerification"])
+        {
+            let status = required_str(evidence, key)?;
+            if !matches!(status.as_str(), "passed" | "failed" | "unknown") {
                 return Err(malformed());
             }
+            *slot = status;
         }
         let only_screenshot = required_bool(evidence, "onlyScreenshot")?;
         if only_screenshot && verdict == "passed" {
@@ -2504,6 +2544,8 @@ fn validate_delivery_acceptance_response(value: &Value) -> Result<(), PaError> {
         }
         let mut failed_item_ids: Vec<String> = Vec::new();
         let mut pending_item_count = 0u64;
+        // Cross-checked evidence items keyed by id: (result, evidenceKind).
+        let mut evidence_items: HashMap<String, (String, String)> = HashMap::new();
         for entry in items {
             let checked = validate_delivery_item(entry)?;
             total_items += 1;
@@ -2511,7 +2553,7 @@ fn validate_delivery_acceptance_response(value: &Value) -> Result<(), PaError> {
                 "passed" => passed_items += 1,
                 "failed" => {
                     failed_items += 1;
-                    failed_item_ids.push(checked.id);
+                    failed_item_ids.push(checked.id.clone());
                 }
                 "pending_verification" => {
                     pending_verification_items += 1;
@@ -2524,6 +2566,46 @@ fn validate_delivery_acceptance_response(value: &Value) -> Result<(), PaError> {
                 "platform_limited_justified" => platform_limited_items += 1,
                 _ => return Err(malformed()),
             }
+            if checked.source == "evidence"
+                && matches!(
+                    checked.id.as_str(),
+                    "dev_complete" | "offline_test" | "real_device"
+                )
+                && evidence_items
+                    .insert(
+                        checked.id.clone(),
+                        (checked.result.clone(), checked.evidence_kind.clone()),
+                    )
+                    .is_some()
+            {
+                return Err(malformed());
+            }
+        }
+        // P2-1(c): the three mandatory evidence items must be present.
+        let (dev_result, dev_kind) = evidence_items.get("dev_complete").ok_or_else(malformed)?;
+        let (offline_result, offline_kind) =
+            evidence_items.get("offline_test").ok_or_else(malformed)?;
+        let (real_result, real_kind) = evidence_items.get("real_device").ok_or_else(malformed)?;
+        // P2-1(b): evidence fields must match the corresponding evidence items.
+        if *dev_result != expected_evidence_result(&statuses[0], "dev_complete", only_screenshot)
+            || dev_kind.as_str() != "dev_complete"
+            || *offline_result
+                != expected_evidence_result(&statuses[1], "offline_test", only_screenshot)
+            || offline_kind.as_str() != "offline_test"
+            || *real_result
+                != expected_evidence_result(&statuses[2], "real_device", only_screenshot)
+            || real_kind.as_str()
+                != if only_screenshot {
+                    "screenshot"
+                } else {
+                    "real_device"
+                }
+        {
+            return Err(malformed());
+        }
+        // P2-1(a): screenshot-only evidence can never mark real_device passed.
+        if only_screenshot && real_result.as_str() == "passed" {
+            return Err(malformed());
         }
 
         let missing = required_array(item, "missingItems")?;
@@ -4598,12 +4680,21 @@ mod tests {
             })
         };
         let open_artifact = json!({
-            "ref": "synthetic://artifacts/pico-local-av-v1",
+            "ref": "pico-local-av-v1/manifest.json",
             "kind": "app_build",
             "summary": "合成交付物",
             "openable": true,
-            "openMode": "synthetic_preview",
+            "openMode": "read_only_locator",
             "reason": null,
+            "readOnly": true
+        });
+        let synthetic_artifact = json!({
+            "ref": "synthetic://artifacts/pico-local-av-v1-screenshot",
+            "kind": "app_build",
+            "summary": "合成交付物（未落盘）",
+            "openable": false,
+            "openMode": "synthetic_preview",
+            "reason": "synthetic_artifact_not_materialized",
             "readOnly": true
         });
         let qualified = deliverable(
@@ -4703,7 +4794,7 @@ mod tests {
             "screenshot-only",
             "pending_verification",
             "待验证",
-            open_artifact,
+            synthetic_artifact,
             vec![
                 item(
                     "dev_complete",
@@ -4872,6 +4963,78 @@ mod tests {
                 }),
             ),
             (
+                "synthetic locator marked openable",
+                Box::new(|doc| {
+                    doc["deliverables"][2]["artifact"]["openable"] = json!(true);
+                    doc["deliverables"][2]["artifact"]["reason"] = json!(null);
+                }),
+            ),
+            (
+                "safe relative artifact labeled unsafe",
+                Box::new(|doc| {
+                    doc["deliverables"][0]["artifact"] = json!({
+                        "ref": "pico-local-av-v1/manifest.json",
+                        "kind": "app_build",
+                        "summary": "合成交付物",
+                        "openable": false,
+                        "openMode": "unavailable",
+                        "reason": "unsafe_artifact_locator",
+                        "readOnly": true
+                    });
+                    doc["deliverables"][0]["verdict"] = json!("pending_verification");
+                    doc["deliverables"][0]["verdictLabel"] = json!("待验证");
+                    doc["deliverables"][0]["technical"]["verdict"] = json!("pending_verification");
+                    doc["deliverables"][0]["technical"]["verdictLabel"] = json!("待验证");
+                    doc["counts"]["passed"] = json!(0);
+                    doc["counts"]["pendingVerification"] = json!(2);
+                }),
+            ),
+            (
+                "screenshot-only real_device item passed with matching counts",
+                Box::new(|doc| {
+                    doc["deliverables"][2]["items"][2]["result"] = json!("passed");
+                    doc["deliverables"][2]["items"][2]["label"] = json!("通过");
+                    doc["deliverables"][2]["items"][2]["reason"] = json!(null);
+                    doc["counts"]["itemsPassed"] = json!(6);
+                    doc["counts"]["itemsPendingVerification"] = json!(3);
+                }),
+            ),
+            (
+                "screenshot-only real_device item kind mismatch",
+                Box::new(|doc| {
+                    doc["deliverables"][2]["items"][2]["evidenceKind"] = json!("real_device");
+                }),
+            ),
+            (
+                "evidence real device status disagrees with item",
+                Box::new(|doc| {
+                    doc["deliverables"][0]["evidence"]["realDeviceVerification"] = json!("unknown");
+                }),
+            ),
+            (
+                "evidence offline tests status disagrees with item",
+                Box::new(|doc| {
+                    doc["deliverables"][0]["evidence"]["offlineTests"] = json!("failed");
+                }),
+            ),
+            (
+                "evidence dev complete status disagrees with item",
+                Box::new(|doc| {
+                    doc["deliverables"][0]["evidence"]["devComplete"] = json!("failed");
+                }),
+            ),
+            (
+                "missing mandatory evidence item",
+                Box::new(|doc| {
+                    doc["deliverables"][0]["items"]
+                        .as_array_mut()
+                        .unwrap()
+                        .remove(1);
+                    doc["counts"]["items"] = json!(9);
+                    doc["counts"]["itemsPassed"] = json!(4);
+                }),
+            ),
+            (
                 "tool evidence counted as product acceptance",
                 Box::new(|doc| {
                     doc["toolEvidence"]["countedAsProductAcceptance"] = json!(true);
@@ -4961,5 +5124,32 @@ mod tests {
         unopenable["counts"]["passed"] = json!(0);
         unopenable["counts"]["pendingVerification"] = json!(2);
         validate_delivery_acceptance_response(&unopenable).expect("unopenable stays pending");
+
+        // Pending verdict is also valid for a missing/unreachable relative artifact.
+        let mut unreachable = valid.clone();
+        unreachable["deliverables"][0]["artifact"] = json!({
+            "ref": "pico-local-av-v1/missing.json", "kind": "app_build",
+            "summary": "合成交付物", "openable": false,
+            "openMode": "unavailable", "reason": "artifact_unreachable", "readOnly": true
+        });
+        unreachable["deliverables"][0]["verdict"] = json!("pending_verification");
+        unreachable["deliverables"][0]["verdictLabel"] = json!("待验证");
+        unreachable["deliverables"][0]["technical"]["verdict"] = json!("pending_verification");
+        unreachable["deliverables"][0]["technical"]["verdictLabel"] = json!("待验证");
+        unreachable["counts"]["passed"] = json!(0);
+        unreachable["counts"]["pendingVerification"] = json!(2);
+        validate_delivery_acceptance_response(&unreachable)
+            .expect("unreachable artifact stays pending");
+        let mut unreachable_removed = unreachable.clone();
+        unreachable_removed["deliverables"][0]["verdict"] = json!("passed");
+        unreachable_removed["deliverables"][0]["verdictLabel"] = json!("通过");
+        unreachable_removed["deliverables"][0]["technical"]["verdict"] = json!("passed");
+        unreachable_removed["deliverables"][0]["technical"]["verdictLabel"] = json!("通过");
+        unreachable_removed["counts"]["passed"] = json!(1);
+        unreachable_removed["counts"]["pendingVerification"] = json!(1);
+        assert_eq!(
+            validate_delivery_acceptance_response(&unreachable_removed),
+            Err(PaError::OutputMalformed)
+        );
     }
 }

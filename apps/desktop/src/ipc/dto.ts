@@ -536,7 +536,13 @@ export interface PaDeliveryArtifactDto {
   readonly summary: string;
   readonly openable: boolean;
   readonly openMode: "synthetic_preview" | "read_only_locator" | "unavailable";
-  readonly reason: "unsafe_artifact_locator" | "missing_artifact_metadata" | null;
+  readonly reason:
+    | "unsafe_artifact_locator"
+    | "missing_artifact_metadata"
+    | "synthetic_artifact_not_materialized"
+    | "artifact_out_of_root"
+    | "artifact_unreachable"
+    | null;
   readonly readOnly: true;
 }
 

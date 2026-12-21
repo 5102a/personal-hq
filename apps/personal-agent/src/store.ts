@@ -39,6 +39,7 @@ import {
   type WriteInterfaceRecord,
 } from "./adjustment-execution.ts";
 import {
+  ARTIFACT_ROOT_DIR,
   deriveDeliveryAcceptance,
   isAcceptanceOrigin,
   isCriterionResult,
@@ -259,6 +260,7 @@ function normalizeLegacyGoal(
 export class Store {
   private db: DatabaseSync;
   readonly projectsFile: string;
+  readonly deliveriesRoot: string;
   readonly #lease?: LeaseProof;
 
   constructor(home: string, lease?: Lease) {
@@ -269,6 +271,7 @@ export class Store {
     check(isAbsolute(home), "absolute_home_required");
     mkdirSync(home, { recursive: true, mode: 0o700 });
     this.projectsFile = join(home, "software-projects", "projects.local.json");
+    this.deliveriesRoot = join(home, ARTIFACT_ROOT_DIR);
     this.db = new DatabaseSync(join(home, "pa.local.sqlite"), { timeout: 5000 });
     try {
       this.db.exec("PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL");
@@ -1278,11 +1281,14 @@ export class Store {
           .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid")
           .all(kind)
           .map((row) => JSON.parse(String(row.data)) as T);
-      return deriveDeliveryAcceptance({
-        deliverables: rows<DeliverableRecord>("deliverable"),
-        criteria: rows<DeliverableCriterionRecord>("deliverableCriterion"),
-        toolReceipts: rows<AcceptanceToolReceiptRecord>("acceptanceToolReceipt"),
-      });
+      return deriveDeliveryAcceptance(
+        {
+          deliverables: rows<DeliverableRecord>("deliverable"),
+          criteria: rows<DeliverableCriterionRecord>("deliverableCriterion"),
+          toolReceipts: rows<AcceptanceToolReceiptRecord>("acceptanceToolReceipt"),
+        },
+        { artifactRoot: this.deliveriesRoot },
+      );
     }, false);
   }
 

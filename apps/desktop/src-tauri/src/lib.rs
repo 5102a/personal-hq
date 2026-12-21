@@ -2810,11 +2810,11 @@ exit /b !PHQ_EXIT_CODE!\r\n";
                     "goalId": null,
                     "origin": "synthetic",
                     "artifact": {
-                        "ref": "synthetic://artifacts/pico-local-av-v1",
+                        "ref": "pico-local-av-v1/manifest.json",
                         "kind": "app_build",
                         "summary": "合成交付物",
                         "openable": true,
-                        "openMode": "synthetic_preview",
+                        "openMode": "read_only_locator",
                         "reason": null,
                         "readOnly": true
                     },

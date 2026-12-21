@@ -82,12 +82,13 @@ describe("DeliveryAcceptanceView", () => {
     expect(screen.getByTestId("pa-delivery-acceptance-verdict-qualified-delivery")).toHaveTextContent(
       "通过",
     );
-    expect(screen.getByTestId("pa-delivery-acceptance-artifact-qualified-delivery")).toHaveTextContent(
-      "可打开",
+    const qualifiedArtifact = screen.getByTestId(
+      "pa-delivery-acceptance-artifact-qualified-delivery",
     );
-    expect(screen.getByTestId("pa-delivery-acceptance-artifact-qualified-delivery")).toHaveTextContent(
-      "synthetic_preview",
-    );
+    expect(qualifiedArtifact).toHaveTextContent("已核实可达（只读定位，未在外部程序中打开）");
+    expect(qualifiedArtifact).toHaveTextContent("read_only_locator");
+    expect(qualifiedArtifact).not.toHaveTextContent("可打开");
+    expect(qualifiedArtifact).toHaveTextContent("不读取也不展示成果内容，不启动外部程序");
 
     const halfFixed = screen.getByTestId("pa-delivery-acceptance-item-half-fixed-checks-pass");
     expect(halfFixed).toHaveTextContent("只修了一半但常规检查通过");
@@ -113,6 +114,10 @@ describe("DeliveryAcceptanceView", () => {
       screen.getByTestId("pa-delivery-acceptance-criterion-screenshot-only-real_device"),
     ).toHaveTextContent("截图");
     expect(screenshot).not.toHaveTextContent("通过");
+    const screenshotArtifact = screen.getByTestId("pa-delivery-acceptance-artifact-screenshot-only");
+    expect(screenshotArtifact).toHaveTextContent("不可用（未核实可达）");
+    expect(screenshotArtifact).toHaveTextContent("合成定位未落盘，不能冒充真实可读成果");
+    expect(screenshotArtifact).not.toHaveTextContent("可打开");
   });
 
   it("keeps technical conclusion and owner aesthetic judgment visibly separated", () => {
@@ -190,6 +195,152 @@ describe("DeliveryAcceptanceView", () => {
             artifact: { ...base.deliverables[0]!.artifact, ref: "../escape" },
           },
           ...base.deliverables.slice(1),
+        ],
+      },
+      {
+        ...base,
+        deliverables: [
+          {
+            ...base.deliverables[0],
+            artifact: {
+              ...base.deliverables[0]!.artifact,
+              ref: "synthetic://artifacts/forged",
+              openable: true,
+              openMode: "synthetic_preview",
+              reason: null,
+            },
+          },
+          ...base.deliverables.slice(1),
+        ],
+      },
+      {
+        ...base,
+        deliverables: [
+          {
+            ...base.deliverables[0],
+            artifact: {
+              ...base.deliverables[0]!.artifact,
+              openable: true,
+              openMode: "unavailable",
+              reason: null,
+            },
+          },
+          ...base.deliverables.slice(1),
+        ],
+      },
+      {
+        ...base,
+        deliverables: [
+          ...base.deliverables.slice(0, 2),
+          {
+            ...base.deliverables[2]!,
+            artifact: {
+              ...base.deliverables[2]!.artifact,
+              reason: "artifact_unreachable",
+            },
+          },
+        ],
+      },
+      {
+        ...base,
+        deliverables: [
+          {
+            ...base.deliverables[0],
+            artifact: {
+              ...base.deliverables[0]!.artifact,
+              reason: "artifact_out_of_root",
+            },
+          },
+          ...base.deliverables.slice(1),
+        ],
+      },
+      {
+        ...base,
+        deliverables: [
+          {
+            ...base.deliverables[0],
+            evidence: {
+              ...base.deliverables[0]!.evidence,
+              realDeviceVerification: "unknown",
+            },
+          },
+          ...base.deliverables.slice(1),
+        ],
+      },
+      {
+        ...base,
+        deliverables: [
+          {
+            ...base.deliverables[0],
+            evidence: {
+              ...base.deliverables[0]!.evidence,
+              offlineTests: "failed",
+            },
+          },
+          ...base.deliverables.slice(1),
+        ],
+      },
+      {
+        ...base,
+        deliverables: [
+          {
+            ...base.deliverables[0],
+            evidence: {
+              ...base.deliverables[0]!.evidence,
+              devComplete: "failed",
+            },
+          },
+          ...base.deliverables.slice(1),
+        ],
+      },
+      {
+        ...base,
+        counts: { ...base.counts, items: 9, itemsPassed: 4 },
+        deliverables: [
+          {
+            ...base.deliverables[0],
+            items: base.deliverables[0]!.items.filter((item) => item.id !== "offline_test"),
+          },
+          ...base.deliverables.slice(1),
+        ],
+      },
+      {
+        ...base,
+        counts: {
+          ...base.counts,
+          passed: 0,
+          pendingVerification: 2,
+          itemsPassed: 6,
+          itemsPendingVerification: 3,
+        },
+        deliverables: [
+          ...base.deliverables.slice(0, 2),
+          {
+            ...base.deliverables[2]!,
+            items: base.deliverables[2]!.items.map((item) =>
+              item.id === "real_device"
+                ? {
+                    ...item,
+                    result: "passed",
+                    label: "通过",
+                    evidenceKind: "real_device",
+                    reason: null,
+                  }
+                : item,
+            ),
+          },
+        ],
+      },
+      {
+        ...base,
+        deliverables: [
+          ...base.deliverables.slice(0, 2),
+          {
+            ...base.deliverables[2]!,
+            items: base.deliverables[2]!.items.map((item) =>
+              item.id === "real_device" ? { ...item, evidenceKind: "real_device" } : item,
+            ),
+          },
         ],
       },
       {

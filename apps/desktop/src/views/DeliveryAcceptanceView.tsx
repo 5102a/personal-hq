@@ -61,7 +61,13 @@ const EXCEPTION_KINDS: readonly PaDeliveryExceptionKindDto[] = [
   "invalid_tool_receipt",
 ];
 const OPEN_MODES = ["synthetic_preview", "read_only_locator", "unavailable"] as const;
-const ARTIFACT_REASONS = ["unsafe_artifact_locator", "missing_artifact_metadata"] as const;
+const ARTIFACT_REASONS = [
+  "unsafe_artifact_locator",
+  "missing_artifact_metadata",
+  "synthetic_artifact_not_materialized",
+  "artifact_out_of_root",
+  "artifact_unreachable",
+] as const;
 
 const VERDICT_LABELS: Readonly<Record<PaDeliveryVerdictDto, string>> = {
   passed: "通过",
@@ -97,7 +103,21 @@ const ORIGIN_LABELS: Readonly<Record<PaDeliveryAcceptanceOriginDto, string>> = {
 const ARTIFACT_REASON_LABELS: Readonly<Record<string, string>> = {
   unsafe_artifact_locator: "成果位置不在允许的只读白名单内",
   missing_artifact_metadata: "缺少成果类型或摘要元数据",
+  synthetic_artifact_not_materialized: "合成定位未落盘，不能冒充真实可读成果",
+  artifact_out_of_root: "成果位置越出固定只读根目录（含符号链接/联接逃逸）",
+  artifact_unreachable: "成果文件不存在、不是普通文件或不可读",
 };
+
+function expectedEvidenceResult(
+  status: PaDeliveryEvidenceStatusDto,
+  kind: "dev_complete" | "offline_test" | "real_device",
+  onlyScreenshot: boolean,
+): PaDeliveryCriterionResultDto {
+  if (kind === "real_device" && onlyScreenshot) return "pending_verification";
+  if (status === "passed") return "passed";
+  if (status === "failed") return kind === "dev_complete" ? "pending_verification" : "failed";
+  return "pending_verification";
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -160,20 +180,31 @@ function readArtifact(value: unknown): value is PaDeliveryArtifactDto {
   ) {
     return false;
   }
+  const safe = isSafeArtifactLocator(value.ref);
+  const isSynthetic = value.ref.startsWith("synthetic://");
+  const hasMetadata = value.kind.trim().length > 0 && value.summary.trim().length > 0;
   if (value.openable) {
-    if (
-      !isSafeArtifactLocator(value.ref) ||
-      value.kind.trim().length === 0 ||
-      value.summary.trim().length === 0
-    ) {
-      return false;
-    }
-    const expectedMode = value.ref.startsWith("synthetic://")
-      ? "synthetic_preview"
-      : "read_only_locator";
-    return value.openMode === expectedMode && value.reason === null;
+    // Synthetic locators are never materialized files and can never be openable.
+    return (
+      safe &&
+      !isSynthetic &&
+      hasMetadata &&
+      value.openMode === "read_only_locator" &&
+      value.reason === null
+    );
   }
-  return value.openMode === "unavailable" && isOneOf(value.reason, ARTIFACT_REASONS);
+  if (!isOneOf(value.reason, ARTIFACT_REASONS)) return false;
+  switch (value.reason) {
+    case "unsafe_artifact_locator":
+      return value.openMode === "unavailable" && !safe;
+    case "missing_artifact_metadata":
+      return value.openMode === "unavailable" && safe && !hasMetadata;
+    case "synthetic_artifact_not_materialized":
+      return value.openMode === "synthetic_preview" && safe && isSynthetic && hasMetadata;
+    case "artifact_out_of_root":
+    case "artifact_unreachable":
+      return value.openMode === "unavailable" && safe && !isSynthetic && hasMetadata;
+  }
 }
 
 function readItem(value: unknown): value is PaDeliveryItemDto {
@@ -270,7 +301,41 @@ function readDeliverable(value: unknown): value is PaDeliverableDto {
   }
   if (!value.items.every(readItem) || !value.missingItems.every(readMissingItem)) return false;
   if (value.evidence.onlyScreenshot && value.verdict === "passed") return false;
-  const failedIds = value.items
+  const items = value.items as readonly PaDeliveryItemDto[];
+  const evidenceItem = (id: "dev_complete" | "offline_test" | "real_device") => {
+    const matches = items.filter((item) => item.source === "evidence" && item.id === id);
+    return matches.length === 1 ? (matches[0] ?? null) : null;
+  };
+  const devCompleteItem = evidenceItem("dev_complete");
+  const offlineTestItem = evidenceItem("offline_test");
+  const realDeviceItem = evidenceItem("real_device");
+  if (devCompleteItem === null || offlineTestItem === null || realDeviceItem === null) {
+    return false;
+  }
+  if (
+    devCompleteItem.evidenceKind !== "dev_complete" ||
+    offlineTestItem.evidenceKind !== "offline_test" ||
+    realDeviceItem.evidenceKind !==
+      (value.evidence.onlyScreenshot ? "screenshot" : "real_device")
+  ) {
+    return false;
+  }
+  if (value.evidence.onlyScreenshot && realDeviceItem.result === "passed") return false;
+  if (
+    devCompleteItem.result !==
+      expectedEvidenceResult(value.evidence.devComplete, "dev_complete", value.evidence.onlyScreenshot) ||
+    offlineTestItem.result !==
+      expectedEvidenceResult(value.evidence.offlineTests, "offline_test", value.evidence.onlyScreenshot) ||
+    realDeviceItem.result !==
+      expectedEvidenceResult(
+        value.evidence.realDeviceVerification,
+        "real_device",
+        value.evidence.onlyScreenshot,
+      )
+  ) {
+    return false;
+  }
+  const failedIds = items
     .filter((item) => item.result === "failed")
     .map((item) => item.id);
   const pendingCount = value.items.filter(
@@ -448,18 +513,22 @@ function DeliverableCard({ deliverable }: { readonly deliverable: PaDeliverableD
         <h5 className="hq-wb-card-title">实际成果（只读）</h5>
         {deliverable.artifact.openable ? (
           <p>
-            可打开 · 只读模式：{deliverable.artifact.openMode} · {deliverable.artifact.kind} ·{" "}
-            {deliverable.artifact.summary} · ref={deliverable.artifact.ref}
+            已核实可达（只读定位，未在外部程序中打开） · 只读模式：{deliverable.artifact.openMode} ·{" "}
+            {deliverable.artifact.kind} · {deliverable.artifact.summary} · ref=
+            {deliverable.artifact.ref}
           </p>
         ) : (
           <p>
-            不可打开 · 原因：
+            不可用（未核实可达） · 原因：
             {deliverable.artifact.reason !== null
               ? artifactReasonLabel(deliverable.artifact.reason)
               : "原因未知"}{" "}
             · ref={deliverable.artifact.ref}（不伪造成果内容）
           </p>
         )}
+        <p>
+          仅核对固定只读根目录下的可达性（存在、普通文件、可读），不读取也不展示成果内容，不启动外部程序。
+        </p>
       </section>
 
       <section className="hq-wb-card" data-testid={`pa-delivery-acceptance-evidence-${id}`}>

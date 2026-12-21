@@ -1,9 +1,16 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Store } from "../src/store.ts";
 import { execute } from "../src/commands.ts";
 import {
@@ -17,16 +24,25 @@ const RECORDED_AT = "2026-12-21T00:00:00Z";
 
 function openStore(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "pa-delivery-acceptance-"));
+  const root = join(dir, "deliveries");
   const stores: Store[] = [];
   t.after(() => {
     for (const store of stores) store.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   });
   return {
+    dir,
+    root,
     open: () => {
       const store = new Store(dir);
       stores.push(store);
       return store;
+    },
+    writeArtifact: (relative: string, content = "synthetic artifact bytes\n") => {
+      const full = join(root, ...relative.split("/"));
+      mkdirSync(dirname(full), { recursive: true });
+      writeFileSync(full, content, "utf8");
+      return relative;
     },
   };
 }
@@ -199,20 +215,20 @@ function makeReceipt(
 }
 
 test("P0 F1 scenario: qualified passes, half-fixed is rejected with missing item, screenshot-only stays pending", (t) => {
-  const { open } = openStore(t);
+  const { open, writeArtifact } = openStore(t);
   const store = open();
 
   // 1) Qualified delivery: machine evidence complete, no open criteria.
   seedDeliverable(store, "qualified-delivery", {
     title: "合格交付",
-    artifactRef: "synthetic://artifacts/pico-local-av-v1",
+    artifactRef: writeArtifact("pico-local-av-v1/manifest.json"),
     origin: "synthetic",
   });
 
   // 2) Half-fixed: one criterion passed, one explicit missing item (failed).
   seedDeliverable(store, "half-fixed-checks-pass", {
     title: "只修了一半但常规检查通过",
-    artifactRef: "synthetic://artifacts/pico-local-av-half",
+    artifactRef: writeArtifact("pico-local-av-half/manifest.json"),
     devComplete: "passed",
     offlineTests: "passed",
     realDeviceVerification: "unknown",
@@ -250,7 +266,7 @@ test("P0 F1 scenario: qualified passes, half-fixed is rejected with missing item
   assert.equal(qualified.verdictLabel, "通过");
   assert.deepEqual(qualified.missingItems, []);
   assert.equal(qualified.artifact.openable, true);
-  assert.equal(qualified.artifact.openMode, "synthetic_preview");
+  assert.equal(qualified.artifact.openMode, "read_only_locator");
   assert.equal(qualified.artifact.readOnly, true);
   assert.equal(qualified.artifact.reason, null);
   assert.ok(qualified.items.every((item) => item.result === "passed" && item.label === "通过"));
@@ -277,6 +293,10 @@ test("P0 F1 scenario: qualified passes, half-fixed is rejected with missing item
   assert.equal(screenshot.verdict, "pending_verification");
   assert.equal(screenshot.verdictLabel, "待验证");
   assert.deepEqual(screenshot.missingItems, []);
+  // Synthetic locators are never materialized and can never claim real reachability.
+  assert.equal(screenshot.artifact.openable, false);
+  assert.equal(screenshot.artifact.openMode, "synthetic_preview");
+  assert.equal(screenshot.artifact.reason, "synthetic_artifact_not_materialized");
   const screenshotRealDevice = screenshot.items.find((item) => item.id === "real_device");
   assert.equal(screenshotRealDevice?.result, "pending_verification");
   assert.equal(screenshotRealDevice?.label, "待验证");
@@ -367,9 +387,9 @@ test("manual and pending-user items stay pending_user and are never auto-passed"
 });
 
 test("platform limitation requires recorded justification; unjustified becomes failed and rejects", (t) => {
-  const { open } = openStore(t);
+  const { open, writeArtifact } = openStore(t);
   const store = open();
-  seedDeliverable(store, "justified");
+  seedDeliverable(store, "justified", { artifactRef: writeArtifact("platform/justified.json") });
   seedCriterion(store, "crit-justified", "justified", {
     title: "系统分享面板",
     result: "platform_limited_justified",
@@ -423,18 +443,90 @@ test("a missing expected criterion rejects the deliverable as a missing item", (
   assert.equal(missing?.evidenceKind, "none");
 });
 
-test("artifact opening is a fail-closed read-only projection", (t) => {
-  const { open } = openStore(t);
+test("artifact reachability is fail-closed inside the fixed deliveries root", (t) => {
+  const { open, root, writeArtifact } = openStore(t);
   const store = open();
+  const deliverable = (id: string) =>
+    store.deliveryAcceptance().deliverables.find((item) => item.id === id);
+
+  // Missing deliveries root: relative artifacts fail closed, never openable.
+  seedDeliverable(store, "no-root", { artifactRef: "pico/artifact.json" });
+  const noRoot = deliverable("no-root");
+  assert.equal(noRoot?.artifact.openable, false);
+  assert.equal(noRoot?.artifact.openMode, "unavailable");
+  assert.equal(noRoot?.artifact.reason, "artifact_unreachable");
+  assert.equal(noRoot?.verdict, "pending_verification");
+
+  // Real regular readable file under <home>/deliveries is reachable (no content read).
+  const reachableRef = writeArtifact("pico/artifact.json");
   seedDeliverable(store, "relative-artifact", {
-    artifactRef: "deliverables/pico/artifact.json",
+    artifactRef: reachableRef,
     artifactKind: "bundle",
     artifactSummary: "相对定位的交付物清单",
   });
-  const relative = store.deliveryAcceptance().deliverables[0];
+  const relative = deliverable("relative-artifact");
   assert.equal(relative?.artifact.openable, true);
   assert.equal(relative?.artifact.openMode, "read_only_locator");
   assert.equal(relative?.artifact.readOnly, true);
+  assert.equal(relative?.artifact.reason, null);
+  assert.equal(relative?.verdict, "passed");
+
+  // Missing file under the root.
+  seedDeliverable(store, "missing-artifact", { artifactRef: "pico/missing.json" });
+  const missing = deliverable("missing-artifact");
+  assert.equal(missing?.artifact.openable, false);
+  assert.equal(missing?.artifact.openMode, "unavailable");
+  assert.equal(missing?.artifact.reason, "artifact_unreachable");
+  assert.equal(missing?.verdict, "pending_verification");
+
+  // Non-regular file (directory) is not an artifact.
+  mkdirSync(join(root, "pico", "dir-artifact"), { recursive: true });
+  seedDeliverable(store, "dir-artifact", { artifactRef: "pico/dir-artifact" });
+  const directory = deliverable("dir-artifact");
+  assert.equal(directory?.artifact.openable, false);
+  assert.equal(directory?.artifact.reason, "artifact_unreachable");
+  assert.equal(directory?.verdict, "pending_verification");
+
+  // A path through a regular file cannot be opened (ENOTDIR on every platform).
+  seedDeliverable(store, "blocked-path", { artifactRef: "pico/artifact.json/child" });
+  const blocked = deliverable("blocked-path");
+  assert.equal(blocked?.artifact.openable, false);
+  assert.equal(blocked?.artifact.reason, "artifact_unreachable");
+  assert.equal(blocked?.verdict, "pending_verification");
+
+  // POSIX only: an existing regular file without read permission fails closed.
+  if (process.platform !== "win32") {
+    const unreadableRef = writeArtifact("pico/unreadable.json");
+    chmodSync(join(root, ...unreadableRef.split("/")), 0o000);
+    seedDeliverable(store, "unreadable-artifact", { artifactRef: unreadableRef });
+    const unreadable = deliverable("unreadable-artifact");
+    assert.equal(unreadable?.artifact.openable, false);
+    assert.equal(unreadable?.artifact.reason, "artifact_unreachable");
+    assert.equal(unreadable?.verdict, "pending_verification");
+  }
+
+  // Symlink/junction escape inside the root resolves outside -> fail closed.
+  const outside = mkdtempSync(join(tmpdir(), "pa-artifact-outside-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true, maxRetries: 3 }));
+  writeFileSync(join(outside, "secret.json"), "outside secret\n", "utf8");
+  mkdirSync(root, { recursive: true });
+  symlinkSync(outside, join(root, "escape"), process.platform === "win32" ? "junction" : "dir");
+  seedDeliverable(store, "escape-artifact", { artifactRef: "escape/secret.json" });
+  const escape = deliverable("escape-artifact");
+  assert.equal(escape?.artifact.openable, false);
+  assert.equal(escape?.artifact.openMode, "unavailable");
+  assert.equal(escape?.artifact.reason, "artifact_out_of_root");
+  assert.equal(escape?.verdict, "pending_verification");
+
+  // Synthetic locators are explicit previews only and never openable.
+  seedDeliverable(store, "synthetic-artifact", {
+    artifactRef: "synthetic://artifacts/not-materialized",
+  });
+  const synthetic = deliverable("synthetic-artifact");
+  assert.equal(synthetic?.artifact.openable, false);
+  assert.equal(synthetic?.artifact.openMode, "synthetic_preview");
+  assert.equal(synthetic?.artifact.reason, "synthetic_artifact_not_materialized");
+  assert.equal(synthetic?.verdict, "pending_verification");
 
   for (const unsafe of [
     "../secret.json",
@@ -489,13 +581,38 @@ test("artifact opening is a fail-closed read-only projection", (t) => {
   assert.equal(missingView.deliverables[0]?.artifact.openable, false);
   assert.equal(missingView.deliverables[0]?.artifact.reason, "missing_artifact_metadata");
   assert.equal(missingView.deliverables[0]?.verdict, "pending_verification");
+
+  // Pure derivation without an explicit root fails closed for relative refs;
+  // supplying the fixed root verifies the same record.
+  const realRecord: DeliverableRecord = {
+    ...corrupt,
+    id: "real-record",
+    artifactRef: reachableRef,
+  };
+  const noProbe = deriveDeliveryAcceptance({
+    deliverables: [realRecord],
+    criteria: [],
+    toolReceipts: [],
+  });
+  assert.equal(noProbe.deliverables[0]?.artifact.openable, false);
+  assert.equal(noProbe.deliverables[0]?.artifact.reason, "artifact_unreachable");
+  assert.equal(noProbe.deliverables[0]?.verdict, "pending_verification");
+  const withRoot = deriveDeliveryAcceptance(
+    { deliverables: [realRecord], criteria: [], toolReceipts: [] },
+    { artifactRoot: root },
+  );
+  assert.equal(withRoot.deliverables[0]?.artifact.openable, true);
+  assert.equal(withRoot.deliverables[0]?.verdict, "passed");
 });
 
 test("technical conclusion and owner aesthetic judgment are always separate", (t) => {
-  const { open } = openStore(t);
+  const { open, writeArtifact } = openStore(t);
   const store = open();
-  seedDeliverable(store, "tech-a");
-  seedDeliverable(store, "tech-b", { devComplete: "failed" });
+  seedDeliverable(store, "tech-a", { artifactRef: writeArtifact("tech/a.json") });
+  seedDeliverable(store, "tech-b", {
+    artifactRef: writeArtifact("tech/b.json"),
+    devComplete: "failed",
+  });
   const view = store.deliveryAcceptance();
   for (const deliverable of view.deliverables) {
     assert.equal(deliverable.technical.verdict, deliverable.verdict);
