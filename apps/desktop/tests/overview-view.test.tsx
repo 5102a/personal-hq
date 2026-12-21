@@ -10,6 +10,7 @@ import {
   PA_ADJUSTMENT_EXECUTION,
   PA_DELIVERY_ACCEPTANCE,
   PA_OPERATING_VIEW,
+  PA_OUTCOME_PROGRESS,
 } from "./fixtures/viewFixtures";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
@@ -32,6 +33,7 @@ function installHost(overrides: Readonly<Record<string, () => unknown>> = {}): v
     pa_get_operating_view: PA_OPERATING_VIEW,
     pa_adjustment_execution: PA_ADJUSTMENT_EXECUTION,
     pa_delivery_acceptance: PA_DELIVERY_ACCEPTANCE,
+    pa_outcome_progress: PA_OUTCOME_PROGRESS,
     pa_get_projects: { projects: [] },
     ad_probe_hub: {
       baseUrl: "http://127.0.0.1:8765",

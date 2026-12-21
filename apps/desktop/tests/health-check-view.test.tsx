@@ -13,6 +13,7 @@ import {
   PA_DELIVERY_ACCEPTANCE,
   PA_BRIEF,
   PA_OPERATING_VIEW,
+  PA_OUTCOME_PROGRESS,
   PA_PROJECTS,
 } from "./fixtures/viewFixtures";
 
@@ -38,6 +39,7 @@ function installHost(overrides: Readonly<Record<string, () => unknown>> = {}): v
     pa_get_operating_view: PA_OPERATING_VIEW,
     pa_adjustment_execution: PA_ADJUSTMENT_EXECUTION,
     pa_delivery_acceptance: PA_DELIVERY_ACCEPTANCE,
+    pa_outcome_progress: PA_OUTCOME_PROGRESS,
     pa_get_projects: PA_PROJECTS,
     ad_probe_hub: AD_HUB,
     desktop_get_db_status: DB_STATUS,

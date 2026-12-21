@@ -12,6 +12,7 @@ import type {
   PaBriefDto,
   PaDeliveryAcceptanceDto,
   PaGoalDraftArgs,
+  PaOutcomeProgressDto,
   PaGoalDraftResultDto,
   PaGoalProposalConfirmArgs,
   PaGoalProposalConfirmDto,
@@ -129,6 +130,11 @@ export function paGetAdjustmentExecution(): Promise<PaAdjustmentExecutionDto> {
 /** KR1.4 F1 read-only delivery acceptance page data. */
 export function paGetDeliveryAcceptance(): Promise<PaDeliveryAcceptanceDto> {
   return invokeCommand("pa_delivery_acceptance", undefined);
+}
+
+/** KR1.5 B3 read-only outcome-based progress snapshot. */
+export function paGetOutcomeProgress(): Promise<PaOutcomeProgressDto> {
+  return invokeCommand("pa_outcome_progress", undefined);
 }
 
 /**

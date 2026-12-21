@@ -21,6 +21,7 @@ import {
   PA_BRIEF,
   PA_DELIVERY_ACCEPTANCE,
   PA_GOAL_WORKSPACE,
+  PA_OUTCOME_PROGRESS,
   PA_PROJECTS,
   PA_SYNC_STATUS,
 } from "./fixtures/viewFixtures";
@@ -78,6 +79,8 @@ function installHost(
         return Promise.resolve(PA_GOAL_WORKSPACE);
       case "pa_delivery_acceptance":
         return Promise.resolve(PA_DELIVERY_ACCEPTANCE);
+      case "pa_outcome_progress":
+        return Promise.resolve(PA_OUTCOME_PROGRESS);
       case "pa_adjustment_execution":
         return Promise.resolve(
           typeof adjustmentExecution === "function"

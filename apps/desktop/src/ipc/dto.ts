@@ -663,6 +663,127 @@ export interface PaDeliveryAcceptanceDto {
   readonly exceptions: readonly PaDeliveryExceptionDto[];
 }
 
+export type PaOutcomeEvidenceStatusDto =
+  | "valid"
+  | "missing"
+  | "expired"
+  | "untested"
+  | "failed"
+  | "unreachable"
+  | "unknown";
+
+export type PaOutcomeAcceptanceStateDto = "pending" | "passed" | "reopened";
+
+export type PaOutcomeFinalVerdictDto = "passed" | "pending" | "reopened" | "unknown";
+
+export type PaOutcomeStageIdDto = "accepted" | "development" | "acceptance" | "final";
+
+export type PaOutcomeExceptionKindDto =
+  | "invalid_record"
+  | "duplicate_id"
+  | "orphan_reference"
+  | "project_mismatch"
+  | "cross_project_record"
+  | "duplicate_attempt"
+  | "unreachable_evidence";
+
+export interface PaOutcomeEvidenceCountsDto {
+  readonly valid: number;
+  readonly missing: number;
+  readonly expired: number;
+  readonly untested: number;
+  readonly failed: number;
+  readonly unreachable: number;
+  readonly unknown: number;
+}
+
+/** One of the four independent KR1.5 B3 stages. */
+export interface PaOutcomeStageDto {
+  readonly id: PaOutcomeStageIdDto;
+  readonly label: string;
+  readonly numerator: number;
+  readonly denominator: number;
+  readonly evidenceStatus: PaOutcomeEvidenceStatusDto;
+  readonly evidenceLabel: string;
+  readonly evidenceCounts: PaOutcomeEvidenceCountsDto;
+  readonly changedAt: string | null;
+  readonly verdict: PaOutcomeFinalVerdictDto | null;
+  readonly verdictLabel: string | null;
+}
+
+/** Final result of the four-stage progression (`pa-outcome-progress/v1`). */
+export interface PaOutcomeFinalResultDto {
+  readonly verdict: PaOutcomeFinalVerdictDto;
+  readonly verdictLabel: string;
+  readonly numerator: number;
+  readonly denominator: number;
+  readonly blocked: boolean;
+  readonly reopenedCount: number;
+  readonly changedAt: string | null;
+}
+
+export interface PaOutcomeReopenEntryDto {
+  readonly attempt: number;
+  readonly verifiedAt: string;
+}
+
+export interface PaOutcomeItemDto {
+  readonly id: string;
+  readonly workOrderId: string;
+  readonly projectId: string;
+  readonly title: string;
+  readonly owner: string | null;
+  readonly origin: PaOperatingOriginDto;
+  readonly accepted: boolean;
+  readonly acceptedAt: string | null;
+  readonly developmentStatus: "open" | "closed" | "unknown";
+  readonly developmentCounted: boolean;
+  readonly acceptanceState: PaOutcomeAcceptanceStateDto;
+  readonly acceptanceLabel: string;
+  readonly evidenceStatus: PaOutcomeEvidenceStatusDto;
+  readonly evidenceLabel: string;
+  readonly blocked: boolean;
+  readonly evidenceChangedAt: string | null;
+  readonly changedAt: string;
+  readonly latestAttempt: number | null;
+  readonly reopenCount: number;
+  readonly lastReopenedAt: string | null;
+  readonly reopens: readonly PaOutcomeReopenEntryDto[];
+}
+
+export interface PaOutcomeReopenHistoryEntryDto {
+  readonly itemId: string;
+  readonly attempt: number;
+  readonly verifiedAt: string;
+}
+
+export interface PaOutcomeProgressCountsDto {
+  readonly items: number;
+  readonly accepted: number;
+  readonly developmentDone: number;
+  readonly acceptancePassed: number;
+  readonly reopened: number;
+}
+
+export interface PaOutcomeExceptionDto {
+  readonly kind: PaOutcomeExceptionKindDto;
+  readonly identity: string;
+  readonly message: string;
+}
+
+/** KR1.5 B3 read-only outcome-based progress snapshot. */
+export interface PaOutcomeProgressDto {
+  readonly schema: "pa-outcome-progress/v1";
+  readonly origin: PaOperatingOriginDto;
+  readonly scopeProjectId: string | null;
+  readonly stages: readonly PaOutcomeStageDto[];
+  readonly finalResult: PaOutcomeFinalResultDto;
+  readonly items: readonly PaOutcomeItemDto[];
+  readonly reopenHistory: readonly PaOutcomeReopenHistoryEntryDto[];
+  readonly counts: PaOutcomeProgressCountsDto;
+  readonly exceptions: readonly PaOutcomeExceptionDto[];
+}
+
 /** One field diff (`GoalFieldDiff`). */
 export interface PaGoalFieldDiffDto {
   readonly before: string | number | readonly string[] | null;

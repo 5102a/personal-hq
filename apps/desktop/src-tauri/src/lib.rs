@@ -719,6 +719,18 @@ async fn pa_delivery_acceptance(
 }
 
 #[tauri::command]
+async fn pa_outcome_progress(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .outcome_progress()
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
 async fn pa_goal_draft(
     _guard: MainWindowGuard,
     host: State<'_, HostPaths>,
@@ -1130,6 +1142,8 @@ macro_rules! registered_ipc_handler {
             pa_adjustment_execution,
             // KR1.4 F1 read-only delivery acceptance page data.
             pa_delivery_acceptance,
+            // KR1.5 B3 read-only outcome-based progress view.
+            pa_outcome_progress,
             // M2-04 read-only PA sync reconciliation snapshot.
             pa_get_sync_status,
             // A1/C1 goal revisions + direction adjustment: draft/preview/workspace
@@ -2097,7 +2111,7 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 26] = [
+        let commands: [(&str, serde_json::Value); 27] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
@@ -2107,6 +2121,7 @@ mod tests {
             ("pa_get_operating_view", json!({})),
             ("pa_adjustment_execution", json!({})),
             ("pa_delivery_acceptance", json!({})),
+            ("pa_outcome_progress", json!({})),
             ("pa_get_sync_status", json!({})),
             ("pa_goal_workspace", json!({})),
             (
@@ -2874,6 +2889,77 @@ exit /b !PHQ_EXIT_CODE!\r\n";
                     .expect("stdin")
                     .trim(),
                 "{\"op\":\"deliveryAcceptance\"}"
+            );
+
+            let valid_counts = |valid: u64| {
+                json!({
+                    "valid": valid, "missing": 0, "expired": 0, "untested": 0,
+                    "failed": 0, "unreachable": 0, "unknown": 0
+                })
+            };
+            let stage = |id: &str, label: &str, counts: &Value, changed_at: &str| {
+                json!({
+                    "id": id, "label": label, "numerator": 1, "denominator": 1,
+                    "evidenceStatus": "valid", "evidenceLabel": "有效",
+                    "evidenceCounts": counts, "changedAt": changed_at,
+                    "verdict": null, "verdictLabel": null
+                })
+            };
+            let final_stage = json!({
+                "id": "final", "label": "最终结果", "numerator": 1, "denominator": 1,
+                "evidenceStatus": "valid", "evidenceLabel": "有效",
+                "evidenceCounts": valid_counts(1), "changedAt": "2026-12-21T04:00:00Z",
+                "verdict": "passed", "verdictLabel": "通过"
+            });
+            let outcome = json!({
+                "schema": "pa-outcome-progress/v1",
+                "origin": "synthetic",
+                "scopeProjectId": null,
+                "stages": [
+                    stage("accepted", "已接手", &valid_counts(1), "2026-12-21T02:00:00Z"),
+                    stage("development", "开发进度", &valid_counts(1), "2026-12-21T02:00:00Z"),
+                    stage("acceptance", "验收进度", &valid_counts(1), "2026-12-21T04:00:00Z"),
+                    final_stage
+                ],
+                "finalResult": {
+                    "verdict": "passed", "verdictLabel": "通过", "numerator": 1,
+                    "denominator": 1, "blocked": false, "reopenedCount": 0,
+                    "changedAt": "2026-12-21T04:00:00Z"
+                },
+                "items": [{
+                    "id": "item-a", "workOrderId": "wo-a", "projectId": "project-hq",
+                    "title": "验收项 Bearer synthetic-outcome-secret",
+                    "owner": "owner-synthetic", "origin": "synthetic",
+                    "accepted": true, "acceptedAt": "2026-12-21T01:00:00Z",
+                    "developmentStatus": "closed", "developmentCounted": true,
+                    "acceptanceState": "passed", "acceptanceLabel": "通过",
+                    "evidenceStatus": "valid", "evidenceLabel": "有效", "blocked": false,
+                    "evidenceChangedAt": "2026-12-21T03:00:00Z",
+                    "changedAt": "2026-12-21T04:00:00Z",
+                    "latestAttempt": 1, "reopenCount": 0, "lastReopenedAt": null, "reopens": []
+                }],
+                "reopenHistory": [],
+                "counts": {
+                    "items": 1, "accepted": 1, "developmentDone": 1,
+                    "acceptancePassed": 1, "reopened": 0
+                },
+                "exceptions": []
+            });
+            std::fs::write(root.join("stdout.txt"), outcome.to_string()).expect("outcome");
+            let outcome =
+                invoke_ipc(&window, "pa_outcome_progress", json!({})).expect("outcome progress");
+            assert_eq!(outcome["schema"], "pa-outcome-progress/v1");
+            assert_eq!(outcome["stages"][3]["label"], "最终结果");
+            assert_eq!(outcome["finalResult"]["verdict"], "passed");
+            assert!(
+                !outcome.to_string().contains("synthetic-outcome-secret"),
+                "outcome progress secrets must be redacted at the IPC boundary"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                "{\"op\":\"outcomeProgress\"}"
             );
 
             let digest = "a".repeat(64);

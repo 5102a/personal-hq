@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RENDERER_ERROR_CODES, type AdHubSummaryDto, type DesktopDbStatus, type DesktopSkeletonStatus, type PaBriefDto, type PaOperatingViewDto, type PaProjectsDto } from "../ipc";
 import { createDesktopQueryClient } from "../store/queryClient";
-import { PA_ADJUSTMENT_EXECUTION, PA_DELIVERY_ACCEPTANCE } from "../../tests/fixtures/viewFixtures";
+import { PA_ADJUSTMENT_EXECUTION, PA_DELIVERY_ACCEPTANCE, PA_OUTCOME_PROGRESS } from "../../tests/fixtures/viewFixtures";
 import { scopedQueryKey } from "../store/queryKeys";
 import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "../store/workbenchStore";
 import ShellWorkbench from "./ShellWorkbench";
@@ -100,6 +100,7 @@ const ROUTES: Readonly<Record<string, unknown>> = {
   pa_get_operating_view: OPERATING_VIEW,
   pa_adjustment_execution: PA_ADJUSTMENT_EXECUTION,
   pa_delivery_acceptance: PA_DELIVERY_ACCEPTANCE,
+  pa_outcome_progress: PA_OUTCOME_PROGRESS,
   pa_get_projects: PROJECTS,
   ad_probe_hub: AD_HUB,
   desktop_get_db_status: DB_STATUS,
