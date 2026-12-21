@@ -8,6 +8,7 @@ import PaReconciliationSection, { PaReconciliationView } from "../src/views/PaRe
 import {
   PA_ADJUSTMENT_EXECUTION,
   PA_BRIEF,
+  PA_DELIVERY_ACCEPTANCE,
   PA_GOAL_WORKSPACE,
   PA_OPERATING_VIEW,
   PA_PROJECTS,
@@ -48,6 +49,8 @@ function installHost(): void {
         return Promise.resolve(PA_OPERATING_VIEW);
       case "pa_adjustment_execution":
         return Promise.resolve(PA_ADJUSTMENT_EXECUTION);
+      case "pa_delivery_acceptance":
+        return Promise.resolve(PA_DELIVERY_ACCEPTANCE);
       case "pa_get_sync_status":
         return Promise.resolve(PA_SYNC_STATUS);
       case "pa_goal_workspace":

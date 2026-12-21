@@ -499,6 +499,164 @@ export interface PaAdjustmentExecutionDto {
   readonly exceptions: readonly PaAdjustmentExecutionExceptionDto[];
 }
 
+// ---------------------------------------------------------------------------
+// KR1.4 F1 delivery acceptance page
+// (`pa_delivery_acceptance` / `pa-delivery-acceptance/v1`)
+// ---------------------------------------------------------------------------
+
+export type PaDeliveryAcceptanceOriginDto = "synthetic" | "real" | "mixed" | "unknown";
+export type PaDeliverableOriginDto = "synthetic" | "real" | "unknown";
+export type PaDeliveryVerdictDto = "passed" | "rejected" | "pending_verification";
+export type PaDeliveryCriterionResultDto =
+  | "passed"
+  | "failed"
+  | "pending_verification"
+  | "pending_user"
+  | "platform_limited_justified";
+export type PaDeliveryEvidenceKindDto =
+  | "dev_complete"
+  | "offline_test"
+  | "real_device"
+  | "screenshot"
+  | "manual"
+  | "platform_limit"
+  | "none";
+export type PaDeliveryReasonDto =
+  | "screenshot_not_real_run"
+  | "manual_requires_user"
+  | "evidence_missing"
+  | "platform_limit_unjustified"
+  | "criterion_missing";
+export type PaDeliveryEvidenceStatusDto = "passed" | "failed" | "unknown";
+export type PaDeliveryExceptionKindDto = "unknown_deliverable" | "invalid_tool_receipt";
+
+export interface PaDeliveryArtifactDto {
+  readonly ref: string;
+  readonly kind: string;
+  readonly summary: string;
+  readonly openable: boolean;
+  readonly openMode: "synthetic_preview" | "read_only_locator" | "unavailable";
+  readonly reason: "unsafe_artifact_locator" | "missing_artifact_metadata" | null;
+  readonly readOnly: true;
+}
+
+export interface PaDeliveryItemDto {
+  readonly id: string;
+  readonly title: string;
+  readonly result: PaDeliveryCriterionResultDto;
+  readonly label: string;
+  readonly evidenceKind: PaDeliveryEvidenceKindDto;
+  readonly evidenceOrigin: PaDeliverableOriginDto;
+  readonly detail: string | null;
+  readonly reason: PaDeliveryReasonDto | null;
+  readonly source: "evidence" | "criterion";
+}
+
+export interface PaDeliveryMissingItemDto {
+  readonly itemId: string;
+  readonly title: string;
+  readonly detail: string | null;
+}
+
+export interface PaDeliveryTechnicalDto {
+  readonly verdict: PaDeliveryVerdictDto;
+  readonly verdictLabel: string;
+  readonly note: string;
+}
+
+export interface PaDeliveryAestheticDto {
+  readonly state: "pending_user";
+  readonly label: "待用户判断";
+  readonly decidedBy: null;
+  readonly note: string;
+}
+
+export interface PaDeliveryEvidenceDto {
+  readonly devComplete: PaDeliveryEvidenceStatusDto;
+  readonly offlineTests: PaDeliveryEvidenceStatusDto;
+  readonly realDeviceVerification: PaDeliveryEvidenceStatusDto;
+  readonly onlyScreenshot: boolean;
+}
+
+export interface PaDeliverableDto {
+  readonly id: string;
+  readonly title: string;
+  readonly owner: string;
+  readonly goalId: string | null;
+  readonly origin: PaDeliverableOriginDto;
+  readonly artifact: PaDeliveryArtifactDto;
+  readonly verdict: PaDeliveryVerdictDto;
+  readonly verdictLabel: string;
+  readonly missingItems: readonly PaDeliveryMissingItemDto[];
+  readonly items: readonly PaDeliveryItemDto[];
+  readonly technical: PaDeliveryTechnicalDto;
+  readonly aesthetic: PaDeliveryAestheticDto;
+  readonly evidence: PaDeliveryEvidenceDto;
+  readonly recordedAt: string;
+}
+
+export interface PaDeliveryCountsDto {
+  readonly deliverables: number;
+  readonly passed: number;
+  readonly rejected: number;
+  readonly pendingVerification: number;
+  readonly items: number;
+  readonly itemsPassed: number;
+  readonly itemsFailed: number;
+  readonly itemsPendingVerification: number;
+  readonly itemsPendingUser: number;
+  readonly itemsPlatformLimited: number;
+  readonly toolReceipts: number;
+  readonly toolReceiptsValid: number;
+  readonly toolReceiptsInvalid: number;
+}
+
+export interface PaDeliveryReceiptSummaryDto {
+  readonly total: number;
+  readonly passed: number;
+  readonly failed: number;
+  readonly timeout: number;
+  readonly rollback: number;
+  readonly error: number;
+  readonly denominator: number;
+}
+
+export interface PaDeliveryToolReceiptDto {
+  readonly id: string;
+  readonly receiptId: string | null;
+  readonly isolation: PaDeliverableOriginDto;
+  readonly trials: number | null;
+  readonly valid: boolean;
+  readonly errors: readonly string[];
+  readonly summary: PaDeliveryReceiptSummaryDto | null;
+  readonly graderIndependent: boolean | null;
+  readonly manifestSha256: string | null;
+  readonly countedAsProductAcceptance: false;
+  readonly recordedAt: string;
+}
+
+export interface PaDeliveryToolEvidenceDto {
+  readonly role: "tool_evidence";
+  readonly countedAsProductAcceptance: false;
+  readonly note: string;
+  readonly receipts: readonly PaDeliveryToolReceiptDto[];
+}
+
+export interface PaDeliveryExceptionDto {
+  readonly kind: PaDeliveryExceptionKindDto;
+  readonly identity: string;
+  readonly message: string;
+}
+
+export interface PaDeliveryAcceptanceDto {
+  readonly schema: "pa-delivery-acceptance/v1";
+  readonly origin: PaDeliveryAcceptanceOriginDto;
+  readonly deliverables: readonly PaDeliverableDto[];
+  readonly counts: PaDeliveryCountsDto;
+  readonly toolEvidence: PaDeliveryToolEvidenceDto;
+  readonly exceptions: readonly PaDeliveryExceptionDto[];
+}
+
 /** One field diff (`GoalFieldDiff`). */
 export interface PaGoalFieldDiffDto {
   readonly before: string | number | readonly string[] | null;

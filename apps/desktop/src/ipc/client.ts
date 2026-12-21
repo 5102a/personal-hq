@@ -10,6 +10,7 @@ import type {
   FlowsResponseDto,
   PaAdjustmentExecutionDto,
   PaBriefDto,
+  PaDeliveryAcceptanceDto,
   PaGoalDraftArgs,
   PaGoalDraftResultDto,
   PaGoalProposalConfirmArgs,
@@ -123,6 +124,11 @@ export function paGetOperatingView(): Promise<PaOperatingViewDto> {
 /** KR1.6 read-only C2 three-state adjustment execution verification. */
 export function paGetAdjustmentExecution(): Promise<PaAdjustmentExecutionDto> {
   return invokeCommand("pa_adjustment_execution", undefined);
+}
+
+/** KR1.4 F1 read-only delivery acceptance page data. */
+export function paGetDeliveryAcceptance(): Promise<PaDeliveryAcceptanceDto> {
+  return invokeCommand("pa_delivery_acceptance", undefined);
 }
 
 /**

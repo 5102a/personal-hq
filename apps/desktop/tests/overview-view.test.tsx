@@ -5,7 +5,12 @@ import { describeIpcError, presentIpcError, hostUnavailableView, RENDERER_ERROR_
 import { createDesktopQueryClient } from "../src/store/queryClient";
 import { INITIAL_WORKBENCH_STATE, useWorkbenchStore } from "../src/store/workbenchStore";
 import OverviewSection, { OverviewView, type ReachabilityItem } from "../src/views/OverviewView";
-import { HOST_STATUS, PA_ADJUSTMENT_EXECUTION, PA_OPERATING_VIEW } from "./fixtures/viewFixtures";
+import {
+  HOST_STATUS,
+  PA_ADJUSTMENT_EXECUTION,
+  PA_DELIVERY_ACCEPTANCE,
+  PA_OPERATING_VIEW,
+} from "./fixtures/viewFixtures";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 
@@ -26,6 +31,7 @@ function installHost(overrides: Readonly<Record<string, () => unknown>> = {}): v
     pa_get_brief: { sequence: 1, goals: [], decisions: [], tasks: [] },
     pa_get_operating_view: PA_OPERATING_VIEW,
     pa_adjustment_execution: PA_ADJUSTMENT_EXECUTION,
+    pa_delivery_acceptance: PA_DELIVERY_ACCEPTANCE,
     pa_get_projects: { projects: [] },
     ad_probe_hub: {
       baseUrl: "http://127.0.0.1:8765",

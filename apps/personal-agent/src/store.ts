@@ -38,6 +38,19 @@ import {
   type OrderUpdateRecord,
   type WriteInterfaceRecord,
 } from "./adjustment-execution.ts";
+import {
+  deriveDeliveryAcceptance,
+  isAcceptanceOrigin,
+  isCriterionResult,
+  isEvidenceKind,
+  isEvidenceStatus,
+  isSafeArtifactRef,
+  validateAcceptanceReceipt,
+  type AcceptanceToolReceiptRecord,
+  type DeliverableCriterionRecord,
+  type DeliverableRecord,
+  type DeliveryAcceptanceView,
+} from "./delivery-acceptance.ts";
 
 type Decision = BusinessDecision;
 export type SfLink = {
@@ -69,6 +82,10 @@ type AdjustmentEvidenceRecord =
   | OrderUpdateRecord
   | ExecutionReceiptRecord
   | WriteInterfaceRecord;
+type AcceptanceRecord =
+  | DeliverableRecord
+  | DeliverableCriterionRecord
+  | AcceptanceToolReceiptRecord;
 type Kind =
   | "goal"
   | "task"
@@ -82,7 +99,10 @@ type Kind =
   | "deliveryReceipt"
   | "orderUpdate"
   | "executionReceipt"
-  | "writeInterface";
+  | "writeInterface"
+  | "deliverable"
+  | "deliverableCriterion"
+  | "acceptanceToolReceipt";
 
 export function check(ok: unknown, reason = "invalid_input"): asserts ok {
   if (!ok) throw new Error(reason);
@@ -794,7 +814,13 @@ export class Store {
 
   private save(
     kind: Kind,
-    value: GoalRevision | Decision | Task | BusinessRecord | AdjustmentEvidenceRecord,
+    value:
+      | GoalRevision
+      | Decision
+      | Task
+      | BusinessRecord
+      | AdjustmentEvidenceRecord
+      | AcceptanceRecord,
     action: string,
     lease?: LeaseInfo,
     at = new Date().toISOString(),
@@ -847,7 +873,15 @@ export class Store {
         return existing;
       }
 
-      const saveNew = (kind: Kind, recordValue: Task | Decision | BusinessRecord | AdjustmentEvidenceRecord) => {
+      const saveNew = (
+        kind: Kind,
+        recordValue:
+          | Task
+          | Decision
+          | BusinessRecord
+          | AdjustmentEvidenceRecord
+          | AcceptanceRecord,
+      ) => {
         const prior = this.row(kind, id);
         if (!prior) return this.save(kind, recordValue, "created");
         check(isDeepStrictEqual(JSON.parse(String(prior.original)), recordValue), "id_conflict");
@@ -1046,6 +1080,79 @@ export class Store {
           synthetic: optionalBool(input.synthetic),
         });
       }
+      if (op === "deliverable") {
+        fields(input, [
+          "op", "id", "title", "owner", "goalId", "artifactRef", "artifactKind",
+          "artifactSummary", "origin", "devComplete", "offlineTests",
+          "realDeviceVerification", "onlyScreenshot", "expectedCriteria", "recordedAt",
+        ]);
+        const goalId = optionalKey(input.goalId);
+        if (goalId) check(this.row("goal", goalId), "unknown_goal");
+        check(isSafeArtifactRef(input.artifactRef), "invalid_acceptance");
+        const origin = isAcceptanceOrigin(input.origin) ? input.origin : undefined;
+        const devComplete = isEvidenceStatus(input.devComplete) ? input.devComplete : undefined;
+        const offlineTests = isEvidenceStatus(input.offlineTests) ? input.offlineTests : undefined;
+        const realDeviceVerification = isEvidenceStatus(input.realDeviceVerification)
+          ? input.realDeviceVerification
+          : undefined;
+        check(origin !== undefined, "invalid_acceptance");
+        check(devComplete !== undefined, "invalid_acceptance");
+        check(offlineTests !== undefined, "invalid_acceptance");
+        check(realDeviceVerification !== undefined, "invalid_acceptance");
+        const expectedCriteria =
+          input.expectedCriteria === undefined || input.expectedCriteria === null
+            ? []
+            : parseTextList(input.expectedCriteria, "invalid_acceptance");
+        check(new Set(expectedCriteria).size === expectedCriteria.length, "invalid_acceptance");
+        return saveNew("deliverable", {
+          id,
+          title: text(input.title),
+          owner: key(input.owner),
+          goalId: goalId ?? null,
+          artifactRef: input.artifactRef,
+          artifactKind: key(input.artifactKind),
+          artifactSummary: text(input.artifactSummary),
+          origin,
+          devComplete,
+          offlineTests,
+          realDeviceVerification,
+          onlyScreenshot: optionalBool(input.onlyScreenshot),
+          expectedCriteria,
+          recordedAt: requiredTimestamp(input.recordedAt),
+        });
+      }
+      if (op === "deliverableCriterion") {
+        fields(input, [
+          "op", "id", "deliverableId", "title", "result", "evidenceKind", "origin",
+          "detail", "recordedAt",
+        ]);
+        const deliverableId = key(input.deliverableId);
+        check(this.row("deliverable", deliverableId), "unknown_deliverable");
+        check(isCriterionResult(input.result), "invalid_acceptance");
+        check(isEvidenceKind(input.evidenceKind), "invalid_acceptance");
+        check(isAcceptanceOrigin(input.origin), "invalid_acceptance");
+        const detail = optionalText(input.detail);
+        return saveNew("deliverableCriterion", {
+          id,
+          deliverableId,
+          title: text(input.title),
+          result: input.result,
+          evidenceKind: input.evidenceKind,
+          origin: input.origin,
+          detail: detail ?? null,
+          recordedAt: requiredTimestamp(input.recordedAt),
+        });
+      }
+      if (op === "acceptanceToolReceipt") {
+        fields(input, ["op", "id", "receipt", "recordedAt"]);
+        const validation = validateAcceptanceReceipt(input.receipt);
+        check(validation.valid, "invalid_acceptance");
+        return saveNew("acceptanceToolReceipt", {
+          id,
+          receipt: input.receipt,
+          recordedAt: requiredTimestamp(input.recordedAt),
+        });
+      }
       if (op === "unassignedTask") {
         fields(input, [
           "op", "id", "title", "owner", "dependsOn", "projectId", "goalId", "synthetic",
@@ -1159,6 +1266,22 @@ export class Store {
         sources: rows<BusinessSource>("source"),
         focusDeliveries: rows<BusinessFocus>("focusDelivery"),
         blockers: rows<BusinessBlocker>("blocker"),
+      });
+    }, false);
+  }
+
+  deliveryAcceptance(): DeliveryAcceptanceView {
+    check(!this.#lease, "lease_invalid");
+    return this.transaction(() => {
+      const rows = <T>(kind: Kind): T[] =>
+        this.db
+          .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid")
+          .all(kind)
+          .map((row) => JSON.parse(String(row.data)) as T);
+      return deriveDeliveryAcceptance({
+        deliverables: rows<DeliverableRecord>("deliverable"),
+        criteria: rows<DeliverableCriterionRecord>("deliverableCriterion"),
+        toolReceipts: rows<AcceptanceToolReceiptRecord>("acceptanceToolReceipt"),
       });
     }, false);
   }

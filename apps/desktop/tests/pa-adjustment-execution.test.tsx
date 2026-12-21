@@ -19,6 +19,7 @@ import { PaAdjustmentExecutionCard } from "../src/views/PaAdjustmentExecutionCar
 import {
   PA_ADJUSTMENT_EXECUTION,
   PA_BRIEF,
+  PA_DELIVERY_ACCEPTANCE,
   PA_GOAL_WORKSPACE,
   PA_PROJECTS,
   PA_SYNC_STATUS,
@@ -75,6 +76,8 @@ function installHost(
         return Promise.resolve(PA_SYNC_STATUS);
       case "pa_goal_workspace":
         return Promise.resolve(PA_GOAL_WORKSPACE);
+      case "pa_delivery_acceptance":
+        return Promise.resolve(PA_DELIVERY_ACCEPTANCE);
       case "pa_adjustment_execution":
         return Promise.resolve(
           typeof adjustmentExecution === "function"

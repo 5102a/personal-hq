@@ -47,6 +47,12 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     description: "PA CLI 只读 brief/history/projects 与租约脱敏展示。",
   },
   {
+    id: "acceptance",
+    label: "交付验收",
+    plannedStage: "KR1.4 F1",
+    description: "交付物验收判定、缺项退回、技术结论与本人审美判断分离（只读）。",
+  },
+  {
     id: "doctor",
     label: "环境体检",
     plannedStage: "M1-04 / M1-06",
