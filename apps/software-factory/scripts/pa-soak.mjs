@@ -241,8 +241,9 @@ function sanitizeErrorMessage(message) {
   if (typeof message !== "string" || !message) return "unknown error";
   return message
     .replace(/file:\/\/\/[^\s'"`]+/gi, value => "[path]/" + basenameOf(value.replace(/^file:\/\/\//i, "")))
+    .replace(/\\\\[^\s'"`)]+/g, value => "[path]/" + basenameOf(value))
     .replace(/\b[A-Za-z]:[\\/][^\s'"`]+/g, value => "[path]/" + basenameOf(value))
-    .replace(/(^|[\s'"(])(\/(?:[^\s'"`)]+\/)+[^\s'"`)]+)/g, (_, prefix, value) => prefix + "[path]/" + basenameOf(value));
+    .replace(/(^|[\s'"`(])(\/(?:[^\s'"`)]+\/)+[^\s'"`)]+)/g, (_, prefix, value) => prefix + "[path]/" + basenameOf(value));
 }
 
 function causeCodeOf(error) {

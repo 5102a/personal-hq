@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { AUTO_PORT_MAX_ATTEMPTS, chooseSafeAutoPort, isFetchForbiddenPort, startPaServer } from "../src/pa/http.js";
 
 const scriptUrl = new URL("../../scripts/pa-soak.mjs", import.meta.url);
 const scriptPath = fileURLToPath(scriptUrl);
@@ -167,6 +168,114 @@ test("soak appends only completed rounds and records the failing round separatel
   assert.equal(failures[0].causeCode, "ECONNRESET");
   assert.ok(Number.isFinite(Date.parse(failures[0].at)));
   assert.deepEqual([...tempSoakRoots()].filter(name => !beforeRoots.has(name)), []);
+});
+
+test("soak sanitizes backtick POSIX paths and UNC paths in failure messages", async t => {
+  const { dir, out, status } = fixture(t);
+  const fakeDist = path.join(dir, "sanitize-dist");
+  fs.mkdirSync(path.join(fakeDist, "src", "engine"), { recursive: true });
+  fs.mkdirSync(path.join(fakeDist, "src", "pa"), { recursive: true });
+  fs.writeFileSync(path.join(fakeDist, "package.json"), JSON.stringify({ type: "module" }));
+  fs.writeFileSync(path.join(fakeDist, "src", "engine", "gate.js"),
+    `export { writeJsonAtomic } from ${JSON.stringify(dist + "src/engine/gate.js")};\n`);
+  fs.writeFileSync(path.join(fakeDist, "src", "pa", "client.js"),
+    `export { createPaClient } from ${JSON.stringify(dist + "src/pa/client.js")};\n`);
+  fs.writeFileSync(path.join(fakeDist, "src", "pa", "ledger.js"),
+    `export { PaLedger } from ${JSON.stringify(dist + "src/pa/ledger.js")};\n`);
+  fs.writeFileSync(path.join(fakeDist, "src", "pa", "protocol.js"),
+    `export * from ${JSON.stringify(dist + "src/pa/protocol.js")};\n`);
+  const message = "cannot open `/tmp/private-dir/leak.txt` or " + "\\\\server\\share\\leak2.txt";
+  fs.writeFileSync(path.join(fakeDist, "src", "pa", "http.js"),
+    `export async function startPaServer() { throw new Error(${JSON.stringify(message)}); }\n`);
+  await assert.rejects(runSoak("smoke", out, pathToFileURL(fakeDist + path.sep).href), /private-dir/);
+  const current = status();
+  assert.equal(current.status, "failed");
+  assert.equal(current.qualified72h, false);
+  assert.match(current.error, /`\[path\]\/leak\.txt`/);
+  assert.match(current.error, /\[path\]\/leak2\.txt/);
+  assert.equal(current.error.includes("private-dir"), false);
+  assert.equal(current.error.includes("server"), false);
+  assert.equal(current.error.includes("share"), false);
+});
+
+test("fetch-forbidden port detection covers every bad port in the local dynamic range", () => {
+  const dynamicBadPorts = [
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000,
+    6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+  ];
+  assert.equal(dynamicBadPorts.length, 19);
+  for (const port of dynamicBadPorts) assert.equal(isFetchForbiddenPort(port), true, `expected ${port} forbidden`);
+  assert.equal(isFetchForbiddenPort(1), true);
+  for (const port of [80, 443, 1024, 3000, 8080, 15000, 49152, 65535]) {
+    assert.equal(isFetchForbiddenPort(port), false, `expected ${port} allowed`);
+  }
+});
+
+test("auto port selection closes rejected listeners and fails closed after the attempt limit", async () => {
+  const opened: number[] = [];
+  const closed: number[] = [];
+  const scripted = [1719, 10080, 8080];
+  const chosen = await chooseSafeAutoPort(async () => {
+    const port = scripted.shift()!;
+    opened.push(port);
+    return { port, close: async () => { closed.push(port); } };
+  }, 5);
+  assert.equal(chosen.port, 8080);
+  assert.deepEqual(opened, [1719, 10080, 8080]);
+  assert.deepEqual(closed, [1719, 10080]);
+  await chosen.close();
+
+  const exhaustedClosed: number[] = [];
+  let calls = 0;
+  await assert.rejects(chooseSafeAutoPort(async () => {
+    calls++;
+    return { port: 1719, close: async () => { exhaustedClosed.push(1719); } };
+  }, 3), /Unable to select a fetch-safe PA port after 3 attempts/);
+  assert.equal(calls, 3);
+  assert.deepEqual(exhaustedClosed, [1719, 1719, 1719]);
+  assert.equal(AUTO_PORT_MAX_ATTEMPTS, 20);
+});
+
+test("startPaServer auto selection avoids fetch-forbidden ports and preserves explicit ports", async () => {
+  for (let i = 0; i < 5; i++) {
+    const server = await startPaServer({ grants: () => [], handle: () => ({}) });
+    try {
+      const port = Number(new URL(server.url).port);
+      assert.ok(Number.isInteger(port) && port > 0);
+      assert.equal(isFetchForbiddenPort(port), false);
+    } finally {
+      await server.close();
+    }
+  }
+
+  const probe = await startPaServer({ grants: () => [], handle: () => ({}) });
+  const explicitPort = Number(new URL(probe.url).port);
+  await probe.close();
+  const explicit = await startPaServer({ port: explicitPort, grants: () => [], handle: () => ({}) });
+  try {
+    assert.equal(new URL(explicit.url).port, String(explicitPort));
+  } finally {
+    await explicit.close();
+  }
+
+  let boundBadPort: number | undefined;
+  for (const port of [1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000,
+    6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080]) {
+    try {
+      const server = await startPaServer({ port, grants: () => [], handle: () => ({}) });
+      try {
+        assert.equal(new URL(server.url).port, String(port));
+        assert.equal(isFetchForbiddenPort(port), true);
+        boundBadPort = port;
+      } finally {
+        await server.close();
+      }
+      break;
+    } catch (error) {
+      if ((error as { code?: string }).code !== "EADDRINUSE") throw error;
+    }
+  }
+  assert.notEqual(boundBadPort, undefined, "expected a bindable forbidden port for the explicit-port check");
 });
 
 test("stalls, wall clock jumps, suspension and skipped samples cannot count as continuous observation", () => {
