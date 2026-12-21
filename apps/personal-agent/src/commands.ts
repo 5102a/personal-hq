@@ -62,6 +62,10 @@ export async function execute(store: Store, input: Record<string, unknown>) {
     fields(input, ["op"]);
     return store.outcomeProgress();
   }
+  if (op === "decisionInbox") {
+    fields(input, ["op"]);
+    return store.decisionInbox();
+  }
   if (op === "projects") {
     fields(input, ["op"]);
     const { loadProjects, projectSummary } = await import("./projects.ts");
@@ -86,7 +90,10 @@ export async function execute(store: Store, input: Record<string, unknown>) {
     op === "deliverable" || op === "deliverableCriterion" ||
     op === "acceptanceToolReceipt" || op === "workOrder" ||
     op === "outcomeItem" || op === "outcomeEvidence" ||
-    op === "outcomeVerification"
+    op === "outcomeVerification" || op === "decisionRecord" ||
+    op === "decisionRevoke" || op === "decisionConsume" ||
+    op === "decisionExpire" || op === "decisionRequest" ||
+    op === "inboxItem"
   ) {
     return store.record(input);
   }

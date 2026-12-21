@@ -53,6 +53,13 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     description: "交付物验收判定、缺项退回、技术结论与本人审美判断分离（只读）。",
   },
   {
+    id: "inbox",
+    label: "决策收件箱",
+    plannedStage: "KR1.7 D1 / D2",
+    description:
+      "统一聚合待本人判断事项，只读展示决定依据、可撤回状态与命中核对（只读）。",
+  },
+  {
     id: "doctor",
     label: "环境体检",
     plannedStage: "M1-04 / M1-06",

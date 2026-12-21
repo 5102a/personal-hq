@@ -62,6 +62,23 @@ import {
   type OutcomeVerificationRecord,
   type OutcomeWorkOrderRecord,
 } from "./outcome-progress.ts";
+import {
+  deriveDecisionInbox,
+  parseDecisionConsumption,
+  parseDecisionExpiry,
+  parseDecisionRecord,
+  parseDecisionRequest,
+  parseDecisionRevocation,
+  parseInboxItem,
+  parseStrictTimestampMillis,
+  type DecisionConsumptionRecord,
+  type DecisionExpiryRecord,
+  type DecisionInboxView,
+  type DecisionRecord,
+  type DecisionRequestRecord,
+  type DecisionRevocationRecord,
+  type InboxItemRecord,
+} from "./decision-inbox.ts";
 
 type Decision = BusinessDecision;
 export type SfLink = {
@@ -102,6 +119,13 @@ type OutcomeRecord =
   | OutcomeItemRecord
   | OutcomeEvidenceRecord
   | OutcomeVerificationRecord;
+type DecisionInboxRecord =
+  | DecisionRecord
+  | DecisionRevocationRecord
+  | DecisionConsumptionRecord
+  | DecisionExpiryRecord
+  | DecisionRequestRecord
+  | InboxItemRecord;
 type Kind =
   | "goal"
   | "task"
@@ -122,7 +146,13 @@ type Kind =
   | "workOrder"
   | "outcomeItem"
   | "outcomeEvidence"
-  | "outcomeVerification";
+  | "outcomeVerification"
+  | "decisionRecord"
+  | "decisionRevocation"
+  | "decisionConsumption"
+  | "decisionExpiry"
+  | "decisionRequest"
+  | "inboxItem";
 
 export function check(ok: unknown, reason = "invalid_input"): asserts ok {
   if (!ok) throw new Error(reason);
@@ -843,7 +873,8 @@ export class Store {
       | BusinessRecord
       | AdjustmentEvidenceRecord
       | AcceptanceRecord
-      | OutcomeRecord,
+      | OutcomeRecord
+      | DecisionInboxRecord,
     action: string,
     lease?: LeaseInfo,
     at = new Date().toISOString(),
@@ -861,6 +892,20 @@ export class Store {
     const { op } = input;
     const id = key(input.id);
     return this.transaction(() => {
+      const decisionRecordRow = (decisionId: string): DecisionRecord | null => {
+        const row = this.row("decisionRecord", decisionId);
+        return row ? (JSON.parse(String(row.data)) as DecisionRecord) : null;
+      };
+      const hasDecisionStateEvent = (decisionId: string): boolean => {
+        for (const kind of ["decisionRevocation", "decisionConsumption", "decisionExpiry"] as const) {
+          const existing = this.db.prepare("SELECT data FROM records WHERE kind=?").all(kind);
+          for (const row of existing) {
+            const data = JSON.parse(String(row.data)) as { decisionId?: unknown };
+            if (data.decisionId === decisionId) return true;
+          }
+        }
+        return false;
+      };
       if (op === "goal") {
         fields(input, ["op", "id", "title", "priority", "acceptance", "owner", "constraints", "decider"]);
         const priority = input.priority ?? 0;
@@ -904,7 +949,8 @@ export class Store {
           | BusinessRecord
           | AdjustmentEvidenceRecord
           | AcceptanceRecord
-          | OutcomeRecord,
+          | OutcomeRecord
+          | DecisionInboxRecord,
       ) => {
         const prior = this.row(kind, id);
         if (!prior) return this.save(kind, recordValue, "created");
@@ -1275,6 +1321,177 @@ export class Store {
           synthetic: optionalBool(input.synthetic),
         });
       }
+      if (op === "decisionRecord") {
+        fields(input, [
+          "op", "id", "projectId", "source", "sourceKey", "object", "purpose", "scope",
+          "environment", "permissions", "risk", "expiresAt", "conditions", "oneTime",
+          "status", "approvalState", "acceptanceState", "createdAt", "updatedAt",
+          "revokedAt", "consumedAt", "reason", "synthetic",
+        ]);
+        const parsed = parseDecisionRecord({
+          id,
+          projectId: input.projectId,
+          source: input.source,
+          sourceKey: input.sourceKey,
+          object: input.object,
+          purpose: input.purpose,
+          scope: input.scope,
+          environment: input.environment,
+          permissions: input.permissions,
+          risk: input.risk,
+          expiresAt: input.expiresAt,
+          conditions: input.conditions,
+          oneTime: input.oneTime,
+          status: input.status,
+          approvalState: input.approvalState,
+          acceptanceState: input.acceptanceState,
+          createdAt: input.createdAt,
+          updatedAt: input.updatedAt,
+          revokedAt: input.revokedAt,
+          consumedAt: input.consumedAt,
+          reason: input.reason,
+          synthetic: optionalBool(input.synthetic),
+        });
+        check(parsed.ok, "invalid_decision");
+        return saveNew("decisionRecord", parsed.value);
+      }
+      if (op === "decisionRevoke") {
+        fields(input, ["op", "id", "decisionId", "revokedAt", "reason", "synthetic"]);
+        const decisionId = key(input.decisionId);
+        const decision = decisionRecordRow(decisionId);
+        check(decision, "unknown_decision");
+        check(decision.status === "active", "invalid_decision");
+        check(!hasDecisionStateEvent(decisionId), "invalid_decision");
+        const parsed = parseDecisionRevocation({
+          id,
+          decisionId,
+          revokedAt: input.revokedAt,
+          reason: input.reason,
+          synthetic: optionalBool(input.synthetic),
+        });
+        check(parsed.ok, "invalid_decision");
+        const revokedMs = parseStrictTimestampMillis(parsed.value.revokedAt);
+        const createdMs = parseStrictTimestampMillis(decision.createdAt);
+        check(
+          revokedMs !== null && createdMs !== null && revokedMs >= createdMs,
+          "invalid_decision",
+        );
+        return saveNew("decisionRevocation", parsed.value);
+      }
+      if (op === "decisionConsume") {
+        fields(input, ["op", "id", "decisionId", "consumedAt", "synthetic"]);
+        const decisionId = key(input.decisionId);
+        const decision = decisionRecordRow(decisionId);
+        check(decision, "unknown_decision");
+        check(decision.status === "active" && decision.oneTime, "invalid_decision");
+        check(!hasDecisionStateEvent(decisionId), "invalid_decision");
+        const parsed = parseDecisionConsumption({
+          id,
+          decisionId,
+          consumedAt: input.consumedAt,
+          synthetic: optionalBool(input.synthetic),
+        });
+        check(parsed.ok, "invalid_decision");
+        const consumedMs = parseStrictTimestampMillis(parsed.value.consumedAt);
+        const createdMs = parseStrictTimestampMillis(decision.createdAt);
+        check(
+          consumedMs !== null && createdMs !== null && consumedMs >= createdMs,
+          "invalid_decision",
+        );
+        return saveNew("decisionConsumption", parsed.value);
+      }
+      if (op === "decisionExpire") {
+        fields(input, ["op", "id", "decisionId", "expiredAt", "synthetic"]);
+        const decisionId = key(input.decisionId);
+        const decision = decisionRecordRow(decisionId);
+        check(decision, "unknown_decision");
+        check(decision.status === "active" && decision.expiresAt !== null, "invalid_decision");
+        check(!hasDecisionStateEvent(decisionId), "invalid_decision");
+        const parsed = parseDecisionExpiry({
+          id,
+          decisionId,
+          expiredAt: input.expiredAt,
+          synthetic: optionalBool(input.synthetic),
+        });
+        check(parsed.ok, "invalid_decision");
+        const expiredMs = parseStrictTimestampMillis(parsed.value.expiredAt);
+        const createdMs = parseStrictTimestampMillis(decision.createdAt);
+        const expiresMs = parseStrictTimestampMillis(decision.expiresAt);
+        check(
+          expiredMs !== null &&
+            createdMs !== null &&
+            expiresMs !== null &&
+            expiredMs >= createdMs &&
+            expiredMs >= expiresMs,
+          "invalid_decision",
+        );
+        return saveNew("decisionExpiry", parsed.value);
+      }
+      if (op === "decisionRequest") {
+        fields(input, [
+          "op", "id", "projectId", "decisionId", "object", "purpose", "scope",
+          "environment", "permissions", "risk", "conditionsSatisfied", "requestedAt",
+          "synthetic",
+        ]);
+        const decisionId = key(input.decisionId);
+        const decision = decisionRecordRow(decisionId);
+        check(decision, "unknown_decision");
+        const projectId = key(input.projectId);
+        check(decision.projectId === projectId, "invalid_decision");
+        const parsed = parseDecisionRequest({
+          id,
+          projectId,
+          decisionId,
+          object: input.object,
+          purpose: input.purpose,
+          scope: input.scope,
+          environment: input.environment,
+          permissions: input.permissions,
+          risk: input.risk,
+          conditionsSatisfied: input.conditionsSatisfied,
+          requestedAt: input.requestedAt,
+          synthetic: optionalBool(input.synthetic),
+        });
+        check(parsed.ok, "invalid_decision");
+        return saveNew("decisionRequest", parsed.value);
+      }
+      if (op === "inboxItem") {
+        fields(input, [
+          "op", "id", "projectId", "source", "kind", "title", "owner", "object",
+          "purpose", "scope", "expiresAt", "conditions", "blocking", "priority",
+          "locator", "basis", "decisionId", "reachability", "recordedAt", "changedAt",
+          "synthetic",
+        ]);
+        const decisionId =
+          input.decisionId === undefined || input.decisionId === null
+            ? null
+            : key(input.decisionId);
+        if (decisionId !== null) check(decisionRecordRow(decisionId), "unknown_decision");
+        const parsed = parseInboxItem({
+          id,
+          projectId: input.projectId,
+          source: input.source,
+          kind: input.kind,
+          title: input.title,
+          owner: input.owner,
+          object: input.object,
+          purpose: input.purpose,
+          scope: input.scope,
+          expiresAt: input.expiresAt,
+          conditions: input.conditions,
+          blocking: input.blocking,
+          priority: input.priority,
+          locator: input.locator,
+          basis: input.basis,
+          decisionId,
+          reachability: input.reachability,
+          recordedAt: input.recordedAt,
+          changedAt: input.changedAt,
+          synthetic: optionalBool(input.synthetic),
+        });
+        check(parsed.ok, "invalid_decision");
+        return saveNew("inboxItem", parsed.value);
+      }
       if (op === "unassignedTask") {
         fields(input, [
           "op", "id", "title", "owner", "dependsOn", "projectId", "goalId", "synthetic",
@@ -1425,6 +1642,28 @@ export class Store {
           items: rows<OutcomeItemRecord>("outcomeItem"),
           evidence: rows<OutcomeEvidenceRecord>("outcomeEvidence"),
           verifications: rows<OutcomeVerificationRecord>("outcomeVerification"),
+        },
+        { scopeProjectId },
+      );
+    }, false);
+  }
+
+  decisionInbox(scopeProjectId: string | null = null): DecisionInboxView {
+    check(!this.#lease, "lease_invalid");
+    return this.transaction(() => {
+      const rows = <T>(kind: Kind): T[] =>
+        this.db
+          .prepare("SELECT data FROM records WHERE kind=? ORDER BY rowid")
+          .all(kind)
+          .map((row) => JSON.parse(String(row.data)) as T);
+      return deriveDecisionInbox(
+        {
+          decisions: rows<DecisionRecord>("decisionRecord"),
+          revocations: rows<DecisionRevocationRecord>("decisionRevocation"),
+          consumptions: rows<DecisionConsumptionRecord>("decisionConsumption"),
+          expiries: rows<DecisionExpiryRecord>("decisionExpiry"),
+          inboxItems: rows<InboxItemRecord>("inboxItem"),
+          requests: rows<DecisionRequestRecord>("decisionRequest"),
         },
         { scopeProjectId },
       );

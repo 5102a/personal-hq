@@ -731,6 +731,18 @@ async fn pa_outcome_progress(
 }
 
 #[tauri::command]
+async fn pa_decision_inbox(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .decision_inbox()
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
 async fn pa_goal_draft(
     _guard: MainWindowGuard,
     host: State<'_, HostPaths>,
@@ -1144,6 +1156,8 @@ macro_rules! registered_ipc_handler {
             pa_delivery_acceptance,
             // KR1.5 B3 read-only outcome-based progress view.
             pa_outcome_progress,
+            // KR1.7 D1/D2 read-only decision inbox + revocable decision ledger.
+            pa_decision_inbox,
             // M2-04 read-only PA sync reconciliation snapshot.
             pa_get_sync_status,
             // A1/C1 goal revisions + direction adjustment: draft/preview/workspace
@@ -2111,7 +2125,7 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 27] = [
+        let commands: [(&str, serde_json::Value); 28] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
@@ -2122,6 +2136,7 @@ mod tests {
             ("pa_adjustment_execution", json!({})),
             ("pa_delivery_acceptance", json!({})),
             ("pa_outcome_progress", json!({})),
+            ("pa_decision_inbox", json!({})),
             ("pa_get_sync_status", json!({})),
             ("pa_goal_workspace", json!({})),
             (
@@ -2960,6 +2975,84 @@ exit /b !PHQ_EXIT_CODE!\r\n";
                     .expect("stdin")
                     .trim(),
                 "{\"op\":\"outcomeProgress\"}"
+            );
+
+            let decision_inbox = json!({
+                "schema": "pa-decision-inbox/v1",
+                "origin": "synthetic",
+                "scopeProjectId": "project-hq",
+                "items": [{
+                    "id": "item-approval", "projectId": "project-hq",
+                    "source": "orca", "kind": "approval_request",
+                    "bucket": "must_user_decide",
+                    "title": "待本人决定 Bearer synthetic-decision-secret",
+                    "owner": "owner-synthetic", "object": "release.publish",
+                    "purpose": "release", "scope": ["project-hq"],
+                    "expiresAt": "2026-12-22T00:00:00Z",
+                    "conditions": ["manual-confirm"], "blocking": true,
+                    "blocked": true, "priority": "high",
+                    "locator": "synthetic://inbox/item-approval",
+                    "basis": "合成依据", "decisionId": "dec-active",
+                    "decisionStatus": "active", "reachability": "reachable",
+                    "state": "pending", "recordedAt": "2026-12-21T01:00:00Z",
+                    "changedAt": "2026-12-21T01:30:00Z", "synthetic": true
+                }],
+                "decisions": [{
+                    "id": "dec-active", "projectId": "project-hq",
+                    "source": "user_explicit", "sourceKey": "source-active",
+                    "object": "release.publish", "purpose": "release",
+                    "scope": ["project-hq"], "environment": "local",
+                    "permissions": ["publish"], "risk": "medium",
+                    "expiresAt": "2026-12-22T00:00:00Z", "conditions": [],
+                    "oneTime": false, "status": "active",
+                    "approvalState": "approved", "acceptanceState": "pending",
+                    "createdAt": "2026-12-21T01:00:00Z",
+                    "updatedAt": "2026-12-21T01:00:00Z",
+                    "revokedAt": null, "consumedAt": null, "reason": null,
+                    "blocked": false, "synthetic": true
+                }],
+                "matches": [{
+                    "requestId": "req-reuse", "decisionId": "dec-active",
+                    "outcome": "reuse", "reusable": true, "action": "reuse",
+                    "reason": "命中：授权范围内且条件已满足",
+                    "request": {
+                        "object": "release.publish", "purpose": "release",
+                        "scope": ["project-hq"], "environment": "local",
+                        "permissions": ["publish"], "risk": "medium",
+                        "conditionsSatisfied": [],
+                        "requestedAt": "2026-12-21T02:00:00Z"
+                    }
+                }],
+                "counts": {
+                    "items": 1, "mustUserDecide": 1,
+                    "awaitUserConfirmation": 0, "autonomous": 0,
+                    "blocking": 1, "blocked": 1, "pending": 1, "unknown": 0,
+                    "missing": 0, "unreachable": 0, "high": 1, "medium": 0,
+                    "low": 0, "decisions": 1, "activeDecisions": 1,
+                    "revokedDecisions": 0, "expiredDecisions": 0,
+                    "rejectedDecisions": 0, "consumedDecisions": 0,
+                    "matches": 1, "reusableMatches": 1,
+                    "askUserMatches": 0, "blockedMatches": 0
+                },
+                "exceptions": []
+            });
+            std::fs::write(root.join("stdout.txt"), decision_inbox.to_string())
+                .expect("decision inbox");
+            let decided =
+                invoke_ipc(&window, "pa_decision_inbox", json!({})).expect("decision inbox");
+            assert_eq!(decided["schema"], "pa-decision-inbox/v1");
+            assert_eq!(decided["items"][0]["bucket"], "must_user_decide");
+            assert_eq!(decided["decisions"][0]["status"], "active");
+            assert_eq!(decided["matches"][0]["outcome"], "reuse");
+            assert!(
+                !decided.to_string().contains("synthetic-decision-secret"),
+                "decision inbox secrets must be redacted at the IPC boundary"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                "{\"op\":\"decisionInbox\"}"
             );
 
             let digest = "a".repeat(64);

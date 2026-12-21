@@ -8,6 +8,7 @@ import OverviewSection, { OverviewView, type ReachabilityItem } from "../src/vie
 import {
   HOST_STATUS,
   PA_ADJUSTMENT_EXECUTION,
+  PA_DECISION_INBOX,
   PA_DELIVERY_ACCEPTANCE,
   PA_OPERATING_VIEW,
   PA_OUTCOME_PROGRESS,
@@ -34,6 +35,7 @@ function installHost(overrides: Readonly<Record<string, () => unknown>> = {}): v
     pa_adjustment_execution: PA_ADJUSTMENT_EXECUTION,
     pa_delivery_acceptance: PA_DELIVERY_ACCEPTANCE,
     pa_outcome_progress: PA_OUTCOME_PROGRESS,
+    pa_decision_inbox: PA_DECISION_INBOX,
     pa_get_projects: { projects: [] },
     ad_probe_hub: {
       baseUrl: "http://127.0.0.1:8765",

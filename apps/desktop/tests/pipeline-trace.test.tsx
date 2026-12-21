@@ -26,6 +26,7 @@ import {
   DB_STATUS,
   HOST_STATUS,
   PA_ADJUSTMENT_EXECUTION,
+  PA_DECISION_INBOX,
   PA_DELIVERY_ACCEPTANCE,
   PA_BRIEF,
   PA_OPERATING_VIEW,
@@ -400,6 +401,8 @@ function installSfRoutes(
         return Promise.resolve(PA_DELIVERY_ACCEPTANCE);
       case "pa_outcome_progress":
         return Promise.resolve(PA_OUTCOME_PROGRESS);
+      case "pa_decision_inbox":
+        return Promise.resolve(PA_DECISION_INBOX);
       case "pa_get_history":
         return Promise.resolve({ entries: [], pageLimitReached: false, nextAfter: null });
       case "ad_probe_hub":
