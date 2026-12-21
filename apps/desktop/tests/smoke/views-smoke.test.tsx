@@ -20,6 +20,7 @@ import {
   HOST_STATUS,
   PA_ADJUSTMENT_EXECUTION,
   PA_BRIEF,
+  PA_DELIVERY_ACCEPTANCE,
   PA_OPERATING_VIEW,
   PA_PROJECTS,
   PA_SYNC_STATUS,
@@ -37,6 +38,7 @@ const ROUTES: Readonly<Record<string, unknown>> = {
   pa_get_brief: PA_BRIEF,
   pa_get_operating_view: PA_OPERATING_VIEW,
   pa_adjustment_execution: PA_ADJUSTMENT_EXECUTION,
+  pa_delivery_acceptance: PA_DELIVERY_ACCEPTANCE,
   pa_get_projects: PA_PROJECTS,
   pa_get_sync_status: PA_SYNC_STATUS,
   pa_get_history: { entries: [], pageLimitReached: false, nextAfter: null },
@@ -51,6 +53,7 @@ const ROOT_TEST_IDS: Readonly<Record<NavSectionId, string>> = {
   traces: "trace-list-view",
   bots: "bot-directory-view",
   pa: "pa-reconciliation-view",
+  acceptance: "pa-delivery-acceptance-view",
   doctor: "health-check-view",
 };
 

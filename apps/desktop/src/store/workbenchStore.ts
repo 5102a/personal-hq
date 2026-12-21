@@ -13,6 +13,7 @@ export type NavSectionId =
   | "traces"
   | "bots"
   | "pa"
+  | "acceptance"
   | "doctor";
 
 export interface WorkbenchState {

@@ -54,6 +54,10 @@ export async function execute(store: Store, input: Record<string, unknown>) {
     fields(input, ["op"]);
     return store.adjustmentExecution();
   }
+  if (op === "deliveryAcceptance") {
+    fields(input, ["op"]);
+    return store.deliveryAcceptance();
+  }
   if (op === "projects") {
     fields(input, ["op"]);
     const { loadProjects, projectSummary } = await import("./projects.ts");
@@ -74,7 +78,9 @@ export async function execute(store: Store, input: Record<string, unknown>) {
     op === "unassignedTask" || op === "project" || op === "keyResult" ||
     op === "artifact" || op === "source" || op === "focusDelivery" ||
     op === "blocker" || op === "deliveryReceipt" || op === "orderUpdate" ||
-    op === "executionReceipt" || op === "writeInterface"
+    op === "executionReceipt" || op === "writeInterface" ||
+    op === "deliverable" || op === "deliverableCriterion" ||
+    op === "acceptanceToolReceipt"
   ) {
     return store.record(input);
   }

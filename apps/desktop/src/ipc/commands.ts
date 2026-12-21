@@ -2,6 +2,7 @@ import type {
   AdHubSummaryDto,
   BotCatalogDto,
   PaAdjustmentExecutionDto,
+  PaDeliveryAcceptanceDto,
   CheckpointsResponseDto,
   DesktopDbStatus,
   DesktopSkeletonStatus,
@@ -47,6 +48,7 @@ export const IPC_COMMAND_NAMES = [
   "pa_get_projects",
   "pa_get_operating_view",
   "pa_adjustment_execution",
+  "pa_delivery_acceptance",
   "pa_get_sync_status",
   "pa_goal_workspace",
   "pa_goal_draft",
@@ -84,6 +86,7 @@ export interface IpcCommandMap {
   pa_get_projects: { args: NoArgs; result: PaProjectsDto };
   pa_get_operating_view: { args: NoArgs; result: PaOperatingViewDto };
   pa_adjustment_execution: { args: NoArgs; result: PaAdjustmentExecutionDto };
+  pa_delivery_acceptance: { args: NoArgs; result: PaDeliveryAcceptanceDto };
   pa_get_sync_status: { args: NoArgs; result: PaSyncStatusDto };
   pa_goal_workspace: { args: NoArgs; result: PaGoalWorkspaceDto };
   pa_goal_draft: { args: PaGoalDraftArgs; result: PaGoalDraftResultDto };

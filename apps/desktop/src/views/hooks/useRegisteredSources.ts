@@ -5,6 +5,7 @@ import {
   desktopGetStatus,
   paGetAdjustmentExecution,
   paGetBrief,
+  paGetDeliveryAcceptance,
   paGetGoalWorkspace,
   paGetOperatingView,
   paGetProjects,
@@ -14,6 +15,7 @@ import {
   type DesktopSkeletonStatus,
   type PaAdjustmentExecutionDto,
   type PaBriefDto,
+  type PaDeliveryAcceptanceDto,
   type PaGoalWorkspaceDto,
   type PaOperatingViewDto,
   type PaProjectsDto,
@@ -78,6 +80,16 @@ export function usePaAdjustmentExecutionQuery(
   return useQuery({
     queryKey: globalQueryKey("pa-adjustment-execution"),
     queryFn: paGetAdjustmentExecution,
+    enabled,
+  });
+}
+
+export function usePaDeliveryAcceptanceQuery(
+  enabled: boolean,
+): UseQueryResult<PaDeliveryAcceptanceDto> {
+  return useQuery({
+    queryKey: globalQueryKey("pa-delivery-acceptance"),
+    queryFn: paGetDeliveryAcceptance,
     enabled,
   });
 }

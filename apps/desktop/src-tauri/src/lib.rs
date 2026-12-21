@@ -707,6 +707,18 @@ async fn pa_adjustment_execution(
 }
 
 #[tauri::command]
+async fn pa_delivery_acceptance(
+    _guard: MainWindowGuard,
+    host: State<'_, HostPaths>,
+) -> Result<Value, IpcCommandError> {
+    let client = host.pa_client();
+    client
+        .delivery_acceptance()
+        .await
+        .map_err(IpcCommandError::from_pa)
+}
+
+#[tauri::command]
 async fn pa_goal_draft(
     _guard: MainWindowGuard,
     host: State<'_, HostPaths>,
@@ -1116,6 +1128,8 @@ macro_rules! registered_ipc_handler {
             pa_get_operating_view,
             // KR1.6 read-only C2 three-state adjustment verification.
             pa_adjustment_execution,
+            // KR1.4 F1 read-only delivery acceptance page data.
+            pa_delivery_acceptance,
             // M2-04 read-only PA sync reconciliation snapshot.
             pa_get_sync_status,
             // A1/C1 goal revisions + direction adjustment: draft/preview/workspace
@@ -2083,7 +2097,7 @@ mod tests {
         let host = host_paths_fixture(directory.path());
         let app = mock_ipc_app(host);
         let other = mock_window(&app, "other");
-        let commands: [(&str, serde_json::Value); 25] = [
+        let commands: [(&str, serde_json::Value); 26] = [
             ("desktop_get_status", json!({})),
             ("desktop_window_hide", json!({})),
             ("desktop_app_quit", json!({})),
@@ -2092,6 +2106,7 @@ mod tests {
             ("pa_get_projects", json!({})),
             ("pa_get_operating_view", json!({})),
             ("pa_adjustment_execution", json!({})),
+            ("pa_delivery_acceptance", json!({})),
             ("pa_get_sync_status", json!({})),
             ("pa_goal_workspace", json!({})),
             (
@@ -2776,6 +2791,89 @@ exit /b !PHQ_EXIT_CODE!\r\n";
                     .expect("stdin")
                     .trim(),
                 "{\"op\":\"adjustmentExecution\"}"
+            );
+
+            let acceptance_item = |id: &str, title: &str, result: &str, label: &str, kind: &str| {
+                json!({
+                    "id": id, "title": title, "result": result, "label": label,
+                    "evidenceKind": kind, "evidenceOrigin": "synthetic",
+                    "detail": null, "reason": null, "source": "evidence"
+                })
+            };
+            let delivery = json!({
+                "schema": "pa-delivery-acceptance/v1",
+                "origin": "synthetic",
+                "deliverables": [{
+                    "id": "qualified-delivery",
+                    "title": "交付物 Bearer synthetic-delivery-secret",
+                    "owner": "worker-synthetic",
+                    "goalId": null,
+                    "origin": "synthetic",
+                    "artifact": {
+                        "ref": "pico-local-av-v1/manifest.json",
+                        "kind": "app_build",
+                        "summary": "合成交付物",
+                        "openable": true,
+                        "openMode": "read_only_locator",
+                        "reason": null,
+                        "readOnly": true
+                    },
+                    "verdict": "passed",
+                    "verdictLabel": "通过",
+                    "missingItems": [],
+                    "items": [
+                        acceptance_item("dev_complete", "开发完成", "passed", "通过", "dev_complete"),
+                        acceptance_item("offline_test", "离线测试", "passed", "通过", "offline_test"),
+                        acceptance_item("real_device", "真实设备验证", "passed", "通过", "real_device")
+                    ],
+                    "technical": {
+                        "verdict": "passed", "verdictLabel": "通过",
+                        "note": "技术结论由交付证据与逐条判定派生，不包含本人审美判断。"
+                    },
+                    "aesthetic": {
+                        "state": "pending_user", "label": "待用户判断", "decidedBy": null,
+                        "note": "审美判断由本人给出；技术结论不替代本人审美判断。"
+                    },
+                    "evidence": {
+                        "devComplete": "passed", "offlineTests": "passed",
+                        "realDeviceVerification": "passed", "onlyScreenshot": false
+                    },
+                    "recordedAt": "2026-12-21T00:00:00Z"
+                }],
+                "counts": {
+                    "deliverables": 1, "passed": 1, "rejected": 0, "pendingVerification": 0,
+                    "items": 3, "itemsPassed": 3, "itemsFailed": 0,
+                    "itemsPendingVerification": 0, "itemsPendingUser": 0,
+                    "itemsPlatformLimited": 0, "toolReceipts": 0,
+                    "toolReceiptsValid": 0, "toolReceiptsInvalid": 0
+                },
+                "toolEvidence": {
+                    "role": "tool_evidence",
+                    "countedAsProductAcceptance": false,
+                    "note": "工具证据不计入产品验收页。",
+                    "receipts": []
+                },
+                "exceptions": []
+            });
+            std::fs::write(root.join("stdout.txt"), delivery.to_string()).expect("delivery");
+            let delivery =
+                invoke_ipc(&window, "pa_delivery_acceptance", json!({})).expect("delivery view");
+            assert_eq!(delivery["schema"], "pa-delivery-acceptance/v1");
+            assert_eq!(delivery["counts"]["passed"], 1);
+            assert_eq!(delivery["deliverables"][0]["items"][0]["label"], "通过");
+            assert_eq!(
+                delivery["deliverables"][0]["aesthetic"]["state"],
+                "pending_user"
+            );
+            assert!(
+                !delivery.to_string().contains("synthetic-delivery-secret"),
+                "delivery acceptance secrets must be redacted at the IPC boundary"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("stdin.txt"))
+                    .expect("stdin")
+                    .trim(),
+                "{\"op\":\"deliveryAcceptance\"}"
             );
 
             let digest = "a".repeat(64);
