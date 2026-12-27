@@ -11,6 +11,10 @@
 1. **根控制面（纯文本治理骨架）**：提供可迁移、零框架绑定的 `AGENTS.md`、`GOALS.md`、`REGISTRY.md`、`BRIEFING_TEMPLATE.md`、离线契约校验（`scripts/verify_offline.py`、`scripts/check_pr.py`）与项目级 Agent Skills（`.agents/skills/`）。个人真实账本、每日决策单、私有账号映射与本地配置通过 `.gitignore` 严格排除在版本库之外。
 2. **独立应用工作区（`apps/`）**：承载可独立构建、测试与发版的应用包。当前核心应用为 **`apps/software-factory`（`@5102a/software-factory`）**——面向 AI 时代的声明式智能体软件工厂。
 
+## Personal Memory 记忆检索演练
+
+[Personal Memory](apps/personal-memory/README.md) 使用合成文档和任务交接记录演示 SAG2 父子检索、有效决策与历史追溯。支持本地 CLI 和只读 MCP stdio，不连接真实工作账号。
+
 ## Personal Agent 本地控制面
 
 [使用手册](apps/personal-agent/README.md) · [PA 迭代路线图](apps/personal-agent/docs/ROADMAP.md)
