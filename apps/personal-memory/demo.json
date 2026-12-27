@@ -1,0 +1,49 @@
+{
+  "project": "demo", "task": "release-17", "generation": 2,
+  "aliases": {"白杨工具": "白杨导出器"},
+  "documents": [
+    {
+      "id": "policy", "revision": 3, "source": "docx", "kind": "rule",
+      "title": "白杨导出器发布手册", "at": "2026-01-05T10:00:00+08:00",
+      "blocks": [
+        {"id":"chapter","level":1,"text":"发布管理"},
+        {"id":"scope","level":2,"text":"变更范围"},
+        {"id":"a","text":"白杨导出器正式发布需要负责人书面批准。"},
+        {"id":"b","text":"相同任务可以免除重复确认。"},
+        {"id":"c","text":"仅限本次批准仍有效且目标环境、变更内容和版本均未改变。否则重新申请。"},
+        {"id":"testing","level":2,"text":"测试数据"},
+        {"id":"d","text":"沙盒导出测试使用合成订单。"}
+      ]
+    },
+    {
+      "id": "old-cap", "revision": 1, "source": "agent", "kind": "decision",
+      "title": "首轮限额", "at": "2026-01-06T09:00:00+08:00",
+      "blocks": [{"id":"limit","text":"白杨导出器单次上限为 500 条。"}]
+    },
+    {
+      "id": "new-cap", "revision": 2, "source": "docx", "kind": "decision",
+      "supersedes":"old-cap", "title": "限额复核", "at": "2026-01-09T10:00:00+08:00",
+      "blocks": [{"id":"limit","text":"白杨导出器的单次导出上限改为 200 条，原限额作废。"}]
+    },
+    {
+      "id": "issue", "revision": 4, "source": "base", "kind": "event",
+      "title": "交付台账", "at":"2026-01-10T11:00:00+08:00",
+      "blocks": [{"id":"row-17","text":"白杨导出器延期，关联阻塞项为青藤批次校验。当前阶段为待复验。"}]
+    },
+    {
+      "id": "review", "revision": 1, "source": "docx", "kind": "knowledge",
+      "title": "依赖评审纪要", "at":"2026-01-10T12:00:00+08:00",
+      "blocks": [{"id":"reason","text":"青藤批次校验遇到上游字段缺失，需补齐批号后重新验收。"}]
+    },
+    {
+      "id": "other", "revision": 1, "source":"docx", "kind":"knowledge",
+      "title":"青石项目", "at":"2026-01-10T13:00:00+08:00",
+      "blocks":[{"id":"other-limit","text":"青石导出器单次导出上限为 800 条。"}]
+    },
+    {
+      "id":"handoff", "revision":1, "source":"handoff", "kind":"handoff",
+      "title":"任务交接", "at":"2026-01-10T14:00:00+08:00",
+      "blocks":[{"id":"next","text":"仅复核延期原因和限额，下一步核对复验结果。尚未获准发布。"}]
+    }
+  ]
+}
