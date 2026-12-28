@@ -143,7 +143,7 @@ jobs:
         run: (cd release-artifacts && sha256sum -c SHA256SUMS.txt)
 
       - name: Create GitHub Release with tarball, SBOM, and checksums
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ needs.build-and-verify.outputs.tag }}
           name: "@5102a/software-factory v${{ needs.build-and-verify.outputs.version }}"
