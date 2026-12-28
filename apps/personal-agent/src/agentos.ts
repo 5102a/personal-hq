@@ -83,6 +83,13 @@ export async function connectFactories(file: string, host: HostProfile) {
 
 export function projectCheck(file: string, factoryHome: string, project: string, role: FactoryRole,
     task: string, attempt: string, operation: Parameters<typeof checkAgentOs>[4]) {
+  const { p, binding } = projectBinding(file, factoryHome, project, role);
+  const receipt = checkAgentOs(binding, task, attempt, p.repo, operation);
+  return { project, factoryId: p.factoryId, role, task, ...receipt };
+}
+
+// Reuse the registered factory and repository identity for memory and execution.
+export function projectBinding(file: string, factoryHome: string, project: string, role: FactoryRole) {
   const p = loadProjects(file).projects.find(row => row.id === project);
   check(p && roles.includes(role), "unknown_route");
   const kernel = createFactoryKernel({ homeDir: factoryHome, autoSeedDefaultFactory: false });
@@ -91,6 +98,5 @@ export function projectCheck(file: string, factoryHome: string, project: string,
   const provider = config.providers[role];
   check(config.roles[role].primary === role && provider?.kind === "local-cli" &&
     provider.agentOs?.role === role, "unmanaged_role");
-  const receipt = checkAgentOs(provider.agentOs, task, attempt, p.repo, operation);
-  return { project, factoryId: p.factoryId, role, task, ...receipt };
+  return { p, binding: provider.agentOs };
 }
