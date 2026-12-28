@@ -14,16 +14,17 @@ type ProjectBinding = {
   runsDir: string;
   worktreesDir: string;
 };
-type OperatorProfile = {
+export type HostProfile = {
   binary: string;
   home?: string;
   app: string;
   factoryHome: string;
+  projects: Record<string, ProjectBinding>;
   roles: Record<FactoryRole, Pick<AgentOsBinding, "candidates" | "required">>;
 };
 const roles = ["planner", "builder", "reviewer"] as const;
 
-function prepareFactory(host: OperatorProfile, id: string, target: ProjectBinding) {
+function prepareFactory(host: HostProfile, id: string, target: ProjectBinding) {
   const { space, runsDir, worktreesDir } = target;
   check(isAbsolute(runsDir) && isAbsolute(worktreesDir) && runsDir !== worktreesDir, "invalid_directories");
   const providers = Object.fromEntries(roles.map(role => {
@@ -43,7 +44,7 @@ function prepareFactory(host: OperatorProfile, id: string, target: ProjectBindin
 }
 
 // Private operator setup. Re-running it never silently replaces an existing project's settings.
-export async function connectFactories(file: string, host: OperatorProfile, bindings: ReadonlyMap<string, ProjectBinding>) {
+export async function connectFactories(file: string, host: HostProfile) {
   const catalog = loadProjects(file);
   check(isAbsolute(host.factoryHome), "invalid_home");
   const kernel = createFactoryKernel({ homeDir: host.factoryHome, autoSeedDefaultFactory: false });
@@ -51,7 +52,7 @@ export async function connectFactories(file: string, host: OperatorProfile, bind
   const unique = new Set<string>();
   const rows = catalog.projects.map(p => {
     const id = p.factoryId;
-    const target = bindings.get(p.id);
+    const target = Object.hasOwn(host.projects, p.id) && host.projects[p.id];
     check(target && /^[a-z0-9][a-z0-9_-]{1,63}$/.test(id), "missing_binding");
     for (const v of ["id:" + id, "space:" + target.space, target.worktreesDir, target.runsDir]) {
       check(!unique.has(v), "duplicate_binding");
@@ -77,7 +78,7 @@ export async function connectFactories(file: string, host: OperatorProfile, bind
     }
     if (!known.has(id)) kernel.factories.register({ id, configPath });
   }
-  await registerProjects(kernel, catalog);
+  return registerProjects(kernel, catalog);
 }
 
 export function projectCheck(file: string, factoryHome: string, project: string, role: FactoryRole,
@@ -90,5 +91,6 @@ export function projectCheck(file: string, factoryHome: string, project: string,
   const provider = config.providers[role];
   check(config.roles[role].primary === role && provider?.kind === "local-cli" &&
     provider.agentOs?.role === role, "unmanaged_role");
-  return checkAgentOs(provider.agentOs, task, attempt, p.repo, operation);
+  const receipt = checkAgentOs(provider.agentOs, task, attempt, p.repo, operation);
+  return { project, factoryId: p.factoryId, role, task, ...receipt };
 }

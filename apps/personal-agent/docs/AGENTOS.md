@@ -1,13 +1,24 @@
 # Personal Agent 与 AgentOS
 
-## 操作者权限
+Personal Agent 维护项目目标、工单和审批，软件工厂负责各阶段的角色、交付格式和验收，AgentOS 根据本机登记和授权选择客户端并记录运行。原有独立工厂仍沿用自己的配置。
 
-操作者在受信任的私有目录准备项目目录表和主机配置。二者都应放在源码仓库外。
+## 首次接入
+
+先构建软件工厂，再通过 Node 的 TypeScript 入口加载 `src/agentos.ts`。操作者在受信任的私有目录准备项目目录表和主机配置。二者都应放在源码仓库外。
 
 - 项目目录表沿用 `pa-projects-v1`，每个仓库指定唯一的项目和工厂、固定基线提交、允许变更范围和检查清单。
+- 主机配置遵循 `HostProfile`，指定应用名、AgentOS 可执行文件的绝对路径、可选运行状态目录、工厂主目录、项目绑定和角色偏好。每个项目绑定单独的工作区标识、运行目录和工作树目录。
 - 每个角色按 `candidates` 顺序选择，可用 `required` 强制指定其中一个。候选列表仅表达偏好，授权由独立的 AgentOS 管理员配置决定。
 
-初始化可重复执行，已有配置不一致时停止。每个工厂以本机单轨运行，关闭共享池，启用三阶段审批，默认仅验证，保留工作树。自动初始化不会创建 AgentOS 授权、登录账号或派发模型任务。
+```ts
+import { connectFactories, projectCheck } from "./src/agentos.ts";
+
+await connectFactories(catalogFile, hostProfile);
+const route = projectCheck(catalogFile, hostProfile.factoryHome, "sample", "builder",
+  "example-task", "attempt-1", { operation: "plan" });
+```
+
+上例中的目录表路径和主机配置由本机操作者提供。初始化可重复执行，已有配置不一致时停止。每个工厂以本机单轨运行，关闭共享池，启用三阶段审批，默认仅验证，保留工作树。自动初始化不会创建 AgentOS 授权、登录账号或派发模型任务。
 
 ## 从预检到执行
 

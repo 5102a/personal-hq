@@ -17,7 +17,7 @@
 
 ## Personal Agent 本地控制面
 
-[使用手册](apps/personal-agent/README.md) · [PA 迭代路线图](apps/personal-agent/docs/ROADMAP.md)
+[使用手册](apps/personal-agent/README.md) · [AgentOS 本机适配](apps/personal-agent/docs/AGENTOS.md) · [PA 迭代路线图](apps/personal-agent/docs/ROADMAP.md)
 
 PA 把目标、任务依赖、决策来源、原委托和证据保存在本地 SQLite 中，供获授权的新会话接手。当前支持 SF 本地委托、ACP 隔离母带作业、AAP 本地页面核验和 AD 已知任务查询。[ACP 与 AAP 验收记录](apps/personal-agent/docs/DELEGATION-20261218.md)包含失联、重放及取消边界。
 
