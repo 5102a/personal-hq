@@ -1,5 +1,8 @@
 # Personal HQ
 
+> [!WARNING]
+> **停服与只读归档预告**：本项目拟自 `2026-12-29 (UTC+8)` 起停止维护，并计划转为只读归档（Archived / Read-only）。届时不再接受新功能、缺陷修复、依赖更新或安全补丁请求，仓库仅保留只读历史供查阅与隔离复现。详见 [SECURITY.md](SECURITY.md) 与 [SUPPORT.md](SUPPORT.md)。
+
 > 开源的 **Personal Super Agent 控制面骨架** 与 **多应用（Multi-App）AI 工程工作区**，内置首个独立应用 [`@5102a/software-factory`](apps/software-factory/README.md)（声明式智能体软件工厂）。
 
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -99,9 +102,9 @@ personal-hq/
 | [`workorder-authoring`](.agents/skills/workorder-authoring/SKILL.md) | 编写与审查声明式 WorkOrder、角色边界与 Holdout 盲测 | `references/spec-schema.md` |
 | [`oss-hygiene-check`](.agents/skills/oss-hygiene-check/SKILL.md) | 离线扫描个人路径、邮箱、凭据模式、许可证与打包清单 | `scripts/check_oss_hygiene.py` |
 
-## 参与贡献、安全与许可证
+## 维护状态、安全与许可证
 
-- **贡献指南**：请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [行为准则](CODE_OF_CONDUCT.md)。
-- **安全漏洞**：请勿在公开 Issue 披露漏洞，请按 [SECURITY.md](SECURITY.md) 通过 GitHub Private Vulnerability Reporting 私密提交。
-- **使用支持**：参见 [SUPPORT.md](SUPPORT.md) 与 [CHANGELOG.md](CHANGELOG.md)。
+- **停服与归档**：本项目拟自 `2026-12-29 (UTC+8)` 起停止维护并计划转为只读归档，届时不再受理新的贡献或 PR 提交；历史协作规范参见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [行为准则](CODE_OF_CONDUCT.md)。
+- **安全策略**：停服后的安全支持边界、既有私密报告安排、历史版本使用风险及本机私有数据/凭据处置要求，请阅读 [SECURITY.md](SECURITY.md)（请勿在公开渠道披露漏洞细节、个人信息、原始日志或凭据）。
+- **使用支持**：维护终止与只读查阅说明参见 [SUPPORT.md](SUPPORT.md)，历史变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 - **开源协议**：本项目采用 [Apache License 2.0](LICENSE) 发布，第三方依赖归属见 [NOTICE](NOTICE)。
