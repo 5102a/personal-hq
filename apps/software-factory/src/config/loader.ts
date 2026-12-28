@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import os from "node:os";
 import path from "node:path";
 import { parse as parseYaml } from "yaml";
+import { validBinding } from "../adapters/agentos.js";
 import { codexPatchConfigIssue } from "../profiles/compiler.js";
 import { importNativeAgentFile } from "../profiles/importer.js";
 import type {
@@ -182,6 +183,11 @@ function validateProviderEntry(
           (!Array.isArray(prov.extraArgs) || prov.extraArgs.length > 0)))) {
     issues.push({ path: `providers.${id}.claudeNativeSession`,
       message: "Expected a boolean for local-cli Claude; native sessions require factory-controlled flags (no extraArgs)" });
+  }
+  if (prov.agentOs !== undefined && (!validBinding(prov.agentOs) || prov.kind !== "local-cli" ||
+      prov.preset !== "codex" || prov.codexBuildMode !== "patch" ||
+      ["env","command","args","extraArgs","model","reasoningEffort","claudeNativeSession"].some(k => prov[k] !== undefined))) {
+    issues.push({ path: `providers.${id}.agentOs`, message: "Invalid AgentOS binding or native override" });
   }
   const patchIssue = codexPatchConfigIssue(prov);
   if (patchIssue) {

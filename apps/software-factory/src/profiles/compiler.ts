@@ -47,7 +47,7 @@ function mapClaudeTools(canonicalTools: string[], mcpServers: string[]): string[
   return Array.from(out);
 }
 
-function buildDeveloperInstructions(role: ResolvedRoleContext): string {
+export function buildDeveloperInstructions(role: ResolvedRoleContext): string {
   const lines: string[] = [];
   if (role.persona) {
     lines.push(`Role: ${role.persona.title} (${role.roleName})`);

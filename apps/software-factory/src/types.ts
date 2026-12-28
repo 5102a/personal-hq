@@ -446,6 +446,7 @@ export interface SharedCapabilityConfig {
 export type LocalCliPreset = "agy" | "codex" | "claude" | "custom";
 
 export interface LocalCliProviderConfig {
+  agentOs?: import("./adapters/agentos.js").AgentOsBinding;
   kind: "local-cli";
   preset: LocalCliPreset;
   /** Optional explicit executable override (defaults to preset binary name). */

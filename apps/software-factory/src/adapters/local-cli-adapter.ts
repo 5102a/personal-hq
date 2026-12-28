@@ -12,7 +12,8 @@ import { oneShotHarness } from "./harness.js";
 import { claudeSessionHarness, readClaudeTurn, type ClaudeTurn, type RestoredClaudeTurn } from "./claude-session.js";
 import { tracedExec, tracedPatch } from "./trace.js";
 import { evaluateScope, matchesAnyGlob } from "../workspace/scope.js";
-import { compileRoleForLocalCli, type CompiledStage } from "../profiles/compiler.js";
+import { agencyRoles, agentOsInvocation } from "./agentos.js";
+import { buildDeveloperInstructions, type CompiledCliInvocation, compileRoleForLocalCli, type CompiledStage } from "../profiles/compiler.js";
 import type {
   BuildOutcome,
   ExecutionPlan,
@@ -188,7 +189,17 @@ export class LocalCliAdapter implements AgentAdapter {
     turn?: ClaudeTurn
   ): Promise<{ text: string; durationMs: number; logFile: string; mappings: string[] }> {
     const artifactsDir = path.join(runtime.readOnlyScratch ?? runtime.runDir, "compiled-profiles");
-    const compiled = compileRoleForLocalCli({
+    const managed = this.config.agentOs;
+    if (managed && (managed.role !== agencyRoles[stage] || turn || this.config.preset !== "codex" ||
+        this.config.codexBuildMode !== "patch" || execution?.model || execution?.reasoningEffort)) {
+      throw new Error("incompatible_agentos_role");
+    }
+    const callSpec = managed ? agentOsInvocation(managed, runtime.runId, logName, runtime.worktreePath,
+      { operation: "prompt", prompt: buildDeveloperInstructions(role) + "\n\n" + prompt }) : undefined;
+    const compiled: CompiledCliInvocation = callSpec ? {
+      target: "custom", command: callSpec.command, args: callSpec.args, stdinPrompt: true,
+      generatedArtifacts: [], appliedMappings: ["agentos:v1", "request:" + callSpec.request],
+    } : compileRoleForLocalCli({
       provider: this.config,
       role,
       stage,
@@ -203,17 +214,17 @@ export class LocalCliAdapter implements AgentAdapter {
       compiled.args[compiled.args.indexOf("-o") + 1] = next;
       compiled.outputFilePath = next;
     }
-    const args = compiled.args.map((a) =>
+    const args = callSpec?.args ?? compiled.args.map((a) =>
       a.replace(/\{\{(prompt|worktree)\}\}/g, (_, key) => key === "prompt" ? prompt : runtime.worktreePath)
     );
     if (turn) args.push("--output-format", "json", turn.resume ? "--resume" : "--session-id", turn.id);
-    const stdin = compiled.stdinPrompt ? prompt : undefined;
+    const stdin = callSpec?.stdin ?? (compiled.stdinPrompt ? prompt : undefined);
 
     const outStage = stage === "review" ? "verify" : stage;
     let streamedAny = false;
     const { result, call } = await tracedExec({
       runtime, stage: outStage, providerId: this.providerId, role: role.roleName,
-      codex: this.config.preset === "codex",
+      codex: !managed && this.config.preset === "codex",
       model: this.config.preset === "custom" ? undefined : execution?.model?.trim() || this.config.model,
     }, "local-cli", prompt, {
       command: compiled.command,
@@ -259,7 +270,7 @@ export class LocalCliAdapter implements AgentAdapter {
         throw new Error("Native Claude invocation did not complete: " + reason);
       }
       const patch = stage === "build" && this.config.codexBuildMode === "patch";
-      let extracted = turn ? readClaudeTurn(result.stdout, turn.id) : patch ? "" : result.stdout;
+      let extracted = turn ? readClaudeTurn(result.stdout, turn.id) : patch && !managed ? "" : result.stdout;
       if (compiled.outputFilePath && result.exitCode === 0) {
         const output = fs.lstatSync(compiled.outputFilePath, { throwIfNoEntry: false });
         if (!output?.isFile() || output.nlink !== 1 || output.size > 16 * 1024 * 1024) {
