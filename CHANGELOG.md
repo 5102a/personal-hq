@@ -10,6 +10,7 @@ for publishable packages such as `@5102a/software-factory`.
 
 ### Added
 
+- Opt-in AgentOS bindings for local Software Factory providers. The root and `/sdk` exports now include `managedProvider`, `checkAgentOs`, `AgentOsBinding` and `FactoryRole`.
 - Personal Memory with local snapshot search, task handoff, a read-only Persona adapter and synthetic CLI and MCP examples.
 - Software Factory P0–P5 roadmap, offline paired benchmark and PA delegation contract with synthetic fixtures.
 - Restricted PA delegation for isolated ACP audio mastering and AAP loopback browser checks, with durable operation identity, cancellation and evidence recovery.

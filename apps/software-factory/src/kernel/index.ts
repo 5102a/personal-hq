@@ -561,3 +561,4 @@ export {
   type SetPolicyModeServiceOptions,
   type WorkflowAdviceServiceOptions,
 } from "../optimization/service.js";
+export { managedProvider, checkAgentOs, type AgentOsBinding, type FactoryRole } from "../adapters/agentos.js";

@@ -137,6 +137,16 @@ const session = await kernel.sessions.start({
 });
 ```
 
+### 可选的 AgentOS 本机绑定
+
+根入口 `@5102a/software-factory` 与 `/sdk` 同时导出 `managedProvider`、`checkAgentOs` 和类型 `AgentOsBinding`、`FactoryRole`。此增量须配套构建，不能仅凭版本号推断安装包已支持。原有工厂无需修改。
+
+- `managedProvider(binding)` 为 `local-only` 工厂生成 `local-cli` 配置。绑定指定绝对路径 `binary`、可选绝对路径 `home`、`app`、`space`、`role` 和 1 至 5 个不重复的 `candidates`。可选的 `required` 必须在其中。按阶段分别绑定 `planner`、`builder`、`reviewer`。
+- 配置中的 `agentOs` 要求 `preset: codex` 与 `codexBuildMode: patch`，由工厂校验补丁。禁止叠加命令、参数、环境、模型、推理强度和 Claude 原生会话覆盖。使用支持该字段的工厂加载配置，旧版本可能按普通预设执行。
+- `checkAgentOs(binding, task, attempt, cwd, op)` 同步启动已绑定的 AgentOS。使用绝对工作目录。`{ operation: "plan" }` 查询计划，`probe` 启动版本探测，`{ operation: "run", tool }` **执行**已获授权的固定工具。此入口拒绝 `prompt`。更换输入或工具须更换尝试标识。返回包含 `agent`、`request`、`status` 和可选运行标识的回执，失败时抛错。
+
+客户端选择与授权由操作者在 AgentOS 侧控制。绑定和预检不会授予权限，也不能替代工厂审批或隔离评审。
+
 ## 运行追踪与历史回放
 
 一次运行对应一条 Trace。恢复暂停的运行会沿用它。重新运行会执行新的任务并生成独立记录，可用 `sf run` 的 `--previous-run <run-id>` 或 SDK 启动参数 `previousRunId` 显式关联同一配置、工厂、项目、需求和工单下的上次运行。这里的回放按事件序号重建某次运行当时可见的状态，不调用模型、执行工具、重新审批或重发外部操作。要验证候选流程能否解释一组历史案例，见[存量项目接入与历史回放](#存量项目接入与历史回放)。
