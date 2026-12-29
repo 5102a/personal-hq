@@ -10,6 +10,7 @@ for publishable packages such as `@5102a/software-factory`.
 
 ### Added
 
+- Installable Personal Memory CLI and portable Skill with date-aware, source-linked excerpts shared by CLI and MCP clients.
 - Personal Memory with local snapshot search, task handoff, a read-only Persona adapter and synthetic CLI and MCP examples.
 - Software Factory P0–P5 roadmap, offline paired benchmark and PA delegation contract with synthetic fixtures.
 - Restricted PA delegation for isolated ACP audio mastering and AAP loopback browser checks, with durable operation identity, cancellation and evidence recovery.

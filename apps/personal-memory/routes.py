@@ -5,6 +5,8 @@ from collections import defaultdict
 from datetime import date, timedelta
 from itertools import islice
 
+from compact import CLOCK, CORRECTION, DAY, matches, message_times, record_label
+from compact import terms as tokens
 from evidence import clause_groups
 from relations import Relations
 from snapshot import MemoryErrorCode
@@ -18,6 +20,13 @@ _ENTITY = re.compile(
     r"(?<![\w./-])[a-zA-Z][a-zA-Z0-9_.-]{3,}(?![a-zA-Z0-9_.-])", re.ASCII
 )
 _SPEAKER = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d (.+)$")
+_DOCUMENT = re.compile(
+    r"文档|复盘|日报|周报|汇总|纪要|手册|台账|母版|修订号|章节|附录|索引|\brev\s*\d+",
+    re.IGNORECASE,
+)
+_CONVERSATION = re.compile(
+    r"群里|群内|原话|对话|回复|消息|聊天|当时说|发言|讨论|\bpost\b", re.IGNORECASE
+)
 
 
 def cutoff(text):
@@ -29,6 +38,23 @@ def cutoff(text):
             raise MemoryErrorCode("INVALID_ARGUMENT") from exc
 
 
+def cutoff_minute(text):
+    day = _CUTOFF.search(text)
+    if day:
+        clock = CLOCK.match(text[day.end() :].lstrip("日 T"))
+        if clock:
+            return int(clock[1]), int(clock[2])
+
+
+def after_cutoff(doc, day, minute):
+    if not day:
+        return False
+    at = doc.at
+    return at.date() > day or (
+        at.date() == day and minute is not None and (at.hour, at.minute) > minute
+    )
+
+
 class Channels:
     def __init__(self, index, parents, docs, owners):
         self.rows = index.rows
@@ -37,11 +63,31 @@ class Channels:
         self.owners = owners
         self.relations = Relations(self.rows, parents)
         self.first = {}
+        self.by_day = defaultdict(list)
+        self.records = {}
+        self.record_sections = defaultdict(list)
+        self.nearby = defaultdict(list)
+        threads = defaultdict(list)
         self.boundaries = defaultdict(list)
         previous = None
         self.entities = defaultdict(list)
         for key, row in self.rows.items():
-            self.first.setdefault(self.doc(key).id, key)
+            doc = self.doc(key)
+            if doc.source == "base":
+                if doc.id not in self.first:
+                    label = record_label(doc)
+                    if label:
+                        self.records[doc.id] = tokens(label)
+                if doc.id in self.records:
+                    self.record_sections[doc.id].append(key)
+            if (
+                doc.id not in self.first
+                and doc.kind == "event"
+                and doc.source == "agent"
+            ):
+                self.by_day[doc.at.month, doc.at.day].append(key)
+                threads[owners[doc.id], doc.origin].append(key)
+            self.first.setdefault(doc.id, key)
             parent = parents[row["source_id"]]
             if previous and previous[0] == parent[0] and previous != parent:
                 self.boundaries[previous].append(key)
@@ -50,16 +96,130 @@ class Channels:
             for word in dict.fromkeys(_ENTITY.findall(row["content"])):
                 if len(self.entities[word.casefold()]) < 9:
                     self.entities[word.casefold()].append(key)
+        for keys in threads.values():
+            keys.sort(key=lambda k: self.doc(k).at)
+            for i, key in enumerate(keys):
+                for other in keys[i + 1 : i + 4]:
+                    if self.doc(other).at - self.doc(key).at > timedelta(minutes=4):
+                        break
+                    self.nearby[key].append(other)
+                    self.nearby[other].append(key)
 
     def doc(self, key):
         return self.docs[self.parents[self.rows[key]["source_id"]][0]]
+
+    def record_hits(self, text):
+        """Gather fields for matching objects even when headings are far away."""
+        wanted = tokens(CLOCK.sub(" ", DAY.sub(" ", text)))
+        day = cutoff(text)
+        minute = cutoff_minute(text)
+        subjects = []
+        for name, subject in self.records.items():
+            if after_cutoff(self.docs[name], day, minute):
+                continue
+            shared = subject & wanted
+            if len(shared) >= 2 or any(t.isascii() and len(t) >= 4 for t in shared):
+                subjects.append((len(shared), name))
+        keys = []
+        for _, name in sorted(subjects, reverse=True)[:4]:
+            fields = wanted - self.records[name]
+            keys.extend(
+                sorted(
+                    self.record_sections[name],
+                    key=lambda k: -len(fields & tokens(self.rows[k]["content"])),
+                )[:4]
+            )
+        return keys
+
+    def dialogue(self, query, seeds, visible):
+        """Add time and conversation evidence before the lexical shortlist is cut."""
+        days, minutes = message_times(query)
+        if not minutes and not _CONVERSATION.search(query):
+            # Keep document candidates in lexical order when a date is a report date.
+            if _DOCUMENT.search(query) and any(
+                self.doc(k).kind == "knowledge" or self.doc(k).source == "base"
+                for k in seeds[:8]
+            ):
+                return {}
+            if not days and not any(self.doc(k).kind == "event" for k in seeds[:4]):
+                return {}
+        wanted = tokens(CLOCK.sub(" ", DAY.sub(" ", query)))
+        weights = {}
+        current = re.search("最新|最终|现在|现行|最后|改口|更正", query)
+
+        def content(k):
+            return self.rows[k]["content"]
+
+        overlaps = {}
+
+        def overlap(k):
+            if k not in overlaps:
+                overlaps[k] = len(wanted & tokens(content(k)))
+            return overlaps[k]
+
+        for i, day in enumerate(days):
+            end = days[i + 1].start() if i + 1 < len(days) else len(query)
+            clocks = (
+                minutes if len(days) == 1 else message_times(query[day.end() : end])[1]
+            )
+            for key in self.by_day[int(day[2]), int(day[3])]:
+                at = self.doc(key).at
+                if not matches(day, at.date()) or not visible(key):
+                    continue
+                if (at.hour, at.minute) in clocks:
+                    weights[key] = 75
+                elif overlap(key) >= 2:
+                    weights.setdefault(key, 13)
+
+        for key in seeds[:8]:
+            first = self.first[self.doc(key).id]
+            doc = self.doc(first)
+            if doc.kind != "event" or doc.source != "agent" or not visible(first):
+                continue
+            if not days and (doc.at.hour, doc.at.minute) in minutes and overlap(key):
+                weights[first] = 45
+            elif first in self.nearby and overlap(key) >= 2:
+                weights.setdefault(first, 0)
+
+        # Preserve separate, timestamped references. Never merge a later reply
+        # into the message whose wording the user asked about.
+        def priority(k):
+            return weights[k], overlap(k), self.doc(k).at if current else 0
+
+        anchors = sorted(weights, key=priority, reverse=True)
+        for key in anchors[:4]:
+            for other in self.nearby.get(key, ()):
+                if not visible(other):
+                    continue
+                text = content(other).strip()
+                later = self.doc(other).at > self.doc(key).at
+                correction = later and CORRECTION.search(text)
+                continuation = re.match(r"^(?:更正|纠正|不对|改为|改成|撤回)", text)
+                if not overlap(other) and not (
+                    correction and (self.doc(key).origin or continuation)
+                ):
+                    continue
+                if correction:
+                    bonus = 32 if current and not minutes else 19
+                else:
+                    bonus = 9
+                weights[other] = max(weights.get(other, 0), bonus)
+        # Zero-weight anchors help locate replies but must not displace direct hits.
+        return {
+            k: weights[k]
+            for k in sorted(weights, key=priority, reverse=True)[:12]
+            if weights[k]
+        }
 
     def neighbors(self, refs):
         if not refs:
             return []
         ids = [ref.split(":")[1] for ref in refs]
         last = self.docs[ids[-1]]
-        if last.kind != "event":
+        if last.source == "base":
+            # Neighboring table records may belong to entirely different objects.
+            return self.record_sections.get(last.id, [])
+        if last.kind != "event" or last.source != "agent":
             return []
         speaker = _SPEAKER.match(last.title)
         found = []
@@ -109,10 +269,12 @@ class Channels:
         original=None,
         anchors=(),
         origins=(),
+        records=(),
     ):
         text = request.query
         historical = bool(_HISTORY.search(text))
         until = cutoff(text)
+        minute = cutoff_minute(text)
 
         def normalized(value):
             return re.sub(r"<[^>]*>|[\s?？。！!]+", "", value).casefold()
@@ -121,7 +283,7 @@ class Channels:
 
         def visible(k):
             doc = self.doc(k)
-            if until and doc.at.date() > until:
+            if after_cutoff(doc, until, minute):
                 return False
             # Quoted prompts in an imported conversation are not independent evidence.
             return (
@@ -262,6 +424,19 @@ class Channels:
                 ranked[:8] + primary + list(chain)[:6] + semantic[:4] + ranked
             )
         )[:limit]
+        dialogue = {}
+        if request.mode == "fast" and request.compact:
+            dialogue = self.dialogue(original or text, raw, visible)
+            if dialogue or records:
+                # Preserve the leading non-chat candidates before truncation.
+                first = [k for k, weight in dialogue.items() if weight >= 45]
+                fields = unique(k for k in records if visible(k) and not expired(k))
+                fields = unique(
+                    [k for k in context if self.doc(k).source == "base"] + fields
+                )
+                order = list(
+                    dict.fromkeys([*first, *order[:8], *fields, *dialogue, *order])
+                )[:limit]
         priority = {parent(k): i + 1 for i, k in enumerate(primary)}
         metrics["routes"] = {
             "direct": len(raw),
@@ -285,6 +460,7 @@ class Channels:
                 "hop": chain.get(k, 0),
                 "_support": priority.get(parent(k)),
                 "_expired": expired(k),
+                "_dialogue_weight": dialogue.get(k, 0),
             }
             for k in order
         ]
@@ -293,7 +469,10 @@ class Channels:
 def preserve(items, rows, metrics):
     support = {}
     outdated = set()
+    dialogue = {}
     for row in rows:
+        if row.get("_dialogue_weight"):
+            dialogue[row["source_id"]] = row["_dialogue_weight"]
         if row.get("_support"):
             support[row["source_id"]] = row["_support"]
         if row.get("_expired"):
@@ -302,6 +481,9 @@ def preserve(items, rows, metrics):
     def key(item):
         return item["document"] + ":" + item["block"]
 
+    for item in items:
+        if key(item) in dialogue:
+            item["_dialogue_weight"] = dialogue[key(item)]
     if outdated:
         items.sort(key=lambda i: key(i) in outdated)
         for item in items:

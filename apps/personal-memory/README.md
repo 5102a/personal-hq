@@ -1,8 +1,111 @@
-# Personal Memory · 上下文指代消解与任务续接
+# Personal Memory
 
-在单个项目与任务的合成快照上，用 SQLite 和 SAG2 查证据，按同一版本的原始块恢复完整父章节。默认用 D1-3B 评分 256 个候选段落，再用 Nemotron 8B 对前 32 个不同父章节的代表段落复排。CLI 与 MCP 使用同一查询逻辑，返回材料和出处，最终回答由调用端核对。
+独立的本地记忆服务。CLI 和 MCP 共用同一个检索、权限校验和版本回读实现。Skill 告诉 Agent 何时检索、何时补查和如何引用证据。安装不改动其他 Agent 的配置，不创建后台进程，不上传语料。包内仅含合成示例，不包含模型权重。
 
-**边界**　当前适合本人在隔离环境演练。没有接入工作文档、原生记忆或用户登录态，无云端模型回退。每份快照只允许一种受众。项目、任务匹配只能防止串读，不能验证实际提问人，也不能阻止同一系统账号直接打开数据库。未经身份隔离和授权，不要导入个人或业务资料，也不要把设备执行入口分享给其他成员。
+## 安装与首次使用
+
+在 macOS 或 Linux 使用 Python 3.11+。在源码目录运行 `uv tool install --python 3.11 .`，或将最后的点换成本地 wheel 文件的路径。也可以在独立的虚拟环境中执行 `python -m pip install .`。用 `command -v memory` 获取 MCP 所需的绝对路径。构建离线分发包用 `uv build`，离线安装还需准备依赖。
+
+```sh
+umask 077
+work="$(mktemp -d)"
+home="$work/demo"
+memory demo --home "$home"
+memory context --home "$home" --project demo --task release-17
+memory search '白杨导出器单次上限是多少？' --project demo --task release-17 --home "$home" --mode fast --compact
+memory decisions --home "$home" --project demo --task release-17
+memory timeline --home "$home" --project demo --task release-17
+```
+
+demo 仅创建新目录。当前上限应为 200 条，历史时间线保留被替代的 500 条。用 `memory read "$ref" --home "$home" --project demo --task release-17` 回读命中的完整章节。自己的数据用 `memory import --home "$new_home" < snapshot.json`，字段参考包内 demo.json。导入是一份全量替换，用新目录演练，后续增量更新用 patch。JSON 输入按标准输入传入，避免将敏感查询、笔记放进进程参数。原有 `python pm.py` 命令和标准输入格式继续支持。
+
+## 自动加载、按需补查与进度交接（P7–P12）
+
+在上面的 demo 目录创建完成后，选用已登录的本机 Codex 或 Claude Code。每次 `run` 启动一个新的前台问答会话，标准输入是问题。它会向所选模型发送任务背景、问题和实际读到的片段，请先确认该模型有权处理这些数据。
+
+```sh
+printf '%s\n' '现在单次最多能导出多少条？' |
+  memory run --agent codex --home "$home" --project demo --task release-17
+memory pending --home "$home" --project demo --task release-17
+# 按下文的 review 流程核对并批准需要交接的进度后，再由另一端接手。
+printf '%s\n' '上次确认了什么，还要核对什么？' |
+  memory run --agent claude --home "$home" --project demo --task release-17
+```
+
+- 启动时自动带入该范围的有效规则、决策和已批准交接。交接存在冲突时停止。知识按需检索，提问无需指定工具。
+- 默认提供同一任务库的只读检索。也可加 `--knowledge /absolute/path/to/trusted-helper`，由操作者选定另一个受信任的程序，以 `helper mcp` 启动。该程序须自行绑定允许访问的知识库、校验权限，只提供 `memory_search` 和 `memory_read`。任务进度仍存入原任务库。
+- 单独运行 `memory mcp --home "$home" --project demo --task release-17` 可使用同样的限定范围接口。检索采用 fast 和 compact，默认 6 条，最多 10 条。同一会话再次返回相同片段时，仅列出 `previously_returned_refs`，仍可显式回读。新会话独立计数。
+- 成功回答自动生成待审交接，进度取最终回答前 1,600 字符，沿用既有目标和约束。检查 JSON 中的 `handoff`，审核后才可跨会话恢复。报错或快照变化时检查状态，即使已有回答也可能未保存。不要把回答当成实际执行凭证。
+- 只对通过该入口启动的会话生效。它不安装全局钩子，也不会替你禁用 Codex 已配置的其他 MCP。需要隔离时使用专用宿主配置和空工作目录。Claude Code 在此入口只启用指定的只读工具。
+
+P8 在限定范围的 MCP 回包中增加 `next_step`。宿主对照用户问题检查事实、日期和适用范围是否齐全，已有充分证据时直接回答。只有关键事实仍缺失、上下文被截断或存在冲突时才定向补查。相同引用、版本和元数据下，已返回的完整连续行也可复用。显式回读始终返回原文。
+
+同一会话连续两次没有新片段或重复回读时，服务建议停止，收到拒绝或会话额度耗尽也提示不要重试。它不会阻断后续独立问题，新的证据会重置计数。停止建议由宿主模型执行，不保证调用次数。使用独立的 `--knowledge` 程序时，需同步升级该程序所调用的 MCP 服务，才能获得上述行为。
+
+P9 在 `memory run --agent codex` 的单次配置中将选定的 `work` 服务标为 `required`。Codex 会在首轮前等待连接。限定范围的 MCP 服务在初始化时声明资料范围和两个只读工具，静态资源列表仍可为空。连接不触发检索，不发送知识正文，是否搜索由模型决定。Claude Code 仍使用原有连接方式，能读取相同的服务说明。
+
+启动前请检查工作库已解锁且服务可用。若必需服务启动失败，Codex 本轮会报错，不能继续无库回答。冷启动耗时计入首轮等待时间。已有进度审核、权限检查和 P8 的补查规则保持不变。
+
+### 对话时间与历史更正（P10）
+
+工作库使用多分片集合（collection）的 `fast` 和 `compact` 检索时，可以按消息记录的本地时间查找。例如“1 月 4 日 09:12 园区接驳车从哪里出发”侧重当时的原文，“园区接驳车最终从哪里出发”侧重更正后的记录。指定完整截止时点时，可写“截至2026年1月4日 09:12”。该形式把同一记录日截止分钟之后的材料排除在外。只给时分时，检索依赖主题词先找到候选。
+
+检索会补充同一分片和来源、前后各最多三条且相距四分钟以内的相关消息。每条保留独立引用，可以核对前后版本。相邻时间和更正词是排序线索，不能证明某条消息必然取代另一条。确认历史结论时仍应核对日期、适用对象和实际授权。模型没在查询中保留时点、来源缺时间、讨论跨分片或跨较长时间时，精确命中和相邻补全都有局限。
+
+### 文档和补查（P11）
+
+集合快速精简检索遇到复盘、手册、修订号等文档线索，且前列已有知识记录时，优先保留原检索顺序。明确提到对话或具体时分时仍会补充对话候选。未命中时分的对话候选排在前八个直接候选之后，再统一精排。引用权限和时间截止条件不变。
+
+`memory run` 使用 Claude Code 时附加一条有条件的查阅建议。若决定查资料，先合并问题并等待结果，只有明确遗漏或冲突才补查。没有新增证据就说明未知。建议不会主动发起检索，也不强行截断工具调用。直接使用 MCP 时，收到第二份及后续有效结果会提示合并已有证据。
+
+### P12 文档与台账
+
+集合使用 `fast` 与 `compact` 时，同一请求并行取得词法候选和台账对象候选，再合并时间、上下文等线索。Base 以一条记录对应一份文档为前提。精简标题保留可唯一识别的名称、编号和章节路径，字段原文仍按所属章节分别引用。Markdown 表格在预算内带回表头。对比不同事项应分别核对记录标题，不能从同名表的其他行推断归属。原文缺少标识或有多个名称时，不猜测对象。
+
+查日报时区分标题日和覆盖日。查原始时间先核对带时分的消息，时间范围起点不能代替事件时间。问初版或更正前的内容时，仍需核对历史版本与后来的修改。补查同一条记录时可在 `context_refs` 传入已返回的引用和缺失字段，截止时点与访问范围校验照常执行。仅对快速精简查询开头的少量查阅用语做归一，日期、否定、对象、引用和版本均保留。重复命中仍受当前快照及权限限制。宿主收到的查阅提示只用于辅助判断，核对完整性后自行决定是否继续。
+
+升级可在独立的 Python 3.11 虚拟环境安装 0.12.0 wheel，先对合成示例验证 CLI、MCP 和 Skill，再把宿主命令切到新环境。无需迁移既有快照。回退时将宿主命令改回旧环境并重新建立会话，旧会话的临时引用不跨环境复用。
+
+## Agent 接入
+
+将以下配置放入宿主支持的 stdio MCP 配置中。替换两个绝对路径，服务固定到该受众的专用快照。不同宿主的配置文件格式可能不同。
+
+```json
+{
+  "mcpServers": {
+    "personal-memory": {
+      "command": "/absolute/path/to/memory",
+      "args": ["mcp", "--home", "/absolute/path/to/demo"]
+    }
+  }
+}
+```
+
+| CLI | MCP | 用法 |
+|---|---|---|
+| context | memory_context | 加载当前任务、约束和交接 |
+| search | memory_search | 检索，支持紧凑摘录 |
+| read | memory_read | 以同一版本的 ref 回读证据 |
+| decisions | memory_decisions | 当前生效决策 |
+| timeline | memory_timeline | 追溯历史与冲突 |
+| propose / remember、handoff、capture、feedback | memory_propose、memory_handoff、memory_capture、memory_feedback | 共享服务按凭据开放，写入候选需审核 |
+
+在连接的 Agent 中调用 `memory_search`，或将相同参数交给 CLI。
+
+```sh
+echo '{"project":"demo","task":"release-17","query":"白杨导出器单次上限是多少？","mode":"fast","compact":true}' | memory search --home "$home"
+```
+
+- 单任务 `--home` 公开五个只读工具。跨索引 `--collection` 只开放 search、read，task 为 collection。共享服务 `--service` 按授权限制项目、任务和受众，客户端还要配置独立的 `--credential`。不要把目录选择权或凭据交给模型。
+- 执行 `memory skill` 输出通用 SKILL.md。复制到宿主指定的独立技能目录，例如在空测试项目执行 `mkdir -p .agents/skills/personal-memory && memory skill > .agents/skills/personal-memory/SKILL.md`。保留已有 Skill，避免覆盖。宿主还需提供 MCP 或受限 CLI 和合法的 project、task。只有 Skill 无法连接数据库。应用不会自动拦截对话。
+- `memory remember '首轮只导出摘要' --topic export --category decision --origin demo-agent --project demo --task release-17 --home "$home"` 是 propose 的简写。仅进入待审核队列。操作员用 pending 和 review 管理候选，MCP 不提供审批能力。其他写入沿用下文的标准输入 JSON 协议。
+- 发现范围不符、版本失效或冲突，按 error 或 gaps 处理。单用户进程可以读取同账号下的其他文件。不要把不受信任的 Agent 放在同一系统账户下。
+
+### 紧凑检索
+
+传 `--compact` 或 `compact=true` 启用从 P4 提取的通用逻辑。已获准的候选章节按关键词稀有度、日期、字段、版本更正和邻近上下文重排。保留来源、版本和 ref，去重后根据问题复杂度分配 1,290 至 2,110 个字符。metrics.excerpt_chars 包含标题、日期和正文，引用、元数据和 JSON 不计入字符上限。紧凑模式仅返回最终结果，不发送未压缩的渐进预览，最多另给三个 more_refs。需要完整依据时回读 ref，常规模式仍恢复整章。
+
+`coverage_date` 只取知识文档开头明确标注的单日覆盖日期，支持“覆盖范围”“覆盖时间”“覆盖区间”和“覆盖 + 日期”。不要把标题日期自动减一天。该信息只用于选择及解释证据，不能替代正文的具体事件日期。没有评分模型时用 fast，其他模式可能返回 partial。下文为源码、模型和运维说明。
 
 ## 运行合成示例
 
@@ -175,7 +278,7 @@ PM_TEST_SOCKET="$PM_SOCKET" "$python_bin" -B -m unittest -v
 
 ## v3.0 · 多客户端只读服务
 
-原来的 `--home`、默认 recall、四档与 Auto 保持兼容。新增 Linux 常驻进程 `pm.py daemon`，每个客户端通过自己的 stdio MCP 或 CLI 连接同一私有 Unix Socket。Mac 可用 SSH 启动 Linux 上的受限 stdio 命令。服务不监听 TCP，不修改宿主配置，也不提供记忆写入工具。
+原来的 `--home`、默认 recall、四档与 Auto 保持兼容。新增 Linux 常驻进程 `pm.py daemon`，每个客户端通过自己的 stdio MCP 或 CLI 连接同一私有 Unix Socket。Mac 可用 SSH 启动 Linux 上的受限 stdio 命令。服务不监听 TCP，不修改宿主配置。默认只读，额外工具见下文授权配置。
 
 ### 信任边界
 
@@ -237,7 +340,7 @@ upsert 为完整文档，remove 为明确要撤销的 ID。仅 patch 保留未�
 
 ### 宿主接入
 
-Codex、Claude Code 和 agy 使用各自的 stdio 启动器和独立凭据。[宿主使用说明](skill/personal-memory/SKILL.md) 限定合成任务。配对设备的启动器和授权配置由使用者在仓库外单独维护。不能确认原始用户与结果去向时停止。只允许向可信账户下的专用启动器发放凭据。拥有同账户任意命令权限的程序可以绕过应用层隔离。
+Codex、Claude Code 和 agy 使用各自的 stdio 启动器和独立凭据。[宿主使用说明](skill/personal-memory/SKILL.md) 随分发包提供。配对设备的启动器和授权配置由使用者在仓库外单独维护。不能确认原始用户与结果去向时停止。只允许向可信账户下的专用启动器发放凭据。拥有同账户任意命令权限的程序可以绕过应用层隔离。
 
 授权表每条记录可增加 allow 数组，分别授权 handoff、propose、capture、feedback。默认空数组，变更需重新握手以更新工具列表，每次调用仍检查权限。审核、增量发布与质量统计只向本地操作者提供。独立 MCP 仍只读。服务连续空闲约 15 分钟后释放模型池和内存缓存。
 
