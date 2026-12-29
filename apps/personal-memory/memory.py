@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import time
 from contextlib import nullcontext
 from copy import deepcopy
@@ -13,10 +14,11 @@ from pydantic import Field, ValidationError
 from zleap.sag2 import JevClient, JevConfig, SQLiteIndex
 
 from collection import Collection
+from compact import select as select_excerpts
 from evidence import cover, followups, prioritize, window
 from reference import resolve
 from relations import infer_subject, relative_day
-from routes import Channels, cutoff, preserve
+from routes import Channels, after_cutoff, cutoff, cutoff_minute, preserve
 from snapshot import (
     FORMAT,
     INDEX_ERRORS,
@@ -46,6 +48,10 @@ class Context(Scope):
 
 
 class Search(Scope):
+    compact: bool = Field(
+        default=False,
+        description="Return bounded excerpts. Use fast without a scorer, read refs for full sections. Coverage dates describe the report period.",
+    )
     progressive: bool = Field(
         default=False,
         description="Send preliminary evidence via MCP progress notifications when a progress token is provided.",
@@ -303,11 +309,12 @@ async def retrieve(
     else:
         context = []
         until = cutoff(req.query) if isinstance(index, Collection) else None
+        minute = cutoff_minute(req.query) if until else None
         remaining = 24000
         for ref in req.context_refs:
             source = resolve_ref(ref)
             item = restore([{"source_id": source}], lookup, digest, ref)[0]
-            if until and lookup[item["document"]].at.date() > until:
+            if after_cutoff(lookup[item["document"]], until, minute):
                 raise MemoryErrorCode("FUTURE_REFERENCE")
             remaining -= (
                 len(item["title"]) + len(item["text"]) + sum(map(len, item["heading"]))
@@ -317,7 +324,7 @@ async def retrieve(
             context.append("\n".join([item["title"], *item["heading"], item["text"]]))
         if not context and not conflicts and not today:
             for doc in lookup.values():
-                if doc.kind == "handoff" and (not until or doc.at.date() <= until):
+                if doc.kind == "handoff" and not after_cutoff(doc, until, minute):
                     context.extend(
                         b.text
                         for b in doc.blocks
@@ -328,7 +335,11 @@ async def retrieve(
         state, anchors = resolve(original, context)
         if today and state in {"none", "unresolved"}:
             state, anchors, origins = infer_subject(
-                original, lookup.values(), until, today, context
+                original,
+                (d for d in lookup.values() if not after_cutoff(d, until, minute)),
+                until,
+                today,
+                context,
             )
         metrics.update(resolution=state, anchor_count=len(anchors))
         if today and state == "unresolved":
@@ -371,9 +382,24 @@ async def retrieve(
                 if req.mode == "fast":
                     lexical = view.query_view()
                     expr = lexical.match_query(req.query)
-                    direct = lexical.retrieve(expr, set(), 64) if expr else []
+                    records = ()
+                    if req.compact and routes.records and expr:
+                        direct, records = await asyncio.gather(
+                            asyncio.to_thread(lexical.retrieve, expr, set(), 64),
+                            asyncio.to_thread(routes.record_hits, req.query),
+                        )
+                    else:
+                        direct = lexical.retrieve(expr, set(), 64) if expr else []
                     combined_hits = routes.combine(
-                        lexical, req, direct, 64, metrics, original, anchors, origins
+                        lexical,
+                        req,
+                        direct,
+                        64,
+                        metrics,
+                        original,
+                        anchors,
+                        origins,
+                        records=records,
                     )
                     result = restore(combined_hits, lookup, digest)
                     preserve(result, combined_hits, metrics)
@@ -583,14 +609,27 @@ async def query(
             stream = None
             if session is not None:
                 session.bind(index.corpus_digest, snap, pools)
-            if action == "search" and req.mode in MODES:
-                if req.progressive and progress:
-                    stream = emit
-                if session is not None and pools is not None:
-                    cache = session.question(
-                        (req.query, tuple(req.context_refs), today)
+            if action == "search" and (req.mode in MODES or req.mode == "fast"):
+                if req.mode == "fast" and req.compact:
+                    # Normalize only leading request boilerplate, not names, dates or negation.
+                    core = re.sub(
+                        r"^(?:麻烦|请)?(?:帮我)?(?:查一下|搜一下|查询一下|检索一下)[：:\s]*",
+                        "",
+                        req.query.strip(),
                     )
-                    key = (req.mode, req.limit)
+                    if core and core != req.query and len(core) >= 4:
+                        req = req.model_copy(update={"query": core})
+                if req.progressive and progress and not req.compact:
+                    stream = emit
+                if session is not None and (pools is not None or req.mode == "fast"):
+                    cache = session.question(
+                        (
+                            req.query.strip() if req.mode == "fast" else req.query,
+                            tuple(req.context_refs),
+                            today,
+                        )
+                    )
+                    key = (req.mode, req.limit, req.compact)
                     if key in cache.results:
                         cached = deepcopy(cache.results[key])
                         cache.results.move_to_end(key)
@@ -608,6 +647,9 @@ async def query(
                             "startup_ms": 0,
                             "elapsed_ms": round(1000 * (time.monotonic() - started)),
                         }
+                        if req.compact:
+                            for name in ("budget_chars", "excerpt_chars"):
+                                cached["metrics"][name] = prior[name]
                         if req.mode == "auto":
                             cached["metrics"].update(
                                 selected_mode=prior["selected_mode"],
@@ -640,9 +682,25 @@ async def query(
             more_refs = []
             if action == "search":
                 metrics["sections"] = len(items)
-                end = window(items, req.limit)
-                more_refs = [row["ref"] for row in items[end:]]
-                items = items[:end]
+                if req.compact:
+                    candidates = items
+                    docs = {doc.id: doc for doc in snap.documents}
+                    items, sizes = select_excerpts(
+                        req.query,
+                        candidates,
+                        docs,
+                        req.limit,
+                        context_refs=req.context_refs,
+                    )
+                    metrics.update(sizes)
+                    used = {row["ref"] for row in items}
+                    more_refs = [
+                        row["ref"] for row in candidates if row["ref"] not in used
+                    ][:3]
+                else:
+                    end = window(items, req.limit)
+                    more_refs = [row["ref"] for row in items[end:]]
+                    items = items[:end]
             elif (
                 sum(
                     len(i["text"]) + len(i["title"]) + sum(map(len, i["heading"]))

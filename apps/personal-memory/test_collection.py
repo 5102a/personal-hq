@@ -114,6 +114,154 @@ class CollectionTests(unittest.IsolatedAsyncioTestCase):
             (await self.ask("截止2026-02-31 琴桥出口"))["error"], "INVALID_ARGUMENT"
         )
 
+    async def test_compact_observes_scope_and_cutoff(self):
+        self.shard("before", note("a", "林荫湖候船区在东侧。"))
+        self.shard("after", note("b", "林荫湖候船区最终改用南侧。", 7))
+        self.db = Collection(self.file)
+        result = await self.ask("截至2026-01-03 林荫湖候船区", "fast", compact=True)
+        self.assertEqual([i["index_task"] for i in result["items"]], ["before"])
+        self.assertNotIn("南侧", str(result))
+        self.assertFalse(result["more_refs"])
+
+    async def test_message_minute_beats_quoted_time_and_keeps_references(self):
+        def msg(key, when, text):
+            return note(
+                key,
+                text,
+                source="agent",
+                kind="event",
+                at=f"2026-01-04T{when}:00+08:00",
+            )
+
+        self.shard(
+            "chat",
+            msg("old", "09:11", "园区接驳车按原计划从北门出发。"),
+            msg("now", "09:12", "更正，出发地点改为南站。"),
+            msg("later", "09:13", "园区接驳车 09:12 的结论已调整，最终改到东站。"),
+        )
+        self.db = Collection(self.file)
+        r = await self.ask("1月4日 09：12 园区接驳车出发地点", "fast", compact=True)
+        self.assertEqual(r["items"][0]["document"], "now")
+        self.assertNotIn("_dialogue_weight", str(r))
+        ref = r["items"][0]["ref"]
+        read = await query(self.db, "read", self.scope | {"ref": ref})
+        self.assertEqual(read["items"][0]["text"], "更正，出发地点改为南站。")
+        latest = await self.ask("1月4日园区接驳车最终从哪出发", "fast", compact=True)
+        self.assertEqual(latest["items"][0]["document"], "later")
+        self.assertIn("old", [x["document"] for x in latest["items"]])
+        earlier = await self.ask(
+            "截至2026年1月4日 09:12 园区接驳车", "fast", compact=True
+        )
+        self.assertNotIn("东站", str(earlier))
+        future = await self.ask(
+            "截至2026-01-04 09:12 园区接驳车",
+            "fast",
+            compact=True,
+            context_refs=[latest["items"][0]["ref"]],
+        )
+        self.assertEqual(future["error"], "FUTURE_REFERENCE")
+
+    async def test_report_date_does_not_promote_competing_chat(self):
+        self.shard("records", note("report", "园区接驳车复盘，原定北门，实际南门。", 4))
+        self.shard(
+            "chat",
+            note(
+                "chat",
+                "园区接驳车复盘，临时拟改到东门。",
+                4,
+                kind="event",
+                source="agent",
+            ),
+        )
+        self.db = Collection(self.file)
+        doc = await self.ask("1月4日园区接驳车复盘", "fast", compact=True)
+        self.assertEqual(doc["items"][0]["document"], "report")
+        chat = await self.ask("1月4日 11:00 园区接驳车复盘", "fast", compact=True)
+        self.assertEqual(chat["items"][0]["document"], "chat")
+
+    async def test_record_fields_stay_bound_and_cache_respects_date(self):
+        def record(key, name, code, day):
+            row = note(
+                key,
+                f"项目名称 {name}\n项目编号 {key}",
+                day,
+                source="base",
+                kind="event",
+            )
+            row["blocks"] += [
+                {"id": "h", "text": "工作安排", "level": 1},
+                {"id": "schedule", "text": f"启动迭代 {code}\n负责人 南区"},
+            ]
+            return row
+
+        self.shard(
+            "list", record("a", "蓝鲸配送", "A06", 1), record("b", "白杨送餐", "B81", 2)
+        )
+        self.db = Collection(self.file)
+        q = "白杨送餐的启动迭代"
+        first = await self.ask("查一下" + q, "fast", compact=True)
+        hit = first["items"][0]
+        self.assertIn("白杨送餐", hit["title"])
+        self.assertIn("B81", hit["text"])
+        self.assertNotIn("A06", hit["text"])
+        read = await query(self.db, "read", self.scope | {"ref": hit["ref"]})
+        self.assertIn("B81", read["items"][0]["text"])
+        follow = await self.ask(
+            "启动迭代", "fast", compact=True, context_refs=[hit["ref"]]
+        )
+        self.assertEqual(follow["items"][0]["document"], "b")
+        repeat = await self.ask("帮我搜一下" + q, "fast", compact=True)
+        self.assertTrue(repeat["metrics"]["cache_hit"])
+        earlier = await self.ask("截至2026-01-01 " + q, "fast", compact=True)
+        self.assertFalse(earlier["metrics"]["cache_hit"])
+        self.assertNotIn("B81", str(earlier))
+
+    async def test_markdown_table_retains_header_without_another_row(self):
+        self.shard("tbl", note("s", "|区域|代码|\n|---|---|\n|北方|111|\n|西南|222|"))
+        self.db = Collection(self.file)
+        r = await self.ask("西南 222", "fast", compact=True)
+        self.assertEqual(r["items"][0]["text"], "|区域|代码|\n|西南|222|")
+
+    async def test_report_title_and_covered_day_have_distinct_answers(self):
+        self.shard(
+            "news",
+            note("a", "覆盖 2026-01-02\n园区收货三箱", title="2026-01-03 日报"),
+            note("b", "覆盖 2026-01-03\n园区收货五箱", title="2026-01-04 日报"),
+        )
+        self.db = Collection(self.file)
+        for text, doc in [
+            ("1月3日那份日报园区收货", "a"),
+            ("覆盖1月3日的日报园区收货", "b"),
+        ]:
+            r = await self.ask(text, "fast", compact=True)
+            self.assertEqual(r["items"][0]["document"], doc)
+
+    async def test_adjacent_correction_across_midnight_is_origin_scoped(self):
+        def msg(key, day, when, text, origin="parcel"):
+            return note(
+                key,
+                text,
+                kind="event",
+                source="agent",
+                origin=origin,
+                at=f"2026-01-{day:02}T{when}:00+08:00",
+            )
+
+        self.shard(
+            "chat",
+            msg("first", 1, "23:59", "星河仓库配送计划明天发往南站。"),
+            msg("next", 2, "00:01", "更正，改为西门。"),
+            msg("unrelated", 2, "00:02", "更正，改为三号楼。", "other"),
+        )
+        self.shard("other", msg("outside", 2, "00:01", "更正，改为码头。"))
+        self.db = Collection(self.file)
+        r = await self.ask("1月1日23:59 星河仓库配送计划", "fast", compact=True)
+        self.assertEqual([i["document"] for i in r["items"]], ["first", "next"])
+        r = await self.ask(
+            "截至2026-01-01 23:59 星河仓库配送计划", "fast", compact=True
+        )
+        self.assertEqual([i["document"] for i in r["items"]], ["first"])
+
     async def test_context_never_borrows_unrelated_conversation(self):
         def event(i, s):
             return note(i, s, kind="event", source="agent")

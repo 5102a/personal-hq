@@ -14,9 +14,11 @@
 1. **根控制面（纯文本治理骨架）**：提供可迁移、零框架绑定的 `AGENTS.md`、`GOALS.md`、`REGISTRY.md`、`BRIEFING_TEMPLATE.md`、离线契约校验（`scripts/verify_offline.py`、`scripts/check_pr.py`）与项目级 Agent Skills（`.agents/skills/`）。个人真实账本、每日决策单、私有账号映射与本地配置通过 `.gitignore` 严格排除在版本库之外。
 2. **独立应用工作区（`apps/`）**：承载可独立构建、测试与发版的应用包。当前核心应用为 **`apps/software-factory`（`@5102a/software-factory`）**——面向 AI 时代的声明式智能体软件工厂。
 
-## Personal Memory 记忆检索演练
+## Personal Memory 独立记忆系统
 
-[Personal Memory](apps/personal-memory/README.md) 使用合成文档和任务交接记录演示 SAG2 父子检索、有效决策与历史追溯。支持本地 CLI 和只读 MCP stdio，不连接真实工作账号。
+[安装与接入指南](apps/personal-memory/README.md) · [通用 Skill](apps/personal-memory/skill/personal-memory/SKILL.md)
+
+通过 `memory` 命令、stdio MCP 和 Skill 提供本地检索、证据回读、决策追溯和任务续接。运行 `memory demo --home ./demo` 在新目录创建合成快照。安装不会自动接入工作资料或修改 Agent 配置。若 Claude Code 已有同名全局 Skill，可将 `memory skill` 的输出保存为项目内的 `.claude/skills/personal-memory-p5/SKILL.md`，用 `/personal-memory-p5` 调用并核对实际来源。
 
 ## Personal Agent 本地控制面
 
